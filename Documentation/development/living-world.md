@@ -148,7 +148,11 @@ time. Changing the grid revision or start can discard a frontier. The
 The crossing admits one search and one expansion per tick. The walker
 starts first. The driver's remembered exit must become reachable on tick 2
 before clearance on tick 3. Shelter suspends navigation without erasing the
-call. The driver leaves the group. No scheduler state is needed at the
+call. The driver leaves physical simulation after tick 2. A separate
+world page suspends its decisions. After tick 8 the driver must replan
+from the original observation on tick 9 without another sighting or
+re-entering the crossing. The driver's page is a live check only. No
+scheduler state is needed at the
 tick 8 checkpoint because the walker is alone and has no active search.
 
 ### Active search restart
@@ -247,6 +251,23 @@ path on tick 1 with the precheck and tick 64 with default search.
 The remaining actors must recover from memory on ticks 65 through 127
 in both modes, with no search on tick 128. This measures tick latency
 and waiting for a route, not physics or time to reach the destination.
+
+### Rotating active population
+
+Run `/usr/bin/time -l "$work/npc-search" --rotate` with the same release
+probe. Eight pages each alternate seven active minds with seven dormant
+ones every eight ticks. The probe checks 448 ticks in each page order.
+Every actor begins with one distinct observation. A stronger occluded
+cue must never replace it. Each tick allows eight searches and 120 total
+expansions. All 56 active actors must have routes by the seventh tick of
+each interval. Every one of the 112 IDs must finish 28 intervals.
+Compare exact route readiness by ID at every tick in both runs.
+
+Timing includes page catch-up, [decision exchange](population.md#active-decisions-and-dormant-observations)
+and batch evaluation. It excludes the comparison. Require p95 below 10 ms
+and process peak RSS below 64 MiB. These are diagnostic limits for fixed
+lanes and a scripted relevance schedule. They exclude physical movement,
+rendering, mixed-density streets and independent game qualification.
 
 ### Interrupted and completed saves
 

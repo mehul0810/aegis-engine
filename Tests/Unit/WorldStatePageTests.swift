@@ -11,6 +11,75 @@ final class WorldStatePageTests: XCTestCase {
         try body(CheckpointStore(directory: root), root)
     }
 
+    private func observing(_ target: UInt64) throws -> NPCDecision {
+        var actor = try XCTUnwrap(NPCDecision(memoryCapacity: 1, memoryTicks: 4,
+                                              sightRadius: 3, cosHalfFOV: 0))
+        _ = try actor.advance(tick: 1, observer: .zero, facing: [1, 0],
+            stimuli: [.init(id: target, cell: [1, 0], visible: true, hearingRadius: 0, strength: 1)],
+            grid: nil, routeExpansionBudget: 0, hasLineOfSight: { _, _ in true }, utility: { _, _ in 1 })
+        return actor
+    }
+
+    func testDecisionExchangeSurvivesSaveAndWaitsForCompletedEventTick() throws {
+        try withStore { store, _ in
+            var page = WorldStatePage(region: 3, tick: 1)
+            try page.set(entity: 1, cell: 2, value: 0)
+            try page.set(entity: 2, cell: 3, value: 0)
+            let task = try page.beginActivity(for: 1, id: 1, goal: 2, target: 10)
+            try page.enqueue(id: 1, tick: 5, entity: 1, value: 2)
+            try page.enqueue(id: 2, tick: 5, entity: 1, value: 3)
+            var actors: [UInt64: NPCDecision] = [1: try observing(10), 2: try observing(11)]
+            try page.exchangeDecisions(at: 1, in: 9, actors: &actors, suspending: [2, 1], resuming: [])
+            XCTAssertTrue(actors.isEmpty)
+            try page.save(to: store)
+            var restored = try XCTUnwrap(WorldStatePage.load(from: store, region: 3))
+            let first = WorldStatePage.DecisionResume(id: 1, sightRadius: 3, cosHalfFOV: 0)
+            XCTAssertFalse(try restored.advance(to: 5, maximumEvents: 1) { $1 + $0.value })
+            XCTAssertThrowsError(try restored.exchangeDecisions(at: 5, in: 9, actors: &actors,
+                suspending: [], resuming: [first]))
+            XCTAssertTrue(actors.isEmpty)
+            XCTAssertTrue(try restored.advance(to: 5, maximumEvents: 1) { $1 + $0.value })
+            try restored.exchangeDecisions(at: 5, in: 9, actors: &actors, suspending: [], resuming: [first])
+            XCTAssertEqual(actors[1]?.knowledge(in: 9)?.observations.first?.observedAt, 1)
+            XCTAssertEqual(restored.deltas[1]?.value, 5)
+            XCTAssertEqual(restored.actorStates[1]?.activity, task)
+            try restored.finishActivity(task, relationship: 7)
+            XCTAssertThrowsError(try restored.finishActivity(task, relationship: 8))
+            XCTAssertTrue(try restored.advance(to: 6, maximumEvents: 1) { _, _ in XCTFail(); return 0 })
+            try restored.exchangeDecisions(at: 6, in: 9, actors: &actors, suspending: [],
+                resuming: [.init(id: 2, sightRadius: 3, cosHalfFOV: 0)])
+            XCTAssertEqual(actors[2]?.knowledge(in: 9)?.observations, [])
+            XCTAssertEqual(restored.actorStates[1]?.relationships[10], 7)
+        }
+    }
+
+    func testDecisionExchangeRollsBackLateFailureAndRetriesAtCapacity() throws {
+        var page = WorldStatePage(region: 3, tick: 1)
+        try page.set(entity: 0, cell: 2, value: 0)
+        try page.set(entity: 64, cell: 3, value: 0)
+        try page.setKnowledge(observing(99).knowledge(in: 8), for: 64)
+        let mind = try observing(77)
+        var actors = Dictionary(uniqueKeysWithValues: (0..<64).map { (UInt64($0), mind) })
+        let resume = WorldStatePage.DecisionResume(id: 64, sightRadius: 3, cosHalfFOV: 0)
+        let before = page
+        let initial = actors.mapValues { $0.knowledge(in: 8) }
+        XCTAssertThrowsError(try page.exchangeDecisions(at: 1, in: 8, actors: &actors,
+            suspending: [], resuming: [resume]))
+        XCTAssertThrowsError(try page.exchangeDecisions(at: 1, in: 7, actors: &actors,
+            suspending: [0], resuming: [resume]))
+        XCTAssertThrowsError(try page.exchangeDecisions(at: 1, in: 8, actors: &actors,
+            suspending: [0, 0], resuming: [resume]))
+        XCTAssertThrowsError(try page.exchangeDecisions(at: 2, in: 8, actors: &actors,
+            suspending: [0], resuming: [resume]))
+        XCTAssertEqual(page, before)
+        XCTAssertEqual(actors.mapValues { $0.knowledge(in: 8) }, initial)
+        try page.exchangeDecisions(at: 1, in: 8, actors: &actors, suspending: [0], resuming: [resume])
+        XCTAssertEqual(actors.count, 64)
+        XCTAssertNil(actors[0])
+        XCTAssertEqual(actors[64]?.knowledge(in: 8)?.observations.first?.id, 99)
+        XCTAssertEqual(page.knowledge[0]?.observations.first?.id, 77)
+    }
+
     private func fixture() throws -> WorldStatePage {
         var page = WorldStatePage(region: 9, tick: 0)
         try page.set(entity: 1, cell: 2, value: 1)

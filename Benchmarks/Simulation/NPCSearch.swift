@@ -165,6 +165,89 @@ func restartTrial(recording: Bool, directory: URL) throws {
     guard p95 < 10_000_000 else { throw invalid }
 }
 
+// Eight regional pages each alternate seven active identities with seven
+// dormant ones. Only the first observation is real. Later cues are occluded.
+func rotationTrial(reverse: Bool) throws -> (times: [UInt64], ready: [SIMD2<UInt64>]) {
+    let invalid = NPCDecision.Failure.invalidInput
+    var pages = (0..<8).map { WorldStatePage(region: UInt64($0), tick: 0) }
+    var actors = [UInt64: NPCDecision]()
+    let groups = (0..<8).map { region in
+        (0..<14).map { UInt64(region * 14 + $0) }
+    }
+    let regions = reverse ? Array(pages.indices.reversed()) : Array(pages.indices)
+    for region in regions {
+        for id in groups[region] {
+            var mind = initial
+            let cue = NPCDecision.Stimulus(id: 1000 + id, cell: [15, 0], visible: true,
+                                           hearingRadius: 0, strength: 0.5)
+            _ = try mind.advance(tick: 0, observer: .zero, facing: [1, 0], stimuli: [cue],
+                grid: nil, routeExpansionBudget: 0, hasLineOfSight: { _, _ in true }, utility: { _, _ in 1 })
+            try pages[region].set(entity: id, cell: UInt64(region), value: 0)
+            try pages[region].setKnowledge(mind.knowledge(in: 1), for: id)
+            if id % 14 < 7 { actors[id] = mind }
+        }
+    }
+
+    let hidden = NPCDecision.Stimulus(id: 999, cell: [1, 0], visible: true, hearingRadius: 0, strength: 1)
+    let request = NPCDecisionBatch.Input(observer: .zero, facing: [1, 0], stimuli: [hidden], grid: grid)
+    var batch = NPCDecisionBatch()
+    var samples = [UInt64]()
+    var arrivals = [UInt64: Int]()
+    var ready = [SIMD2<UInt64>]()
+    for tick: UInt64 in 1...448 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let half = ((tick - 1) / 8) % 2
+        let phase = (tick - 1) % 8
+        if tick > 1 && phase == 0 {
+            for region in regions {
+                let ids = groups[region]
+                let incoming = half == 0 ? ids.prefix(7) : ids.suffix(7)
+                let outgoing = half == 0 ? ids.suffix(7) : ids.prefix(7)
+                try pages[region].advance(to: tick - 1, maximumEvents: 1) { _, _ in throw invalid }
+                try pages[region].exchangeDecisions(at: tick - 1, in: 1, actors: &actors,
+                    suspending: Array(outgoing), resuming: incoming.map {
+                        .init(id: $0, sightRadius: 16, cosHalfFOV: 0)
+                    })
+            }
+        }
+        let report = try batch.advance(tick: tick, actors: &actors, maximumSearches: 8,
+            maximumExpansions: 120, input: { _ in request },
+            hasLineOfSight: { _, _, _ in false }, utility: { _, memory, _ in memory.strength })
+        samples.append(DispatchTime.now().uptimeNanoseconds - start)
+        guard report.decisions.count == 56, report.searches == (phase == 7 ? 0 : 8),
+              report.expansions == (phase == 7 ? 0 : 120) else { throw invalid }
+        var mask = SIMD2<UInt64>.zero
+        for (id, decision) in report.decisions {
+            guard id < 112, (id % 14) / 7 == half, decision.attention?.id == 1000 + id,
+                  decision.attention?.observedAt == 0, decision.sightChecks == 1 else { throw invalid }
+            if decision.route == path {
+                mask[Int(id / 64)] |= UInt64(1) << (id % 64)
+                if phase == 7 { arrivals[id, default: 0] += 1 }
+            } else if decision.route != .deferred {
+                throw invalid
+            }
+        }
+        guard mask.x.nonzeroBitCount + mask.y.nonzeroBitCount == min(56, Int(phase + 1) * 8)
+        else { throw invalid }
+        ready.append(mask)
+    }
+    guard arrivals.count == 112, arrivals.values.allSatisfy({ $0 == 28 }) else { throw invalid }
+    return (samples.sorted(), ready)
+}
+
+if CommandLine.arguments.dropFirst().elementsEqual(["--rotate"]) {
+    var reference: [SIMD2<UInt64>]?
+    for reverse in [false, true] {
+        let (times, ready) = try rotationTrial(reverse: reverse)
+        if let reference { precondition(reference == ready) }
+        reference = ready
+        let p95 = times[(times.count * 95 - 1) / 100]
+        print(reverse ? "reverse" : "forward", "112 actors 448 ticks p95_ns", p95, "max_ns", times.last!)
+        precondition(p95 < 10_000_000)
+    }
+    exit(0)
+}
+
 if CommandLine.arguments.count == 3, ["--record", "--restore"].contains(CommandLine.arguments[1]) {
     do {
         try restartTrial(recording: CommandLine.arguments[1] == "--record",

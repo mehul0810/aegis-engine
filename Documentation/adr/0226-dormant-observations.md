@@ -20,10 +20,17 @@ coordinate space and supplies sensing parameters on activation. Actor IDs
 and stimulus IDs must retain their meaning throughout the observation lifetime.
 Never persist path caches or turn an unobserved event into a sighting.
 
+Use the page as the transaction boundary for [decision exchange](../development/population.md#active-decisions-and-dormant-observations).
+An outgoing mind contributes its completed observation snapshot. An
+incoming mind ages the previous one. Stage both directions together so
+a failed admission cannot drop an outgoing actor. Preserve the caller's
+physical roster and the page's activities and relationships.
+
 ## Consequences
 
-Search resumes with an empty frontier. The [district crossing](../development/living-world.md)
+After dormancy, search resumes with an empty frontier. The [district crossing](../development/living-world.md)
 compares a complete short search after restart with uninterrupted play.
 This does not guarantee identical arrival ticks for a long incremental
-search. Cross-page atomic commits, independent game acceptance and
+search. See [active search restart](../development/living-world.md#active-search-restart)
+for same-tick continuity. Independent game acceptance and representative
 population-scale latency remain separate requirements.

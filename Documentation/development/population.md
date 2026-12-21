@@ -32,3 +32,27 @@ membership after reversed cell swaps, no partial changes on rejection, and
 exact action IDs across interruptions, phase boundaries and a large tick gap.
 Dense gameplay, navigation, full crowd behavior and hardware performance
 remain separate gates.
+
+## Active decisions and dormant observations
+
+Use `WorldStatePage.exchangeDecisions(at:in:actors:suspending:resuming:)`
+between two successful decision ticks. Finish the page's due event batches
+first. Supply the completed tick, the game's observation space ID, and the
+same compact actor dictionary used by `NPCDecisionBatch`. Suspend only
+actors that sensed through that tick. Resume only absent IDs with saved
+knowledge in that space and game-selected sensing settings. When the
+coordinate system changes, explicitly migrate or discard old observations.
+
+The operation stages one page and its active group. A rejected identity,
+space, time, capacity or sensing setting leaves both unchanged. The group
+admits at most 64 active minds. Each page retains up to 14 observers,
+including snapshots of active minds. Resuming does not free a page slot.
+Refresh active knowledge at a save boundary. Clear obsolete snapshots
+only when the game intentionally discards that actor's memory. Across
+multiple pages, stage the entire set before publishing any changes.
+
+Resumption ages observations and starts fresh navigation on the next tick.
+Use [active search restart](living-world.md#active-search-restart) for a
+pause at the same tick. Sensing membership is separate from physical
+membership. Keep critical collision, occupancy and movement under their
+existing owners. The game still selects relevance and validates targets.

@@ -225,6 +225,8 @@ enum LivingWorldCheck {
         try roster.apply(tick: 0, spawning: reverse ? people.reversed() : people)
         var actors = Dictionary(uniqueKeysWithValues: people.map { ($0.id, initial) })
         var batch = NPCDecisionBatch()
+        var driverPage = WorldStatePage(region: 2, tick: 2)
+        try driverPage.set(entity: 2, cell: 2, value: 0)
         var vehicleCleared = false
         let routine = try PopulationRoutine(period: 24, entries: [.init(start: 0, action: 1),
                                                                  .init(start: 6, action: 2)])
@@ -270,7 +272,8 @@ enum LivingWorldCheck {
             if tick == 3 {
                 guard vehicleCleared else { throw Failure.route }
                 try roster.apply(tick: tick, despawning: [2])
-                actors.removeValue(forKey: 2)
+                try driverPage.exchangeDecisions(at: tick - 1, in: page.region, actors: &actors,
+                                                 suspending: [2], resuming: [])
             }
             let report = try batch.advance(tick: tick, actors: &actors,
                 maximumSearches: 1, maximumExpansions: 1, input: { actor in
@@ -353,6 +356,16 @@ enum LivingWorldCheck {
         try page.enqueue(id: 1, tick: 10, entity: 3, value: 0)
         try page.enqueue(id: 2, tick: 10, entity: 1, value: 4)
         guard let mind = actors[1], actors.count == 1 else { throw Failure.state }
+        // The driver returns to sensing after six ticks away. Replan on the
+        // current grid from the old cue, without replaying a physical crossing.
+        try driverPage.advance(to: 8, maximumEvents: 1) { _, _ in throw Failure.state }
+        try driverPage.exchangeDecisions(at: 8, in: page.region, actors: &actors, suspending: [],
+            resuming: [.init(id: 2, sightRadius: 6, cosHalfFOV: 0)])
+        guard var driver = actors[2] else { throw Failure.state }
+        let resumed = try driver.advance(tick: 9, observer: [2, 0], facing: [1, 0], stimuli: [],
+            grid: grid, routeExpansionBudget: 1, hasLineOfSight: { _, _ in false }, utility: { _, _ in 1 })
+        guard resumed.attention?.id == 6, resumed.attention?.observedAt == 1,
+              resumed.route == .path([[2, 0], [3, 0]]), roster.cell(of: 2) == nil else { throw Failure.state }
         return (observations, page, mind)
     }
 

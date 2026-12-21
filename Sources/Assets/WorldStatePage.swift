@@ -123,6 +123,52 @@ public struct WorldStatePage: Equatable, Sendable {
         knowledge[entity] = value
     }
 
+    /// Game-owned sensing settings for a previously suspended identity.
+    public struct DecisionResume: Sendable {
+        public let id: UInt64
+        public let sightRadius: Int
+        public let cosHalfFOV: Double
+
+        public init(id: UInt64, sightRadius: Int, cosHalfFOV: Double) {
+            self.id = id
+            self.sightRadius = sightRadius
+            self.cosHalfFOV = cosHalfFOV
+        }
+    }
+
+    /// Exchange a page's active minds at a completed tick. Keep actor state,
+    /// scheduled events and physical ownership independent of sensing detail.
+    /// The page retains the last observation snapshot until explicitly refreshed.
+    /// Capture active knowledge again before saving a later tick.
+    public mutating func exchangeDecisions(at completedTick: UInt64, in space: UInt64,
+        actors: inout [UInt64: NPCDecision], suspending: [UInt64], resuming: [DecisionResume]) throws {
+        guard tick == completedTick, pending.first?.tick != tick else { throw Failure.invalid }
+        guard NPCDecisionBatch.accepts(actors), suspending.count <= Self.maximumObservers,
+              resuming.count <= Self.maximumObservers,
+              actors.count - suspending.count + resuming.count <= NPCDecisionBatch.maximumActors else { throw Failure.capacity }
+
+        var staged = self
+        var active = actors
+        var changed = Set<UInt64>()
+        for id in suspending {
+            guard changed.insert(id).inserted, let mind = active.removeValue(forKey: id),
+                  let observed = mind.knowledge(in: space),
+                  knowledge[id].map({ $0.space == space }) ?? true else { throw Failure.invalid }
+            try staged.setKnowledge(observed, for: id)
+        }
+        for request in resuming {
+            let id = request.id
+            guard changed.insert(id).inserted, active[id] == nil,
+                  let saved = knowledge[id],
+                  let mind = NPCDecision(resuming: saved, in: space, through: tick,
+                    sightRadius: request.sightRadius, cosHalfFOV: request.cosHalfFOV)
+            else { throw Failure.invalid }
+            active[id] = mind
+        }
+        self = staged
+        actors = active
+    }
+
     /// Issue positive, strictly increasing IDs even when due ticks are out of order.
     public mutating func enqueue(id: UInt64, tick: UInt64, entity: UInt64, value: Int64) throws {
         guard id > lastIssuedID, tick > self.tick, deltas[entity] != nil else { throw Failure.invalid }

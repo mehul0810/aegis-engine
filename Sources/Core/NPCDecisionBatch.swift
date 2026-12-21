@@ -22,6 +22,12 @@ public struct NPCDecisionBatch: Sendable {
         public let expansions: UInt
     }
 
+    package static let maximumActors = 64
+
+    package static func accepts(_ actors: [UInt64: NPCDecision]) -> Bool {
+        actors.count <= maximumActors && actors.capacity <= 256
+    }
+
     private var previousTick: UInt64?
     private var lastServed: UInt64?
 
@@ -55,7 +61,7 @@ public struct NPCDecisionBatch: Sendable {
         public let actors: [Actor]
 
         public init?(tick: UInt64, lastServed: UInt64?, precheckReachability: Bool, actors: [Actor]) {
-            guard actors.count <= 64,
+            guard actors.count <= NPCDecisionBatch.maximumActors,
                   zip(actors, actors.dropFirst()).allSatisfy({ $0.0.id < $0.1.id })
             else { return nil }
             self.tick = tick
@@ -67,7 +73,7 @@ public struct NPCDecisionBatch: Sendable {
 
     /// Capture immediately after a successful batch, before changing membership.
     public func progress(actors: [UInt64: NPCDecision]) throws -> Progress {
-        guard let tick = previousTick, actors.count <= 64, actors.capacity <= 256 else {
+        guard let tick = previousTick, Self.accepts(actors) else {
             throw NPCDecision.Failure.invalidInput
         }
         let records = try actors.keys.sorted().map { id in
@@ -83,8 +89,8 @@ public struct NPCDecisionBatch: Sendable {
     /// Publish only if the entire group fits. Supply a pure grid lookup.
     public init(resuming progress: Progress, actors: inout [UInt64: NPCDecision],
                 maximumExpansions: UInt, grid: (UInt64) throws -> NPCNavigationGrid?) throws {
-        guard actors.count == progress.actors.count, actors.capacity <= 256,
-              maximumExpansions <= 64 * UInt(WalkabilityTile.maximumCellCount) else {
+        guard actors.count == progress.actors.count, Self.accepts(actors),
+              maximumExpansions <= UInt(Self.maximumActors) * UInt(WalkabilityTile.maximumCellCount) else {
             throw NPCDecision.Failure.invalidInput
         }
         var remaining = maximumExpansions
@@ -128,7 +134,7 @@ public struct NPCDecisionBatch: Sendable {
         hasLineOfSight: (UInt64, NPCDecision.Cell, NPCDecision.Cell) -> Bool,
         utility: (UInt64, NPCDecision.Memory, UInt64) -> Double,
         applying apply: (Report) throws -> Void) throws -> Report {
-        guard actors.count <= 64, actors.capacity <= 256, (0...64).contains(maximumSearches), maximumExpansions <= 4096,
+        guard Self.accepts(actors), (0...Self.maximumActors).contains(maximumSearches), maximumExpansions <= 4096,
               previousTick.map({ tick > $0 }) ?? true else { throw NPCDecision.Failure.invalidInput }
         let ids = actors.keys.sorted()
         let start = lastServed.flatMap { last in ids.firstIndex { $0 > last } } ?? 0
