@@ -155,9 +155,13 @@ The regional template builds an original courier and coupe in
 The courier has 3,168 vertices and the coupe has 3,716. Each uses six
 materials. The game opts into two filtered 512 × 512 directional shadow
 maps following the camera target. The coupe is rigid. The courier uses a
-nine-joint diagnostic skeleton, one weight per vertex, and a 1 MiB logical
-skin buffer allowance. The example assigns mesh parts to the pelvis, two
-legs with ankles, and two arms. It cannot demonstrate anatomical deformation.
+15-joint diagnostic skeleton, up to two weights per vertex and a 1 MiB
+logical skin buffer allowance. The sleeves and waist blend adjacent joints.
+[`CourierArms.swift`](../../Examples/CleanRoomGame/Recipe/Regional/CourierArms.swift)
+samples an original 72-key clip for the chest, head, shoulders, elbows and
+wrists. The torso turns as the opposite hand swings forward. The legs
+still use two-bone fitting. These simple shapes cannot demonstrate anatomical
+deformation.
 
 On engine revisions providing `SceneMeshResourceTable.bindingStreetActors`,
 register the vehicle and pedestrian in one table. Bind both handles on that
@@ -209,6 +213,8 @@ out="$(mktemp -d)"
 for stage in approach stride-left stride-right driving handoff delivered; do
   "$game" --capture-stage "$stage" > "$out/$stage.png"
 done
+"$game" --capture-cycle > "$out/stride.bgra"
+shasum -a 256 "$out/stride.bgra"
 echo "$out"
 )
 ```
@@ -242,6 +248,32 @@ At least 100 pixels must differ by eight or more code values on a colour
 channel. This counts shadow changes too. Reversing the recorded positions,
 stopping, switching to driving and resetting exercise pose recovery. These
 checks do not cover foot rotation during turns, slopes, stairs or skin quality.
+
+### Inspect the complete arm swing
+
+The two mid-swing stills miss the peaks of arm movement. `--capture-cycle`
+writes the 24 consecutive poses at ticks 13–36 with the placement and
+camera held at tick 24. It accepts no arguments. The output contains
+24 headerless, tightly packed 640 × 360 BGRA8 sRGB frames in order
+(22,118,400 bytes). Play at 60 frames/s for simulation speed or 15 for
+quarter speed. For example, from the printed output directory, use
+`ffplay -f rawvideo -pixel_format bgra -video_size 640x360 -framerate 15 -loop 0 stride.bgra`.
+The generator and game do not require FFmpeg.
+
+Compare the SHA-256 of the stream with `strideCheck.arms.cycleSHA256`
+from the same local build and device. All 24 frames must differ. The
+check requires each wrist to travel at least 0.35 m along the forward axis,
+with opposite swings exceeding 0.30 m between ticks 24 and 36. Each elbow
+must bend through at least 0.25 radians. A wrist may move at most 0.15 m
+between adjacent samples, including the wrap. Forearm and hand vertices
+must clear the jacket's 0.24 m half-width by 1 mm in chest coordinates
+during this cycle. This proxy excludes the shoulders and other body parts.
+
+At each peak the check freezes one arm at a time in its local rest pose.
+The two unshadowed renders must differ by at least 40 pixels using the
+same eight-code threshold. This extra renderer and the raw capture buffer
+are for offscreen inspection only. These are fixture regression limits,
+not physiological standards or a general garment penetration test.
 
 These are diagnostic street meshes and fixed offscreen frames. The test
 cannot establish live input, physical presentation, photorealism, smooth

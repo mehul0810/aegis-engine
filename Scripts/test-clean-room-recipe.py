@@ -87,7 +87,8 @@ def regional_route(root, cli, generate):
                      "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
             "Unexpected regional pin")
     for leaf in ("Package.swift", "Package.resolved", "Sources/CleanRoomGame/handoff.txt",
-                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/CourierMotion.swift"):
+                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/CourierMotion.swift",
+                 "Sources/CleanRoomGame/CourierArms.swift"):
         path = project / leaf
         data = path.read_bytes()
         path.write_bytes(data + b" ")

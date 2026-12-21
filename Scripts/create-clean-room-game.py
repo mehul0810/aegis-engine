@@ -168,7 +168,7 @@ def create(name, spec, cli, *, verify=False, package_output=None):
         game = template / "RegionalDrive.swift" if regional else CONSUMER / SOURCES / "main.swift"
         (sources / "Game.swift").write_bytes(read_file(game))
         if regional:
-            for leaf in ("Play.swift", "Streetscape.swift", "Actors.swift", "CourierMotion.swift"):
+            for leaf in ("Play.swift", "Streetscape.swift", "Actors.swift", "CourierMotion.swift", "CourierArms.swift"):
                 (sources / leaf).write_bytes(read_file(template / leaf))
             # Only this bounded integer crosses the configuration boundary.
             (sources / "handoff.txt").write_bytes(str(spec["handoffZMeters"]).encode("ascii"))

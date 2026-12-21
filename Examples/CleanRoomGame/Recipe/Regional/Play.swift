@@ -42,7 +42,7 @@ extension RegionalDrive {
         let (layout, border) = try loadRoute()
         let objective = Objective(border)
         let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
-        let motion = CourierMotion(skin.binding.skeleton, start: layout.playerStart)
+        let motion = try CourierMotion(skin.binding.skeleton, start: layout.playerStart)
         let feedback = NativeStreetPresentation(actorMeshes: table, pedestrianSkin: skin, onStep: { motion.step($0) },
             pose: { _ in motion.pose }, update: objective.update, reset: {
                 motion.reset(layout.playerStart)
@@ -66,6 +66,7 @@ extension RegionalDrive {
     }
 
     @MainActor static func renderRoute(_ args: [String]) throws {
+        let cycle = args == ["--capture-cycle"]
         let capture = args.first == "--capture-stage"
         guard !capture || (args.count == 2 && (Stage(rawValue: args[1]) != nil || ["stride-left", "stride-right"].contains(args[1]))) else { throw Failure.usage }
         let (layout, border) = try loadRoute()
@@ -74,10 +75,13 @@ extension RegionalDrive {
         var walk = [SceneSnapshot]()
         let route = try run([], onStep: { if !$0.driving { walk.append($0) } }, observe: { scenes.append($0) })
         guard scenes.count == Stage.allCases.count else { throw Failure.route }
-        let frames = try Frames(layout, decoration: streetscape(border: border))
+        let decoration = try streetscape(border: border)
+        let frames = try Frames(layout, decoration: decoration, shadow: shadows())
+        let unshadowed = try Frames(layout, decoration: decoration, shadow: nil)
         var hashes = [String: String]()
-        let (strideCheck, strideFrame) = try checkStride(walk, frames: frames, start: layout.playerStart,
-                                                         capture: capture ? args[1] : nil)
+        let (strideCheck, strideFrame) = try checkStride(walk, frames: frames, unshadowed: unshadowed,
+                                                         start: layout.playerStart,
+                                                         capture: capture ? args[1] : nil, cycle: cycle)
         frames.renderer.resetCamera()
         var selected = strideFrame
         for (stage, scene) in zip(Stage.allCases, scenes) {
@@ -97,7 +101,7 @@ extension RegionalDrive {
               hashes[Stage.approach.rawValue] == SHA256.hash(data: pixels).map({ String(format: "%02x", $0) }).joined()
         else { throw Failure.render }
         if let selected {
-            FileHandle.standardOutput.write(try frames.png(selected))
+            FileHandle.standardOutput.write(cycle ? selected : try frames.png(selected))
         } else {
             let report = RenderReport(width: frames.width, height: frames.height, pixelsSHA256: hashes,
                                       strideCheck: strideCheck, resetMatched: true, route: route)
@@ -113,7 +117,7 @@ extension RegionalDrive {
         let color: any MTLTexture
         let depth: any MTLTexture
 
-        init(_ layout: StreetLayout, decoration: SceneMesh) throws {
+        init(_ layout: StreetLayout, decoration: SceneMesh, shadow: StreetDirectionalShadow?) throws {
             guard let device = MTLCreateSystemDefaultDevice() else { throw Failure.render }
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
                 width: width, height: height, mipmapped: false)
@@ -128,7 +132,7 @@ extension RegionalDrive {
             let (table, binding) = try RegionalDrive.actorSetup(slots: 1)
             skin = binding
             do { renderer = try StreetRenderer(device: device, color: target.pixelFormat, layout: layout,
-                                              decoration: decoration, directionalShadow: RegionalDrive.shadows(),
+                                              decoration: decoration, directionalShadow: shadow,
                                               meshTable: table, skin: binding) }
             catch { throw Failure.render }
         }
