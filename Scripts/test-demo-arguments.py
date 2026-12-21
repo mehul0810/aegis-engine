@@ -186,6 +186,38 @@ class DemoArgumentsTest(unittest.TestCase):
             newest.write_bytes(published)
             self.assertNotIn("fallback", check("--restore-transfer", 0))
             check("--restore", 1)
+            check("--restore-return", 1)
+
+            def snapshot():
+                return {p.name: p.read_bytes() for p in page.iterdir()}
+
+            page = Path(folder) / "home"
+            check("--restore-return", 1)
+            self.assertIn("2 ordered return events", check("--record-return", 0))
+            committed = snapshot()
+            self.assertEqual(set(committed), {"checkpoint-0", "checkpoint-1"})
+            check("--interrupt-return", 1)
+            check("--record-return", 1)
+            self.assertNotIn("fallback", check("--restore-return", 0))
+            self.assertEqual(snapshot(), committed)
+            newest = page / "checkpoint-0"
+            newest.write_bytes(published)  # Intact outbound generation, wrong crossing.
+            check("--restore-return", 1)
+            self.assertEqual(newest.read_bytes(), published)
+            newest.write_bytes(committed["checkpoint-0"][:-1])
+            truncated = snapshot()
+            self.assertIn("after return fallback, 2 ordered return events", check("--restore-return", 0))
+            self.assertEqual(snapshot(), truncated)
+
+            page = Path(folder) / "interrupted"
+            check("--interrupt-return", 73)
+            interrupted = snapshot()
+            self.assertEqual(interrupted, {"checkpoint-1": committed["checkpoint-1"],
+                                           "checkpoint.pending": committed["checkpoint-0"]})
+            self.assertIn("after return fallback, 2 ordered return events", check("--restore-return", 0))
+            self.assertEqual(snapshot(), interrupted)
+            (page / "checkpoint-1").write_bytes(b"")
+            check("--restore-return", 1)  # Never promote an unpublished staging file.
 
     def replay_process(self, code, *args):
         result = subprocess.run([DEMO, *args], capture_output=True, text=True, timeout=20)

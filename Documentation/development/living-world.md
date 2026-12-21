@@ -224,5 +224,37 @@ replay the handoff from the previous generation in memory and report
 retains one walker, its task, prior cooperation, observation timestamps and
 a remapped future event. The existing resident event executes first. The
 walker finishes its task, returns to its original owner and retains the
-updated relationship. The return is checked in memory. This fixture
-does not measure physical disk exhaustion or cross-directory recovery.
+updated relationship. The outbound modes do not save the return.
+
+### Return checkpoint and interrupted publication
+
+Use fresh disposable directories. Both writing modes refuse existing paths.
+
+```sh
+"$demo" --living-world-check --record-return "$work/home" &&
+"$demo" --living-world-check --restore-return "$work/home"
+```
+
+The first generation captures both regions at the return crossing with
+the walker still visiting. The second transfers the walker and remaps
+its future event behind a resident event at the same due tick. Restore
+checks the entire group against the replay, then advances the loaded
+state one event at a time. The resident value changes from 1 to 2 before
+the walker value changes from 7 to 9. Repeating that tick delivers nothing.
+
+To stop the disposable writer after file synchronization and before rename,
+run the following separately. The first command must exit with status 73.
+
+```sh
+writer_exit=0
+"$demo" --living-world-check --interrupt-return "$work/interrupted" || writer_exit=$?
+test "$writer_exit" -eq 73 &&
+"$demo" --living-world-check --restore-return "$work/interrupted"
+```
+
+Read-only restore ignores the pending file and replays the return from the
+committed generation. Expect `after return fallback, 2 ordered return events`.
+Truncating the newest committed generation gives the same fallback.
+An intact outbound group fails the return check. Only the region state is
+persisted here. The route and crossing tick are reconstructed by replay.
+This process-exit test does not establish power-loss or disk-full recovery.

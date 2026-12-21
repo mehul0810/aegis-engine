@@ -513,6 +513,63 @@ enum LivingWorldCheck {
         return (try WorldStateGroup([origin, arrival]), report)
     }
 
+    private enum ReturnMode: String, CaseIterable {
+        case record = "--record-return"
+        case interrupt = "--interrupt-return"
+        case restore = "--restore-return"
+    }
+
+    // Both pages are at the crossing tick. Persist the queued work before
+    // moving it, so a restart can replay the transfer from either generation.
+    private static func returnHome(west: WorldStatePage, east: WorldStatePage, cell: UInt64,
+                                   arguments: [String]) throws -> (WorldStateGroup, String) {
+        var home = west, away = east
+        let due = home.tick + 1
+        try home.enqueue(id: 6, tick: due, entity: 4, value: 1)
+        try away.enqueue(id: 3, tick: due, entity: 1, value: 2)
+        let before = try WorldStateGroup([home, away])
+        func crossing(_ previous: WorldStateGroup) throws -> WorldStateGroup {
+            var next = previous
+            let ids = try next.transfer(entity: 1, from: 2, to: 1, cell: cell, observationSpace: west.region)
+            guard ids == [3: 7] else { throw Failure.state }
+            return next
+        }
+        let expected = try crossing(before)
+        var result = expected
+        var report = ", 1 return"
+        if let mode = arguments.first.flatMap(ReturnMode.init(rawValue:)) {
+            let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
+            if mode != .restore && mkdir(directory.path, 0o700) != 0 { throw Failure.storage }
+            let store = try CheckpointStore(directory: directory)
+            if mode != .restore {
+                try before.save(to: store, replacing: nil)
+                try expected.save(to: store, replacing: before, beforePublish: {
+                    if mode == .interrupt { _exit(73) }
+                })
+            }
+            guard let saved = try WorldStateGroup.load(from: store) else { throw Failure.storage }
+            if saved == before && mode == .restore {
+                result = try crossing(saved)
+                report += " after return fallback"
+            } else {
+                result = saved
+            }
+            guard result == expected else { throw Failure.storage }
+        }
+        // Continue from the loaded group. A one-event budget must deliver
+        // the resident's event first, then the transferred event exactly once.
+        guard var owner = result.pages[1], var other = result.pages[2], other.pending.isEmpty,
+              owner.deltas[1] == .init(cell: cell, value: 7),
+              try other.advance(to: due, maximumEvents: 1, apply: { _, _ in throw Failure.state }),
+              try !owner.advance(to: due, maximumEvents: 1, apply: { event, value in value + event.value }),
+              owner.deltas[4]?.value == 2, owner.deltas[1]?.value == 7,
+              try owner.advance(to: due, maximumEvents: 1, apply: { event, value in value + event.value }),
+              owner.deltas[1]?.value == 9, owner.pending.isEmpty,
+              try owner.advance(to: due, maximumEvents: 1, apply: { _, _ in throw Failure.state })
+        else { throw Failure.state }
+        return (try WorldStateGroup([owner, other]), report + ", 2 ordered return events")
+    }
+
     static func run(_ arguments: [String]) throws {
         do { try execute(arguments) }
         catch let error as DemoArgumentsError { throw error }
@@ -524,6 +581,7 @@ enum LivingWorldCheck {
 
     private static func execute(_ arguments: [String]) throws {
         let modes = ["--record", "--record-resolved", "--restore", "--record-transfer", "--restore-transfer"]
+            + ReturnMode.allCases.map(\.rawValue)
         guard arguments.isEmpty || (arguments.count == 2 && modes.contains(arguments[0])
             && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
         let (trace, original, live) = try simulate(reverse: false)
@@ -666,14 +724,13 @@ enum LivingWorldCheck {
                       var east = visiting?.pages[2] else { throw Failure.state }
                 try west.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.state }
                 try east.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.state }
-                var group = try WorldStateGroup([west, east])
-                try group.transfer(entity: 1, from: 2, to: 1, cell: to, observationSpace: page.region)
-                guard group.pages[2]?.deltas[1] == nil, group.pages[1]?.deltas[1] == .init(cell: to, value: 7),
+                let (group, report) = try returnHome(west: west, east: east, cell: to, arguments: arguments)
+                guard group.pages[2]?.deltas[1] == nil, group.pages[1]?.deltas[1] == .init(cell: to, value: 9),
                       group.pages[1]?.actorStates[1]?.relationships[4] == 2,
                       group.pages[1]?.actorStates[1]?.activity == nil,
                       group.pages[1]?.knowledge[1] == page.knowledge[1] else { throw Failure.state }
                 returned = true
-                social += ", 1 return"
+                social += report
             }
         }
         guard returned == !page.actorStates.isEmpty else { throw Failure.state }
