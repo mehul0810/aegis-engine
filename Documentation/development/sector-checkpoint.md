@@ -7,3 +7,23 @@ AegisAssets.CheckpointStore reserves checkpoint-0, checkpoint-1 and checkpoint.p
 The sample owns the v1 distance and completion fields. It migrates them into v2 player position, beacon objective and ordered resident sector IDs. Restoration validates the lane and expected neighbors and rebuilds the WorldSectorWindow through scene creation. No live GPU objects are serialized. This synchronous fixed-content window does not cover asynchronous loads, arbitrary entity graphs or an independent game.
 
 The process test caps synchronous operation time at 50 ms, each invocation at 3 s, process peak RSS at 256 MiB and aggregate sample files at 4 KiB. It includes process startup in wall time. This is a blocking cost sample, without a presented-frame hitch trace. Qualification still requires an independently pinned game route, appropriate entity and streaming semantics and frame measurements.
+
+## Write limits and retry
+
+Handle `CheckpointStore.WriteLimit.outOfSpace` by freeing space or resolving
+the quota before retrying. For `.fileTooLarge`, check the storage provider's
+file limit. The payload bound still applies. Other staging I/O errors report
+`CheckpointStore.Failure.unavailable`. The store preserves errors thrown by
+the caller's validation and cancellation callbacks. Keep the last committed
+state until save succeeds and serialize retries through the same owner.
+
+The sector test runs one native goal writer with a 32-byte soft file limit
+and SIGXFSZ ignored in that child alone. Its diagnostics use pipes. The
+writer must report a file-size refusal without a path or Foundation error
+details, remove staging and leave both generations byte-identical. Fresh
+processes must restore the migrated state, retry normally and restore the
+completed goal. The failed process has no operation timing receipt.
+
+`CheckpointStoreTests` separately injects space, quota and file-size errors
+after a 32-byte prefix of a maximum-payload save. Neither check fills a
+volume, changes machine settings or establishes recovery from power loss.

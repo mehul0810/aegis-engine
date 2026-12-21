@@ -80,6 +80,8 @@ jobs:
         run: bash Scripts/test-jolt-admission.sh "$(swift build -c release --show-bin-path)"
       - name: Check demo arguments and Courtyard House on Metal
         run: python3 -B Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
+      - name: Check sector save interruption, file limits and recovery
+        run: python3 -B Scripts/test-sector-checkpoint.py
       - name: Check headless scene authoring diagnostics
         run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene"
       - name: Compile Metal shader sources

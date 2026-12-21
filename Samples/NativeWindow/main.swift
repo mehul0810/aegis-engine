@@ -153,9 +153,17 @@ do {
     }
     if routeArguments.first == "--sector-checkpoint" {
         guard routeArguments.count == 3 else { throw RenderError.badCommand("Expected action and a private slot directory") }
-        let result = try SectorRoute.checkpointCommand(routeArguments[1], directory: URL(fileURLWithPath: routeArguments[2]))
-        print(String(decoding: result, as: UTF8.self))
-        exit(EXIT_SUCCESS)
+        do {
+            let result = try SectorRoute.checkpointCommand(routeArguments[1], directory: URL(fileURLWithPath: routeArguments[2]))
+            print(String(decoding: result, as: UTF8.self))
+            exit(EXIT_SUCCESS)
+        } catch let limit as CheckpointStore.WriteLimit {
+            let reason = limit == .outOfSpace ? "storage capacity exhausted" : "file size limit reached"
+            FileHandle.standardError.write(Data("Checkpoint not saved: \(reason).\n".utf8))
+        } catch {
+            FileHandle.standardError.write(Data("Checkpoint operation failed. Check the action, directory and save data.\n".utf8))
+        }
+        exit(EXIT_FAILURE)
     }
     if routeArguments == ["--exposure-transition-check"] {
         print(String(decoding: try runExposureRouteCheck(), as: UTF8.self))

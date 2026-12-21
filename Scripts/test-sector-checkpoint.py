@@ -5,12 +5,23 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / ".build/release/aegis-demo"
 BUDGET = dict(operationMS=50, processMS=3000, peakRSSBytes=268435456, slotBytes=4096)
+
+# Lower only the disposable writer's soft limit. Keep diagnostics on pipes
+# and ignore SIGXFSZ in that process so Darwin reports EFBIG to FileHandle.
+LIMIT_WRITER = """
+import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+_, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+resource.setrlimit(resource.RLIMIT_FSIZE, (32, hard))
+os.execv(sys.argv[1], sys.argv[1:])
+"""
 
 
 def checksum(data):
@@ -25,12 +36,19 @@ def require(ok, reason):
 def check(slot):
     runs = []
 
-    def run(action, code=0):
+    def run(action, code=0, *, limited=False):
+        command = [str(DEMO), "--sector-checkpoint", action, str(slot)]
+        if limited:
+            command = [sys.executable, "-I", "-S", "-c", LIMIT_WRITER, *command]
         start = time.monotonic()
-        child = subprocess.run(["/usr/bin/time", "-l", str(DEMO), "--sector-checkpoint", action, str(slot)],
+        child = subprocess.run(["/usr/bin/time", "-l", *command],
                                capture_output=True, timeout=10, check=False)
         elapsed = (time.monotonic() - start) * 1000
         require(child.returncode == code, f"{action} exited {child.returncode}, expected {code}")
+        if limited:
+            require(not child.stdout and child.stderr.startswith(b"Checkpoint not saved: file size limit reached.\n")
+                    and str(slot).encode() not in child.stderr and b"UserInfo" not in child.stderr,
+                    "missing or unsafe storage diagnostic")
         rss = int(re.search(rb"(\d+)\s+maximum resident set size", child.stderr)[1])
         state = json.loads(child.stdout) if not code else {}
         measured = dict(operationMS=state.get("operationMS", 0), processMS=elapsed,
@@ -38,7 +56,8 @@ def check(slot):
         require(all(0 <= value <= BUDGET[key] for key, value in measured.items()), str(measured))
         if code:
             del measured["operationMS"]
-        runs.append(dict(action=action, exit=code, measurements=measured, result=state))
+        runs.append(dict(action="limited-" + action if limited else action, exit=code,
+                         measurements=measured, result=state))
         return state.get("state")
 
     middle = run("middle")
@@ -60,7 +79,14 @@ def check(slot):
     migrated = run("migrate")
     require(migrated == dict(version=2, playerMeters=9, sectorIDs=[0, 1, 2], beaconComplete=False)
             and run("restore") == migrated and json.loads(latest.read_bytes()[8:-32]) == migrated, "migration")
-    require(len({r["result"]["pid"] for r in runs if not r["exit"]}) == len(runs) - 1, "process reuse")
+    committed = {p.name: p.read_bytes() for p in slot.iterdir()}
+    require(set(committed) == {good.name, latest.name}, "expected two committed generations")
+    run("goal", 1, limited=True)
+    require({p.name: p.read_bytes() for p in slot.iterdir()} == committed, "failed write changed storage")
+    require(run("restore") == migrated and run("goal") == goal and run("restore") == goal,
+            "file limit recovery")
+    pids = [r["result"]["pid"] for r in runs if not r["exit"]]
+    require(len(set(pids)) == len(pids), "process reuse")
     return runs
 
 

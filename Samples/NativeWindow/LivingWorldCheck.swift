@@ -576,6 +576,7 @@ enum LivingWorldCheck {
         catch let error as Failure { throw error }
         catch is CocoaError { throw Failure.storage }
         catch is CheckpointStore.Failure { throw Failure.storage }
+        catch is CheckpointStore.WriteLimit { throw Failure.storage }
         catch { throw Failure.operation }
     }
 
