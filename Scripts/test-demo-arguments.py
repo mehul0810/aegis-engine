@@ -1064,6 +1064,11 @@ class DemoArgumentsTest(unittest.TestCase):
                 for assisted in moving[1:]:
                     self.assertGreaterEqual(assisted["minimumMargin"], moving[0]["minimumMargin"])
                     self.assertLessEqual(assisted["meanExcursion"], moving[0]["meanExcursion"])
+                # Shortened walking swings must improve both moving measures
+                # without trading the mean for an unbounded number of misses.
+                self.assertLessEqual(moving[2]["meanExcursion"], 0.77 * moving[0]["meanExcursion"])
+                self.assertGreaterEqual(moving[2]["minimumMargin"], 0.94 * moving[0]["minimumMargin"])
+                self.assertLessEqual(moving[2]["outsideTicks"], 205)
                 for report in moving:
                     self.assertEqual(report["ticks"], 576)
                     self.assertTrue(1 <= report["minimumTick"] <= report["ticks"])

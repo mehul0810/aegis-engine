@@ -1126,5 +1126,18 @@ distance outside the support polygon across **all** frames, including
 zeros. Compare the same course, proportions, cadence and camera against
 weight shift alone. The stair regression requires at least 10% lower
 peak and mean excursion, the same root and frame count, and all existing
-foot, hand and continuity checks. The shorter swing can increase motion
-per tick. The existing motion limits still apply.
+foot, hand and continuity checks. The existing motion limits still apply.
+
+During straight walking the lab multiplies the supplemental pelvis shift
+by `SwingWindow.accelerationPreservingScale`. Compressing a displacement
+profile from 32 ticks to 26 multiplies its second time derivative by
+(32/26)². Scaling the displacement by (26/32)² cancels that factor for
+a fixed profile at equivalent phases. The full swing keeps a scale of one.
+The turn and sidestep retain their authored travel adjustment. Moving
+stance targets and subsequent leg fitting can still change acceleration.
+
+On the two diagnostic stair rigs with both assists, the regression also
+requires at least 23% lower mean and 6% lower peak extrapolated excursion
+than unassisted playback, with at most 205 outside ticks out of 576.
+These are fixture regression limits. Reducing the distance outside the
+support area can still increase the number of ticks outside it.

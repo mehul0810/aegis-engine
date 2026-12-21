@@ -15,6 +15,15 @@ extension SkeletalBody {
             self.touchdown = touchdown
         }
 
+        /// Amplitude multiplier for a fixed displacement profile compressed
+        /// from the entire step into its airborne interval. Two derivatives
+        /// in time cancel this squared time ratio at corresponding phases.
+        /// This does not bound acceleration of a moving target or refitted pose.
+        public var accelerationPreservingScale: Double {
+            let ratio = (touchdown - liftOff) / duration
+            return ratio * ratio
+        }
+
         /// Clamp before and after the step for continuous trajectory sampling.
         /// Only the open interval between 0 and 1 is airborne.
         public func phase(at elapsed: Double) -> Double? {

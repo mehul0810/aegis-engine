@@ -46,6 +46,35 @@ final class SkeletalBodyTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(wide.phase(at: .leastNonzeroMagnitude)), 0)
     }
 
+    func testCompressedTransferPreservesFixedTargetPulseAcceleration() throws {
+        typealias Window = SkeletalBody.SwingWindow
+        let full = try XCTUnwrap(Window(duration: 32, liftOff: 0, touchdown: 32))
+        let short = try XCTUnwrap(Window(duration: 32, liftOff: 3, touchdown: 29))
+        XCTAssertEqual(full.accelerationPreservingScale, 1)
+        XCTAssertEqual(short.accelerationPreservingScale, 676.0 / 1024)
+        let offset = try XCTUnwrap(Window(duration: 16, liftOff: 1, touchdown: 14))
+        XCTAssertEqual(offset.accelerationPreservingScale, short.accelerationPreservingScale)
+        let skeleton = try rig()
+        let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))
+        func acceleration(_ window: Window, phase: Double) throws -> Double {
+            let span = window.touchdown - window.liftOff
+            let dt = span / 16
+            let time = window.liftOff + phase * span
+            func x(_ t: Double) throws -> Double {
+                let u = try XCTUnwrap(window.phase(at: t))
+                let shift = try XCTUnwrap(sample.weightShift(toward: [3,0,0], swingPhase: Float(u),
+                                                            maximumMetres: 0.045))
+                return Double(shift.x) * window.accelerationPreservingScale
+            }
+            return try (x(time - dt) - 2 * x(time) + x(time + dt)) / (dt * dt)
+        }
+        for phase in [0.125, 0.5, 0.875] {
+            let expected = try acceleration(full, phase: phase)
+            XCTAssertNotEqual(expected, 0)
+            XCTAssertEqual(try acceleration(short, phase: phase), expected, accuracy: 1e-12)
+        }
+    }
+
     func testWeightShiftIsHorizontalBoundedAndIndependentOfPriorSamples() throws {
         let skeleton = try rig()
         let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))

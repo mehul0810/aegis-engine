@@ -559,10 +559,15 @@ struct RigMotion {
             // Measure the blended take rather than assuming full clip weight.
             let lateral = player.index == Motion.sidestep.rawValue || player.index == Motion.turn.rawValue
                 ? source.translation.x - rig.joints[hip].restLocal.translation.x : 0
-            guard let shift = body.sample(fitted)?.weightShift(toward: center, swingPhase: swing.swingPhase,
-                maximumMetres: 0.045, authoredOffset: yaw.act(Self.x * lateral)),
-                  let moved = Skeleton.Transform(translation: source.translation + yaw.inverse.act(shift),
-                                                 rotationXYZW: source.rotationXYZW)
+            guard let request = body.sample(fitted)?.weightShift(toward: center, swingPhase: swing.swingPhase,
+                maximumMetres: 0.045, authoredOffset: yaw.act(Self.x * lateral))
+            else { throw RenderError.badCommand("Invalid weight transfer") }
+            // The shorter walking swing compresses the corrective pulse.
+            // The pivot and sidestep already credit their authored lateral travel.
+            let shift = sampleTime < Float(Self.pivotTick)
+                ? request * Float(swingWindow.accelerationPreservingScale) : request
+            guard let moved = Skeleton.Transform(translation: source.translation + yaw.inverse.act(shift),
+                                                  rotationXYZW: source.rotationXYZW)
             else { throw RenderError.badCommand("Invalid weight transfer") }
             locals[hip] = moved
             guard let proposal = rig.pose(localTransforms: locals) else { throw RenderError.resources }
