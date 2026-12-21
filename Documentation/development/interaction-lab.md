@@ -61,6 +61,44 @@ poses, eight walking poses, simplified colliders and moving shadow proxies
 are diagnostic. Door choreography, finger collision, pedal motion, tyre
 deformation and crash response remain outside this check.
 
+### Hinged driver door
+
+Run `swift run -c release aegis-demo --snapshot-interaction-lab --drive --doors`.
+From the starting point, hold Left for about one second and Down for about
+half a second. Stand beside the rear driver-side wheel, clear of the panel.
+Press Space or West to open, then press again while opening to cancel.
+When parked with the wheel centered and hands on the rim, the same control
+starts exit. The baseline `--drive` retains its instant handoff.
+
+At 60 Hz the door opens 78 degrees over 36 ticks and closes over 36.
+The panel, trim, handle and mirror turn together. The driver window stays
+lowered and the remaining windows share one glass shell. Braking stays on
+and movement input is ignored through closure. The walking and driving
+figures still switch at full opening. There is no body traversal, handle
+contact, door impact simulation or passenger-side fallback in this mode.
+
+The yard checks a 1.25 m horizontal radius around the hinge against its
+four fixed walls and adds 0.36 m for the walker. Only near-level poses
+(up Y at least 0.9995, chassis center within 55 mm of 0.75 m) qualify.
+See [seat previews](../adr/0253-vehicle-seats.md#preview-before-opening-a-door)
+for the independent capsule sweep and final ownership check.
+
+The interaction check adds 278 ticks per input mapping. Reject a player in
+the swing area. Freeze at half travel for a five-second interruption,
+resume, cancel, then enter and exit with movement held. Require identical
+traces, four contacts, speed below 0.05 m/s while transferring, at most
+0.06 radians per tick, one ownership change per full opening, return within
+5 cm of the original approach and p95 updates below 10 ms.
+
+Run `aegis-demo --snapshot-interaction-metal-check --capture-door` in a fresh
+directory. Inspect `closed.bgra`, `opening.bgra`, `open.bgra` (the final tick
+before transfer) and `seated.bgra` in `aegis-door-captures`. These are
+640×360 BGRA8 sRGB. Each has a matching `<name>-control.bgra` showing
+the same camera, vehicle and figure with the door shut. Compare each
+frame with its own control because the follow camera moves across ticks.
+The release check reports entry at tick 168 and exit at tick 241. Require exact repeat frames, no change at rest and
+over 100 changed pixels in each open view.
+
 ### Replay and inspect
 
 `--snapshot-interaction-check` replays 688 ticks each through the keyboard

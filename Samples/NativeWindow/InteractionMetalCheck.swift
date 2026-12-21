@@ -6,11 +6,11 @@ import Foundation
 /// Same-frame readbacks of the lab at rest and across a cell boundary. Keep the
 /// sphere and camera fixed so only the simulated box can change the pixels.
 @MainActor
-func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool) throws {
+func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool, captureDoor: Bool) throws {
     let width = 640, height = 360, rowBytes = width * 4
     let id = SnapshotLabScene.viewID
     let simulation = try InteractionSimulation()
-    let tripScene = try VehicleTripScene()
+    let tripScene = try VehicleTripScene(doors: captureDoor)
     let limits = try HomeScene.limits()
     let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb,
                                              meshes: SnapshotLabScene.makeMeshes() + tripScene.meshes,
@@ -106,6 +106,27 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
         }
         return pixels
     }
+    if captureDoor {
+        let route = try SnapshotInteractionLab.driveReplay(controller: false, doors: true)
+        guard let transfer = route.firstIndex(where: { $0.driving }), transfer >= VehicleTrip.Door.ticks
+        else { throw SnapshotLabSceneError.invalidFixture }
+        for (name, delta) in [("closed", -VehicleTrip.Door.ticks), ("opening", -VehicleTrip.Door.ticks/2),
+                              ("open", -1), ("seated", 0)] {
+            let index = transfer + delta
+            var control = route[index]
+            let pixels = try render(control, tick: index+1)
+            guard try render(control, tick: index+1) == pixels else { throw InteractionSimulation.Failure.verificationFailed }
+            control.door = .init()
+            let closed = try render(control, tick: index+1)
+            let changed = zip(pixels, closed).filter { $0 != $1 }.count
+            print("Door frame", name, "changed", changed, "tick", index+1, "baseline", name+"-control.bgra")
+            guard name == "closed" ? changed == 0 : changed > 100 else {
+                throw InteractionSimulation.Failure.verificationFailed
+            }
+            captures.append((name, pixels.withUnsafeBytes { Data($0) }))
+            captures.append((name+"-control", closed.withUnsafeBytes { Data($0) }))
+        }
+    }
     let study = try SnapshotInteractionLab.driveReplay(controller: false, releaseStudy: true)
     guard let first = study.firstIndex(where: { $0.release == 1 }), first > 0,
           first + 2*CoupeDriver.releaseTicks <= study.count else { throw SnapshotLabSceneError.invalidFixture }
@@ -169,7 +190,7 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
     }
     if !captures.isEmpty {
         let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(captureGrip ? "aegis-grip-captures" : captureCabin ? "aegis-cabin-captures" : "aegis-drive-captures")
+            .appendingPathComponent(captureDoor ? "aegis-door-captures" : captureGrip ? "aegis-grip-captures" : captureCabin ? "aegis-cabin-captures" : "aegis-drive-captures")
         guard mkdir(directory.path, 0o700) == 0 else { throw RenderError.badCommand("Capture folder must be new") }
         for (name, bytes) in captures {
             try bytes.write(to: directory.appendingPathComponent(name + ".bgra"), options: .withoutOverwriting)

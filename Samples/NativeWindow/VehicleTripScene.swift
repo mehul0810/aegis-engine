@@ -8,12 +8,13 @@ struct VehicleTripScene {
     typealias ID = SceneRenderIdentifier
     private(set) var meshes = [SceneRenderMesh]()
     private let road, body, sky, glass, steeringWheel: [ID]
+    private var doorBody = [ID]()
     private var seated = [(parts: [ID], head: HomeHeadAttachment, rotation: simd_quatf)]()
     private var wheels = [[ID]]()
     private var figures = [(parts: [ID], head: HomeHeadAttachment)]()
     private let portrait: ID
 
-    init() throws {
+    init(doors: Bool = false) throws {
         var vault = HomeBuilder()
         vault.daylightVault()
         sky = try vault.append(to: &meshes)
@@ -39,14 +40,20 @@ struct VehicleTripScene {
         }
         road = try lot.append(to: &meshes)
         var shell = HomeBuilder()
-        shell.parkedCoupe(glassOnly: false, includeWheels: false)
-        shell.cabin(includeSteeringWheel: false)
+        shell.parkedCoupe(glassOnly: false, includeWheels: false, part: doors ? .fixed : .whole)
+        shell.cabin(includeSteeringWheel: false, splitDoor: doors)
         body = try shell.append(to: &meshes)
         var windows = HomeBuilder()
-        windows.parkedCoupe(glassOnly: true)
+        windows.parkedCoupe(glassOnly: true, part: doors ? .fixed : .whole)
         glass = try windows.append(to: &meshes)
         guard glass.count == 1 else { throw SnapshotLabSceneError.invalidFixture }
         meshes[meshes.count - 1].surface = .glazing(absorption: 0.32)
+        if doors {
+            var panel = HomeBuilder()
+            panel.parkedCoupe(glassOnly: false, includeWheels: false, part: .driverDoor)
+            panel.doorTrim(side: -1, moving: true)
+            doorBody = try panel.append(to: &meshes)
+        }
         var rim = HomeBuilder()
         rim.steeringWheel(parked: false)
         steeringWheel = try rim.append(to: &meshes)
@@ -120,6 +127,12 @@ struct VehicleTripScene {
             let rim = fixRim ? seated[state.steering - CoupeDriver.stops.lowerBound].rotation : driver.rotation
             guard add(body, 200, origin, q), cabin || !showGlass || add(glass, 220, origin, q),
                   add(steeringWheel, 230, origin + q.act(CoupeDriver.hub), q * rim) else { return nil }
+            if !doorBody.isEmpty {
+                let hinge = VehicleTrip.Door.hinge
+                let joint = q * simd_quatf(angle: state.door.angle, axis: up)
+                let base = origin + q.act(hinge) - joint.act(hinge)
+                guard add(doorBody, 240, base, joint) else { return nil }
+            }
             if state.driving && showDriver {
                 let facing = q * CoupeDriver.facing
                 let base = origin + q.act(CoupeDriver.origin)

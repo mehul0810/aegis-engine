@@ -1106,23 +1106,38 @@ extension PhysicsWorld {
         return seated[chassis]?.driver
     }
 
+    /// Test the current standing capsule, parked chassis and entry path without
+    /// changing ownership. This is advisory only. Entry always checks again.
+    public func canEnterVehicle(_ chassis: PhysicsBody, character: PhysicsCharacter,
+                                seatFeet: SIMD3<Float>, maximumDistance: Float) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return try entryRecord(chassis, character, seatFeet, maximumDistance) != nil
+    }
+
+    private func entryRecord(_ chassis: PhysicsBody, _ character: PhysicsCharacter,
+                             _ seatFeet: SIMD3<Float>, _ maximumDistance: Float) throws -> CharacterRecord? {
+        let body = try find(chassis)
+        let record = try find(character)
+        guard Self.valid(seatFeet, limit: 8), (0.01...8).contains(maximumDistance) else {
+            throw PhysicsError.invalidInput
+        }
+        guard seated[chassis] == nil, let pose = try parkedPose(body) else { return nil }
+        let inside = pose.position + simd_quatf(vector: pose.rotation).act(seatFeet)
+        let outside = try feetLocked(record)
+        let distance = simd_distance(inside, outside)
+        guard distance >= 0.01, distance <= maximumDistance,
+              try doorClear(body, record, outside: outside, inside: inside) else { return nil }
+        return record
+    }
+
     /// A local feet anchor in metres defines the inside end of a straight door path.
     /// Entry suspends the walking controller while reserving its slot and handle.
     public func enterVehicle(_ chassis: PhysicsBody, character: PhysicsCharacter,
                              seatFeet: SIMD3<Float>, maximumDistance: Float) throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let body = try find(chassis)
-        let record = try find(character)
-        guard Self.valid(seatFeet, limit: 8), (0.01...8).contains(maximumDistance) else {
-            throw PhysicsError.invalidInput
-        }
-        guard seated[chassis] == nil, let pose = try parkedPose(body) else { return false }
-        let inside = pose.position + simd_quatf(vector: pose.rotation).act(seatFeet)
-        let outside = try feetLocked(record)
-        let distance = simd_distance(inside, outside)
-        guard distance >= 0.01, distance <= maximumDistance,
-              try doorClear(body, record, outside: outside, inside: inside) else { return false }
+        guard let record = try entryRecord(chassis, character, seatFeet, maximumDistance) else { return false }
         var seat = VehicleSeat()
         guard seat.enter(), aegis_physics_remove_character(native, record.native) != 0 else {
             throw PhysicsError.simulationFailed
@@ -1132,24 +1147,43 @@ extension PhysicsWorld {
         return true
     }
 
-    /// Offsets are relative to the seated feet in chassis axes. First clear
-    /// supported landing wins. On refusal the driver remains seated.
-    public func exitVehicle(_ chassis: PhysicsBody, character: PhysicsCharacter,
-                            offsets: [SIMD3<Float>], maximumDistance: Float) throws -> SIMD3<Float>? {
+    /// First currently supported landing in world metres. Does not reserve
+    /// it or alter the seat. Pass the same single offset to exitVehicle if a
+    /// particular door must still be clear at the end of an animation.
+    public func previewVehicleExit(_ chassis: PhysicsBody, character: PhysicsCharacter,
+                                   offsets: [SIMD3<Float>], maximumDistance: Float) throws -> SIMD3<Float>? {
         lock.lock()
         defer { lock.unlock() }
+        return try exitLanding(chassis, character, offsets, maximumDistance)?.feet
+    }
+
+    private func exitLanding(_ chassis: PhysicsBody, _ character: PhysicsCharacter,
+                             _ offsets: [SIMD3<Float>], _ maximumDistance: Float) throws
+        -> (feet: SIMD3<Float>, record: CharacterRecord)? {
         let body = try find(chassis)
         guard (0.01...8).contains(maximumDistance) else { throw PhysicsError.invalidInput }
         guard var occupant = seated[chassis], occupant.driver == character,
               let pose = try parkedPose(body) else { return nil }
         let rotation = simd_quatf(vector: pose.rotation)
         let inside = pose.position + rotation.act(occupant.anchor)
-        var record = occupant.record
+        let record = occupant.record
         guard let offset = try occupant.seat.exit(candidates: offsets, maximumDistance: maximumDistance,
             isClear: { offset in
                 try doorClear(body, record, outside: inside + rotation.act(offset), inside: inside)
             }) else { return nil }
         let feet = inside + rotation.act(offset)
+        return (feet, record)
+    }
+
+    /// Offsets are relative to the seated feet in chassis axes. First clear
+    /// supported landing wins. On refusal the driver remains seated.
+    public func exitVehicle(_ chassis: PhysicsBody, character: PhysicsCharacter,
+                            offsets: [SIMD3<Float>], maximumDistance: Float) throws -> SIMD3<Float>? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let landing = try exitLanding(chassis, character, offsets, maximumDistance) else { return nil }
+        let feet = landing.feet
+        var record = landing.record
         let id = aegis_physics_add_capsule_character(native, Self.vector(feet), record.radius,
             record.halfHeight, record.slope, record.step)
         guard id != 0 else { throw PhysicsError.capacityReached }

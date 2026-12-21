@@ -87,9 +87,16 @@ final class SnapshotInteractionLab {
             case .drive(let trip):
                 heading = trip.state.release > 0 ? "Parked · Release G or RB to grip" : trip.state.driving ? "Driving · \(Int(trip.state.speed * 3.6)) km/h" : "On foot"
                 let binding = "\(keyName) or \(buttonName)"
-                hint = needsNeutral ? "Release movement and grip controls to resume" :
-                    (trip.state.driving ? "Arrows drive · G/RB open at rest · C/LB view · \(binding) to exit · Esc pauses" :
-                        "Arrows or D-pad to walk · \(binding) near the coupe to enter · Esc pauses")
+                if needsNeutral {
+                    hint = "Release movement and grip controls to resume"
+                } else if trip.state.door.active {
+                    hint = trip.state.door.closing ? "Closing door" : "Opening door · \(binding) to cancel"
+                } else if trip.doors && !trip.state.driving {
+                    hint = "Stand by the rear driver-side wheel · \(binding) to enter · Esc pauses"
+                } else {
+                    hint = trip.state.driving ? "Arrows drive · G/RB open at rest · C/LB view · \(binding) to exit · Esc pauses" :
+                        "Arrows or D-pad to walk · \(binding) near the coupe to enter · Esc pauses"
+                }
             }
             items = []
         case 1:
@@ -203,7 +210,7 @@ final class SnapshotInteractionLab {
                 try trip.step(horizontal: needsNeutral ? 0 : x, vertical: needsNeutral ? 0 : z, interact: launchPending,
                               openHands: !needsNeutral && gripHeld)
                 if !trip.state.driving { cabin = false }
-                if launchPending {
+                if launchPending || trip.state.door.step == VehicleTrip.Door.ticks {
                     caption = trip.message
                     captionEnd = trip.ticks + 120
                 }
@@ -212,9 +219,9 @@ final class SnapshotInteractionLab {
         }
     }
 
-    static func run(drive: Bool) throws {
-        let route: Route = try drive ? .drive(VehicleTrip()) : .box(InteractionSimulation())
-        let scene = try drive ? VehicleTripScene() : nil
+    static func run(drive: Bool, doors: Bool = false) throws {
+        let route: Route = try drive ? .drive(VehicleTrip(doors: doors)) : .box(InteractionSimulation())
+        let scene = try drive ? VehicleTripScene(doors: doors) : nil
         let session = try SnapshotInteractionLab(route: route)
         let input = NativeSceneInput()
         var failed = false
@@ -251,6 +258,8 @@ final class SnapshotInteractionLab {
     /// Exercise the same menu and fixed-step update as the window without synthesizing OS events.
     static func verify() throws {
         try CoupeDriver.verify()
+        guard try driveReplay(controller: false, doors: true) == driveReplay(controller: true, doors: true)
+        else { throw Failure.replayMismatch }
         guard try driveReplay(controller: false) == driveReplay(controller: true) else { throw Failure.replayMismatch }
         guard try driveReplay(controller: false, releaseStudy: true) == driveReplay(controller: true, releaseStudy: true)
         else { throw Failure.replayMismatch }
@@ -328,8 +337,8 @@ final class SnapshotInteractionLab {
 
 extension SnapshotInteractionLab {
     /// Same action mapping, pause handling and fixed clock as the native host.
-    static func driveReplay(controller: Bool, releaseStudy: Bool = false) throws -> [VehicleTrip.State] {
-        let trip = try VehicleTrip()
+    static func driveReplay(controller: Bool, releaseStudy: Bool = false, doors: Bool = false) throws -> [VehicleTrip.State] {
+        let trip = try VehicleTrip(doors: doors)
         let session = try SnapshotInteractionLab(route: .drive(trip))
         var trace = [VehicleTrip.State]()
         var elapsed = [UInt64]()
@@ -362,6 +371,55 @@ extension SnapshotInteractionLab {
         guard !trip.state.driving else { throw Failure.replayMismatch }
         try advance(60, [event(123, .dpadLeft, true)])
         guard let feet = trip.state.feet, abs(feet.x + 1.8) < 0.02 else { throw Failure.replayMismatch }
+        if doors {
+            let tap = [press, release]
+            let ticks = VehicleTrip.Door.ticks
+            // Too close to the swinging panel, even though in seat range.
+            try advance(1, [event(123,.dpadLeft,false)] + tap)
+            guard !trip.state.door.active, !trip.state.driving else { throw Failure.replayMismatch }
+            try advance(33, [event(125,.dpadDown,true)])
+            try advance(1, [event(125,.dpadDown,false)])
+            let start = trace.count
+            try advance(ticks/2, tap)
+            let paused = trip.state
+            try session.update([controller ? .disconnected(0) : .focus(false)], elapsed: now)
+            now += 5
+            try session.update([controller ? .connected(0) : .focus(true)], elapsed: now)
+            guard paused.door.step == ticks/2, session.menu.depth == 1, trip.state == paused else {
+                throw Failure.replayMismatch
+            }
+            try session.update([event(36,.south,true),event(36,.south,false)], elapsed: now)
+            now += 0.001
+            try advance(ticks/2, tap)
+            guard !trip.state.door.active, !trip.state.driving else { throw Failure.replayMismatch }
+            for entering in [true,false] {
+                let index = trace.count
+                let hold = event(126,.dpadUp,true)
+                try advance(ticks, tap + [hold])
+                guard trip.state.driving == entering, trip.state.door.step == ticks,
+                      abs(trip.state.door.angle - 78 * Float.pi/180) < 0.0001 else {
+                    throw Failure.replayMismatch
+                }
+                try advance(ticks)
+                guard !trip.state.door.active,
+                      trace[index...].enumerated().allSatisfy({ offset, state in
+                          state.driving == (offset < ticks - 1 ? !entering : entering)
+                              && state.door.step == ticks - abs(ticks - 1 - offset)
+                      }) else { throw Failure.replayMismatch }
+                try advance(1, [event(126,.dpadUp,false)])
+            }
+            let p95 = elapsed.sorted()[(elapsed.count * 95 - 1) / 100]
+            guard let end = trip.state.feet, let original = trace[start-1].feet,
+                  simd_distance(end,original) < 0.05,
+                  trace[start...].allSatisfy({ $0.speed < 0.05 && $0.steering == 0 }),
+                  zip(trace,trace.dropFirst()).allSatisfy({ abs($0.door.angle-$1.door.angle) <= 0.06 }),
+                  p95 < 10_000_000 else { throw Failure.replayMismatch }
+            let transfers = trace.indices.dropFirst().filter { trace[$0].driving != trace[$0-1].driving }
+            guard transfers.count == 2 else { throw Failure.replayMismatch }
+            print("Driver door", controller ? "controller" : "keyboard", "ticks", trace.count, "p95_ns", p95,
+                  "enter_tick", transfers[0]+1, "exit_tick", transfers[1]+1)
+            return trace
+        }
         try advance(3, [event(123, .dpadLeft, false), press])
         guard trip.state.driving else { throw Failure.replayMismatch }
         if releaseStudy {

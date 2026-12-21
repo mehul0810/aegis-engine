@@ -47,3 +47,19 @@ prove footing across a ledge. Games must choose stable walkable surfaces
 and trusted anchors, serialize simulation ticks and prevent conflicting
 input. Moving exits, passenger assignment, full-body animation and
 streaming occupied cars across worlds remain separate.
+
+## Preview before opening a door
+
+A game can call `PhysicsWorld.canEnterVehicle` before animating entry or
+`PhysicsWorld.previewVehicleExit` before animating exit. They accept the
+same parameters as the corresponding transfer and run the same locked
+checks. The exit preview tests a value copy of the seat. Neither preview
+moves the character, allocates a replacement capsule or reserves a path.
+A clear path can become blocked during animation.
+
+When animating a specific door, pass only its offset to the final exit.
+Keep the current controller until the transfer succeeds. If it refuses,
+retain that controller and reverse the animation. The game must check the
+panel sweep separately from the capsule corridor. The
+[hinged coupe example](../development/interaction-lab.md#hinged-driver-door)
+uses an authored level yard with no moving obstacles.

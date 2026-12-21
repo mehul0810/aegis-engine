@@ -2,9 +2,11 @@ import Foundation
 import simd
 
 extension HomeBuilder {
+    enum CoupePart { case whole, fixed, driverDoor }
+
     /// An original two-door fastback in metres. The contact plane is y = 0
     /// and the nose points down +Z. The caller owns placement and collision.
-    mutating func parkedCoupe(glassOnly: Bool, includeWheels: Bool = true) {
+    mutating func parkedCoupe(glassOnly: Bool, includeWheels: Bool = true, part: CoupePart = .whole) {
         typealias P = HomePoint
         let axle: Float = 1.34
         let offsets: [Float] = [-0.403,-0.382,-0.32,-0.21,0,0.21,0.32,0.382,0.403]
@@ -43,6 +45,7 @@ extension HomeBuilder {
         }
         let rails = stations.map(section)
         for side: Float in [-1,1] {
+            if part == .driverDoor && side > 0 { continue }
             let mirror = P(side,1,1)
             func vertex(_ i: Int, _ j: Int) -> (P,P) {
                 let row = rails[i]
@@ -62,9 +65,14 @@ extension HomeBuilder {
                 let front = rails[i+1][0]*mirror, rear = rails[i][0]*mirror
                 let low = P(rear.x,0.145,rear.z), high = P(front.x,0.145,front.z)
                 let out = P(side,0,0)
-                if !glassOnly && rear.y > low.y { face(.tire,(low,out),(rear,out),(front,out)) }
-                if !glassOnly && front.y > high.y { face(.tire,(low,out),(front,out),(high,out)) }
+                if part != .driverDoor && !glassOnly && rear.y > low.y { face(.tire,(low,out),(rear,out),(front,out)) }
+                if part != .driverDoor && !glassOnly && front.y > high.y { face(.tire,(low,out),(front,out),(high,out)) }
                 for j in 0..<(rails[i].count-1) {
+                    // Keep one fixed glass shell. The frameless driver's
+                    // window is lowered for this entire optional route.
+                    if part != .whole && side < 0 && (6...7).contains(j) && z > -0.44 && z < 0.62 { continue }
+                    let moving = side < 0 && j >= 1 && j <= 5 && z > -0.51 && z < 0.62
+                    if part != .whole && moving != (part == .driverDoor) { continue }
                     var finish: HomeFinish = .paint
                     if j == 0 { finish = .tire }
                     if (1...4).contains(j) && (abs(z+0.506)<0.002 || abs(z-0.616)<0.002) { finish = .tire }
@@ -83,83 +91,87 @@ extension HomeBuilder {
             }
 
             if glassOnly { continue }
-            // Wrap each bumper back to the fenders. Match the rails' normals
-            // at the shoulder, then roll them onto the plane of the fascia.
-            for i in [0,rails.count-1] {
-                let row = rails[i]
-                let end: Float = i == 0 ? -1 : 1
-                let n = P(0,0,end)
-                let hub = P(0,0.428,end*2.222)
-                func inset(_ j: Int) -> (P,P) {
-                    let delta = row[j]*mirror-hub
-                    return (hub + delta*P(0.95,0.856,0),n)
+            if part != .driverDoor {
+                // Wrap each bumper back to the fenders. Match the rails' normals
+                // at the shoulder, then roll them onto the plane of the fascia.
+                for i in [0,rails.count-1] {
+                    let row = rails[i]
+                    let end: Float = i == 0 ? -1 : 1
+                    let n = P(0,0,end)
+                    let hub = P(0,0.428,end*2.222)
+                    func inset(_ j: Int) -> (P,P) {
+                        let delta = row[j]*mirror-hub
+                        return (hub + delta*P(0.95,0.856,0),n)
+                    }
+                    for k in 0..<(row.count-1) {
+                        let a = end > 0 ? k : k+1, b = end > 0 ? k+1 : k
+                        face(.paint,inset(a),vertex(i,a),vertex(i,b))
+                        face(.paint,inset(a),vertex(i,b),inset(b))
+                        face(.paint,(hub,n),inset(a),inset(b))
+                    }
                 }
-                for k in 0..<(row.count-1) {
-                    let a = end > 0 ? k : k+1, b = end > 0 ? k+1 : k
-                    face(.paint,inset(a),vertex(i,a),vertex(i,b))
-                    face(.paint,inset(a),vertex(i,b),inset(b))
-                    face(.paint,(hub,n),inset(a),inset(b))
+                func panel(_ m: HomeFinish, _ z: Float, _ coords: [SIMD2<Float>]) {
+                    let points = coords.map { P(side*$0.x,$0.y,z) }
+                    for i in 1..<(points.count-1) {
+                        if z*side > 0 { triangle(m,points[0],points[i],points[i+1]) }
+                        else { triangle(m,points[0],points[i+1],points[i]) }
+                    }
                 }
-            }
-            func panel(_ m: HomeFinish, _ z: Float, _ coords: [SIMD2<Float>]) {
-                let points = coords.map { P(side*$0.x,$0.y,z) }
-                for i in 1..<(points.count-1) {
-                    if z*side > 0 { triangle(m,points[0],points[i],points[i+1]) }
-                    else { triangle(m,points[0],points[i+1],points[i]) }
+                panel(.tire,2.225,[[0,0.193],[0.452,0.193],[0.483,0.239],[0.373,0.482],[0,0.52]])
+                panel(.tire,2.225,[[0.516,0.23],[0.706,0.238],[0.742,0.468],[0.591,0.446]])
+                panel(.chrome,2.228,[[0,0.501],[0.371,0.466],[0.378,0.484],[0,0.522]])
+                panel(.chrome,2.228,[[0.37,0.466],[0.474,0.236],[0.491,0.24],[0.378,0.484]])
+                for y: Float in [0.262,0.31,0.358,0.406] {
+                    panel(.charcoal,2.228,[[0.57,y],[0.704,y+0.015],[0.704,y+0.031],[0.578,y+0.014]])
                 }
-            }
-            panel(.tire,2.225,[[0,0.193],[0.452,0.193],[0.483,0.239],[0.373,0.482],[0,0.52]])
-            panel(.tire,2.225,[[0.516,0.23],[0.706,0.238],[0.742,0.468],[0.591,0.446]])
-            panel(.chrome,2.228,[[0,0.501],[0.371,0.466],[0.378,0.484],[0,0.522]])
-            panel(.chrome,2.228,[[0.37,0.466],[0.474,0.236],[0.491,0.24],[0.378,0.484]])
-            for y: Float in [0.262,0.31,0.358,0.406] {
-                panel(.charcoal,2.228,[[0.57,y],[0.704,y+0.015],[0.704,y+0.031],[0.578,y+0.014]])
-            }
-            // Two recessed projector lenses under a continuous running light.
-            panel(.windscreen,2.226,[[0.292,0.548],[0.67,0.486],[0.725,0.53],[0.731,0.651],[0.376,0.635]])
-            panel(.headlamp,2.23,[[0.326,0.572],[0.378,0.608],[0.729,0.624],[0.727,0.648],[0.374,0.63]])
-            panel(.headlamp,2.23,[[0.673,0.512],[0.695,0.517],[0.727,0.648],[0.701,0.633]])
-            for x: Float in [0.463,0.59] {
-                let axis = P(0,0,1)
-                let center = P(side*x,0.584-(x-0.40)*0.134,2.241)
-                func lens(_ j: Int) -> (P,P) {
-                    let angle = Float(j)*(.pi/5)
-                    let r = P(side*cos(angle),sin(angle),0)
-                    return (center + r*0.041-axis*0.011,0.8*r+0.6*axis)
+                // Two recessed projector lenses under a continuous running light.
+                panel(.windscreen,2.226,[[0.292,0.548],[0.67,0.486],[0.725,0.53],[0.731,0.651],[0.376,0.635]])
+                panel(.headlamp,2.23,[[0.326,0.572],[0.378,0.608],[0.729,0.624],[0.727,0.648],[0.374,0.63]])
+                panel(.headlamp,2.23,[[0.673,0.512],[0.695,0.517],[0.727,0.648],[0.701,0.633]])
+                for x: Float in [0.463,0.59] {
+                    let axis = P(0,0,1)
+                    let center = P(side*x,0.584-(x-0.40)*0.134,2.241)
+                    func lens(_ j: Int) -> (P,P) {
+                        let angle = Float(j)*(.pi/5)
+                        let r = P(side*cos(angle),sin(angle),0)
+                        return (center + r*0.041-axis*0.011,0.8*r+0.6*axis)
+                    }
+                    for j in 0..<10 {
+                        face(.chrome,(center,axis),lens(j),lens(j+1))
+                    }
                 }
-                for j in 0..<10 {
-                    face(.chrome,(center,axis),lens(j),lens(j+1))
+                panel(.tire,-2.225,[[0,0.568],[0.74,0.568],[0.73,0.712],[0,0.695]])
+                panel(.tailLamp,-2.23,[[0,0.642],[0.732,0.617],[0.718,0.689],[0,0.673]])
+                panel(.tire,-2.225,[[0,0.193],[0.664,0.193],[0.612,0.309],[0,0.308]])
+                box(.chrome,[side*0.49,0.238,-2.233],[0.163,0.064,0.045])
+                box(.tire,[side*0.882,0.184,0],[0.047,0.073,1.87])
+            }
+            if part == .whole || (part == .driverDoor) == (side < 0) {
+                box(.tire,[side*0.884,0.731,-0.359],[0.031,0.041,0.213])
+                box(.chrome,[side*0.902,0.736,-0.359],[0.017,0.019,0.17])
+                box(.tire,[side*0.893,0.932,0.473],[0.175,0.037,0.055])
+                let mount = P(side*0.97,0.98,0.47)
+                func housing(_ j: Int, radius: Float = 1, depth: Float = 0) -> (P,P) {
+                    let a = Float(j)*(.pi/6)
+                    let r = P(side*cos(a),sin(a),0)
+                    return (mount + r*P(0.096,0.052,0)*radius + P(0,0,depth),r)
                 }
-            }
-            panel(.tire,-2.225,[[0,0.568],[0.74,0.568],[0.73,0.712],[0,0.695]])
-            panel(.tailLamp,-2.23,[[0,0.642],[0.732,0.617],[0.718,0.689],[0,0.673]])
-            panel(.tire,-2.225,[[0,0.193],[0.664,0.193],[0.612,0.309],[0,0.308]])
-            box(.chrome,[side*0.49,0.238,-2.233],[0.163,0.064,0.045])
-            box(.tire,[side*0.882,0.184,0],[0.047,0.073,1.87])
-            box(.tire,[side*0.884,0.731,-0.359],[0.031,0.041,0.213])
-            box(.chrome,[side*0.902,0.736,-0.359],[0.017,0.019,0.17])
-            box(.tire,[side*0.893,0.932,0.473],[0.175,0.037,0.055])
-            let mount = P(side*0.97,0.98,0.47)
-            func housing(_ j: Int, radius: Float = 1, depth: Float = 0) -> (P,P) {
-                let a = Float(j)*(.pi/6)
-                let r = P(side*cos(a),sin(a),0)
-                return (mount + r*P(0.096,0.052,0)*radius + P(0,0,depth),r)
-            }
-            for j in 0..<12 {
-                let a = housing(j), b = housing(j+1)
-                let c = housing(j,radius:0.92,depth:-0.082), d = housing(j+1,radius:0.92,depth:-0.082)
-                let n = P(0,0,1)
-                face(.paint,(mount+n*0.072,n),a,b)
-                face(.paint,a,c,b)
-                face(.paint,b,c,d)
-                face(.chrome,(mount-n*0.084,-n),(d.0,-n),(c.0,-n))
-            }
+                for j in 0..<12 {
+                    let a = housing(j), b = housing(j+1)
+                    let c = housing(j,radius:0.92,depth:-0.082), d = housing(j+1,radius:0.92,depth:-0.082)
+                    let n = P(0,0,1)
+                    face(.paint,(mount+n*0.072,n),a,b)
+                    face(.paint,a,c,b)
+                    face(.paint,b,c,d)
+                    face(.chrome,(mount-n*0.084,-n),(d.0,-n),(c.0,-n))
+                }
 
-            if includeWheels {
+            }
+            if part != .driverDoor && includeWheels {
                 for z in [-axle,axle] { coupeWheel(side: side, z: z) }
             }
         }
-        if glassOnly { return }
+        if glassOnly || part == .driverDoor { return }
         box(.tire,[0,0.141,0],[1.34,0.048,4.36])
         box(.tire,[0,0.157,2.207],[1.52,0.048,0.081])
         for y: Float in [0.246,0.304,0.362,0.42] {
@@ -226,9 +238,25 @@ extension HomeBuilder {
         }
     }
 
+    mutating func doorTrim(side: Float, moving: Bool = false) {
+        if moving {
+            box(.charcoal,[-0.799,0.547,0.055],[0.062,0.594,1.13])
+            box(.rust,[-0.765,0.647,0.055],[0.018,0.166,1.10])
+            // Close the exposed edges of the cut bodywork.
+            for z: Float in [-0.50,0.61] {
+                box(.tire,[-0.816,0.525,z],[0.096,0.63,0.018])
+            }
+        } else {
+            box(.charcoal,[side*0.799,0.547,-0.13],[0.062,0.594,1.56])
+            box(.rust,[side*0.765,0.647,-0.135],[0.018,0.166,1.41])
+        }
+        box(.tire,[side*0.734,0.58,-0.086],[0.085,0.053,0.585])
+        box(.chrome,[side*0.744,0.708,0.169],[0.03,0.019,0.153])
+    }
+
     /// Fixed cockpit study in the same local frame as the exterior. Gauge
     /// needles rest against their stops while the vehicle is parked.
-    mutating func cabin(includeSteeringWheel: Bool = true) {
+    mutating func cabin(includeSteeringWheel: Bool = true, splitDoor: Bool = false) {
         typealias P = HomePoint
         box(.tire,[0,0.207,0],[1.67,0.072,2.9])
         box(.charcoal,[0,0.555,0.793],[1.65,0.624,0.184])
@@ -237,10 +265,11 @@ extension HomeBuilder {
         box(.chrome,[0,0.72,0.436],[1.57,0.005,0.009])
         box(.tire,[0,0.764,0.445],[1.57,0.049,0.024])
         for side: Float in [-1,1] {
-            box(.charcoal,[side*0.799,0.547,-0.13],[0.062,0.594,1.56])
-            box(.rust,[side*0.765,0.647,-0.135],[0.018,0.166,1.41])
-            box(.tire,[side*0.734,0.58,-0.086],[0.085,0.053,0.585])
-            box(.chrome,[side*0.744,0.708,0.169],[0.03,0.019,0.153])
+            if splitDoor && side < 0 {
+                box(.charcoal,[-0.799,0.547,-0.71],[0.062,0.594,0.4])
+            } else {
+                doorTrim(side: side)
+            }
             box(.steel,[side*0.624,0.765,0.428],[0.012,0.044,0.012])
             box(.steel,[side*0.244,0.765,0.428],[0.012,0.044,0.012])
         }

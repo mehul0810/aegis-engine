@@ -114,4 +114,42 @@ final class VehicleSeatTests: XCTestCase {
         XCTAssertNil(try world.exitVehicle(car, character: driver, offsets: [side], maximumDistance: 3))
         XCTAssertEqual(try world.driver(of: car), driver)
     }
+
+    func testPreviewDoesNotReserveDoorOrTransferOwnership() throws {
+        let (world, car, driver) = try parked()
+        func preview() throws -> Bool {
+            try world.canEnterVehicle(car, character: driver, seatFeet: anchor, maximumDistance: 3)
+        }
+        func wall() throws -> PhysicsBody {
+            try world.createBox(position: [1.5,1,0], halfExtent: [0.05,1,1], motion: .stationary)
+        }
+        let before = try world.characterState(of: driver)
+        XCTAssertTrue(try preview())
+        XCTAssertEqual(try world.characterState(of: driver), before)
+        XCTAssertNil(try world.driver(of: car))
+        let first = try wall()
+        XCTAssertFalse(try preview())
+        XCTAssertFalse(try world.enterVehicle(car, character: driver, seatFeet: anchor, maximumDistance: 3))
+        XCTAssertEqual(try world.characterState(of: driver), before)
+        try world.remove(first)
+        XCTAssertTrue(try world.enterVehicle(car, character: driver, seatFeet: anchor, maximumDistance: 3))
+        func landing(_ offsets: [SIMD3<Float>]) throws -> SIMD3<Float>? {
+            try world.previewVehicleExit(car, character: driver, offsets: offsets, maximumDistance: 3)
+        }
+        XCTAssertNil(try landing(Array(repeating: side, count: 9)))
+        XCTAssertEqual(try landing([side]), side)
+        let second = try wall()
+        XCTAssertNil(try landing([side]))
+        XCTAssertEqual(try landing([side, -side]), -side)
+        XCTAssertNil(try world.exitVehicle(car, character: driver, offsets: [side], maximumDistance: 3))
+        XCTAssertEqual(try world.driver(of: car), driver)
+        try world.remove(second)
+        XCTAssertEqual(try world.exitVehicle(car, character: driver, offsets: [side], maximumDistance: 3), side)
+        XCTAssertEqual(try world.characterState(of: driver).transform.position, side)
+        XCTAssertNil(try landing([side]))
+        XCTAssertThrowsError(try world.canEnterVehicle(car, character: driver, seatFeet: anchor, maximumDistance: .nan))
+        try world.remove(car)
+        XCTAssertThrowsError(try preview())
+        XCTAssertThrowsError(try landing([side]))
+    }
 }

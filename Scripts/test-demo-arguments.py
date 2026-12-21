@@ -507,6 +507,12 @@ class DemoArgumentsTest(unittest.TestCase):
         for row in recovery:
             self.assertEqual(int(row[3]), 1128)
             self.assertLess(int(row[5]), 10_000_000)
+        doors = [line.split() for line in result.stdout.splitlines() if line.startswith("Driver door ")]
+        self.assertEqual([row[2] for row in doors], ["keyboard", "controller"])
+        for row in doors:
+            self.assertEqual(int(row[4]), 278)
+            self.assertLess(int(row[6]), 10_000_000)
+            self.assertEqual(row[7:], ["enter_tick", "168", "exit_tick", "241"])
         digits = [line.split() for line in result.stdout.splitlines() if line.startswith("Coupe digits ")]
         self.assertEqual(len(digits), 1)
         self.assertEqual(int(digits[0][2]), 130)
@@ -591,6 +597,7 @@ class DemoArgumentsTest(unittest.TestCase):
             ("--capture", "aegis-drive-captures", ["tick-30", "tick-190", "tick-688"]),
             ("--capture-cabin", "aegis-cabin-captures", ["turn", "neutral", "empty"]),
             ("--capture-grip", "aegis-grip-captures", ["held", "opening", "released", "recovered"]),
+            ("--capture-door", "aegis-door-captures", ["closed", "opening", "open", "seated"]),
         ]:
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
                 def capture():
@@ -600,7 +607,22 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 output = Path(directory) / folder
                 frames = {p.name: p.read_bytes() for p in output.iterdir()}
-                self.assertEqual(set(frames), {name + ".bgra" for name in names})
+                expected = {name + ".bgra" for name in names}
+                if flag == "--capture-door":
+                    expected.update(name + "-control.bgra" for name in names)
+                self.assertEqual(set(frames), expected)
+                if flag == "--capture-door":
+                    doors = [line.split() for line in result.stdout.splitlines() if line.startswith("Door frame ")]
+                    self.assertEqual([row[2] for row in doors], names)
+                    self.assertEqual(int(doors[0][4]), 0)
+                    self.assertTrue(all(int(row[4]) > 100 for row in doors[1:]))
+                    self.assertEqual([int(row[6]) for row in doors], [132, 150, 167, 168])
+                    self.assertEqual(len({frames[name + ".bgra"] for name in names}), 4)
+                    for row in doors:
+                        self.assertEqual(row[8], row[2] + "-control.bgra")
+                        actual = memoryview(frames[row[2] + ".bgra"]).cast("I")
+                        baseline = memoryview(frames[row[8]]).cast("I")
+                        self.assertEqual(sum(a != b for a,b in zip(actual, baseline)), int(row[4]))
                 if flag == "--capture-grip":
                     self.assertEqual(frames["held.bgra"], frames["recovered.bgra"])
                 self.assertEqual(len({frames[name + ".bgra"] for name in names[:3]}), 3)
@@ -1701,6 +1723,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
                  ["--snapshot-interaction-lab", "--snapshot-lab"],
                  ["--snapshot-interaction-lab", "--drive", "extra"],
+                 ["--snapshot-interaction-lab", "--doors"],
+                 ["--snapshot-interaction-metal-check", "--capture-door", "--capture"],
                  ["--snapshot-interaction-metal-check", "--drive"], ["--snapshot-interaction-check", "extra"],
                  ["--snapshot-weather-lab", "--snapshot-lab"], ["--snapshot-lab", "--snapshot-weather-lab"],
                  ["--snapshot-weather-lab", "--window-smoke"], ["--snapshot-weather-lab", "--fps", "60"],
