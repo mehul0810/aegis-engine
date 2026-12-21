@@ -20,7 +20,7 @@ final class RoutePresentation {
         case unavailableDrawable, zeroPresentationTime, invalidPresentationTime, presentationTimeout
     }
     private(set) var failure: Failure?
-    private var previous = 0.0
+    private(set) var previous = 0.0
 
     init(device: any MTLDevice, width: Int, height: Int, preview: Bool) throws {
         guard let screen = NSScreen.main else { throw RenderError.badCommand("No active screen") }

@@ -19,6 +19,14 @@ public final class CheckpointWriter {
         self.validate = validate
     }
 
+    /// Admit through the runtime's existing job budget and shutdown boundary.
+    public init(store: CheckpointStore, runtime: EngineRuntime,
+                estimatedMemoryBytes: Int, validate: @escaping @Sendable (Data) throws -> Void) throws {
+        publication = try CheckpointPublication(store: store, jobs: runtime,
+            estimatedMemoryBytes: estimatedMemoryBytes, minimum: Self.minimumReservation)
+        self.validate = validate
+    }
+
     /// Copies at most 64 KiB. Never waits for storage or queues a second save.
     /// Retain the handle and check its outcome before acknowledging the save.
     public func submit(_ payload: Data) throws -> EngineJobHandle<Void> {
@@ -38,11 +46,11 @@ public final class CheckpointWriter {
 /// checking the previous operation, without exposing a generic writer to games.
 final class CheckpointPublication {
     private let store: CheckpointStore
-    private let jobs: EngineJobSystem
+    private let jobs: any EnginePublicationScheduler
     private let estimatedMemoryBytes: Int
     private var last: EngineJobHandle<Void>?
 
-    init(store: CheckpointStore, jobs: EngineJobSystem, estimatedMemoryBytes: Int, minimum: Int) throws {
+    init(store: CheckpointStore, jobs: any EnginePublicationScheduler, estimatedMemoryBytes: Int, minimum: Int) throws {
         guard estimatedMemoryBytes >= minimum else { throw EngineJobSystemError.invalidMemoryEstimate }
         self.store = store
         self.jobs = jobs

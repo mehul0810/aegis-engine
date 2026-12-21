@@ -215,6 +215,16 @@ do {
         print(String(decoding: try await SectorRoute.verifyAsync(), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
+    if routeArguments == ["--snapshot-route-check", "--autosave-slot"] {
+        try await ContinuityRoute.compareAutosave(preview: false)
+        exit(EXIT_SUCCESS)
+    }
+    if routeArguments == ["--snapshot-route-check", "--autosave-slot", "--preview"] {
+        try ContinuityRoute.withApplication(preview: true) {
+            try await ContinuityRoute.compareAutosave(preview: true)
+        }
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--snapshot-route-check", "--record-slot"] ||
         routeArguments == ["--snapshot-route-check", "--restore-slot"] {
         let mode = try RouteCheckpoint.Mode.open(record: routeArguments.last == "--record-slot")

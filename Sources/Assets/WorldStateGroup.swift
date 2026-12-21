@@ -18,6 +18,11 @@ public struct WorldStateGroup: Equatable, Sendable {
                 estimatedMemoryBytes: estimatedMemoryBytes, minimum: Self.minimumReservation)
         }
 
+        public init(store: CheckpointStore, runtime: EngineRuntime, estimatedMemoryBytes: Int) throws {
+            publication = try CheckpointPublication(store: store, jobs: runtime,
+                estimatedMemoryBytes: estimatedMemoryBytes, minimum: Self.minimumReservation)
+        }
+
         /// Capture value snapshots. Encoding, stale checks, schema validation
         /// and publication run on the worker. Supply the validator exactly
         /// when the proposed group has a simulation record.

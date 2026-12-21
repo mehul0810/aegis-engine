@@ -8,6 +8,10 @@ a time. Refuse overlap so that a slow write cannot overtake a newer save.
 Games choose whether and when to capture again. A serial queue alone
 would still admit stale backlog and compete for memory.
 
+Raw and regional writers can use the runtime's own scheduler through a
+package-only publication interface. This keeps the normal lifecycle gate
+and retirement callback without exposing the runtime's internal job system.
+
 Keep the existing staging, validation and atomic rename in CheckpointStore.
 The job checks cancellation at entry and the store checks again before
 rename. Cancellation racing after that check cannot revoke publication.

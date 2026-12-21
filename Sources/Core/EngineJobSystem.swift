@@ -152,12 +152,19 @@ public struct EngineJobHandle<Output: Sendable>: Sendable {
     }
 }
 
+package protocol EnginePublicationScheduler: Sendable {
+    func submitPublication(estimatedMemoryBytes: Int,
+        operation: @escaping @Sendable () throws -> Void) throws -> EngineJobHandle<Void>
+}
+
+extension EngineRuntime: EnginePublicationScheduler {}
+
 /// A bounded asynchronous executor. Queue limits cover pending work, active work is bounded by
 /// worker count, and caller-estimated operation memory is reserved across queued and active work.
 /// The estimate must include closure captures and temporary working memory; completed output
 /// ownership transfers to the returned handle and is outside the scheduler reservation.
 /// Dependencies must refer to existing jobs. Completed jobs are retained only by their handles.
-public final class EngineJobSystem: @unchecked Sendable {
+public final class EngineJobSystem: EnginePublicationScheduler, @unchecked Sendable {
     static let maximumDrainWaiters = EngineJobRetirementSignal.maximumWaiters
     private struct Job {
         let identifier: UInt64

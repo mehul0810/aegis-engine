@@ -53,6 +53,43 @@ final class CheckpointWriterTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testRuntimeOwnsPublicationAdmissionAndQueuedCancellation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try CheckpointStore(directory: root)
+        let estimate = WorldStateGroup.Writer.minimumReservation
+        let config = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
+            maximumQueuedJobs: 2, maximumOutstandingMemoryBytes: estimate + 1))
+        let runtime = try EngineRuntime(configuration: .nativeLab, subsystems: [], jobSystemConfiguration: config)
+        let writer = try WorldStateGroup.Writer(store: store, runtime: runtime, estimatedMemoryBytes: estimate)
+        let initial = try WorldStateGroup([WorldStatePage(region: 1, tick: 1), WorldStatePage(region: 2, tick: 1)])
+        XCTAssertThrowsError(try writer.submit(initial, replacing: nil)) {
+            XCTAssertEqual($0 as? EngineRuntimeError, .invalidState(operation: .submitJob, currentState: .created))
+        }
+        try runtime.start()
+        try await writer.submit(initial, replacing: nil).value()
+        let (stream, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let blocker = try runtime.submitJob(estimatedMemoryBytes: 1) { for await _ in stream {} }
+        let next = try WorldStateGroup([WorldStatePage(region: 1, tick: 2), WorldStatePage(region: 2, tick: 2)])
+        let queued = try writer.submit(next, replacing: initial)
+        XCTAssertEqual(runtime.jobMetrics?.reservedMemoryBytes, estimate + 1)
+        XCTAssertNil(queued.outcome)
+        runtime.stopAdmission()
+        release.finish()
+        do { try await queued.value(); XCTFail("Published after stop") } catch is CancellationError {}
+        _ = try? await blocker.value()
+        let drained = await runtime.shutdownAndDrain(timeout: 3)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertTrue(runtime.shutdown().completed)
+        XCTAssertEqual(runtime.jobMetrics?.reservedMemoryBytes, 0)
+        XCTAssertEqual(try WorldStateGroup.load(from: store), initial)
+        XCTAssertThrowsError(try writer.submit(next, replacing: initial)) {
+            XCTAssertEqual($0 as? EngineRuntimeError, .invalidState(operation: .submitJob, currentState: .stopped))
+        }
+    }
+
     func testCancellationBeforeRenameRollbackAndRetry() async throws {
         try await fixture { store, jobs in
             try store.save(Data([1]), validate: { _ in })

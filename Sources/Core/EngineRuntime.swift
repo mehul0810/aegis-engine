@@ -206,12 +206,20 @@ public final class EngineRuntime: @unchecked Sendable {
                       onCompletion: { _ in })
     }
 
+    /// Use the runtime admission and retirement gates for atomic publication.
+    package func submitPublication(estimatedMemoryBytes: Int,
+        operation: @escaping @Sendable () throws -> Void) throws -> EngineJobHandle<Void> {
+        try submitJob(estimatedMemoryBytes: estimatedMemoryBytes, publishes: true,
+                      operation: { try operation() }, onCompletion: { _ in })
+    }
+
     /// Internal consumers may attach async completion work to the job's retirement boundary.
     /// Runtime drain includes this callback before the job is considered retired.
     func submitJob<Output: Sendable>(
         qos: EngineJobQoS = .utility,
         dependencies: [EngineJobDependency] = [],
         estimatedMemoryBytes: Int,
+        publishes: Bool = false,
         operation: @escaping @Sendable () async throws -> Output,
         onCompletion: @escaping @Sendable (Result<Output, any Error>) async -> Void,
         didRetire: @escaping @Sendable (Result<Output, any Error>) async -> Void = { _ in }
@@ -225,7 +233,7 @@ public final class EngineRuntime: @unchecked Sendable {
         guard let ownedJobSystem else { throw EngineRuntimeError.jobSystemUnavailable }
         return try ownedJobSystem.submit(qos: qos, dependencies: dependencies,
                                          estimatedMemoryBytes: estimatedMemoryBytes,
-                                         operation: operation, onCompletion: onCompletion,
+                                         publishes: publishes, operation: operation, onCompletion: onCompletion,
                                          didRetire: { [self] result in
             _ = self.configuration
             await didRetire(result)

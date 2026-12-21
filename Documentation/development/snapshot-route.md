@@ -207,6 +207,33 @@ frames and a JSON digest manifest. Require successful process exit before
 accepting an export. Use the restart script for the disposable slot commands.
 It creates its own temporary working directory and never opens a game save.
 
+### Autosave across rendered frames
+
+```sh
+python3 -B Scripts/test-snapshot-restart.py .build/release/aegis-demo --autosave
+python3 -B Scripts/test-snapshot-restart.py .build/release/aegis-demo --autosave --preview
+```
+
+The first run stays offscreen. The second needs an unlocked display and
+uses the nonactivating panel. Each invokes `--snapshot-route-check --autosave-slot`
+in a fresh directory. The control session takes the same snapshots without
+writing. The next session submits at the end of ticks 8 and 16 to the
+runtime's single shared worker. The second submission requires the first
+ticket to have succeeded. Both sessions must match raw checkpoint pixels
+and state, then drain all jobs and reservations. Fresh processes verify
+the goal and the earlier bookmark after truncation.
+
+The report measures encoding and admission (`submitMS`, at most 5 ms) and
+wall time through the next main scene draw (`wallMS`, including synchronous
+checks). Only preview reports the interval between the last presentation
+before submission and the next one. At tick 8 the prior drawable includes
+the local-light check. Both sessions must join all 53 scene callbacks.
+Require adjacent callback ordinals at matching positions, at most 100 ms
+per interval, and at most 33.34 ms increase over control. Missing or zero
+scene timestamps fail the run. Two samples in fixed order cannot separate
+cache warming or display scheduling from I/O cost. This is a diagnostic,
+not sustained pacing, frame-rate or independent consumer evidence.
+
 ### Compare independent consumer PNG exports
 
 For two fresh local exports of the same route, specify the expected width, height

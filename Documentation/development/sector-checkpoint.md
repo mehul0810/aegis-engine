@@ -16,6 +16,12 @@ play. Supply a bounded, pure, sendable validator for the current and prior
 payloads. Include validator memory and captures in the job estimate, at
 least 1 MiB. This is scheduler accounting, not a physical allocation cap.
 
+Both this writer and `WorldStateGroup.Writer` also accept `runtime:` in
+place of `jobs:`. Use a running EngineRuntime with a job configuration.
+The runtime enforces admission, memory and shutdown for these writes
+alongside its other jobs. A busy worker can delay simulation jobs. See
+the [rendered comparison](snapshot-route.md#autosave-across-rendered-frames).
+
 ```swift
 let writer = try CheckpointWriter(store: store, jobs: jobs,
     estimatedMemoryBytes: CheckpointWriter.minimumReservation, validate: validate)

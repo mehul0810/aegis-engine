@@ -217,6 +217,16 @@ final class ContinuityRoute {
         var history = RoutePixelHistory()
         let motion = try RouteMotion(device: renderer.device)
         var saves: [(RouteCheckpoint, Data)] = []
+        var comparison: RouteCheckpoint.Comparison?
+        var writer: CheckpointWriter?
+        if case .measure(let probe, let store) = checkpoint {
+            comparison = probe
+            if let store {
+                writer = try CheckpointWriter(store: store, runtime: runtime,
+                    estimatedMemoryBytes: CheckpointWriter.minimumReservation,
+                    validate: { _ = try RouteCheckpoint.decode($0) })
+            }
+        }
         var reached = false
         let start = Self.base.offset(by: [1, -0.375, -5.75])!
         func sample(_ tick: Int) async throws -> Data {
@@ -332,6 +342,7 @@ final class ContinuityRoute {
             }
             guard try await draw(snapshot, display: window != nil, scheduled: true, historyRow: row) == expected
             else { throw RenderError.badCommand("Motion output mismatch") }
+            try comparison?.nextFrame(tick: tick, display: presentation)
             // Isolate deformation from entity motion and camera changes in the same frame.
             if tick == 8 || tick == 16 || tick == 32 {
                 let rest = try scene(tick, position: point, origin: frameOrigin, cut: cut, rigTick: 1)
@@ -370,9 +381,11 @@ final class ContinuityRoute {
                 }
             }
             reached = reached || x >= 3
-            if case .record = checkpoint, tick == 8 || tick == 16 {
-                saves.append((RouteCheckpoint(tick: tick, player: entity.position.meters,
-                    sector: active.manifest.sectorID, reached: reached), raw))
+            if checkpoint != nil, tick == 8 || tick == 16 {
+                let state = RouteCheckpoint(tick: tick, player: entity.position.meters,
+                    sector: active.manifest.sectorID, reached: reached)
+                saves.append((state, raw))
+                try comparison?.begin(state, writer: writer, display: presentation)
             }
             previous = raw
         }
@@ -380,6 +393,7 @@ final class ContinuityRoute {
         try presentation?.verifySnapshotRoute()
         try history.verify()
         try motion.verify()
+        try await comparison?.finish(saves, saving: writer != nil)
         if case .record(let store) = checkpoint {
             for (state, pixels) in saves {
                 try store.save(JSONEncoder().encode(state), validate: { _ = try RouteCheckpoint.decode($0) })
@@ -392,6 +406,14 @@ final class ContinuityRoute {
         try runtime.resetClock(&clock)
         guard clock.interpolationAlpha == 0, previous == initial else { throw RenderError.resources }
         print("32 \(window == nil ? "offscreen" : "presented") ticks, 2 crossings, 2 invalid origins rejected, exact reference pixels")
+    }
+
+    static func compareAutosave(preview: Bool) async throws {
+        guard case .record(let store) = try RouteCheckpoint.Mode.open(record: true) else { throw RenderError.resources }
+        let probe = RouteCheckpoint.Comparison()
+        try await sessions(visible: preview, preview: preview, checkpoint: .measure(probe, nil))
+        try await sessions(visible: preview, preview: preview, checkpoint: .measure(probe, store))
+        try probe.report(visible: preview)
     }
 
     static func run(room: URL? = nil, preview: Bool = false) throws {
