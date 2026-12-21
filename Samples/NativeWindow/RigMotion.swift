@@ -49,6 +49,9 @@ struct RigMotion {
     let rig: Skeleton
     let body: SkeletalBody
     let usesPackedBody: Bool
+    let weightShift: Bool
+    private(set) var pelvisShift = V.zero
+    private(set) var rejectedShift = false
     let performance: FacialPerformance?
     private(set) var neighbor: RigNeighbor?
     private(set) var secondary: RigSecondary?
@@ -262,7 +265,9 @@ struct RigMotion {
 
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
          performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil,
-         cup: Bool = false, walk: SkeletalClip? = nil, packedBody: SkeletalBody? = nil) throws {
+         cup: Bool = false, walk: SkeletalClip? = nil, packedBody: SkeletalBody? = nil,
+         weightShift: Bool = false) throws {
+        self.weightShift = weightShift
         self.curb = curb
         self.course = course
         self.grip = grip
@@ -347,7 +352,8 @@ struct RigMotion {
         let ankle: Bone
         let target: V
         let orientation: simd_quatf
-        let planted: Bool
+        let swingPhase: Float
+        var planted: Bool { swingPhase == 0 }
     }
 
     var travel: Float {
@@ -369,7 +375,7 @@ struct RigMotion {
 
     private func foot(right: Bool) -> Foot {
         var forward: Float = 0, height: Float = 0, angle: Float = 0
-        var planted = true
+        var swingPhase: Float = 0
         var lift: Float = 0
         for step in stride(from: right ? 0 : 1, to: 6, by: 2) {
             let phase = (sampleTime - 30 - Float(step * 32)) / 32
@@ -382,7 +388,7 @@ struct RigMotion {
                 lift = 0.105 * pow(sin(.pi * phase), 2)
                 height += rise * Self.ease(phase / 0.25)
                 forward += (next - forward) * Self.ease((phase - delay) / (0.94 - delay))
-                planted = false
+                swingPhase = phase
                 break
             }
             forward = next
@@ -392,14 +398,14 @@ struct RigMotion {
         if turn > 0 {
             angle = Self.ease(turn) * .pi / 2
             lift = 0.07 * pow(sin(.pi * turn), 2)
-            planted = turn == 1
+            swingPhase = turn == 1 ? 0 : turn
         }
         let offset = simd_quatf(angle: angle, axis: Self.y).act([right ? 0.10 : -0.10, 0, 0])
         if sampleTime > 480 {
             let phase = min(1, max(0, (sampleTime - (right ? 480 : 512)) / 32))
             forward -= 0.24 * Self.ease(phase)
             lift = 0.075 * pow(sin(.pi * phase), 2)
-            planted = phase == 0 || phase == 1
+            swingPhase = phase == 1 ? 0 : phase
         }
         let rotation = simd_quatf(angle: angle, axis: Self.y)
         let orientation = course == .ramp ? tilt * rotation : rotation
@@ -408,7 +414,7 @@ struct RigMotion {
         }
         let target = offset + V(0, height + lift, forward) + tilt.act([0,0.08,0])
         return Foot(ankle: right ? .rightAnkle : .leftAnkle, target: target,
-                    orientation: orientation, planted: planted)
+                    orientation: orientation, swingPhase: swingPhase)
     }
 
     // Fractional samples are made on a disposable copy. They can never feed
@@ -526,6 +532,39 @@ struct RigMotion {
                                             tipOrientation: foot.orientation.vector)
             else { throw RenderError.badCommand("Leg fit failed") }
             fitted = adjusted
+        }
+        pelvisShift = .zero
+        rejectedShift = false
+        if weightShift, let swing = feet.first(where: { !$0.planted }),
+           let stance = feet.first(where: { $0.planted }) {
+            // Measure the fitted stance, then solve once more from the authored
+            // pose. Never accumulate the correction across ticks or move root.
+            let center = stance.target + stance.orientation.act([0,-0.08,0.042])
+            let hip = Bone.hips.rawValue
+            let source = locals[hip]
+            guard let shift = body.sample(fitted)?.weightShift(toward: center, swingPhase: swing.swingPhase,
+                                                               maximumMetres: 0.045),
+                  let moved = Skeleton.Transform(translation: source.translation + yaw.inverse.act(shift),
+                                                 rotationXYZW: source.rotationXYZW)
+            else { throw RenderError.badCommand("Invalid weight transfer") }
+            locals[hip] = moved
+            guard let proposal = rig.pose(localTransforms: locals) else { throw RenderError.resources }
+            let contacts = try feet.map { foot -> SkeletalBody.Contact in
+                let sole = foot.target + foot.orientation.act([0,-0.08,0])
+                guard let contact = SkeletalBody.Contact(landmarkID: UInt32(foot.ankle.rawValue),
+                    target: sole, orientationXYZW: foot.orientation.vector, bendDirection: yaw.act(Self.z))
+                else { throw RenderError.resources }
+                return contact
+            }
+            // A two-bone solve can clamp at full extension. Keep the original
+            // fit unless both the stance and swing sole still meet the take.
+            if let corrected = body.fitting(proposal, contacts: contacts, positionToleranceMetres: 0.00001,
+                                            angleToleranceRadians: 0.001) {
+                fitted = corrected
+                pelvisShift = shift
+            } else {
+                rejectedShift = true
+            }
         }
         digitSolveMS = 0
         if cup?.release == nil, curb || extended, sampleTime > 335, sampleTime < 455 {

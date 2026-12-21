@@ -1,6 +1,23 @@
 import simd
 
 extension SkeletalBody.Sample {
+    /// Horizontal pelvis displacement toward a stance target in this sample's
+    /// Y-up metre frame. Apply in the parent's frame, then refit contacts.
+    /// The swing envelope has zero slope at both handoffs. Smooth saturation
+    /// limits the displacement without snapping at a distance threshold.
+    public func weightShift(toward target: SIMD3<Float>, swingPhase: Float,
+                            maximumMetres: Float) -> SIMD3<Float>? {
+        guard target.x.isFinite, target.y.isFinite, target.z.isFinite,
+              (0...1).contains(swingPhase), maximumMetres.isFinite, maximumMetres >= 0 else { return nil }
+        guard maximumMetres > 0, swingPhase > 0, swingPhase < 1 else { return .zero }
+        var offset = SIMD3<Double>(target) - centerOfMass
+        offset.y = 0
+        let limit = Double(maximumMetres), t = Double(swingPhase)
+        let pulse = 4 * t * (1 - t)
+        let scale = limit / (simd_length_squared(offset) + limit * limit).squareRoot()
+        return SIMD3<Float>(offset * (scale * pulse * pulse))
+    }
+
     /// Signed distance in metres from the projected centre of mass to the
     /// convex hull of the active contacts. Positive inside, negative outside.
     /// Contacts must share this sample's Y-up, local metre frame. Supply

@@ -23,6 +23,32 @@ final class SkeletalBodyTests: XCTestCase {
               kilograms: 4, segments: [base, tip], landmarks: [point], jointLimits: limits)
     }
 
+    func testWeightShiftIsHorizontalBoundedAndIndependentOfPriorSamples() throws {
+        let skeleton = try rig()
+        let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))
+        func shift(_ phase: Float, _ limit: Float = 0.05, _ target: SIMD3<Float> = [4.75,10,4]) -> SIMD3<Float>? {
+            sample.weightShift(toward: target, swingPhase: phase, maximumMetres: limit)
+        }
+        let peak = try XCTUnwrap(shift(0.5))
+        XCTAssertEqual(peak.y, 0)
+        XCTAssertEqual(peak.x / peak.z, 0.75, accuracy: 0.000001)
+        XCTAssertLessThan(simd_length(peak), 0.05)
+        XCTAssertGreaterThan(simd_length(peak), 0.049)
+        XCTAssertEqual(shift(0), .zero)
+        XCTAssertEqual(shift(1), .zero)
+        XCTAssertEqual(shift(0.25), shift(0.75))
+        XCTAssertEqual(shift(0.5, 0), .zero)
+        XCTAssertEqual(shift(0.5, 1, [1.75,100,0]), .zero)
+        XCTAssertEqual(shift(0.5, 0.05, [-1.25,-2,-4]), -peak)
+        XCTAssertNil(shift(-0.01))
+        XCTAssertNil(shift(1.01))
+        XCTAssertNil(shift(.nan))
+        XCTAssertNil(shift(0.5, -1))
+        XCTAssertNil(shift(0.5, .infinity))
+        XCTAssertNil(shift(0.5, 1, [0,.nan,0]))
+        XCTAssertEqual(shift(0.5), peak)
+    }
+
     func testSupportMarginIncludesBothFeetAndUsesFiniteSegments() throws {
         let skeleton = try rig()
         let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))

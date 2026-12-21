@@ -996,3 +996,36 @@ course has ten 32-tick swings with planted endpoints, giving 310 single
 support frames at normal speed and 630 at half speed. `supportP99MS`
 times only the hull and distance query, with a 0.25 ms limit. These
 measurements do not change playback, the root trajectory or contact IK.
+
+### Optional weight transfer
+
+Compare the same stair take with and without the correction. Repeat with
+`--long-legs` and with `--slow --fixed`. The native `--rig-lab` also accepts
+`--weight-shift` on the level, ramp and stairs courses.
+
+    demo=.build/release/aegis-demo
+    "$demo" --rig-clip-check --locomotion --course stairs --volume
+    "$demo" --rig-clip-check --locomotion --course stairs --volume --weight-shift
+    python3 -B Scripts/test-demo-arguments.py "$demo" --with-metal -k test_rig_weight_shift
+
+`SkeletalBody.Sample.weightShift(toward:swingPhase:maximumMetres:)`
+returns a displacement in the horizontal plane of the sample. Supply
+the stance target in that frame and the opposite foot's normalized swing
+phase in 0...1. A zero cap disables transfer. Nonfinite inputs, a negative
+cap or a phase outside that interval return nil. The correction approaches
+the cap smoothly and fades to zero with zero slope at both endpoints.
+
+The lab measures the fitted pose, aims toward the centre of the planted
+boot and converts the displacement to the pelvis parent's frame. It
+applies at most 45 mm to the authored pelvis and refits both legs once.
+If the proposed fit misses either sole, it keeps the initial fit and
+increments `rejectedWeightShifts`. Double support has no correction.
+The root and previous samples never receive the displacement.
+
+`meanSingleSupportExcursion` averages the distance outside the projected
+support area across all single-foot frames, counting inside frames as
+zero. The stair regression requires at least 10% improvement over the
+matched control, no worse minimum margin, zero rejected shifts, identical
+root and contact counts, and the existing contact and continuity limits.
+`maximumPelvisShift` is in metres. This is kinematic assistance only.
+No force or dynamic balance model is implied.

@@ -1025,6 +1025,33 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertLessEqual(rigid["positionError"], 0.0001)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_weight_shift_refits_contacts_without_changing_root(self):
+        def take(*flags):
+            command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs", "--volume", *flags]
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        for build in ([], ["--long-legs"]):
+            poses = []
+            for playback in ([], ["--slow", "--fixed"]):
+                control = take(*build, *playback)
+                shifted = take(*build, *playback, "--weight-shift")
+                self.assertEqual(control["maximumPelvisShift"], 0)
+                self.assertTrue(0 < shifted["maximumPelvisShift"] <= 0.045001)
+                self.assertEqual(shifted["rejectedWeightShifts"], 0)
+                self.assertNotEqual(shifted["poseSHA256"], control["poseSHA256"])
+                for key in ("rootSHA256", "singleSupportFrames", "doubleSupportFrames", "stances",
+                            "heldTicks", "recoveredContacts", "logicalSkinBytes"):
+                    self.assertEqual(shifted[key], control[key])
+                self.assertLessEqual(shifted["meanSingleSupportExcursion"],
+                                     0.9 * control["meanSingleSupportExcursion"])
+                self.assertGreaterEqual(shifted["minimumSupportMargin"], control["minimumSupportMargin"])
+                self.assertLessEqual(shifted["stanceDrift"], 0.002)
+                self.assertLessEqual(shifted["handError"], 0.003)
+                poses.append(shifted["poseSHA256"])
+            self.assertEqual(*poses)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_retarget_preserves_root_and_contacts(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs", "--volume"]
         def play(*flags):
@@ -1311,6 +1338,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--portrait"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--curb"],
                  ["--rig-clip-check", "--locomotion", "--history"],
+                 ["--rig-clip-check", "--locomotion", "--weight-shift"],
+                 ["--rig-clip-check", "--locomotion", "--course", "stairs", "--weight-shift", "--weight-shift"],
                  ["--rig-lab", "--locomotion", "--course", "stairs", "--study", "--fixed", "--history"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "rain"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--cup", "--study"],

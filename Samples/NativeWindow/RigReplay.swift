@@ -52,6 +52,9 @@ struct RigMeasurements: Encodable {
     var minimumSupportMargin = Double.infinity, maximumSupportMargin = -Double.infinity
     var singleSupportFrames = 0, doubleSupportFrames = 0, outsideSupportFrames = 0
     var supportP99MS = 0.0
+    var meanSingleSupportExcursion = 0.0
+    var maximumPelvisShift: Float = 0
+    var rejectedWeightShifts = 0
     var landmarkError: Float = 0
     var footTiltError: Float = 0
     var strideError = 0.0
@@ -292,7 +295,17 @@ struct RigMeasurements: Encodable {
         let start = DispatchTime.now().uptimeNanoseconds
         guard let margin = body.supportMargin(contacts: contacts) else { throw RenderError.resources }
         supportTimes.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
-        if contacts.count == 16 { singleSupportFrames += 1 } else { doubleSupportFrames += 1 }
+        let shift = simd_length(motion.pelvisShift)
+        guard shift <= 0.045001, motion.pelvisShift.y == 0 else { throw RenderError.resources }
+        maximumPelvisShift = max(maximumPelvisShift, shift)
+        if motion.rejectedShift { rejectedWeightShifts += 1 }
+        if contacts.count == 16 {
+            singleSupportFrames += 1
+            meanSingleSupportExcursion += (max(0, -margin) - meanSingleSupportExcursion) / Double(singleSupportFrames)
+        } else {
+            guard shift == 0 else { throw RenderError.badCommand("Residual pelvis correction") }
+            doubleSupportFrames += 1
+        }
         if margin < 0 { outsideSupportFrames += 1 }
         minimumSupportMargin = min(minimumSupportMargin, margin)
         maximumSupportMargin = max(maximumSupportMargin, margin)
