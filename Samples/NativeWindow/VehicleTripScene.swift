@@ -96,9 +96,9 @@ struct VehicleTripScene {
     func snapshot(_ state: VehicleTrip.State, aspect: Float, frame: UInt64,
                   cabin: Bool = false, showCar: Bool = true, showWalker: Bool = true,
                   showDriver: Bool = true, neutral: Bool = false,
-                  fixRim: Bool = false, showGlass: Bool = true) -> RenderSceneSnapshot? {
+                  fixRim: Bool = false, showGlass: Bool = true, inspectionYaw: Float? = nil) -> RenderSceneSnapshot? {
         let up = SIMD3<Float>(0, 1, 0)
-        let turn = simd_quatf(angle: state.yaw, axis: up)
+        let turn = simd_quatf(angle: inspectionYaw ?? state.yaw, axis: up)
         let car = state.car.transform
         let chassisRotation = simd_quatf(vector: car.rotation)
         let origin = car.position - chassisRotation.act(up * 0.75)
@@ -163,15 +163,21 @@ struct VehicleTripScene {
             guard !bends.isEmpty else { return nil }
             let parts: [ID], head: HomeHeadAttachment
             let base: SIMD3<Float>, facing: simd_quatf, gaze: simd_quatf
-            if tick <= CoupeBoarding.approach {
+            if tick < CoupeBoarding.approach {
                 let start = state.feet ?? origin + chassisRotation.act(VehicleTrip.landing)
                 let end = origin + chassisRotation.act(CoupeBoarding.stance)
                 let progress = CoupeBoarding.ease(tick, CoupeBoarding.approach)
                 base = start + (end-start)*progress
                 facing = simd_slerp(simd_quatf(angle: state.facing, axis: up),
                                     chassisRotation * simd_quatf(angle: .pi/2, axis: up), progress)
-                let phase = Int(simd_distance(start, base)*5) % 8
-                (parts,head) = figures[tick < CoupeBoarding.approach-4 ? phase+1 : 0]
+                if tick < CoupeBoarding.approach-4 {
+                    let phase = Int(simd_distance(start, base)*5) % 8
+                    (parts,head) = figures[phase+1]
+                } else {
+                    // Finish the step in the planted stance. The resting
+                    // walker has its weight shifted onto the other leg.
+                    (parts,head) = (bends[0].parts,bends[0].head)
+                }
                 gaze = facing * simd_quatf(angle: head.turn, axis: up)
             } else if tick < CoupeBoarding.reach {
                 let index = tick - CoupeBoarding.approach

@@ -280,7 +280,7 @@ extension HomeBuilder {
             let corners: [SIMD2<Float>] = [[-0.78,-1],[0.78,-1],[1,-0.74],[1,0.74],
                                             [0.78,1],[-0.78,1],[-1,0.74],[-1,-0.74]]
             func vertex(_ i: Int, _ y: Float) -> P {
-                let r = corners[i%8] * (y == 0 ? Float(1) : 0.86)
+                let r = corners[i%8] * (y == 0 ? Float(1) : CoupeDriver.cushionTaper)
                 return center + size * P(r.x,y,r.y) * 0.5 - P(0,0,y*recline)
             }
             for i in 0..<8 {
@@ -297,9 +297,11 @@ extension HomeBuilder {
             }
         }
         for side: Float in [-1,1] {
-            let x = side*0.37
+            let x = side * abs(CoupeDriver.cushionCenter.x)
             box(.charcoal,[x,0.304,-0.145],[0.465,0.122,0.436])
-            cushion([x,0.402,-0.132],[0.524,0.14,0.52])
+            var pan = CoupeDriver.cushionCenter
+            pan.x = x
+            cushion(pan, CoupeDriver.cushionSize)
             cushion([x,0.746,-0.411],[0.52,0.664,0.166],recline:0.067)
             box(.steel,[x,1.08,-0.478],[0.103,0.066,0.021])
             cushion([x,1.166,-0.478],[0.244,0.173,0.142])

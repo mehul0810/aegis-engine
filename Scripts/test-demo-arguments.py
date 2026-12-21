@@ -507,6 +507,14 @@ class DemoArgumentsTest(unittest.TestCase):
         for row in recovery:
             self.assertEqual(int(row[3]), 1128)
             self.assertLess(int(row[5]), 10_000_000)
+        support = [line.split() for line in result.stdout.splitlines() if line.startswith("Boarding support ")]
+        self.assertEqual(len(support), 2)
+        self.assertEqual(support[0], support[1])
+        for row in support:
+            ground, seat, overlap = int(row[3]), int(row[5]), int(row[7])
+            self.assertEqual(ground + seat - overlap, 97)
+            self.assertGreaterEqual(overlap, 2)
+            self.assertLessEqual(float(row[9]), 0.025)
         soles = [line.split() for line in result.stdout.splitlines() if line.startswith("Boarding sole_error_m ")]
         self.assertEqual(len(soles), 2)
         for row in soles:
@@ -614,7 +622,8 @@ class DemoArgumentsTest(unittest.TestCase):
                 frames = {p.name: p.read_bytes() for p in output.iterdir()}
                 expected = {name + ".bgra" for name in names}
                 if flag == "--capture-door":
-                    bodies = ["enter-lower", "enter-pivot", "exit-pivot", "exit-lower"]
+                    bodies = ["enter-lower", "enter-pivot", "exit-pivot", "exit-lower",
+                              "enter-plant", "enter-seat", "exit-seat", "exit-plant"]
                     expected.update(name + ".bgra" for name in bodies)
                     expected.update(name + "-control.bgra" for name in names + bodies)
                 self.assertEqual(set(frames), expected)
@@ -627,7 +636,7 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertEqual(len({frames[name + ".bgra"] for name in names}), 4)
                     motion = [line.split() for line in result.stdout.splitlines() if line.startswith("Body frame ")]
                     self.assertEqual([row[2] for row in motion], bodies)
-                    self.assertEqual([int(row[6]) for row in motion], [508, 536, 1013, 1041])
+                    self.assertEqual([int(row[6]) for row in motion], [508, 536, 1013, 1041, 528, 542, 1007, 1021])
                     self.assertTrue(all(int(row[4]) > 100 for row in motion))
                     for row in doors + motion:
                         self.assertEqual(row[8], row[2] + "-control.bgra")

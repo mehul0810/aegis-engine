@@ -341,6 +341,52 @@ final class SnapshotInteractionLab {
 }
 
 extension SnapshotInteractionLab {
+    /// Check the mesh selected for each displayed tick, including repeated
+    /// shapes between samples. These are geometric anchors, not load sensors.
+    private static func verifyBoardingSupport(poses: [CoupeBoarding], frames: [CoupeBoarding.Frame]) throws {
+        typealias Point = SIMD3<Float>
+        let pan = CoupeDriver.cushionCenter
+        let half = CoupeDriver.cushionSize * 0.5
+        let top = pan + Point(0,half.y,0)
+        let target = CoupeBoarding.trailingAnkle
+        func drift(_ ankle: Point) -> Float {
+            simd_length(SIMD2(ankle.x-target.x,ankle.z-target.z))
+        }
+        func planted(_ ankle: Point) -> Bool {
+            abs(ankle.y-CoupeDriver.soleDepth) <= 0.015 && drift(ankle) <= 0.025
+        }
+        func supported(_ pelvis: Point) -> Bool {
+            // Central rectangle inside the eight-sided cushion top.
+            let delta = pelvis - top
+            return abs(delta.y) <= 0.01 && abs(delta.x) <= half.x * CoupeDriver.cushionTaper
+                && abs(delta.z) <= half.z * CoupeDriver.cushionTaper * 0.74
+        }
+        guard frames.count == CoupeBoarding.bend+1, planted(target), supported(top),
+              !planted(target+[0,0.02,0]), !planted(target+[0.03,0,0]),
+              !supported(top+[0,0.02,0]), !supported(top+[half.x,0,0])
+        else { throw Failure.replayMismatch }
+        var overlap = 0, plantedTicks = 0, seatedTicks = 0
+        var maxDrift: Float = 0
+        for (tick,frame) in frames.enumerated() {
+            let q = simd_quatf(angle: frame.yaw, axis: [0,1,0])
+            let ankle = frame.root + q.act(poses[frame.sample].legs[1].ankle)
+            let pelvis = frame.root + q.act([0,CoupeDriver.pelvisRing,0.02])
+            let ground = planted(ankle)
+            let seat = supported(pelvis)
+            guard ground || seat, tick > 0 || ground, tick < CoupeBoarding.bend || seat,
+                  seatedTicks == 0 || seat, !ground || plantedTicks == tick
+            else { throw Failure.replayMismatch }
+            if ground {
+                plantedTicks += 1
+                maxDrift = max(maxDrift,drift(ankle))
+            }
+            if seat { seatedTicks += 1 }
+            if ground && seat { overlap += 1 }
+        }
+        guard overlap >= 2 else { throw Failure.replayMismatch }
+        print("Boarding support ground", plantedTicks, "seat", seatedTicks, "overlap", overlap, "drift_m", maxDrift)
+    }
+
     /// Same action mapping, pause handling and fixed clock as the native host.
     static func driveReplay(controller: Bool, releaseStudy: Bool = false, doors: Bool = false) throws -> [VehicleTrip.State] {
         let trip = try VehicleTrip(doors: doors)
@@ -399,6 +445,7 @@ extension SnapshotInteractionLab {
             guard !trip.state.door.active, !trip.state.driving else { throw Failure.replayMismatch }
             guard let track = CoupeBoarding.track(), CoupeBoarding(tick: -1) == nil, CoupeBoarding(tick: CoupeBoarding.bend+1) == nil
             else { throw Failure.replayMismatch }
+            try verifyBoardingSupport(poses: track.poses, frames: track.frames)
             var crossing = 0
             var soleError: Float = 0
             for (tick,frame) in track.frames.enumerated() {

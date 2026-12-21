@@ -147,7 +147,7 @@ extension HomeBuilder {
         let hip: Float = female ? 0.179 : 0.167
         shape(.denim, 10, [
             ([0, 0.839, 0.017], hip * 0.51, 0.046),
-            ([0, 0.881, 0.02], hip * 0.96, 0.108),
+            ([0, CoupeDriver.pelvisRing, 0.02], hip * 0.96, 0.108),
             ([0, 0.923, 0.015], hip, 0.117),
             ([0, 0.985, 0.004], waist * 0.97, 0.098)
         ], capTop: false)
@@ -237,7 +237,7 @@ extension HomeBuilder {
             ], capTop: false, followCurve: arm != nil)
             let toe = side * (relaxed ? Float(0.029) : 0.008)
             shape(.charcoal, 8, [
-                (ankle + [toe, -0.094, -0.062], 0.058, 0.136),
+                (ankle + [toe, -CoupeDriver.soleDepth, -0.062], 0.058, 0.136),
                 (ankle + [toe, -0.074, -0.064], 0.061, 0.144)
             ])
             shape(female ? .cream : .charcoal, 8, [

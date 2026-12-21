@@ -89,10 +89,10 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
     let trace = try SnapshotInteractionLab.driveReplay(controller: false)
     var captures = [(String, Data)]()
     func render(_ state: VehicleTrip.State, tick: Int, car: Bool = true, walker: Bool = true, cabin: Bool = false, driver: Bool = true,
-                neutral: Bool = false, fixRim: Bool = false, glass: Bool = true) throws -> [UInt32] {
+                neutral: Bool = false, fixRim: Bool = false, glass: Bool = true, inspectionYaw: Float? = nil) throws -> [UInt32] {
         guard let scene = tripScene.snapshot(state, aspect: Float(width) / Float(height),
                 frame: UInt64(tick), cabin: cabin, showCar: car, showWalker: walker,
-                showDriver: driver, neutral: neutral, fixRim: fixRim, showGlass: glass) else {
+                showDriver: driver, neutral: neutral, fixRim: fixRim, showGlass: glass, inspectionYaw: inspectionYaw) else {
             throw SnapshotLabSceneError.invalidFixture
         }
         // Two wheel instances fall outside the passenger frustum.
@@ -117,6 +117,7 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
         var forward = [Int: SIMD3<Float>]()
         var peak = [UInt64: Float]()
         var reverseSamples = 0
+        var stanceMesh: SceneRenderIdentifier?
         for (i,state) in route.enumerated() {
             guard let scene = tripScene.snapshot(state, aspect: Float(width)/Float(height), frame: UInt64(i+1)),
                   scene.instances.count <= 32 else { throw SnapshotLabSceneError.invalidFixture }
@@ -128,6 +129,13 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
                 peak[id] = max(peak[id] ?? 0, distance)
                 previous[id] = point
                 if let t = state.boardingTick {
+                    if id == 400, abs(t-CoupeBoarding.approach) <= 1 {
+                        let mesh = matches[0].meshIdentifier
+                        guard stanceMesh == nil || stanceMesh == mesh else {
+                            throw InteractionSimulation.Failure.verificationFailed
+                        }
+                        stanceMesh = mesh
+                    }
                     let key = Int(id)*1000 + t
                     if state.door.closing {
                         guard let original = forward[key], simd_distance(original, point) <= 0.005
@@ -138,15 +146,21 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
             }
         }
         print("Boarding continuity", peak[400] ?? -1, peak[500] ?? -1, "return_samples", reverseSamples)
-        guard reverseSamples == 380, let root = peak[400], root <= 0.07, let head = peak[500], head <= 0.10
+        guard stanceMesh != nil, reverseSamples == 380, let root = peak[400], root <= 0.07, let head = peak[500], head <= 0.10
         else { throw InteractionSimulation.Failure.verificationFailed }
         for (name,index) in [("enter-lower",transfer-CoupeBoarding.ticks+76),
                              ("enter-pivot",transfer-CoupeBoarding.ticks+104),
-                             ("exit-pivot",last+1-104), ("exit-lower",last+1-76)] {
+                             ("exit-pivot",last+1-104), ("exit-lower",last+1-76),
+                             ("enter-plant",transfer-CoupeBoarding.ticks+96),
+                             ("enter-seat",transfer-CoupeBoarding.ticks+110),
+                             ("exit-seat",last+1-110), ("exit-plant",last+1-96)] {
             let state = route[index]
-            let pixels = try render(state, tick: index+1)
-            guard try render(state, tick: index+1) == pixels else { throw InteractionSimulation.Failure.verificationFailed }
-            let empty = try render(state, tick: index+1, walker: false, driver: false)
+            let side: Float? = name.hasSuffix("-plant") || name.hasSuffix("-seat") ? 0.72 : nil
+            let pixels = try render(state, tick: index+1, inspectionYaw: side)
+            guard try render(state, tick: index+1, inspectionYaw: side) == pixels else {
+                throw InteractionSimulation.Failure.verificationFailed
+            }
+            let empty = try render(state, tick: index+1, walker: false, driver: false, inspectionYaw: side)
             let changed = zip(pixels,empty).filter { $0 != $1 }.count
             print("Body frame", name, "changed", changed, "tick", index+1, "baseline", name+"-control.bgra")
             guard changed > 100 else { throw InteractionSimulation.Failure.verificationFailed }

@@ -103,14 +103,26 @@ the same camera, vehicle and figure with the door shut. Compare each
 frame with its own control because the follow camera moves across ticks.
 Entry transfers at tick 606 and exit at 1,117. The four additional
 `enter-lower`, `enter-pivot`, `exit-pivot` and `exit-lower` pairs remove
-only the actor in their controls. Require exact repeats, no change at
+only the actor in their controls. The `enter-plant`, `enter-seat`, `exit-seat`
+and `exit-plant` pairs use a side camera at bend ticks 48 and 62. They
+also remove only the actor. Require exact repeats, no change at
 rest and over 100 changed pixels in each other pair.
 
 Check one body and head per snapshot, at most 70 mm root and 100 mm head
 socket travel per tick and at most 5 mm error retracing both on cancel.
 In the authored chassis frame check sole height within 15 mm of ground
 through bend tick 28 and a crown proxy at or below 1.32 m while its lateral
-distance from center is 0.65–0.95 m. These bounds describe fixture anchors.
+distance from center is 0.65–0.95 m.
+
+For all 97 bend samples in the reversible track, require continuous support
+at the trailing sole or the pelvis ring center. Allow 15 mm sole height error
+and 25 mm horizontal drift at the ankle projected onto the sole plane.
+The shoe can pivot around this point. The last approach step and the
+first bend samples must share the same stance mesh. The ring center must
+reach the central rectangle of the cushion top within 10 mm vertically
+before the trailing foot lifts. Require at least two ticks of overlap and
+reject a premature lift, lateral slip or missed cushion. Use the displayed
+mesh and live root together. These bounds describe fixture anchors.
 They do not measure anatomical accuracy or guarantee mesh clearance.
 
 ### Replay and inspect

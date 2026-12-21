@@ -8,6 +8,11 @@ struct CoupeDriver {
     static let axis = Point(0, -0.28, 0.96)
     static let radius: Float = 0.167
     static let tubeRadius: Float = 0.018
+    static let cushionCenter = Point(-0.37,0.402,-0.132)
+    static let cushionSize = Point(0.524,0.14,0.52)
+    static let cushionTaper: Float = 0.86
+    static let pelvisRing: Float = 0.881
+    static let soleDepth: Float = 0.094
     static let origin = Point(-0.37, -0.409, -0.21)
     static let facing = simd_quatf(angle: .pi, axis: [0, 1, 0])
     static let stops = -6...6
