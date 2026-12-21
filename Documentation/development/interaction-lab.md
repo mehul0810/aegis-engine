@@ -58,6 +58,40 @@ exhausting the solver arena.
 The [box surface contract](../adr/0162-box-contact-surfaces.md) also has
 separate fast-impact, friction, clone and retirement tests.
 
+### Vehicle crossing under changing detail
+
+The same windowless interaction check runs a [four-wheel vehicle](../../Samples/NativeWindow/VehicleCrossingCheck.swift)
+twice for 480 steps at 60 Hz. The second run injects CPU pressure on
+zero-based steps 30–119 and 240–319. Require exactly 310 detailed steps
+against 480 in the reference. Compare every Jolt chassis transform,
+entity cell, lane owner, transfer and drive decision exactly within the
+same build. Require matching wheel transforms whenever detail returns.
+The inputs exercise policy decisions without measuring real CPU pressure.
+
+The 1,000 kg body drives along +Z with four supporting rays per tick.
+Use a conservative 1.5 m half extent around the chassis for [linked
+junctions](intersection.md#two-junctions-with-a-single-storage-lane).
+The center must cross both 3 m and 14 m boundaries while the rear still
+holds each permit. Require one transfer, less than 0.1 m lateral drift,
+no entry into the blocked second junction and longitudinal speed below
+0.15 m/s at the end of step 239. The second run restores the queued link
+in memory then reopens at step 240. The same live body, seat-independent
+vehicle ID and entity remain active. Finish in the third cell without
+holding either permit.
+
+Use `VehicleController.Wheel.localPose` after a successful controller
+update. The result is relative to the chassis, in metres, with rotation
+in XYZW order. Start the mesh with a +X axle and +Z travel direction.
+Suspension length comes from the last wheel query. Airborne wheels extend
+to rest length. The pose uses the current steering angle and accumulated
+wheel spin. It needs no additional ray or world access. See
+[ADR 0250](../adr/0250-wheel-presentation.md).
+
+This case does not serialize a physics world, render a vehicle, or test a
+physical controller, turns, grades or steering on changing surfaces.
+
+### Offscreen box comparison
+
 The Metal check uses the same snapshot builder with sphere rotation held fixed.
 At 640×360, the scan and indexed images agreed before and after the launch.
 An old index fell back to the scan. After 30 steps, 2,859 pixels changed on

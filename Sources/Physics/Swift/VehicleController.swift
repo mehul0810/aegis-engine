@@ -11,12 +11,32 @@ public struct VehicleController: Sendable {
         public let steers: Bool
         public let driven: Bool
 
+        private var travel: Float
+        private var steering: Float = 0
+        private var spin: Double = 0
+
+        /// Chassis-local hub transform after the last committed wheel step.
+        /// Evaluate only when needed. Local +Z rolls forward about the +X axle.
+        public var localPose: PhysicsTransform {
+            let yaw = simd_quatf(angle: steering, axis: [0, 1, 0])
+            let roll = simd_quatf(angle: Float(spin), axis: [1, 0, 0])
+            return PhysicsTransform(position: mount - SIMD3(0, travel, 0), rotation: (yaw * roll).vector)
+        }
+
+        fileprivate mutating func recordPose(length: Float, steering: Float, seconds: Float) {
+            travel = length
+            self.steering = steering
+            spin = (spin + Double(drivetrain.angularVelocity) * Double(seconds))
+                .remainder(dividingBy: 2 * Double.pi)
+        }
+
         public init?(mount: SIMD3<Float>, suspension: WheelSuspension, drivetrain: WheelDrivetrain,
                      steers: Bool, driven: Bool) {
             guard [mount.x, mount.y, mount.z].allSatisfy(\.isFinite),
                   simd_length_squared(mount) <= 400 else { return nil }
             self.mount = mount
             self.suspension = suspension
+            self.travel = suspension.restLength
             self.drivetrain = drivetrain
             self.steers = steers
             self.driven = driven
@@ -69,10 +89,12 @@ public struct VehicleController: Sendable {
                 filter: [.stationary, .kinematic])
             let controls = WheelDrivetrain.Input(throttle: wheel.driven ? input.throttle : 0,
                 brake: input.brake, steering: wheel.steers ? input.steering : 0)
+            let steer = controls.steering * wheel.drivetrain.maximumSteerRadians
             guard let hit = contact, hit.distance > 0, -simd_dot(down, hit.normal) >= 0.5 else {
                 guard nextWheels[index].drivetrain.step(seconds: seconds, input: controls,
                     normal: -down, forward: heading, relativeVelocity: .zero,
                     normalLoad: 0, friction: 0) != nil else { throw PhysicsError.invalidInput }
+                nextWheels[index].recordPose(length: wheel.suspension.restLength, steering: steer, seconds: seconds)
                 continue
             }
             let friction = try frictionAtContact(hit)
@@ -88,7 +110,6 @@ public struct VehicleController: Sendable {
             let base = WheelSuspension.Contact(length: length, compressionVelocity: compression,
                 normal: hit.normal, forward: tangent, longitudinalForce: 0, lateralForce: 0)
             guard let normalForce = wheel.suspension.force(contact: base) else { throw PhysicsError.invalidInput }
-            let steer = controls.steering * wheel.drivetrain.maximumSteerRadians
             let steered = tangent * cos(steer) + simd_cross(hit.normal, tangent) * sin(steer)
             let lateral = -simd_dot(relative, simd_cross(hit.normal, steered)) * lateralResistance
             guard let drive = nextWheels[index].drivetrain.step(seconds: seconds, input: controls,
@@ -99,6 +120,7 @@ public struct VehicleController: Sendable {
                 normal: hit.normal, forward: drive.forward, longitudinalForce: drive.longitudinalForce,
                 lateralForce: drive.lateralForce)
             guard let total = wheel.suspension.force(contact: force) else { throw PhysicsError.invalidInput }
+            nextWheels[index].recordPose(length: length, steering: steer, seconds: seconds)
             pending.append((hit.position, total.world * seconds))
         }
         try world.applyPointImpulses(pending.map { (point: $0.0, impulse: $0.1) }, to: chassis)

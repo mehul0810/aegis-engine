@@ -1,5 +1,6 @@
 import AegisPhysics
 import XCTest
+import simd
 
 final class VehicleControllerTests: XCTestCase {
     private func fixture() throws -> (PhysicsWorld, PhysicsBody, VehicleController) {
@@ -62,6 +63,35 @@ final class VehicleControllerTests: XCTestCase {
         XCTAssertEqual(leftDry.yaw, -rightDry.yaw, accuracy: 0.0001)
     }
 
+    func testWheelPoseTracksSuspensionSteeringAndFreeSpinWithoutResampling() throws {
+        let (world, body, initial) = try fixture()
+        var car = initial
+        let dt: Float = 1.0 / 60
+        let input = WheelDrivetrain.Input(throttle: 1, steering: 0.5)
+        XCTAssertEqual(try car.apply(in: world, chassis: body, seconds: dt, input: input,
+                                     friction: 1, lateralResistance: 2_000), 4)
+        for wheel in car.wheels {
+            let pose = wheel.localPose
+            XCTAssertEqual(pose.position.y, -0.45, accuracy: 0.0001)
+            let q = simd_quatf(vector: pose.rotation)
+            let axle = q.act([1, 0, 0])
+            XCTAssertEqual(axle.z, wheel.steers ? -sin(0.2) : 0, accuracy: 0.00001)
+            XCTAssertEqual(q.act([0, 1, 0]).y, cos(wheel.drivetrain.angularVelocity * dt), accuracy: 0.00001)
+        }
+        let air = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+        let floating = try air.createBox(position: [0, 20, 0], halfExtent: [0.8, 0.2, 1.2], motion: .dynamic, mass: 1_000)
+        var radians: Double = 0
+        var airborne = initial
+        for _ in 0..<120 {
+            XCTAssertEqual(try airborne.apply(in: air, chassis: floating, seconds: dt,
+                input: .init(throttle: 1), friction: 1, lateralResistance: 0), 0)
+            radians += Double(airborne.wheels[0].drivetrain.angularVelocity) * Double(dt)
+        }
+        let wheel = airborne.wheels[0].localPose
+        XCTAssertEqual(wheel.position.y, -0.5)
+        XCTAssertEqual(simd_quatf(vector: wheel.rotation).act([0, 1, 0]).z, Float(sin(radians)), accuracy: 0.00001)
+    }
+
     func testBadLastSurfaceSampleAbortsWholeTickAndAllowsRetry() throws {
         let (world, chassis, initial) = try fixture()
         var vehicle = initial
@@ -76,6 +106,7 @@ final class VehicleControllerTests: XCTestCase {
                 XCTAssertEqual($0 as? PhysicsError, .invalidInput)
             }
             XCTAssertEqual(samples, 4)
+            XCTAssertEqual(vehicle.wheels.map(\.localPose), initial.wheels.map(\.localPose))
             XCTAssertTrue(vehicle.wheels.allSatisfy { $0.drivetrain.angularVelocity == 0 })
             XCTAssertEqual(try world.velocity(at: center, of: chassis), .zero)
         }

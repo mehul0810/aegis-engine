@@ -454,6 +454,7 @@ class DemoArgumentsTest(unittest.TestCase):
         result = subprocess.run([str(DEMO), "--snapshot-interaction-check"], check=True,
                                 capture_output=True, text=True, timeout=20)
         self.assertIn("Snapshot interaction check passed.", result.stdout)
+        self.assertIn("Vehicle crossing matched 480 ticks, 310 detailed", result.stdout)
 
     @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
     def test_snapshot_interaction_frame_changes(self):
