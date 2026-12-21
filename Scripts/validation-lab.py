@@ -9,6 +9,7 @@ import platform
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -87,10 +88,38 @@ class CaptureTimeout(TimeoutError):
         self.received_output = received_output
 
 
-def capture(argv, timeout=TIMEOUT, evidence=None):
+def checkout_git():
+    # Avoid the macOS developer-tool dispatcher when the system CLI tools
+    # are installed. Never search PATH or retry a failed lookup with another Git.
+    binary = Path("/Library/Developer/CommandLineTools/usr/bin/git")
+    if sys.platform == "darwin":
+        try:
+            for component in [*reversed(binary.parents), binary]:
+                info = component.lstat()
+                if info.st_uid or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+                    return "/usr/bin/git"
+            if stat.S_ISREG(info.st_mode) and info.st_mode & 0o111:
+                return str(binary)
+        except OSError:
+            pass
+    return "/usr/bin/git"
+
+
+def checkout_revision():
+    raw = capture([checkout_git(), "--git-dir=.git", "rev-parse", "--verify", "HEAD^{commit}"],
+                  5, checkout=True)
+    if not re.fullmatch(rb"[0-9a-f]{40}\n", raw):
+        raise ValueError("invalid checkout revision")
+    return raw[:-1].decode("ascii")
+
+
+def capture(argv, timeout=TIMEOUT, evidence=None, *, checkout=False):
     # Each scenario is a direct, fixed binary. No shell or descendant build.
     end = time.monotonic() + timeout
     env = {k: v for k, v in os.environ.items() if not k.startswith("AEGIS_")}
+    if checkout:
+        env = {k: v for k, v in env.items() if not k.startswith("GIT_")}
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
     if evidence:
         env["AEGIS_WEATHER_EVIDENCE_DIR"] = evidence
     with subprocess.Popen(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -337,7 +366,7 @@ def main():
             if args.ids:
                 raise ValueError("read a receipt from stdin")
             report = matrix(sys.stdin.buffer.read(LIMIT + 1),
-                            capture(["/usr/bin/git", "rev-parse", "HEAD"], 5).decode().strip())
+                            checkout_revision())
             if args.action == "matrix":
                 print(encode(report).decode())
             else:
@@ -369,7 +398,7 @@ def main():
         if args.action in ("list", "inspect"):
             report["scenarios"] = [dict(id=i, **CATALOG[i]) for i in ids]
         else:
-            report["checkoutRevision"] = capture(["/usr/bin/git", "rev-parse", "HEAD"], 5).decode().strip()
+            report["checkoutRevision"] = checkout_revision()
             report["device"] = dict(architecture=platform.machine(), os=platform.mac_ver()[0],
                                     chip=capture(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], 5).decode().strip())
             demo = BIN / "aegis-demo"

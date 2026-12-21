@@ -98,6 +98,14 @@ tools retain their separate capability evidence and leave this runtime gate miss
 
 ## Functional report bridge v1 (#184)
 
+The lab and report resolve a single commit in the engine root's own
+`.git` directory or worktree file. Checkout lookup discards inherited
+`GIT_*` variables. On macOS it uses the Command Line Tools Git directly
+when the executable and its ancestors are root owned, free of symlinks
+and have no group or other write bits. Otherwise it selects `/usr/bin/git`.
+A failed command is never retried. Only one complete lowercase SHA-1
+line is accepted. A source archive needs a real checkout for this check.
+
 If the report exits 2 with `check=checkout-timeout`, the optional `phase`
 shows where the shared five-second revision lookup deadline expired.
 `launch` means the budget was exhausted by the time process creation

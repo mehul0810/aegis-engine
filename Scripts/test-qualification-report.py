@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -68,8 +69,10 @@ class BridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="aegis-qualification-report-") as directory:
             receipt = Path(directory) / "lab.json"
             receipt.write_bytes(fixture([record], status="passed", revision=revision))
+            # A caller's unrelated Git environment must not redirect the lab pin.
+            env = dict(os.environ, GIT_DIR=str(Path(directory) / "absent"))
             completed = subprocess.run([sys.executable, str(script), str(receipt),
-                                        "--binary-sha256", binary], cwd=root,
+                                        "--binary-sha256", binary], cwd=root, env=env,
                                        capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         output = json.loads(completed.stdout)
@@ -93,7 +96,7 @@ class BridgeTests(unittest.TestCase):
         for phase in ("launch", "output", "exit", "/private/path"):
             output = io.StringIO()
             with patch.object(sys, "argv", ["report", "lab", "--binary-sha256", binary]), \
-                 patch.dict(lab, capture=Mock(side_effect=lab["CaptureTimeout"](phase))), \
+                 patch.dict(lab, checkout_revision=Mock(side_effect=lab["CaptureTimeout"](phase))), \
                  contextlib.redirect_stdout(output):
                 self.assertEqual(bridge["main"](), 2)
             expected = dict(schemaVersion=1, status="rejected", check="checkout-timeout")
@@ -107,7 +110,7 @@ class BridgeTests(unittest.TestCase):
             error = lab["CaptureTimeout"](phase, child_exited=exited, received_output=received)
             output = io.StringIO()
             with patch.object(sys, "argv", ["report", "lab", "--binary-sha256", binary]), \
-                 patch.dict(lab, capture=Mock(side_effect=error)), contextlib.redirect_stdout(output):
+                 patch.dict(lab, checkout_revision=Mock(side_effect=error)), contextlib.redirect_stdout(output):
                 self.assertEqual(bridge["main"](), 2)
             expected = dict(schemaVersion=1, status="rejected", check="checkout-timeout", phase=phase)
             if phase == "output" and type(exited) is bool:
@@ -122,7 +125,7 @@ class BridgeTests(unittest.TestCase):
                 output = io.StringIO()
                 with patch.object(sys, "argv", ["report", str(Path(directory) / "private"),
                                                "--binary-sha256", binary]), \
-                     patch.dict(lab, capture=Mock(side_effect=failure, return_value=engine.encode())), \
+                     patch.dict(lab, checkout_revision=Mock(side_effect=failure, return_value=engine)), \
                      contextlib.redirect_stdout(output):
                     self.assertEqual(bridge["main"](), 2)
                 self.assertEqual(json.loads(output.getvalue()), dict(

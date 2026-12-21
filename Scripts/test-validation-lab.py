@@ -15,6 +15,35 @@ spec.loader.exec_module(lab)
 
 
 class LabTests(unittest.TestCase):
+    def test_checkout_pin_requires_one_complete_commit_and_no_retry(self):
+        sha = b"a" * 40
+        with patch.object(lab, "capture", return_value=sha + b"\n") as capture:
+            self.assertEqual(lab.checkout_revision(), sha.decode())
+            capture.assert_called_once_with([lab.checkout_git(), "--git-dir=.git", "rev-parse",
+                                             "--verify", "HEAD^{commit}"], 5, checkout=True)
+        for invalid in (sha, sha + b"\n\n", b"g" * 40 + b"\n", b" " + sha + b"\n"):
+            with patch.object(lab, "capture", return_value=invalid), self.assertRaises(ValueError):
+                lab.checkout_revision()
+        with patch.object(lab, "capture", side_effect=lab.CaptureTimeout("output")) as capture:
+            with self.assertRaises(lab.CaptureTimeout):
+                lab.checkout_revision()
+            capture.assert_called_once()
+
+    def test_checkout_uses_only_system_git(self):
+        with patch.object(lab.sys, "platform", "darwin"), patch.object(Path, "lstat") as lookup:
+            lookup.side_effect = FileNotFoundError()
+            self.assertEqual(lab.checkout_git(), "/usr/bin/git")
+            lookup.side_effect = None
+            lookup.return_value.st_uid = 0
+            lookup.return_value.st_mode = 0o100755
+            self.assertEqual(lab.checkout_git(), "/Library/Developer/CommandLineTools/usr/bin/git")
+            for mode in (0o100775, 0o120755, 0o100644):
+                lookup.return_value.st_mode = mode
+                self.assertEqual(lab.checkout_git(), "/usr/bin/git")
+            lookup.return_value.st_mode = 0o100755
+            lookup.return_value.st_uid = 501
+            self.assertEqual(lab.checkout_git(), "/usr/bin/git")
+
     def test_workload_gate_requires_exact_scope(self):
         gate = lab.consumer_gate("temporal")
         self.assertTrue(lab.matches_gate("temporal", gate))

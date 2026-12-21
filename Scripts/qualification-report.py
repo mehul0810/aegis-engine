@@ -329,7 +329,7 @@ def main():
     args = parser.parse_args()
     stage = "checkout"
     try:
-        engine = LAB["capture"](["/usr/bin/git", "rev-parse", "HEAD"], 5).decode().strip()
+        engine = LAB["checkout_revision"]()
         stage = "pins"
         game = None
         fields = [args.candidate, args.capture, args.consumer, args.budget, args.reviewed_sha256]
