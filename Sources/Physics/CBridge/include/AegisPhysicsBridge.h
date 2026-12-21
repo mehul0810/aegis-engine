@@ -9,6 +9,7 @@ typedef struct { float x, y, z; } AegisPhysicsVector;
 typedef struct { float x, y, z, w; } AegisPhysicsQuaternion;
 #define AEGIS_PHYSICS_CHARACTER_MAX_VERTICAL_SPEED_MPS 200.0f
 #define AEGIS_PHYSICS_MAX_ACTIVE_WORLDS 8
+#define AEGIS_PHYSICS_MAX_COMPOUND_PARTS 16
 enum {
     AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES = 16 * 1024 * 1024,
     AEGIS_PHYSICS_WORLD_CREATE_OK = 0,
@@ -62,6 +63,17 @@ uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysi
                                int dynamic, float mass, float friction, float restitution);
 uint64_t aegis_physics_add_sphere(AegisPhysicsWorld *world, AegisPhysicsVector position, float radius,
                                   int dynamic, float mass, float friction, float restitution);
+enum { AEGIS_PART_BOX = 0, AEGIS_PART_SPHERE = 1 };
+typedef struct {
+    int32_t kind;
+    AegisPhysicsVector offset, half_extent;
+    AegisPhysicsQuaternion rotation;
+    float radius;
+} AegisCompoundPart;
+/* Local, non-nested children. The caller retains the array for this call only. */
+uint64_t aegis_physics_add_compound(AegisPhysicsWorld *world, AegisPhysicsVector position,
+    AegisPhysicsQuaternion rotation, const AegisCompoundPart *parts, uint32_t count,
+    int motion, float mass, float friction, float restitution);
 typedef struct {
     AegisPhysicsTransform transform;
     AegisPhysicsVector velocity;

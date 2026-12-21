@@ -19,6 +19,7 @@
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include "JoltRegistration.h"
@@ -483,18 +484,55 @@ uint64_t aegis_physics_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector
     if (mesh.mIndexedTriangles.size() != index_count / 3) return 0;
     return add_shape(world, p, orientation, 0, 1, friction, restitution, mesh);
 }
+static bool valid_box(AegisPhysicsVector extent) {
+    return valid_vector(extent, 1000) && extent.x >= .05f && extent.y >= .05f && extent.z >= .05f;
+}
+static bool valid_radius(float radius) {
+    return std::isfinite(radius) && radius >= .05f && radius <= 1000;
+}
 uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysicsVector p,
                                AegisPhysicsVector extent, AegisPhysicsQuaternion orientation,
                                int dynamic, float mass, float friction, float restitution) {
-    if (!valid_vector(extent, 1000) || extent.x < .05f || extent.y < .05f || extent.z < .05f) return 0;
+    if (!valid_box(extent)) return 0;
     BoxShapeSettings box(Vec3(extent.x, extent.y, extent.z));
     return add_shape(world, p, orientation, dynamic, mass, friction, restitution, box);
 }
 uint64_t aegis_physics_add_sphere(AegisPhysicsWorld *world, AegisPhysicsVector p, float radius,
                                   int dynamic, float mass, float friction, float restitution) {
-    if (!std::isfinite(radius) || radius < .05f || radius > 1000) return 0;
+    if (!valid_radius(radius)) return 0;
     SphereShapeSettings sphere(radius);
     return add_shape(world, p, {0, 0, 0, 1}, dynamic, mass, friction, restitution, sphere);
+}
+uint64_t aegis_physics_add_compound(AegisPhysicsWorld *world, AegisPhysicsVector p,
+    AegisPhysicsQuaternion rotation, const AegisCompoundPart *parts, uint32_t count,
+    int motion, float mass, float friction, float restitution) {
+    if (!world || !parts || count < 2 || count > AEGIS_PHYSICS_MAX_COMPOUND_PARTS) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &part = parts[i];
+        if (!valid_vector(part.offset, 1000) || !valid_quaternion(part.rotation)) return 0;
+        if (part.kind == AEGIS_PART_BOX) {
+            if (!valid_box(part.half_extent)) return 0;
+        } else if (part.kind != AEGIS_PART_SPHERE || !valid_radius(part.radius)) return 0;
+    }
+    try {
+        // StaticCompound fixes the children relative to one another. The body
+        // itself can move. Jolt retains the child settings until cooking.
+        StaticCompoundShapeSettings compound;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &part = parts[i];
+            Ref<ShapeSettings> child;
+            if (part.kind == AEGIS_PART_BOX) {
+                const auto h = part.half_extent;
+                child = new BoxShapeSettings(Vec3(h.x, h.y, h.z));
+            } else {
+                child = new SphereShapeSettings(part.radius);
+            }
+            const auto t = part.offset;
+            const auto q = part.rotation;
+            compound.AddShape(Vec3(t.x, t.y, t.z), Quat(q.x, q.y, q.z, q.w).Normalized(), child.GetPtr());
+        }
+        return add_shape(world, p, rotation, motion, mass, friction, restitution, compound);
+    } catch (const std::bad_alloc &) { return 0; }
 }
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t value) {
     if (!world) return 0;

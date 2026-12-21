@@ -71,7 +71,33 @@ static bool scratchBoundary() {
     return active_worlds.load() == 0;
 }
 
+static bool compoundAdmission() {
+    AegisPhysicsWorldOwner world(aegis_physics_create(1, {}, nullptr));
+    if (!world) return false;
+    const AegisPhysicsQuaternion identity{0, 0, 0, 1};
+    AegisCompoundPart parts[] = {
+        {AEGIS_PART_BOX, {-1, 0, 0}, {0.5f, 0.5f, 0.5f}, identity, 0},
+        {AEGIS_PART_SPHERE, {1, 0, 0}, {}, identity, 0.5f}
+    };
+    auto add = [&](const AegisCompoundPart *data, uint32_t count) {
+        return aegis_physics_add_compound(world.get(), {}, identity, data, count, 1, 1, 0.2f, 0);
+    };
+    if (add(nullptr, 2) || add(parts, 1) || add(parts, UINT32_MAX)) return false;
+    parts[1].kind = -1;
+    if (add(parts, 2)) return false;
+    parts[1].kind = AEGIS_PART_SPHERE;
+    parts[1].radius = NAN;
+    if (add(parts, 2)) return false;
+    parts[1].radius = 0.5f;
+    parts[0].rotation = {};
+    if (add(parts, 2)) return false;
+    parts[0].rotation = identity;
+    return add(parts, 2) && !add(parts, 2) && !aegis_physics_step(world.get(), 1.0f / 60);
+}
+
 int main() {
+    if (!compoundAdmission()) return 13;
+    std::puts("Malformed compound children refused before single-slot recovery");
     if (!scratchAdmission()) return 12;
     std::puts("Injected scratch mapping and access refusal recovered all slots");
     if (!scratchBoundary()) return 11;

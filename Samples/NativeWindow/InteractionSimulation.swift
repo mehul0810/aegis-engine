@@ -53,9 +53,18 @@ final class InteractionSimulation {
         }
         try world.setScratchWorkingLimit(bytes: initialScratchLimit)
         let surface = PhysicsSurface(friction: 1, restitution: 0.15)
-        _ = try world.createBox(position: [0, Self.floorHeight - 0.5, -3],
-                                halfExtent: [8, 0.5, 7], motion: .stationary,
-                                surface: surface)
+        // Match the two floor slabs to the active-cell boundary.
+        let left = (8 + Self.splitX) / 2, right = (8 - Self.splitX) / 2
+        let floor = try world.createCompound(position: [0, Self.floorHeight - 0.5, -3], parts: [
+            .box(offset: [-right, 0, 0], halfExtent: [left, 0.5, 7]),
+            .box(offset: [left, 0, 0], halfExtent: [right, 0.5, 7])
+        ], motion: .stationary, surface: surface)
+        for x in [Self.splitX - 0.5, Self.splitX + 0.5] {
+            guard let hit = try world.raycast(from: [x, 0, -5.7], displacement: [0, -2, 0]),
+                  hit.body == floor, abs(hit.position.y - Self.floorHeight) < 0.001 else {
+                throw Failure.invalidFixture
+            }
+        }
         let initial: SIMD3<Float> = [1.35, Self.floorHeight + Self.boxHalfExtent, -5.7]
         let body = try world.createBox(position: initial, halfExtent: SIMD3(repeating: Self.boxHalfExtent),
                                        motion: .dynamic, mass: 1, surface: surface)

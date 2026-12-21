@@ -48,6 +48,12 @@ public struct PhysicsCharacterState: Equatable, Sendable {
 
 public enum PhysicsMotion: Sendable { case stationary, dynamic, kinematic, queryOnly }
 
+/// A rigid child in the parent body's local coordinates, in metres.
+public enum PhysicsCompoundPart: Sendable, Equatable {
+    case box(offset: SIMD3<Float>, halfExtent: SIMD3<Float>, rotation: SIMD4<Float> = [0, 0, 0, 1])
+    case sphere(offset: SIMD3<Float>, radius: Float)
+}
+
 /// Dimensionless contact properties. Values must be finite and in 0...1.
 /// Jolt combines two bodies' friction using the geometric mean and restitution
 /// using the maximum. These values do not apply a force to query-only sensors.
@@ -206,28 +212,11 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// Creates a sphere with a radius between 0.05 and 1,000 metres.
     public func createSphere(position: SIMD3<Float>, radius: Float, motion: PhysicsMotion,
                              mass: Float = 1, surface: PhysicsSurface = PhysicsSurface()) throws -> PhysicsBody {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !failed else { throw PhysicsError.simulationFailed }
-        guard Self.valid(position, limit: 100_000), radius.isFinite, (0.05...1_000).contains(radius),
-              mass.isFinite, (0.001...100_000).contains(mass),
-              surface.friction.isFinite, (0...1).contains(surface.friction),
-              surface.restitution.isFinite, (0...1).contains(surface.restitution) else {
-            throw PhysicsError.invalidInput
+        try createPrimitive(position: position, motion: motion, mass: mass, surface: surface,
+                            validGeometry: Self.validRadius(radius)) { kind in
+            aegis_physics_add_sphere(native, Self.vector(position), radius, kind, mass,
+                                     surface.friction, surface.restitution)
         }
-        guard records.count < maximumBodies else { throw PhysicsError.capacityReached }
-        let kind: Int32
-        switch motion {
-        case .stationary: kind = 0
-        case .dynamic: kind = 1
-        case .kinematic: kind = 2
-        case .queryOnly: kind = 3
-        }
-        let id = aegis_physics_add_sphere(native, Self.vector(position), radius, kind, mass,
-                                          surface.friction, surface.restitution)
-        guard id != 0 else { throw PhysicsError.capacityReached }
-        records[id] = Record(native: id, motion: motion)
-        return PhysicsBody(world: identity, generation: id)
     }
 
     public func createBox(position: SIMD3<Float>, halfExtent: SIMD3<Float>,
@@ -241,12 +230,71 @@ public final class PhysicsWorld: @unchecked Sendable {
                           motion: PhysicsMotion, mass: Float = 1,
                           rotation: SIMD4<Float> = [0, 0, 0, 1],
                           surface: PhysicsSurface) throws -> PhysicsBody {
+        try createPrimitive(position: position, motion: motion, mass: mass, surface: surface,
+                            validGeometry: Self.validExtent(halfExtent) && Self.valid(rotation)) { kind in
+            aegis_physics_add_box_with_surface(native, Self.vector(position), Self.vector(halfExtent),
+                Self.quaternion(rotation), kind, mass, surface.friction, surface.restitution)
+        }
+    }
+
+    public static let maximumCompoundParts = Int(AEGIS_PHYSICS_MAX_COMPOUND_PARTS)
+
+    /// One body and surface for 2...maximumCompoundParts immutable children.
+    /// Position is the authored origin. Jolt derives the center of mass from
+    /// child volumes, counting overlaps once per child.
+    public func createCompound(position: SIMD3<Float>, parts: [PhysicsCompoundPart],
+                               motion: PhysicsMotion, mass: Float = 1,
+                               rotation: SIMD4<Float> = [0, 0, 0, 1],
+                               surface: PhysicsSurface = PhysicsSurface()) throws -> PhysicsBody {
+        try createPrimitive(position: position, motion: motion, mass: mass, surface: surface,
+                            validGeometry: Self.valid(rotation) && (2...Self.maximumCompoundParts).contains(parts.count)
+                                && parts.allSatisfy(Self.validPart)) { kind in
+            let children = parts.map { part -> AegisCompoundPart in
+                switch part {
+                case let .box(offset, extent, orientation):
+                    return AegisCompoundPart(kind: Int32(AEGIS_PART_BOX), offset: Self.vector(offset),
+                        half_extent: Self.vector(extent), rotation: Self.quaternion(orientation), radius: 0)
+                case let .sphere(offset, radius):
+                    return AegisCompoundPart(kind: Int32(AEGIS_PART_SPHERE), offset: Self.vector(offset),
+                        half_extent: Self.vector(.zero), rotation: Self.quaternion([0, 0, 0, 1]), radius: radius)
+                }
+            }
+            return children.withUnsafeBufferPointer { buffer in
+                aegis_physics_add_compound(native, Self.vector(position), Self.quaternion(rotation),
+                    buffer.baseAddress, UInt32(buffer.count), kind, mass, surface.friction, surface.restitution)
+            }
+        }
+    }
+
+    private static func validPart(_ part: PhysicsCompoundPart) -> Bool {
+        switch part {
+        case let .box(offset, extent, rotation):
+            return valid(offset, limit: 1_000) && validExtent(extent) && valid(rotation)
+        case let .sphere(offset, radius):
+            return valid(offset, limit: 1_000) && validRadius(radius)
+        }
+    }
+
+    private static func validExtent(_ h: SIMD3<Float>) -> Bool {
+        valid(h, limit: 1_000) && h.x >= 0.05 && h.y >= 0.05 && h.z >= 0.05
+    }
+
+    private static func validRadius(_ radius: Float) -> Bool {
+        radius.isFinite && (0.05...1_000).contains(radius)
+    }
+
+    private static func quaternion(_ q: SIMD4<Float>) -> AegisPhysicsQuaternion {
+        AegisPhysicsQuaternion(x: q.x, y: q.y, z: q.z, w: q.w)
+    }
+
+    private func createPrimitive(position: SIMD3<Float>, motion: PhysicsMotion, mass: Float,
+                                 surface: PhysicsSurface, validGeometry: @autoclosure () -> Bool,
+                                 add: (Int32) -> UInt64) throws -> PhysicsBody {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
-        guard Self.valid(position, limit: 100_000), Self.valid(halfExtent, limit: 1_000),
-              halfExtent.x >= 0.05, halfExtent.y >= 0.05, halfExtent.z >= 0.05,
-              Self.valid(rotation), mass.isFinite, (0.001...100_000).contains(mass),
+        guard Self.valid(position, limit: 100_000), validGeometry(),
+              mass.isFinite, (0.001...100_000).contains(mass),
               surface.friction.isFinite, (0...1).contains(surface.friction),
               surface.restitution.isFinite, (0...1).contains(surface.restitution) else {
             throw PhysicsError.invalidInput
@@ -259,9 +307,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         case .kinematic: kind = 2
         case .queryOnly: kind = 3
         }
-        let orientation = AegisPhysicsQuaternion(x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w)
-        let id = aegis_physics_add_box_with_surface(native, Self.vector(position), Self.vector(halfExtent),
-                                       orientation, kind, mass, surface.friction, surface.restitution)
+        let id = add(kind)
         guard id != 0 else { throw PhysicsError.capacityReached }
         records[id] = Record(native: id, motion: motion)
         return PhysicsBody(world: identity, generation: id)
