@@ -104,8 +104,9 @@ retrying. This bounds iteration and rollback storage. Give one serial owner the 
 and the ID-to-mind dictionary. Keep both for the next tick. Remove a mind
 when its actor leaves and never recycle an old mind for a new identity. Stage
 roster changes with the group if both must commit together. The batch holds
-only a tick and a service cursor. The cursor is transient and is not included
-in a world page. Restoring knowledge starts fresh navigation searches.
+only a tick and a service cursor. World pages store knowledge. Restoring knowledge alone
+starts fresh navigation searches. To resume an active tick exactly, persist
+[batch progress](#active-search-restart) separately in the same transaction.
 
 When movement can be refused, pass an `applying` closure to
 `NPCDecisionBatch.advance`. It receives the staged report once, after all
@@ -150,16 +151,36 @@ before clearance on tick 3. Shelter suspends navigation without erasing the
 call. The driver leaves the group. No scheduler state is needed at the
 tick 8 checkpoint because the walker is alone and has no active search.
 
+### Active search restart
+
+At a successfully committed tick, capture `batch.progress(actors:)` before
+changing membership. Persist the sorted actor IDs, grid revisions, local
+start and goal cells, optional expansion counts, scheduling mode, cursor
+and tick with the corresponding knowledge and game configuration. The last
+served ID can outlive a roster change. Keep the save format and integrity
+checks in the consumer. Verify identity, content and coordinates before
+restoration. A checksum alone cannot authenticate a save.
+
+Restore knowledge through that exact tick with the original sensing settings.
+Use `NPCDecisionBatch(resuming:actors:maximumExpansions:grid:)` off the frame
+loop with the same grids. It reconstructs routes using deterministic neighbor
+order and rejects a mismatched revision, impossible search or insufficient
+work budget without publishing any actors. The cap is 64 actors times
+4,096 expansions each. Choose a smaller limit for the actual workload.
+If time, topology or local coordinates changed, deliberately resume knowledge
+and replan under the new conditions. Do not carry over a path to an unseen
+or changed world. See [ADR 0238](../adr/0238-npc-decision-commit.md).
+
 ### Matched search probe
 
 After the release build above, run from the repository root on macOS.
 This probe needs the SwiftPM layout with the AegisCore module and
-`libAegisCore.a` in the release binary directory.
+`libAegisCore.a` and `libAegisAssets.a` in the release binary directory.
 
 ```sh
 work="$(mktemp -d)" &&
 bin="$(swift build -c release --show-bin-path)" &&
-swiftc -O -swift-version 6 -I "$bin" -L "$bin" -lAegisCore \
+swiftc -O -swift-version 6 -I "$bin" -L "$bin" -lAegisAssets -lAegisCore \
   Benchmarks/Simulation/NPCSearch.swift -o "$work/npc-search" &&
 /usr/bin/time -l "$work/npc-search"
 ```
@@ -174,6 +195,21 @@ excluding the result comparison. For this local diagnostic manually check each
 trial p95 below 10 ms and the whole probe below 64 MiB peak RSS. These
 limits catch gross regressions. They do not establish frame headroom,
 scene-scale pathfinding capacity or a production hardware profile.
+
+Use the same executable to compare an uninterrupted run and a fresh process.
+
+```sh
+/usr/bin/time -l "$work/npc-search" --record "$work/slot" &&
+/usr/bin/time -l "$work/npc-search" --restore "$work/slot"
+```
+
+Recording requires a new directory. The fixture supplies one visible cue
+at tick 1 and saves eight world pages with a fixed-format simulation record
+at tick 211. Both processes check every decision against the same expected
+schedule through tick 257. Nineteen actors already have routes, 45 have
+spent 12 expansions each. Rebuilding must fit 825 expansions and 50 ms
+including storage. Check the same 10 ms p95 tick and 64 MiB peak RSS
+limits. This is a synthetic local diagnostic for one grid and one cue.
 
 Run `/usr/bin/time -l "$work/npc-search" --disconnected` for a second
 paired workload under the same limits. Give 64 actors one audible cue,

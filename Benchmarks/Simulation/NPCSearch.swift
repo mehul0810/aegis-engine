@@ -1,5 +1,7 @@
 import AegisCore
 import Dispatch
+import AegisAssets
+import Foundation
 
 // Both paths sense every tick, perform the same frontier work and publish a
 // complete decision table. The direct comparison knows the schedule in advance.
@@ -78,6 +80,100 @@ func disconnectedTrial(precheck: Bool) throws -> [UInt64] {
         }
     }
     return samples
+}
+
+// This fixture has one fixed grid, start, goal and cue. Store only the
+// cursor and expansion counts that vary. World pages own observations.
+func restartTrial(recording: Bool, directory: URL) throws {
+    typealias Progress = NPCDecisionBatch.Progress
+    let invalid = NPCDecision.Failure.invalidInput
+    let cut: UInt64 = 211
+    var actors = Dictionary(uniqueKeysWithValues: ids.map { ($0, initial) })
+    var batch = NPCDecisionBatch(precheckReachability: true)
+    var samples = [UInt64]()
+    func step(_ tick: UInt64) throws {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let report = try batch.advance(tick: tick, actors: &actors, maximumSearches: 1,
+            maximumExpansions: 4, input: { _ in
+                .init(observer: .zero, facing: [1, 0], stimuli: tick == 1 ? stimuli : [], grid: grid)
+            }, hasLineOfSight: { _, _, _ in true }, utility: { _, _, _ in 1 })
+        samples.append(DispatchTime.now().uptimeNanoseconds - start)
+        guard report.searches == (tick == 257 ? 0 : 1),
+              report.expansions == (tick <= 192 ? 4 : tick <= 256 ? 3 : 0) else { throw invalid }
+        for id in ids {
+            guard let decision = report.decisions[id], decision.attention?.observedAt == 1,
+                  decision.attention?.id == 100, decision.sightChecks == (tick == 1 ? 1 : 0),
+                  decision.route == (tick > 192 + id ? path : .deferred) else { throw invalid }
+        }
+    }
+
+    func decode(_ bytes: Data, _ group: WorldStateGroup) throws -> (NPCDecisionBatch, [UInt64: NPCDecision]) {
+        guard bytes.count == 66, bytes.first == 1, bytes[1] == 18, group.pages.count == 8 else { throw invalid }
+        var minds = [UInt64: NPCDecision]()
+        var records = [Progress.Actor]()
+        for id in ids {
+            let count = bytes[2 + Int(id)]
+            guard count == (id <= 18 ? 0 : 12),
+                  let page = group.pages[id / 8], page.tick == cut, page.deltas.count == 8,
+                  page.deltas[id] == .init(cell: 0, value: 0),
+                  let knowledge = page.knowledge[id], knowledge.tick == cut,
+                  knowledge.observations == [.init(id: 100, cell: [15, 0], sense: .sight,
+                                                    observedAt: 1, strength: 1)],
+                  let mind = NPCDecision(resuming: knowledge, in: 1, through: cut,
+                                         sightRadius: 16, cosHalfFOV: 0) else { throw invalid }
+            minds[id] = mind
+            records.append(.init(id: id, navigation: .init(revision: 1, start: .zero,
+                goal: [15, 0], pendingExpansions: count == 0 ? nil : UInt(count))))
+        }
+        guard let progress = Progress(tick: cut, lastServed: UInt64(bytes[1]),
+            precheckReachability: true, actors: records) else { throw invalid }
+        let restored = try NPCDecisionBatch(resuming: progress, actors: &minds,
+            maximumExpansions: 825, grid: { _ in grid })
+        return (restored, minds)
+    }
+
+    if recording {
+        for tick in 1...cut { try step(tick) }
+        let progress = try batch.progress(actors: actors)
+        guard let cursor = progress.lastServed.flatMap(UInt8.init(exactly:)) else { throw invalid }
+        var bytes = Data([1, cursor])
+        var pages = (0..<8).map { WorldStatePage(region: UInt64($0), tick: cut) }
+        for record in progress.actors {
+            guard let nav = record.navigation, nav.start == .zero, nav.goal == [15, 0],
+                  nav.revision == 1, let count = UInt8(exactly: nav.pendingExpansions ?? 0)
+            else { throw invalid }
+            bytes.append(count)
+            let index = Int(record.id / 8)
+            try pages[index].set(entity: record.id, cell: 0, value: 0)
+            try pages[index].setKnowledge(actors[record.id]?.knowledge(in: 1), for: record.id)
+        }
+        let group = try WorldStateGroup(pages, simulation: bytes)
+        guard mkdir(directory.path, 0o700) == 0 else { throw invalid }
+        try group.save(to: CheckpointStore(directory: directory), replacing: nil,
+                       validatingSimulation: { _ = try decode($0, $1) })
+    } else {
+        let start = DispatchTime.now().uptimeNanoseconds
+        guard try WorldStateGroup.loadSimulation(from: CheckpointStore(directory: directory),
+            validatingSimulation: { (batch, actors) = try decode($0, $1) }) != nil else { throw invalid }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        print("restore_ns", elapsed)
+        guard elapsed <= 50_000_000 else { throw invalid }
+    }
+    for tick in (cut + 1)...257 { try step(tick) }
+    let p95 = samples.sorted()[(samples.count * 95 - 1) / 100]
+    print("verified through tick 257, tick_p95_ns", p95)
+    guard p95 < 10_000_000 else { throw invalid }
+}
+
+if CommandLine.arguments.count == 3, ["--record", "--restore"].contains(CommandLine.arguments[1]) {
+    do {
+        try restartTrial(recording: CommandLine.arguments[1] == "--record",
+                         directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+        exit(0)
+    } catch {
+        print("NPC checkpoint rejected")
+        exit(1)
+    }
 }
 
 let disconnected = CommandLine.arguments.dropFirst().elementsEqual(["--disconnected"])

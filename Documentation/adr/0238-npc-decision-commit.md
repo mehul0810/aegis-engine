@@ -47,6 +47,17 @@ let state = try world.characterState(of: actor)
 precondition(actors[1]?.knowledge(in: 1)?.tick == 1 && abs(state.transform.position.x - 0.01) < 0.0001)
 ```
 
+## Restart at a committed tick
+
+For #200, let the game save a [compact replay recipe](../development/living-world.md#active-search-restart)
+alongside knowledge. Retain the service cursor to avoid favoring low IDs
+on every restart. Replay the original breadth-first search up to its saved
+expansion count, or to completion for a cached path. The fixed neighbor
+order also selects the same shortest suffix from a later path cell.
+Keep parent tables out of saves and never install unverified edges.
+Reconstruction costs bounded load-time work. Version the game record
+if traversal order changes. Dormant actors still age and replan normally.
+
 ## Limits
 
 Keep one serial owner. Prepare all fallible work before the external step.

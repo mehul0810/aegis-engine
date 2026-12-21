@@ -36,6 +36,71 @@ public struct NPCDecisionBatch: Sendable {
         self.precheckReachability = precheckReachability
     }
 
+    /// Store with the same tick's actor knowledge. The last actor served may
+    /// have left the roster on a later tick without any new searches.
+    public struct Progress: Sendable, Equatable {
+        public struct Actor: Sendable, Equatable {
+            public let id: UInt64
+            public let navigation: NPCDecision.NavigationProgress?
+
+            public init(id: UInt64, navigation: NPCDecision.NavigationProgress?) {
+                self.id = id
+                self.navigation = navigation
+            }
+        }
+
+        public let tick: UInt64
+        public let lastServed: UInt64?
+        public let precheckReachability: Bool
+        public let actors: [Actor]
+
+        public init?(tick: UInt64, lastServed: UInt64?, precheckReachability: Bool, actors: [Actor]) {
+            guard actors.count <= 64,
+                  zip(actors, actors.dropFirst()).allSatisfy({ $0.0.id < $0.1.id })
+            else { return nil }
+            self.tick = tick
+            self.lastServed = lastServed
+            self.precheckReachability = precheckReachability
+            self.actors = actors.capacity > 256 ? actors.map { $0 } : actors
+        }
+    }
+
+    /// Capture immediately after a successful batch, before changing membership.
+    public func progress(actors: [UInt64: NPCDecision]) throws -> Progress {
+        guard let tick = previousTick, actors.count <= 64, actors.capacity <= 256 else {
+            throw NPCDecision.Failure.invalidInput
+        }
+        let records = try actors.keys.sorted().map { id in
+            Progress.Actor(id: id, navigation: try actors[id]!.navigationProgress(at: tick))
+        }
+        guard let result = Progress(tick: tick, lastServed: lastServed,
+                                    precheckReachability: precheckReachability, actors: records)
+        else { throw NPCDecision.Failure.invalidInput }
+        return result
+    }
+
+    /// Restore off the tick path after resuming each actor's matching knowledge.
+    /// Publish only if the entire group fits. Supply a pure grid lookup.
+    public init(resuming progress: Progress, actors: inout [UInt64: NPCDecision],
+                maximumExpansions: UInt, grid: (UInt64) throws -> NPCNavigationGrid?) throws {
+        guard actors.count == progress.actors.count, actors.capacity <= 256,
+              maximumExpansions <= 64 * UInt(WalkabilityTile.maximumCellCount) else {
+            throw NPCDecision.Failure.invalidInput
+        }
+        var remaining = maximumExpansions
+        var staged = actors
+        for record in progress.actors {
+            guard var actor = actors[record.id] else { throw NPCDecision.Failure.invalidInput }
+            let tile = record.navigation == nil ? nil : try grid(record.id)
+            try actor.rebuildNavigation(record.navigation, at: progress.tick, grid: tile, remaining: &remaining)
+            staged[record.id] = actor
+        }
+        self.init(precheckReachability: progress.precheckReachability)
+        previousTick = progress.tick
+        lastServed = progress.lastServed
+        actors = staged
+    }
+
     /// Use a compact dictionary (at most 64 actors and capacity 256) to
     /// bound sparse iteration and copy-on-write storage during rollback.
     /// Sense for all submitted actors, even when navigation is deferred.

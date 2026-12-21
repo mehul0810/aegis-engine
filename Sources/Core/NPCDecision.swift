@@ -287,6 +287,62 @@ public struct NPCDecision: Sendable {
     private var routeRevision: UInt64?
     private var search: WalkabilityTile.Search?
 
+    /// A recipe for replaying bounded work on the original grid. Bind this
+    /// to the actor's knowledge in the same game-versioned checkpoint.
+    public struct NavigationProgress: Sendable, Equatable {
+        public let revision: UInt64
+        public let start: Cell
+        public let goal: Cell
+        /// Nil means rebuild a completed route. A positive count requires
+        /// exactly that many expansions and a still unfinished search.
+        public let pendingExpansions: UInt?
+
+        public init(revision: UInt64, start: Cell, goal: Cell, pendingExpansions: UInt?) {
+            self.revision = revision
+            self.start = start
+            self.goal = goal
+            self.pendingExpansions = pendingExpansions
+        }
+    }
+
+    func navigationProgress(at tick: UInt64) throws -> NavigationProgress? {
+        guard previousTick == tick else { throw Failure.invalidInput }
+        guard let start = search?.start ?? path.first, let goal = routeGoal,
+              let revision = routeRevision else { return nil }
+        return NavigationProgress(revision: revision, start: start, goal: goal,
+                                  pendingExpansions: search?.expansions)
+    }
+
+    mutating func rebuildNavigation(_ progress: NavigationProgress?, at tick: UInt64,
+                                    grid: NPCNavigationGrid?, remaining: inout UInt) throws {
+        guard previousTick == tick else { throw Failure.invalidInput }
+        path = []
+        routeGoal = nil
+        routeRevision = nil
+        search = nil
+        guard let progress else { return }
+        guard let grid, grid.revision == progress.revision,
+              memories.values.contains(where: { $0.cell == progress.goal }) else {
+            throw Failure.invalidInput
+        }
+        if let count = progress.pendingExpansions {
+            guard count > 0, count < UInt(WalkabilityTile.maximumCellCount), count <= remaining
+            else { throw Failure.invalidInput }
+        }
+        var replay = WalkabilityTile.Search(start: progress.start, goal: progress.goal)
+        switch replay.advance(in: grid.tile, budget: progress.pendingExpansions ?? remaining) {
+        case .path(let cells) where progress.pendingExpansions == nil:
+            path = cells
+        case .outOfBudget where progress.pendingExpansions == replay.expansions:
+            search = replay
+        default:
+            throw Failure.invalidInput
+        }
+        remaining -= replay.expansions
+        routeGoal = progress.goal
+        routeRevision = progress.revision
+    }
+
     private static func validRetention(_ capacity: Int, _ ticks: UInt64) -> Bool {
         (1...32).contains(capacity) && (1...36000).contains(ticks)
     }

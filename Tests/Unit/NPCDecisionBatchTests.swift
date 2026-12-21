@@ -25,6 +25,85 @@ final class NPCDecisionBatchTests: XCTestCase {
             applying: applying)
     }
 
+    func testRestartAtSaturationRebuildsMixedPathsAndPreservesFairness() throws {
+        var actors = try group(64)
+        var batch = NPCDecisionBatch(precheckReachability: true)
+        for tick in 1...145 { _ = try run(&batch, &actors, UInt64(tick)) }
+        let progress = try batch.progress(actors: actors)
+        XCTAssertEqual(progress.lastServed, 16)
+        XCTAssertEqual(progress.actors[17].navigation?.pendingExpansions, 2)
+        XCTAssertNil(progress.actors[0].navigation?.pendingExpansions)
+        let grid = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 4, height: 1,
+            walkable: [true, true, true, true], blockers: []))
+        var restored = try actors.mapValues { actor in
+            try XCTUnwrap(NPCDecision(resuming: XCTUnwrap(actor.knowledge(in: 2)), in: 2,
+                                       through: 145, sightRadius: 6, cosHalfFOV: 0))
+        }
+        XCTAssertThrowsError(try NPCDecisionBatch(resuming: progress, actors: &restored,
+            maximumExpansions: 144, grid: { _ in grid }))
+        XCTAssertTrue(try batch.progress(actors: restored).actors.allSatisfy { $0.navigation == nil })
+        var resumed = try NPCDecisionBatch(resuming: progress, actors: &restored,
+            maximumExpansions: 145, grid: { _ in grid })
+        XCTAssertEqual(try resumed.progress(actors: restored), progress)
+        XCTAssertThrowsError(try run(&resumed, &restored, 145))
+        for tick: UInt64 in 146...193 {
+            XCTAssertEqual(try run(&resumed, &restored, tick), try run(&batch, &actors, tick))
+        }
+        XCTAssertEqual(try run(&resumed, &restored, 194, revision: 2).expansions, 1)
+    }
+
+    func testRestartRebuildsTheSameShortestSuffixAfterMovement() throws {
+        let grid = try XCTUnwrap(NPCNavigationGrid(revision: 4, width: 3, height: 3,
+            walkable: Array(repeating: true, count: 9), blockers: []))
+        func step(_ batch: inout NPCDecisionBatch, _ minds: inout Actors,
+                  _ tick: UInt64) throws -> NPCDecisionBatch.Report {
+            try batch.advance(tick: tick, actors: &minds, maximumSearches: tick == 1 ? 1 : 0,
+                maximumExpansions: tick == 1 ? 9 : 0, input: { _ in
+                    .init(observer: tick == 1 ? .zero : [1, 0], facing: [1, 0],
+                          stimuli: tick == 1 ? [.init(id: 42, cell: [2, 2], visible: true,
+                                                       hearingRadius: 0, strength: 1)] : [], grid: grid)
+                }, hasLineOfSight: { _, _, _ in true }, utility: { _, _, _ in 1 })
+        }
+        var minds = try group(1)
+        var batch = NPCDecisionBatch()
+        _ = try step(&batch, &minds, 1)
+        let moved = try step(&batch, &minds, 2)
+        XCTAssertEqual(moved.decisions[0]?.route, .path([[1, 0], [2, 0], [2, 1], [2, 2]]))
+        let progress = try batch.progress(actors: minds)
+        var restored = try minds.mapValues { actor in
+            try XCTUnwrap(NPCDecision(resuming: XCTUnwrap(actor.knowledge(in: 1)), in: 1,
+                                      through: 2, sightRadius: 6, cosHalfFOV: 0))
+        }
+        var resumed = try NPCDecisionBatch(resuming: progress, actors: &restored,
+            maximumExpansions: 9, grid: { _ in grid })
+        XCTAssertEqual(try step(&resumed, &restored, 3), try step(&batch, &minds, 3))
+    }
+
+    func testRestartRejectsMixedTicksStaleGridAndImpossibleSearch() throws {
+        var actors = try group(2)
+        var batch = NPCDecisionBatch()
+        _ = try run(&batch, &actors, 1)
+        let progress = try batch.progress(actors: actors)
+        let grid = try XCTUnwrap(NPCNavigationGrid(revision: 2, width: 4, height: 1,
+            walkable: [true, true, true, true], blockers: []))
+        XCTAssertThrowsError(try NPCDecisionBatch(resuming: progress, actors: &actors,
+            maximumExpansions: 8, grid: { _ in grid }))
+        typealias Progress = NPCDecisionBatch.Progress
+        XCTAssertNil(Progress(tick: 1, lastServed: 0, precheckReachability: false,
+                              actors: progress.actors.reversed()))
+        for count: UInt in [0, 3, .max] {
+            let invalid = try XCTUnwrap(Progress(tick: 1, lastServed: 0, precheckReachability: false,
+                actors: [.init(id: 0, navigation: .init(revision: 2, start: .zero,
+                    goal: [3, 0], pendingExpansions: count)), progress.actors[1]]))
+            XCTAssertThrowsError(try NPCDecisionBatch(resuming: invalid, actors: &actors,
+                maximumExpansions: 8, grid: { _ in grid }))
+        }
+        XCTAssertEqual(try batch.progress(actors: actors), progress)
+        _ = try run(&batch, &actors, 2)
+        XCTAssertThrowsError(try NPCDecisionBatch(resuming: progress, actors: &actors,
+            maximumExpansions: 8, grid: { _ in grid }))
+    }
+
     func testDisconnectedGroupLeavesSlotForReachableActorAndRecoversFromMemory() throws {
         let open = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 4, height: 1,
             walkable: [true, true, true, true], blockers: []))
