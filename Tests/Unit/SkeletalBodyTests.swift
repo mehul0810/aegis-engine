@@ -72,6 +72,39 @@ final class SkeletalBodyTests: XCTestCase {
         XCTAssertEqual(shift(0.5), peak)
     }
 
+    func testExtrapolatedSupportUsesVelocityAndLegLengthWithoutMovingThePose() throws {
+        let skeleton = try rig()
+        let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))
+        // Centre (1.75, 0) lies 0.25 m from the right edge. With l/g = 1/4,
+        // a velocity of 0.5 m/s reaches that edge in the extrapolation.
+        let box: [SIMD3<Float>] = [[0,0,-1],[2,0,-1],[2,0,1],[0,0,1]]
+        func margins(_ v: SIMD2<Float>, length: Float = 1, gravity: Float = 4,
+                     points: [SIMD3<Float>]? = nil) -> SkeletalBody.Sample.SupportMargins? {
+            sample.supportMargins(contacts: points ?? box, velocityXZMetresPerSecond: v,
+                                  legLengthMetres: length, gravityMetresPerSecondSquared: gravity)
+        }
+        let baseline = try XCTUnwrap(sample.supportMargin(contacts: box))
+        XCTAssertEqual(baseline, 0.25)
+        XCTAssertEqual(margins(.zero)?.extrapolated, baseline)
+        XCTAssertEqual(margins([0.5,0])?.extrapolated, 0)
+        XCTAssertEqual(margins([1,0])?.projected, baseline)
+        XCTAssertEqual(margins([1,0])?.extrapolated, -0.25)
+        XCTAssertEqual(margins([-1,0])?.extrapolated, 0.75)
+        XCTAssertEqual(margins([0,-3])?.extrapolated, -0.5)
+        XCTAssertEqual(margins([1,0], length: 4)?.extrapolated, -0.75)
+        XCTAssertEqual(margins([1,0], gravity: 16)?.extrapolated, 0)
+        XCTAssertNil(margins([.nan,0]))
+        XCTAssertNil(margins([0,.infinity]))
+        for invalid: Float in [0,-1,.nan,.infinity] {
+            XCTAssertNil(margins(.zero, length: invalid))
+            XCTAssertNil(margins(.zero, gravity: invalid))
+        }
+        XCTAssertNil(margins(.zero, points: []))
+        XCTAssertNil(margins(.zero, points: Array(repeating: .zero, count: 65)))
+        XCTAssertEqual(margins(.zero)?.projected, baseline)
+        XCTAssertEqual(sample.centerOfMass, [1.75,2,0])
+    }
+
     func testSupportMarginIncludesBothFeetAndUsesFiniteSegments() throws {
         let skeleton = try rig()
         let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))

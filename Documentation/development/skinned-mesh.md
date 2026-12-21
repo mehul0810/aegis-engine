@@ -994,8 +994,42 @@ pose fitting. It reports `minimumSupportMargin`, `maximumSupportMargin`,
 Frame counts include half-tick samples during slow playback. The stairs
 course has ten 32-tick swings with planted endpoints, giving 310 single
 support frames at normal speed and 630 at half speed. `supportP99MS`
-times only the hull and distance query, with a 0.25 ms limit. These
+times the hull and distance queries, including the moving summary update
+on accepted ticks, with a 0.25 ms limit. These
 measurements do not change playback, the root trajectory or contact IK.
+
+### Velocity and support
+
+Use `sample.supportMargins(contacts:velocityXZMetresPerSecond:legLengthMetres:gravityMetresPerSecondSquared:)`
+to compare the projected centre with the extrapolated centre on the same
+contact hull. The [Hof, Gazendam and Sinke model](https://pubmed.ncbi.nlm.nih.gov/15519333/)
+uses horizontal position plus horizontal velocity multiplied by
+`sqrt(leg length / gravity)`. The result contains the two signed distances
+`projected` and `extrapolated` in metres. Positive means inside the current
+support area for that point. Supply finite XZ velocity relative to the
+support surface and finite, positive leg length and gravity. Invalid
+arguments or a degenerate hull return nil.
+
+For the stationary lab course, use both leg segments added together,
+9.81 m/s² and the fitted mass-centre displacement since the previous
+accepted tick divided by 1/60 s. Sample zero seeds the first difference.
+Start a fresh history after a reset, teleport or rig replacement. Account
+for any origin shift before differencing positions. Half-tick previews
+never update or contribute to the `movingSupport` summary.
+
+The report covers 480 intervals for the original take and 576 for an
+extended course. `outsideTicks` counts negative extrapolated margins.
+`projectedInsideOnlyTicks` counts the subset whose ordinary projection
+is inside or on the edge. `minimumMargin` records the most negative signed
+distance and `minimumTick` its first occurrence. `meanExcursion` averages
+distance outside over all intervals, including zero for inside points.
+Compare these fields at equal simulation ticks across the normal and
+slow runs below. Keep them separate from per-frame static measurements.
+
+This inverted-pendulum estimate omits the next foot placement, contact
+forces, variable pendulum length and angular momentum. Use it to flag
+motion for review, especially on steps and ramps. It cannot certify
+balance or determine whether the character will fall.
 
 ### Optional weight transfer
 

@@ -55,6 +55,26 @@ struct RigMeasurements: Encodable {
     var meanSingleSupportExcursion = 0.0
     var minimumSupportTick: Float = 0
     var meanSupportExcursion = 0.0
+    struct MovingSupport: Encodable, Equatable {
+        var ticks = 0, outsideTicks = 0, projectedInsideOnlyTicks = 0
+        var minimumMargin = Double.infinity, meanExcursion = 0.0
+        var minimumTick = 0
+
+        mutating func record(_ margins: SkeletalBody.Sample.SupportMargins, tick: Int) throws {
+            guard tick == ticks + 1, margins.extrapolated.isFinite else { throw RenderError.resources }
+            ticks = tick
+            if margins.extrapolated < 0 {
+                outsideTicks += 1
+                if margins.projected >= 0 { projectedInsideOnlyTicks += 1 }
+            }
+            meanExcursion += (max(0, -margins.extrapolated) - meanExcursion) / Double(tick)
+            if margins.extrapolated < minimumMargin {
+                minimumMargin = margins.extrapolated
+                minimumTick = tick
+            }
+        }
+    }
+    var movingSupport = MovingSupport()
     var maximumPelvisShift: Float = 0
     var rejectedWeightShifts = 0
     var landmarkError: Float = 0
@@ -109,6 +129,7 @@ struct RigMeasurements: Encodable {
             && massStep <= 0.09 && landmarkError <= 0.00001 && bindingP99MS <= 0.25
             && singleSupportFrames > 0 && doubleSupportFrames > 0
             && singleSupportFrames + doubleSupportFrames == frames && supportP99MS <= 0.25
+            && movingSupport.ticks == (extended ? 576 : 480)
             && (gripCheck?.passed ?? true)
             && vertices <= 4096 && indices <= 12288 && keys <= (extended ? 2048 : 1024)
             && logicalSkinBytes <= 2 * 1024 * 1024
@@ -120,7 +141,7 @@ struct RigMeasurements: Encodable {
         simd_distance(ankle * SIMD4(sole, 1), anchor)
     }
 
-    mutating func measure(_ motion: RigMotion, body: SkeletalBody.Sample,
+    mutating func measure(_ motion: RigMotion, body: SkeletalBody.Sample, velocity: SIMD2<Float>?,
                           previous: RigMotion, eyeStep: V, priorStep: V,
                           anchors: inout [Int: simd_float4x4], supportTimes: inout [Double]) throws {
         let current = body.globals
@@ -302,7 +323,16 @@ struct RigMeasurements: Encodable {
         }
         if nearest.isFinite { supportOffset = max(supportOffset, nearest) }
         let start = DispatchTime.now().uptimeNanoseconds
-        guard let margin = body.supportMargin(contacts: contacts) else { throw RenderError.resources }
+        let margin: Double
+        if let velocity {
+            guard let margins = body.supportMargins(contacts: contacts, velocityXZMetresPerSecond: velocity,
+                legLengthMetres: 2 * legSegment, gravityMetresPerSecondSquared: 9.81) else { throw RenderError.resources }
+            try movingSupport.record(margins, tick: motion.tick)
+            margin = margins.projected
+        } else {
+            guard let projected = body.supportMargin(contacts: contacts) else { throw RenderError.resources }
+            margin = projected
+        }
         supportTimes.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
         let shift = simd_length(motion.pelvisShift)
         guard shift <= 0.045001, motion.pelvisShift.y == 0 else { throw RenderError.resources }
@@ -611,6 +641,7 @@ extension RigLab {
         let massBinding = lab.initial.body
         if lab.initial.usesPackedBody { result.packedBodyKilograms = massBinding.kilograms }
         var lastCenter: SIMD3<Double>?
+        var acceptedCenter: SIMD3<Double>?
         var bindingTimes = [Double](), digitTimes = [Double](), supportTimes = [Double]()
         var cpu = [Double](), gpu = [Double]()
         var previous = lab.initial, eye = session.snapshot.eye
@@ -649,7 +680,17 @@ extension RigLab {
                 result.massHeight = sample.centerOfMass.y
             }
             lastCenter = sample.centerOfMass
-            try result.measure(current, body: sample, previous: previous, eyeStep: displacement,
+            // The slow replay inserts half ticks. Never let them become the
+            // previous authoritative position or change the velocity interval.
+            var velocity: SIMD2<Float>?
+            if i.isMultiple(of: stride) {
+                if let acceptedCenter {
+                    let v = (sample.centerOfMass - acceptedCenter) / RigMotion.delta
+                    velocity = SIMD2(Float(v.x), Float(v.z))
+                }
+                acceptedCenter = sample.centerOfMass
+            }
+            try result.measure(current, body: sample, velocity: velocity, previous: previous, eyeStep: displacement,
                                priorStep: step, anchors: &anchors, supportTimes: &supportTimes)
             if current.cup != nil {
                 try result.gripCheck?.cup?.measure(current, session.snapshot, previous: previous)

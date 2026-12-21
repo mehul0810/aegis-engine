@@ -1060,10 +1060,22 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertGreaterEqual(shared["minimumSupportMargin"], 0.9 * shifted["minimumSupportMargin"])
                 self.assertLessEqual(shared["stanceDrift"], 0.002)
                 self.assertLessEqual(shared["handError"], 0.003)
+                moving = [take["movingSupport"] for take in (control, shifted, shared)]
+                for report in moving:
+                    self.assertEqual(report["ticks"], 576)
+                    self.assertTrue(1 <= report["minimumTick"] <= report["ticks"])
+                    self.assertTrue(0 <= report["projectedInsideOnlyTicks"] <= report["outsideTicks"] <= 576)
+                    self.assertTrue(0 < report["meanExcursion"] <= -report["minimumMargin"])
+                # A crossing is not required in every take. The assisted
+                # fixtures exercise the difference from the static query.
+                self.assertGreater(shifted["movingSupport"]["projectedInsideOnlyTicks"], 0)
+                self.assertGreater(shared["movingSupport"]["projectedInsideOnlyTicks"], 0)
                 if not playback:
                     shared_pose = shared["poseSHA256"]
+                    normal_moving = moving
                 else:
                     self.assertEqual(shared_pose, shared["poseSHA256"])
+                    self.assertEqual(moving, normal_moving)
             self.assertEqual(*poses)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")

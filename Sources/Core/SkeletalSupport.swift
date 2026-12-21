@@ -52,14 +52,40 @@ extension SkeletalBody.Sample {
     /// Contacts must share this sample's Y-up, local metre frame. Supply
     /// 3...64 points spanning an area. This does not model dynamics or friction.
     public func supportMargin(contacts: [SIMD3<Float>]) -> Double? {
+        guard let hull = Self.supportHull(contacts) else { return nil }
+        return Self.margin(at: [centerOfMass.x, centerOfMass.z], hull: hull)
+    }
+
+    public struct SupportMargins: Sendable {
+        public let projected: Double
+        public let extrapolated: Double
+    }
+
+    /// Signed margins in metres for the current centre and the inverted
+    /// pendulum estimate x + v * sqrt(l/g). Supply horizontal XZ velocity
+    /// relative to the support surface, in the same frame as the contacts.
+    /// A negative value alone does not predict a fall or require a correction.
+    public func supportMargins(contacts: [SIMD3<Float>], velocityXZMetresPerSecond velocity: SIMD2<Float>,
+                               legLengthMetres length: Float, gravityMetresPerSecondSquared gravity: Float)
+        -> SupportMargins? {
+        guard velocity.x.isFinite, velocity.y.isFinite, length.isFinite, length > 0,
+              gravity.isFinite, gravity > 0, let hull = Self.supportHull(contacts) else { return nil }
+        let center = SIMD2(centerOfMass.x, centerOfMass.z)
+        let estimate = center + SIMD2<Double>(velocity) * (Double(length) / Double(gravity)).squareRoot()
+        return SupportMargins(projected: Self.margin(at: center, hull: hull),
+                              extrapolated: Self.margin(at: estimate, hull: hull))
+    }
+
+    private typealias Point = SIMD2<Double>
+
+    private static func cross(_ a: Point, _ b: Point) -> Double { a.x * b.y - a.y * b.x }
+
+    private static func supportHull(_ contacts: [SIMD3<Float>]) -> [Point]? {
         guard (3...64).contains(contacts.count),
               contacts.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else { return nil }
-        typealias Point = SIMD2<Double>
-        let center = Point(centerOfMass.x, centerOfMass.z)
         let points = contacts.map { Point(Double($0.x), Double($0.z)) }.sorted {
             $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x
         }
-        func cross(_ a: Point, _ b: Point) -> Double { a.x * b.y - a.y * b.x }
 
         // Monotone chain. Discard duplicate points and interior collinear
         // samples so every surviving edge has nonzero length.
@@ -79,7 +105,10 @@ extension SkeletalBody.Sample {
         for point in points.reversed() { append(point, start: last) }
         // The closing vertex repeats the first.
         guard hull.count >= 4 else { return nil }
+        return hull
+    }
 
+    private static func margin(at center: Point, hull: [Point]) -> Double {
         var inside = true
         var squared = Double.infinity
         for i in 1..<hull.count {
