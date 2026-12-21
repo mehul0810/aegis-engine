@@ -247,6 +247,51 @@ enum LivingWorldCheck {
         guard roster.members == [.init(id: 1, cell: walker.cell)] else { throw Failure.state }
     }
 
+    /// Two 1.6 m carts share one 2 m storage lane. A blocked second junction
+    /// must leave room for the first cart without closing the walking route.
+    private static func linkedCrossings(reverse: Bool) throws -> [UInt64] {
+        typealias Gate = IntersectionControl
+        func gate() throws -> Gate {
+            try Gate(movements: [.init(id: 1, kind: .lane, zones: 1),
+                                 .init(id: 2, kind: .crossing, zones: 1)], capacity: 3, maximumWaitTicks: 2)
+        }
+        var link = try Gate.Link(upstream: gate(), departure: 1, downstream: gate(), receiving: 1)
+        func samples(_ permits: [Gate.Permit], exit: Double, center: Double) throws -> [Gate.ExitSample] {
+            try permits.map { permit in
+                let walking = permit.movement == 2
+                guard let plane = Gate.ExitPlane(movement: permit.movement, point: [exit, 0], outward: [1, 0])
+                else { throw Failure.setup }
+                return try .init(permit: permit, exit: plane, center: [center, walking ? 0.5 : 1.25],
+                                 forward: [1, 0], halfLength: walking ? 0.25 : 0.8, halfWidth: walking ? 0.25 : 0.35)
+            }
+        }
+        let cars = [Gate.Request(agent: 1, movement: 1), Gate.Request(agent: 2, movement: 1)]
+        var first = [Gate.Permit]()
+        var last = [Gate.Permit]()
+        var transfers = [UInt64]()
+        for tick: UInt64 in 1...10 {
+            var arrivals = [Gate.Request]()
+            if tick == 1 { arrivals = reverse ? cars.reversed() : cars }
+            if tick == 3 { arrivals = [.init(agent: 3, movement: 2)] }
+            let report = try link.advance(tick: tick,
+                upstream: .init(green: [1, 2], arrivals: arrivals, checking: samples(first, exit: 4, center: 5)),
+                downstream: .init(green: [1], obstructedZones: tick <= 4 ? 1 : 0,
+                                  checking: samples(last, exit: 6, center: tick == 6 ? 6.3 : 7)))
+            first = report.upstream.active
+            last = report.downstream.active
+            if let id = report.transferred { transfers.append(id) }
+            let expected: UInt64? = tick <= 6 ? 1 : ((8...9).contains(tick) ? 2 : nil)
+            guard report.reservedBy == expected,
+                  report.upstream.waiting == (tick < 8 ? [2] : []),
+                  report.upstream.overdue == ((3...7).contains(tick) ? [2] : []),
+                  report.downstream.waiting == ((2...4).contains(tick) ? [1] : []),
+                  report.downstream.overdue == (tick == 4 ? [1] : []),
+                  first.map(\.agent) == ([1: [1], 3: [3], 8: [2]][tick] ?? []),
+                  last.map(\.agent) == ([5: [1], 6: [1], 9: [2]][tick] ?? []) else { throw Failure.conflict }
+        }
+        return transfers
+    }
+
     private static func simulate(reverse: Bool, trackActivity: Bool = true) throws -> ([ReplayStateCheckpoint], WorldStatePage, NPCDecision) {
         let cells = try path()
         guard let initial = NPCDecision(memoryCapacity: 2, memoryTicks: 10, sightRadius: 6, cosHalfFOV: 0),
@@ -673,6 +718,8 @@ enum LivingWorldCheck {
             + ReturnMode.allCases.map(\.rawValue)
         guard arguments.isEmpty || (arguments.count == 2 && modes.contains(arguments[0])
             && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
+        guard try linkedCrossings(reverse: false) == [1, 2],
+              try linkedCrossings(reverse: true) == [1, 2] else { throw Failure.conflict }
         let (trace, original, live) = try simulate(reverse: false)
         let (other, replay, reversedMind) = try simulate(reverse: true)
         guard try ReplayCheckpointComparator.compare(expected: trace, actual: other) == .matched(checkpointCount: 24),

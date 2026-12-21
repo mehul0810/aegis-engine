@@ -235,6 +235,81 @@ func rotationTrial(reverse: Bool) throws -> (times: [UInt64], ready: [SIMD2<UInt
     return (samples.sorted(), ready)
 }
 
+func linkedTrial(pedestrians: UInt64, reverse: Bool) throws {
+    typealias Gate = IntersectionControl
+    let invalid = Gate.Failure.invalidRequest
+    let count = pedestrians + pedestrians / 2
+    let arrivals = (1...count).map { Gate.Request(agent: $0, movement: $0 <= pedestrians ? 1 : 2) }
+    func gate() throws -> Gate {
+        try Gate(movements: [.init(id: 1, kind: .crossing, zones: 1),
+                             .init(id: 2, kind: .lane, zones: 1, priority: 1)],
+                 capacity: Int(count), maximumWaitTicks: 6)
+    }
+    var link = try Gate.Link(upstream: gate(), departure: 2, downstream: gate(), receiving: 2)
+    func samples(_ active: [Gate.Permit], exit: Double) throws -> [Gate.ExitSample] {
+        try active.map { permit in
+            guard let plane = Gate.ExitPlane(movement: permit.movement, point: [exit, 0], outward: [1, 0])
+            else { throw invalid }
+            let car = permit.movement == 2
+            return try .init(permit: permit, exit: plane, center: [exit + 1, car ? 1.25 : 0.5],
+                             forward: [1, 0], halfLength: car ? 0.8 : 0.25, halfWidth: car ? 0.35 : 0.25)
+        }
+    }
+    var first = [Gate.Permit]()
+    var last = [Gate.Permit]()
+    var times = [UInt64]()
+    var finished = Set<UInt64>()
+    var walker: UInt64 = 1
+    var car = pedestrians + 1
+    let end = count + 8
+    let batch = reverse ? Array(arrivals.reversed()) : arrivals
+    for tick: UInt64 in 1...end {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result = try link.advance(tick: tick,
+            upstream: .init(green: [1, 2], arrivals: tick == 1 ? batch : [], checking: samples(first, exit: 4)),
+            downstream: .init(green: [2], obstructedZones: tick <= 9 ? 1 : 0, checking: samples(last, exit: 6)))
+        times.append(DispatchTime.now().uptimeNanoseconds - start)
+        for permit in first where permit.movement == 1 { guard finished.insert(permit.agent).inserted else { throw invalid } }
+        for permit in last { guard finished.insert(permit.agent).inserted else { throw invalid } }
+        let transfer = first.first { $0.movement == 2 }?.agent
+        guard result.transferred == transfer else { throw invalid }
+        first = result.upstream.active
+        last = result.downstream.active
+        let departure = tick == 1 || (tick >= 12 && tick.isMultiple(of: 3))
+        if departure {
+            guard first.map(\.agent) == [car] else { throw invalid }
+            car += 1
+        } else if walker <= pedestrians {
+            guard first.map(\.agent) == [walker] else { throw invalid }
+            walker += 1
+        } else if !first.isEmpty { throw invalid }
+        let receiving = tick == 10 || (tick > 12 && tick % 3 == 1)
+        guard last.map(\.agent) == (receiving ? [car - 1] : []),
+              result.downstream.waiting == ((2...9).contains(tick) ? [pedestrians + 1] : []),
+              result.downstream.overdue == ((8...9).contains(tick) ? [pedestrians + 1] : []),
+              result.upstream.overdue == (tick >= 7 ? result.upstream.waiting : []) else { throw invalid }
+        let live = first.map(\.agent) + last.map(\.agent) + result.upstream.waiting + result.downstream.waiting
+        guard Set(live).count == live.count, finished.isDisjoint(with: live),
+              live.count + finished.count == Int(count) else { throw invalid }
+    }
+    let p95 = times.sorted()[(times.count * 95 - 1) / 100]
+    guard finished == Set(1...count), p95 < 10_000_000 else { throw invalid }
+    print(reverse ? "reverse" : "forward", "agents", count, "drained_tick", end, "tick_p95_ns", p95)
+}
+
+if CommandLine.arguments.dropFirst().elementsEqual(["--linked-crossing"]) {
+    do {
+        for walkers: UInt64 in [30, 50] {
+            try linkedTrial(pedestrians: walkers, reverse: false)
+            try linkedTrial(pedestrians: walkers, reverse: true)
+        }
+        exit(0)
+    } catch {
+        print("Linked crossing failed")
+        exit(1)
+    }
+}
+
 // Single shared zone. Independently predict the lane and pedestrian FIFO
 // schedules, including three extra occupied ticks after the second car enters.
 func crossingTrial(recording: Bool, directory: URL, pedestrians: UInt64) throws {

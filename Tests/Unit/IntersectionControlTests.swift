@@ -14,6 +14,70 @@ final class IntersectionControlTests: XCTestCase {
         ], capacity: capacity, maximumWaitTicks: 2)
     }
 
+    private func clear(_ permit: Control.Permit) throws -> Control.ExitSample {
+        let plane = try XCTUnwrap(Control.ExitPlane(movement: permit.movement, point: .zero, outward: [1, 0]))
+        return try .init(permit: permit, exit: plane, center: [2, 0], forward: [1, 0], halfLength: 1, halfWidth: 0.5)
+    }
+
+    func testLinkRejectsInvalidTopologyAndIsolatesReusedTemplates() throws {
+        var source = try junction()
+        let target = try junction()
+        func connect() throws -> Control.Link {
+            try .init(upstream: source, departure: 1, downstream: target, receiving: 2)
+        }
+        XCTAssertThrowsError(try Control.Link(upstream: source, departure: 1, downstream: source, receiving: 1))
+        XCTAssertThrowsError(try Control.Link(upstream: source, departure: 3, downstream: target, receiving: 1))
+        XCTAssertThrowsError(try Control.Link(upstream: source, departure: 1, downstream: target, receiving: 99))
+        var a = try connect()
+        var b = try connect()
+        _ = try source.advance(tick: 1, green: [])
+        XCTAssertThrowsError(try connect())
+        let car = Control.Link.Input(green: [1], arrivals: [.init(agent: 7, movement: 1)])
+        let stop = Control.Link.Input(green: [])
+        let foreign = try XCTUnwrap(a.advance(tick: 1, upstream: car, downstream: stop).upstream.active.first)
+        let local = try XCTUnwrap(b.advance(tick: 1, upstream: car, downstream: stop).upstream.active.first)
+        XCTAssertThrowsError(try b.advance(tick: 2, upstream: .init(green: [], checking: [clear(foreign)]),
+                                           downstream: stop)) { XCTAssertEqual($0 as? Control.Failure, .invalidRelease) }
+        let ok = try b.advance(tick: 2, upstream: .init(green: [], checking: [clear(local)]), downstream: stop)
+        XCTAssertEqual(ok.transferred, 7)
+        XCTAssertEqual(ok.downstream.waiting, [7])
+    }
+
+    func testLinkReservesReceivingSlotAndRetriesFailedTransferAtomically() throws {
+        var link = try Control.Link(upstream: junction(), departure: 1, downstream: junction(capacity: 2), receiving: 2)
+        let first = Control.Link.Input(green: [1], arrivals: [.init(agent: 7, movement: 1), .init(agent: 8, movement: 1)])
+        let stop = Control.Link.Input(green: [])
+        func inbound(_ id: UInt64, _ movement: UInt64 = 3) -> Control.Link.Input {
+            .init(green: [], arrivals: [.init(agent: id, movement: movement)])
+        }
+        XCTAssertThrowsError(try link.advance(tick: 1, upstream: first, downstream: inbound(8)))
+        XCTAssertThrowsError(try link.advance(tick: 1, upstream: first, downstream: inbound(9, 2)))
+        XCTAssertThrowsError(try link.advance(tick: 1, upstream: first, downstream: .init(green: [],
+            arrivals: [.init(agent: 9, movement: 3), .init(agent: 10, movement: 3)]))) {
+            XCTAssertEqual($0 as? Control.Failure, .capacity)
+        }
+        let start = try link.advance(tick: 1, upstream: first, downstream: inbound(9))
+        let exit = try clear(XCTUnwrap(start.upstream.active.first))
+        let transfer = Control.Link.Input(green: [1], checking: [exit])
+        XCTAssertThrowsError(try link.advance(tick: 2, upstream: .init(green: [1, 1]), downstream: stop))
+        XCTAssertThrowsError(try link.advance(tick: 2, upstream: transfer, downstream: .init(green: [99])))
+        let queued = try link.advance(tick: 2, upstream: transfer, downstream: stop)
+        XCTAssertEqual(queued.downstream.waiting, [9, 7])
+        XCTAssertEqual(queued.upstream.waiting, [8])
+        XCTAssertEqual(queued.transferred, 7)
+        XCTAssertThrowsError(try link.advance(tick: 3, upstream: stop, downstream: .init(green: [], cancelled: [7])))
+        XCTAssertThrowsError(try link.advance(tick: 3, upstream: inbound(7), downstream: stop))
+        let go = Control.Link.Input(green: [1])
+        let entered = try link.advance(tick: 3, upstream: go, downstream: .init(green: [2], cancelled: [9]))
+        XCTAssertEqual(entered.reservedBy, 7)
+        XCTAssertEqual(entered.upstream.overdue, [8])
+        let rear = try clear(XCTUnwrap(entered.downstream.active.first))
+        let freed = try link.advance(tick: 4, upstream: go, downstream: .init(green: [2], checking: [rear]))
+        XCTAssertNil(freed.reservedBy)
+        XCTAssertEqual(freed.upstream.waiting, [8])
+        XCTAssertEqual(try link.advance(tick: 5, upstream: go, downstream: stop).reservedBy, 8)
+    }
+
     func testRotatedRearCornerAndMarginBlockOpposingTrafficUntilClear() throws {
         var gate = try junction()
         let start = try gate.advance(tick: 1, green: [1, 3],

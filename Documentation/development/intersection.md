@@ -113,3 +113,47 @@ and 15 vehicles the junction must empty at tick 50. With 50 walkers and
 restore including storage within 50 ms, and peak RSS below 64 MiB. Timing
 excludes comparison. This headless probe measures one logical junction.
 It does not serialize physical trajectories or measure rendering.
+
+## Two junctions with a single storage lane
+
+Use `IntersectionControl.Link` when the space between two junctions can
+hold one entire vehicle clear of both conflicts. Supply two distinct unused
+controllers as templates and identify a departure lane at the first gate
+and a receiving lane at the second. Each link creates independent permit
+owners. Keep one serial owner of the resulting value. Never fork it.
+
+Pass an `Input` for each gate on the same increasing tick. Use globally
+distinct live agent IDs. Supply current exit samples at the gate that
+issued each permit. The upstream admission reserves the connector. When
+the rear clears the first gate, the controller submits the same ID to the
+receiving queue exactly once. Hold the receiving signal red until the
+vehicle can actually enter. A green signal may grant entry on the transfer
+tick. Advance the body's route on the corresponding admissions. Use
+`transferred` to move its queue ownership and `reservedBy` to inspect the
+connector. Reopen the departure on the tick after downstream clearance.
+
+The link masks only its departure while occupied. Other movements follow
+the original conflict masks and signals. The downstream capacity includes
+one dedicated slot even while empty. External arrivals cannot use that
+slot or request the receiving lane. A queued transfer cannot be cancelled.
+If either batch fails, both controllers stay at their previous tick.
+Correct the input and retry. A stalled vehicle keeps its reservation.
+Use overdue IDs to investigate and restore safe progress, never to revoke
+a permit. Each tick scans the two bounded rosters. This API covers a
+one-way pair without branching or cycles. It does not checkpoint a linked
+pair, verify storage geometry, or resolve physical gridlock.
+
+The [district check](living-world.md) runs two carts through a 2 m connector
+with a conflicting pedestrian and a blocked receiving junction. Both
+arrival orders must transfer IDs 1 and 2 exactly once and finish at tick 10.
+The first vehicle still blocks departures at x = 6.3 m.
+
+Run the release probe above with `/usr/bin/time -l "$work/npc-search" --linked-crossing`.
+The first vehicle transfers on tick 2 and waits through tick 9. Its downstream
+permit clears on tick 11. Every subsequent cart takes three ticks. Require
+30 walkers and 15 vehicles to drain at tick 53 and 50 walkers and 25 vehicles
+at tick 83 in both input orders. Check the active, waiting, overdue and
+finished identities every tick. No duplicate or lost agents are allowed.
+Require p95 under 10 ms for samples and admission together, excluding the
+oracle, and peak process RSS below 64 MiB. These scripted poses test queue
+recovery without measuring vehicle dynamics or presentation.

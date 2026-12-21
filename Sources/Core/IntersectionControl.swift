@@ -275,3 +275,103 @@ public struct IntersectionControl: Sendable {
                       overdue: waiting.filter { tick - $0.since >= maximumWaitTicks }.map(\.agent))
     }
 }
+
+extension IntersectionControl {
+    /// Two junctions connected by a one-vehicle lane. Use fresh, distinct gates
+    /// and advance them exclusively through this owner. The receiving lane is
+    /// private to the link. Its queue always has one slot reserved for transfer.
+    public struct Link: Sendable {
+        public struct Input: Sendable {
+            let green: [UInt64]
+            let obstructedZones: UInt64
+            let arrivals: [Request]
+            let exits: [ExitSample]
+            let cancelled: [UInt64]
+
+            public init(green: [UInt64], obstructedZones: UInt64 = 0, arrivals: [Request] = [],
+                        checking exits: [ExitSample] = [], cancelled: [UInt64] = []) {
+                self.green = green
+                self.obstructedZones = obstructedZones
+                self.arrivals = arrivals
+                self.exits = exits
+                self.cancelled = cancelled
+            }
+        }
+
+        public struct Report: Sendable {
+            public let upstream: Result
+            public let downstream: Result
+            public let reservedBy: UInt64?
+            public let transferred: UInt64?
+        }
+
+        private var upstream: IntersectionControl
+        private var downstream: IntersectionControl
+        private let departure: UInt64
+        private let receiving: UInt64
+
+        public init(upstream: IntersectionControl, departure: UInt64,
+                    downstream: IntersectionControl, receiving: UInt64) throws {
+            guard upstream.owner != downstream.owner, upstream.lastTick == nil, downstream.lastTick == nil,
+                  upstream.movements[departure]?.kind == .lane, downstream.movements[receiving]?.kind == .lane
+            else { throw Failure.invalidConfiguration }
+            // A game may reuse the same templates for another independent link.
+            func fresh(_ gate: IntersectionControl) throws -> IntersectionControl {
+                try IntersectionControl(movements: Array(gate.movements.values), capacity: gate.capacity,
+                                        maximumWaitTicks: gate.maximumWaitTicks)
+            }
+            self.upstream = try fresh(upstream)
+            self.departure = departure
+            self.downstream = try fresh(downstream)
+            self.receiving = receiving
+        }
+
+        /// A vehicle owns the link from departure admission through downstream
+        /// clearance. Reopen on the following tick, never during that clearance.
+        public mutating func advance(tick: UInt64, upstream first: Input, downstream last: Input) throws -> Report {
+            guard first.arrivals.count <= upstream.capacity, last.arrivals.count <= downstream.capacity,
+                  last.cancelled.count <= downstream.queue.count else { throw Failure.capacity }
+            var ids = Set(upstream.active.map(\.agent) + upstream.queue.map(\.agent))
+            ids.formUnion(downstream.active.map(\.agent))
+            ids.formUnion(downstream.queue.map(\.agent))
+            guard first.arrivals.allSatisfy({ ids.insert($0.agent).inserted }),
+                  last.arrivals.allSatisfy({ $0.movement != receiving && ids.insert($0.agent).inserted })
+            else { throw Failure.invalidRequest }
+
+            let waiting = downstream.queue.first { $0.movement.id == receiving }
+            if let waiting, last.cancelled.contains(waiting.agent) { throw Failure.invalidRelease }
+            let occupied = waiting != nil || downstream.active.contains { $0.movement == receiving }
+            let departing = upstream.active.first { $0.movement == departure }
+            var green = first.green
+            if occupied || departing != nil {
+                // Validate before masking so duplicate or oversized signals cannot disappear.
+                guard green.count <= upstream.movements.count, Set(green).count == green.count
+                else { throw Failure.invalidSignal }
+                green.removeAll { $0 == departure }
+            }
+
+            var source = upstream
+            var destination = downstream
+            let a = try source.advance(tick: tick, green: green, obstructedZones: first.obstructedZones,
+                                       arrivals: first.arrivals, checking: first.exits, cancelled: first.cancelled)
+            var arrivals = last.arrivals
+            var transferred: UInt64?
+            if let departing, !a.active.contains(departing) {
+                transferred = departing.agent
+                arrivals.append(Request(agent: departing.agent, movement: receiving))
+            }
+            let b = try destination.advance(tick: tick, green: last.green, obstructedZones: last.obstructedZones,
+                                            arrivals: arrivals, checking: last.exits, cancelled: last.cancelled)
+            let receiver = destination.queue.first { $0.movement.id == receiving }?.agent
+                ?? b.active.first { $0.movement == receiving }?.agent
+            guard receiver != nil || b.active.count + b.waiting.count < destination.capacity
+            else { throw Failure.capacity }
+
+            upstream = source
+            downstream = destination
+            return Report(upstream: a, downstream: b,
+                          reservedBy: receiver ?? a.active.first { $0.movement == departure }?.agent,
+                          transferred: transferred)
+        }
+    }
+}
