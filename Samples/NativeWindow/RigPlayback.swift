@@ -31,9 +31,12 @@ final class RigPlayback {
     private var accepted: RigMotion
     private(set) var displayed: RigMotion
 
-    static func exportWalk(includeBody: Bool) throws -> Data {
-        let rig = try RigMotion.skeleton()
-        let binding = try RigFigure.binding(rig), clip = try RigMotion.clip(.walk, rig: rig)
+    static func exportWalk(includeBody: Bool, longLegs: Bool) throws -> Data {
+        let source = try RigMotion.skeleton()
+        let original = try RigMotion.clip(.walk, rig: source)
+        let rig = try longLegs ? RigMotion.skeleton(longLegs: true) : source
+        let binding = try RigFigure.binding(rig)
+        let clip = try longLegs ? RigMotion.transfer(original, to: rig) : original
         if includeBody {
             return try SkinnedMeshPack.encode(binding: binding, clip: clip, body: RigMotion.diagnosticBody(rig, grip: nil))
         }
@@ -55,10 +58,11 @@ final class RigPlayback {
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.
-            let author = try RigFigure.binding(RigMotion.skeleton())
+            let transferLegacy = longLegs && imported.body == nil
+            let author = try RigFigure.binding(transferLegacy ? RigMotion.skeleton() : motion.rig)
             guard imported.binding.mesh == author.mesh,
                   imported.binding.influences == author.influences else { throw RenderError.badCommand("Incompatible diagnostic binding") }
-            binding = try longLegs ? RigFigure.binding(motion.rig) : imported.binding
+            binding = try transferLegacy ? RigFigure.binding(motion.rig) : imported.binding
         } else {
             binding = try RigFigure.binding(motion.rig, study: study, grip: grip, wetness: lighting?.wetness ?? 0)
         }

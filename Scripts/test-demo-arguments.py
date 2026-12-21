@@ -1044,6 +1044,40 @@ class DemoArgumentsTest(unittest.TestCase):
             for key in ("poseSHA256", "rootSHA256", "stances", "heldTicks"):
                 self.assertEqual(fitted[key], tall[key])
             self.assertGreaterEqual(fitted["setupMS"], fitted["transferMS"])
+            export = [*command[:3], "--export-walk", "--body", "--long-legs"]
+            def cook():
+                return subprocess.run(export, check=True, capture_output=True, timeout=15).stdout
+            data = cook()
+            self.assertEqual(data, cook())
+            target = json.loads(data)
+            self.assertNotEqual(target["mesh"], json.loads(packed.stdout)["mesh"])
+            thigh = next(s for s in target["body"]["segments"] if s["jointID"] == 4)
+            self.assertAlmostEqual(thigh["localCenter"][1], -0.4725 / 2, places=6)
+            path.write_bytes(data)
+            wrong = subprocess.run(imported[:-1], capture_output=True, timeout=30)
+            self.assertGreater(wrong.returncode, 0)
+            self.assertIn(b"Incompatible walk body", wrong.stderr)
+            standard = json.loads(packed.stdout)
+            for field, error in (("mesh", b"Incompatible diagnostic binding"), ("clip", b"Incompatible walk clip")):
+                path.write_text(json.dumps({**target, field: standard[field]}))
+                subprocess.run([str(DEMO), "--rig-pack-check", str(path)], capture_output=True,
+                               check=True, timeout=15)
+                wrong = subprocess.run(imported, capture_output=True, timeout=30)
+                self.assertGreater(wrong.returncode, 0)
+                self.assertIn(error, wrong.stderr)
+            path.write_bytes(data)
+            def replay(*flags):
+                return json.loads(subprocess.run([*imported, *flags], capture_output=True,
+                                                 check=True, timeout=90).stdout)
+            cooked, slowed = replay(), replay("--slow", "--fixed")
+            for take in (cooked, slowed):
+                self.assertEqual(take["packedBodyKilograms"], 70)
+                for key in ("poseSHA256", "rootSHA256", "stances", "heldTicks", "massHeight",
+                            "recoveredContacts", "logicalSkinBytes", "tableBytes", "paletteBytes"):
+                    self.assertEqual(take[key], tall[key])
+                self.assertLessEqual(take["boneLengthError"], 0.0001)
+                self.assertLessEqual(take["stanceDrift"], 0.002)
+                self.assertLessEqual(take["handError"], 0.003)
         self.assertEqual(base["rootSHA256"], tall["rootSHA256"])
         self.assertNotEqual(base["poseSHA256"], tall["poseSHA256"])
         self.assertAlmostEqual(tall["legSegment"], 1.05 * base["legSegment"], places=5)
@@ -1054,7 +1088,7 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(tall["poseSHA256"], slow["poseSHA256"])
         self.assertGreater(tall["massHeight"], base["massHeight"])
         self.assertEqual(tall["massHeight"], slow["massHeight"])
-        for take in (base, tall, fitted, slow):
+        for take in (base, tall, fitted, slow, cooked, slowed):
             self.assertLessEqual(take["landmarkError"], 0.00001)
             self.assertLessEqual(take["bindingP99MS"], 0.25)
             self.assertGreater(take["supportOffset"], 0)

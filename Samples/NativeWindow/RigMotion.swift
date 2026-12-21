@@ -254,6 +254,12 @@ struct RigMotion {
         return skeleton
     }
 
+    static func transfer(_ original: SkeletalClip, to destination: Skeleton) throws -> SkeletalClip {
+        guard let transferred = original.retargeted(to: destination, maximumJoints: 24, maximumKeyframes: 256)
+        else { throw RenderError.badCommand("Incompatible body proportions") }
+        return transferred
+    }
+
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
          performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil,
          cup: Bool = false, walk: SkeletalClip? = nil, packedBody: SkeletalBody? = nil) throws {
@@ -268,12 +274,21 @@ struct RigMotion {
         self.neighbor = try social ? RigNeighbor() : nil
         self.secondary = secondary ? RigSecondary(fixed: fixed) : nil
         let skeleton = try Self.skeleton(performance: performance, secondary: secondary, grip: grip)
+        let destination = try Self.skeleton(longLegs: longLegs, performance: performance, secondary: secondary, grip: grip)
+        // V1 supplies a source take. A V2 take must already be cooked for
+        // the destination. Never transfer a source body's mass or landmarks.
+        if let packedBody {
+            guard packedBody.skeleton.id == destination.id, packedBody.skeleton.joints == destination.joints
+            else { throw RenderError.badCommand("Incompatible walk body") }
+        }
+        let cookedWalk = packedBody != nil && longLegs
         let originals = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
             if motion == .walk, let walk {
                 // Landmarks and timing belong to this take. A matching ID and
                 // key count do not rule out a scaled limb late in the clip.
-                let source = try Self.clip(.walk, rig: skeleton)
-                guard walk.durationSeconds == source.durationSeconds, walk.matches(skeleton),
+                let original = try Self.clip(.walk, rig: skeleton)
+                let source = try cookedWalk ? Self.transfer(original, to: destination) : original
+                guard walk.durationSeconds == source.durationSeconds, walk.matches(cookedWalk ? destination : skeleton),
                       walk.tracks.elementsEqual(source.tracks, by: { a, b in
                           a.jointIndex == b.jointIndex && a.keyframes.elementsEqual(b.keyframes, by: { x, y in
                               x.timeSeconds == y.timeSeconds && x.transform.translation == y.transform.translation
@@ -285,13 +300,10 @@ struct RigMotion {
             }
             return try Self.clip(motion, rig: skeleton)
         }
-        let destination = try Self.skeleton(longLegs: longLegs, performance: performance, secondary: secondary, grip: grip)
         let transferStart = DispatchTime.now().uptimeNanoseconds
         let clips = try originals.map { original in
-            guard longLegs else { return original }
-            guard let transferred = original.retargeted(to: destination, maximumJoints: 24, maximumKeyframes: 256)
-            else { throw RenderError.badCommand("Incompatible body proportions") }
-            return transferred
+            guard longLegs, !original.matches(destination) else { return original }
+            return try Self.transfer(original, to: destination)
         }
         transferMS = longLegs ? Double(DispatchTime.now().uptimeNanoseconds - transferStart) / 1e6 : 0
         guard let playback = SkeletalClipPlayer(skeleton: destination, clips: clips,
@@ -304,8 +316,7 @@ struct RigMotion {
             // The walk's keys alone cannot certify the controller's root
             // displacement, look turns, procedural contacts or blends.
             let markers = packedBody.landmarks
-            guard packedBody.skeleton.id == rig.id, packedBody.skeleton.joints == rig.joints,
-                  packedBody.jointLimits.isEmpty, markers.count == expected.landmarks.count,
+            guard packedBody.jointLimits.isEmpty, markers.count == expected.landmarks.count,
                   packedBody.segments.allSatisfy({ simd_length($0.localCenter) <= 1 }),
                   expected.landmarks.allSatisfy({ required in
                       markers.contains { marker in

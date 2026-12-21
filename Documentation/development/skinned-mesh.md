@@ -591,9 +591,23 @@ temporary directory and release executable as above.
 Inspection reports `bodyKilograms` and the replay reports
 `packedBodyKilograms` when the imported profile is active. This fixed
 controller requires the four original sole and palm markers, segment
-centres within one metre of their joints, and the original proportions.
-It refuses V2 retargeting and extra joint limits before playback because
-the walk keys alone cannot establish that later controller poses comply.
+centres within one metre of their joints, and the selected proportions.
+It refuses extra joint limits before playback because the walk keys
+alone cannot establish that later controller poses comply.
+
+Cook the second diagnostic proportion with its own mesh, rest layout,
+segment centres and transferred walk. Select the same target at playback.
+
+    "$demo" --rig-clip-check --locomotion --export-walk --body --long-legs > "$work/long.rig.json"
+    "$demo" --rig-clip-check --locomotion --walk-pack "$work/long.rig.json" --course stairs --volume --long-legs
+    python3 -B Scripts/test-demo-arguments.py "$demo" --with-metal -k test_rig_retarget
+
+The V1 route still transfers the source walk at playback. V2 uses the
+packed destination walk and skin directly after matching the reference
+transfer and binding. Only the remaining takes need runtime transfer.
+The setup timer includes validation of the imported take. Neither V2
+profile can stand in for the other. Both use authored 70 kg diagnostic
+weights. No measured adult reference or automatic body scaling is implied.
 The generic reader supports coupled limits. Blender and OpenUSD tooling
 retain their existing export formats.
 
