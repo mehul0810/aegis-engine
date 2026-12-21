@@ -84,6 +84,9 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// Process-wide slot cap. Each world takes one slot plus one for optional overflow.
     public static let maximumActiveWorlds = Int(aegis_physics_max_active_worlds())
     public static let scratchAllocatorCapacityBytesPerWorld = Int(AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES)
+    /// Conservative aligned scratch for one rigid solver step on this build.
+    /// Excludes capsule movement, shape cooking, heap allocations and worker stacks.
+    public static let rigidStepScratchBoundBytes = Int(aegis_physics_rigid_step_scratch_bound())
     private let lock = NSLock()
     private let identity = UUID()
     private let native: OpaquePointer
@@ -696,6 +699,15 @@ public final class PhysicsWorld: @unchecked Sendable {
         try step(seconds: seconds, workerLimit: scheduling.currentLimit)
     }
 
+    /// Require a hard per-tick scratch grant before consuming an optional impulse.
+    /// A smaller grant than rigidStepScratchBoundBytes refuses even the first tick.
+    /// This does not change the world reservation or the recovery watermark.
+    public func step(seconds: Float, scratchBudgetBytes: Int,
+                     applyingImpulse impulse: (body: PhysicsBody, value: SIMD3<Float>)? = nil) throws {
+        try step(seconds: seconds, workerLimit: scheduling.currentLimit, impulse: impulse,
+                 scratchBudgetBytes: scratchBudgetBytes)
+    }
+
     /// Apply a center-of-mass impulse and advance one admitted solver step under
     /// the same world lock. On capacity refusal no impulse or time is consumed.
     /// Retry only after restoring the scratch grant. A solver failure is terminal.
@@ -707,11 +719,15 @@ public final class PhysicsWorld: @unchecked Sendable {
         try step(seconds: seconds, workerLimit: workerLimit, impulse: nil)
     }
 
-    private func step(seconds: Float, workerLimit: Int, impulse: (PhysicsBody, SIMD3<Float>)?) throws {
+    private func step(seconds: Float, workerLimit: Int, impulse: (PhysicsBody, SIMD3<Float>)?,
+                      scratchBudgetBytes: Int = PhysicsWorld.rigidStepScratchBoundBytes) throws {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
-        guard seconds.isFinite, seconds > 0, seconds <= 0.05 else { throw PhysicsError.invalidInput }
+        guard seconds.isFinite, seconds > 0, seconds <= 0.05, scratchBudgetBytes >= 0 else {
+            throw PhysicsError.invalidInput
+        }
+        guard scratchBudgetBytes >= Self.rigidStepScratchBoundBytes else { throw PhysicsError.capacityReached }
         try admitSolver()
         if let (body, value) = impulse {
             try applyImpulseLocked(value, to: body)

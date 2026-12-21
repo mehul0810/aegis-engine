@@ -99,19 +99,20 @@ final class InteractionSimulation {
 
     /// A launch is accepted only after the box settles. This prevents key repeat
     /// or input accumulated in flight from adding unbounded energy.
-    func step(launch: Bool) throws {
+    func step(launch: Bool, scratchBudgetBytes: Int = PhysicsWorld.rigidStepScratchBoundBytes) throws {
         var launched = false
         if launch && stationaryTicks >= 12 {
             // Correct slow drift over repeated launches by choosing the inward direction.
             var launchDirection = direction
             if lastPosition.x < 1.2 { launchDirection = 1 }
             if lastPosition.x > 4.0 { launchDirection = -1 }
-            try world.step(seconds: Self.stepSeconds, applyingImpulse: [launchDirection * 3, 2, 0], to: body)
+            try world.step(seconds: Self.stepSeconds, scratchBudgetBytes: scratchBudgetBytes,
+                           applyingImpulse: (body, [launchDirection * 3, 2, 0]))
             launched = true
             direction = -launchDirection
             stationaryTicks = 0
         } else {
-            try world.step(seconds: Self.stepSeconds)
+            try world.step(seconds: Self.stepSeconds, scratchBudgetBytes: scratchBudgetBytes)
         }
         let transform = try world.transform(of: body)
         let point = transform.position
@@ -190,15 +191,16 @@ final class InteractionSimulation {
             for tick in 0..<1_800 {
                 let launch = tick.isMultiple(of: 180)
                 guard !launch || simulation.ready else { throw Failure.verificationFailed }
-                if refuseLaunch && tick == 180 {
+                if refuseLaunch && (tick == 0 || tick == 180) {
                     let world = simulation.world
                     let velocity = try world.velocity(at: simulation.lastPosition, of: simulation.body)
                     let direction = simulation.direction
                     let observer = simulation.pedestrianPosition
                     let sense = simulation.observation
-                    try world.setScratchWorkingLimit(bytes: 1)
+                    if tick == 180 { try world.setScratchWorkingLimit(bytes: 1) }
                     do {
-                        try simulation.step(launch: true)
+                        let grant = PhysicsWorld.rigidStepScratchBoundBytes - (tick == 0 ? 1 : 0)
+                        try simulation.step(launch: true, scratchBudgetBytes: grant)
                         throw Failure.verificationFailed
                     } catch PhysicsError.capacityReached { }
                     guard simulation.tickCount == UInt64(tick), simulation.ready,

@@ -2,6 +2,12 @@
 # Run after swift build -c release. Use the products of that exact build.
 set -euo pipefail
 products=${1:?pass the SwiftPM release products path}
+# The rigid solver bound enumerates the temp allocations in this exact pin.
+if [[ "$(git -C .build/checkouts/JoltPhysics rev-parse HEAD)" != "31563d34c249147beadee0eb61994dc3b65b57bf" ]] ||
+   ! git -C .build/checkouts/JoltPhysics diff --quiet HEAD --; then
+    echo "Jolt pin or tracked source changed. Re-audit rigid step scratch against ADR 0233." >&2
+    exit 1
+fi
 work=$(mktemp -d)
 trap 'rm -f "$work/character" "$work/clone" "$work/files"; rmdir "$work"' EXIT
 

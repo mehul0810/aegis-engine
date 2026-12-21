@@ -22,6 +22,7 @@
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/PhysicsUpdateContext.h>
 #include "JoltRegistration.h"
 #include "AegisPhysicsBridge.h"
 #include <algorithm>
@@ -39,6 +40,60 @@
 using namespace JPH;
 static constexpr uint32_t maximum_active_worlds = AEGIS_PHYSICS_MAX_ACTIVE_WORLDS;
 static constexpr uint32_t maximum_bodies = 256;
+static constexpr uint32_t maximum_joints = 64;
+static constexpr uint32_t maximum_contacts = 2048;
+static constexpr int maximum_in_flight_pairs = 16384;
+static constexpr int collision_steps = 1;
+
+// Pinned Jolt 5.6.0, rigid bodies only. Sum even mutually exclusive blocks,
+// including per-allocation padding, before permitting a solver configuration.
+// Re-audit the allocation sites in ADR 0233 on any dependency change.
+static_assert(JPH_VERSION_MAJOR == 5 && JPH_VERSION_MINOR == 6 && JPH_VERSION_PATCH == 0);
+#ifdef JPH_USE_STD_VECTOR
+#error "Recheck step array growth before using a different Jolt container"
+#endif
+static constexpr size_t scratchBlock(size_t bytes) {
+    constexpr size_t alignment = JPH_RVECTOR_ALIGNMENT;
+    return (bytes + alignment - 1) / alignment * alignment;
+}
+static constexpr size_t rigidStepScratchBound() {
+    using Step = PhysicsUpdateContext::Step;
+    constexpr size_t bodies = maximum_bodies;
+    constexpr size_t links = maximum_contacts + maximum_joints;
+    constexpr size_t splits = links / LargeIslandSplitter::cLargeIslandTreshold;
+    // PhysicsSystem::Update, active constraints and continuous collision detection.
+    size_t total = scratchBlock(sizeof(Step) * collision_steps)
+        + scratchBlock(sizeof(BodyPair) * maximum_in_flight_pairs)
+        + scratchBlock(sizeof(Constraint *) * maximum_joints)
+        + scratchBlock(sizeof(Step::CCDBody) * bodies)
+        + scratchBlock(sizeof(int) * bodies)
+        + scratchBlock(sizeof(Step::CCDBody *) * bodies);
+    // ContactConstraintManager reserves for the maximum manifold size.
+    total += scratchBlock(size_t(ContactConstraintManager::cMaxConstraintSize) * maximum_contacts)
+        + scratchBlock(sizeof(uint32_t) * maximum_contacts);
+    // IslandBuilder: contact/joint links and indices, body IDs, three end
+    // arrays, sort indices, comparison counts and position iteration counts.
+    total += 2 * scratchBlock(sizeof(uint32_t) * maximum_contacts)
+        + 2 * scratchBlock(sizeof(uint32_t) * maximum_joints)
+        + scratchBlock(sizeof(BodyID) * bodies)
+        + 3 * scratchBlock(sizeof(uint32_t) * (bodies + 1))
+        + 2 * scratchBlock(sizeof(uint32_t) * bodies)
+        + scratchBlock(sizeof(uint8_t) * bodies);
+#ifdef JPH_TRACK_SIMULATION_STATS
+    total += scratchBlock(sizeof(IslandBuilder::IslandStats) * bodies);
+#endif
+#ifdef JPH_VALIDATE_ISLAND_BUILDER
+    total += scratchBlock(2 * sizeof(uint32_t) * maximum_contacts);
+#endif
+    // Disjoint islands each require at least the split threshold in links.
+    total += scratchBlock(LargeIslandSplitter::cNumSplits / 8 * bodies)
+        + 2 * scratchBlock(sizeof(uint32_t) * links)
+        + scratchBlock(sizeof(LargeIslandSplitter::Splits) * splits);
+    return total;
+}
+static_assert(collision_steps == 1 && rigidStepScratchBound() <= AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES,
+              "Rigid update exceeds the primary scratch reservation");
+uint32_t aegis_physics_rigid_step_scratch_bound(void) { return uint32_t(rigidStepScratchBound()); }
 static std::atomic<uint32_t> active_worlds{0};
 
 static bool reserve_world_slot() {
@@ -86,10 +141,11 @@ class WorldScratch final : public TempAllocator {
     size_t primaryLimit = capacity;
 
     static size_t aligned(uint bytes) {
-        return AlignUp(size_t(bytes), size_t(JPH_RVECTOR_ALIGNMENT));
+        return scratchBlock(bytes);
     }
 public:
     size_t peak = 0, reservePeak = 0;
+    bool idle() const { return used == 0; }
     WorldScratch() {
         // Reserve adjacent addresses before any jobs run. Only admitted slots
         // may be written. A later extension never moves the primary stack.
@@ -288,7 +344,10 @@ struct AegisPhysicsWorld {
 
     AegisPhysicsWorld(uint32_t limit, uint32_t characterLimit, AegisPhysicsVector g)
         : maximum(limit), maximumCharacters(characterLimit), gravity(g) {
-        system.Init(limit, 0, 4096, 2048, layers, filter, pairs);
+        system.Init(limit, 0, 4096, maximum_contacts, layers, filter, pairs);
+        auto settings = system.GetPhysicsSettings();
+        settings.mMaxInFlightBodyPairs = maximum_in_flight_pairs;
+        system.SetPhysicsSettings(settings);
         system.SetGravity(Vec3(g.x, g.y, g.z));
         bodies.reserve(limit);
         characters.reserve(characterLimit);
@@ -705,7 +764,7 @@ uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
     uint32_t worker_limit, uint32_t threshold, uint32_t *workers_used) {
     if (!workers_used || !threshold || !world || !std::isfinite(seconds) || seconds <= 0 || seconds > .05f) return UINT32_MAX;
     std::lock_guard guard(world->mutex);
-    if (world->failed) return UINT32_MAX;
+    if (world->failed || !world->temporary.idle()) return UINT32_MAX;
     JobSystem *jobs = &world->jobs;
     *workers_used = 0;
     const bool busy = world->system.GetNumActiveBodies(EBodyType::RigidBody) >= threshold;
@@ -715,7 +774,7 @@ uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
         *workers_used = world->workers.count;
     }
     if (world->contacts) ++world->contacts->step;
-    auto result = uint32_t(world->system.Update(seconds, 1, &world->temporary, jobs));
+    auto result = uint32_t(world->system.Update(seconds, collision_steps, &world->temporary, jobs));
     if (world->contacts) {
         auto &buffer = *world->contacts;
         for (const auto &entry : world->bodies) {
@@ -1116,7 +1175,7 @@ uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t 
         || std::abs(axis.Dot(other)) > 0.001f) return 0;
     std::lock_guard guard(world->mutex);
     auto left = world->bodies.find(a), right = world->bodies.find(b);
-    if (world->failed || world->joints.size() >= 64 || left == world->bodies.end()
+    if (world->failed || world->joints.size() >= maximum_joints || left == world->bodies.end()
         || right == world->bodies.end() || left->second.motion != 1 || right->second.motion != 1) return 0;
     BodyID ids[] = {left->second.native, right->second.native};
     BodyLockMultiWrite bodyLock(world->system.GetBodyLockInterface(), ids, 2);

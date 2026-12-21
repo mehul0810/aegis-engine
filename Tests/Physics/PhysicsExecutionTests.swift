@@ -4,6 +4,94 @@ import XCTest
 final class PhysicsExecutionTests: XCTestCase {
     private let arena = PhysicsWorld.scratchAllocatorCapacityBytesPerWorld
 
+    func testRigidGrantRejectsBeforeFirstImpulseAndContact() throws {
+        let grant = PhysicsWorld.rigidStepScratchBoundBytes
+        XCTAssertGreaterThan(grant, 0)
+        XCTAssertLessThanOrEqual(grant, arena)
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+        try world.enableContactEvents()
+        _ = try world.createBox(position: .zero, halfExtent: [2, 2, 2], motion: .queryOnly)
+        let body = try world.createSphere(position: .zero, radius: 0.25, motion: .dynamic)
+        let pose = try world.transform(of: body)
+        let launch = (body, SIMD3<Float>(1, 0, 0))
+        for budget in [-1, 0, grant - 1] {
+            XCTAssertThrowsError(try world.step(seconds: 0.01, scratchBudgetBytes: budget, applyingImpulse: launch)) {
+                XCTAssertEqual($0 as? PhysicsError, budget < 0 ? .invalidInput : .capacityReached)
+            }
+            XCTAssertEqual(try world.transform(of: body), pose)
+            XCTAssertEqual(try world.velocity(at: .zero, of: body), .zero)
+            XCTAssertEqual(world.peakScratchBytes, 0)
+            XCTAssertFalse(world.needsScratchRecovery)
+            XCTAssertTrue(try world.drainContactEvents().events.isEmpty)
+        }
+        try world.step(seconds: 0.01, scratchBudgetBytes: grant, applyingImpulse: launch)
+        XCTAssertEqual(try world.transform(of: body).position.x, 0.01, accuracy: 0.0001)
+        XCTAssertEqual(try world.drainContactEvents().events.map(\.step), [1])
+        try world.setScratchWorkingLimit(bytes: 1)
+        XCTAssertThrowsError(try world.step(seconds: 0.01, scratchBudgetBytes: grant))
+        XCTAssertTrue(world.needsScratchRecovery)
+        try world.setScratchWorkingLimit(bytes: arena)
+        try world.step(seconds: 0.01, scratchBudgetBytes: grant)
+        XCTAssertEqual(try world.drainContactEvents().events.map(\.step), [2])
+    }
+
+    func testRigidBoundWithConnectedGridAndMaximumJoints() throws {
+        let grant = PhysicsWorld.rigidStepScratchBoundBytes
+        for policy in [PhysicsScheduling.serial, .adaptive(maxWorkers: 4, minimumActiveBodies: 2)] {
+            let world = try PhysicsWorld(maxBodies: 256, gravity: .zero, scheduling: policy)
+            try world.enableContactEvents(capacity: 1024)
+            // Four neighbours per interior sphere, 480 adjacent pairs. Each
+            // joint connects non-overlapping bodies two grid spacings apart.
+            let spacing: Float = 0.499
+            for row in 0..<16 {
+                var bodies: [PhysicsBody] = []
+                for column in 0..<16 {
+                    let p: SIMD3<Float> = [Float(column) * spacing, Float(row) * spacing, 0]
+                    bodies.append(try world.createSphere(position: p, radius: 0.25, motion: .dynamic))
+                }
+                for i in stride(from: 0, to: 16, by: 4) {
+                    let anchor: SIMD3<Float> = [Float(i + 1) * spacing, Float(row) * spacing, 0]
+                    _ = try world.createJoint(bodies[i], bodies[i + 2], anchor: anchor,
+                        twistAxis: [1, 0, 0], planeAxis: [0, 1, 0],
+                        swingRadians: 0.6, twistMinimum: -0.3, twistMaximum: 0.3)
+                }
+            }
+            // Hold the admitted worker count fixed for this comparison. The
+            // sweep below exercises live scheduling with an explicit grant.
+            let admittedWorkers = world.reservedWorkers
+            try world.step(seconds: 1 / 60, workerLimit: admittedWorkers)
+            let batch = try world.drainContactEvents()
+            XCTAssertEqual(batch.discardedCount, 0)
+            XCTAssertEqual(batch.events.filter { $0.phase == .began }.count, 480)
+            XCTAssertEqual(world.lastStepWorkerCount, admittedWorkers)
+            XCTAssertGreaterThan(world.peakScratchBytes, 0)
+            XCTAssertLessThanOrEqual(world.peakScratchBytes, grant)
+            print("Rigid grid: workers=\(world.lastStepWorkerCount), peak=\(world.peakScratchBytes), bound=\(grant)")
+        }
+    }
+
+    func testRigidGrantCoversSimultaneousLinearCasts() throws {
+        let grant = PhysicsWorld.rigidStepScratchBoundBytes
+        let world = try PhysicsWorld(maxBodies: 256, gravity: .zero,
+                                     scheduling: .adaptive(maxWorkers: 4, minimumActiveBodies: 2))
+        _ = try world.createBox(position: .zero, halfExtent: [0.05, 10, 10], motion: .stationary)
+        var boxes: [PhysicsBody] = []
+        for i in 0..<255 {
+            let position: SIMD3<Float> = [-2, Float(i % 16) - 8, Float(i / 16) - 8]
+            let body = try world.createBox(position: position, halfExtent: [0.1, 0.1, 0.1], motion: .dynamic)
+            try world.applyImpulse([100, 0, 0], to: body)
+            boxes.append(body)
+        }
+        try world.step(seconds: 0.05, scratchBudgetBytes: grant)
+        for body in boxes {
+            let x = try world.transform(of: body).position.x
+            XCTAssertGreaterThan(x, -0.3)
+            XCTAssertLessThan(x, 0)
+        }
+        XCTAssertLessThanOrEqual(world.peakScratchBytes, grant)
+        print("Rigid sweeps: workers=\(world.lastStepWorkerCount), peak=\(world.peakScratchBytes), bound=\(grant)")
+    }
+
     func testReservationFailureAndCloneRecovery() throws {
         XCTAssertThrowsError(try PhysicsScratchBudget(limitBytes: -1))
         let tooSmall = try PhysicsScratchBudget(limitBytes: arena - 1)

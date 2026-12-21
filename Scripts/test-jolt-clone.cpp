@@ -38,13 +38,20 @@ static bool scratchBoundary() {
     AegisPhysicsWorldOwner world(aegis_physics_create(4, {}, nullptr));
     if (!world) return false;
     auto &stack = world->temporary;
+    if (stack.peak != 0 || !stack.idle()) return false;
+    // Simulate an outstanding allocation from a different operation. Reject
+    // before entering Jolt, then prove the same world can be stepped.
+    auto *occupied = stack.Allocate(1);
+    if (aegis_physics_step(world.get(), 1.0f / 60) != UINT32_MAX) return false;
+    stack.Free(occupied, 1);
+    const auto previousPeak = stack.peak;
     AegisPhysicsWorldOwner others[7];
     for (auto &other : others) {
         other.reset(aegis_physics_create(4, {}, nullptr));
         if (!other) return false;
     }
     if (active_worlds.load() != 8 || stack.fundReserve() || stack.tryAllocate(16 * mib + 1)
-        || stack.peak || aegis_physics_step(world.get(), 1.0f / 60)) return false;
+        || stack.peak != previousPeak || aegis_physics_step(world.get(), 1.0f / 60)) return false;
     for (auto &other : others) other.reset();
     if (!stack.fundReserve()
         || stack.fundReserve() || active_worlds.load() != 2) return false;
