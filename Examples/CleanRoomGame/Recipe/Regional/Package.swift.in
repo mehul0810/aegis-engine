@@ -13,7 +13,9 @@ let package = Package(
             name: "CleanRoomGame",
             dependencies: [
                 .product(name: "AegisCore", package: "aegis-engine"),
-                .product(name: "AegisAssets", package: "aegis-engine")
+                .product(name: "AegisAssets", package: "aegis-engine"),
+                .product(name: "AegisMetal", package: "aegis-engine"),
+                .product(name: "AegisPlatform", package: "aegis-engine"),
             ],
             resources: [.copy("scene.json"), .copy("mesh-9.json"), .copy("handoff.txt")]
         )

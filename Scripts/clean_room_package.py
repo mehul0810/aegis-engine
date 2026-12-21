@@ -1,4 +1,5 @@
 """Local, headless packaging for the two trusted driving templates."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,13 @@ import time
 from clean_room_reports import crossing_tick, unique_fields, validate_driving_route
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Samples/PinnedScene/Scripts"))
-from package_inputs import (ASSETS, check_deployment_floor, resource_manifest, stage_application,
+from package_inputs import (ASSETS, METAL, check_deployment_floor, resource_manifest, stage_application,
                             verify_resources)
 from phase_runner import PhaseError, run_phase
 
 PRODUCT = "CleanRoomGame"
+# SHA-256 of the sorted path-to-digest map from the regional engine pin.
+SHADER_MANIFEST = "1451fae01c8e9b9f1c4603691d0fe2e4e11b23da2b5c63a6e25677988b68fd06"
 ASSET_FILES = {
     f"{ASSETS}/Scenes/street-v1.json": "612343ebe0e8512b2ed242de384c61799e1f9b5c928b25fc2f2c943ae3ea8a46",
     f"{ASSETS}/Scenes/rig-lab-v1.json": "ea36d91129f0eedc276645bdb45b14b356c374f5c5caff94d1d73de0b68197fd",
@@ -73,7 +76,7 @@ def package(project, output, spec, receipt):
     start = time.monotonic()
     regional = spec["schemaVersion"] == 2
     bundle = ("RegionalDrive" if regional else "AuthoredDrive") + "_CleanRoomGame.bundle"
-    bundles = (bundle, ASSETS)
+    bundles = (bundle, ASSETS, METAL) if regional else (bundle, ASSETS)
     names = ["scene.json", "mesh-9.json"] + (["handoff.txt"] if regional else [])
     expected = dict(ASSET_FILES)
     for name in names:
@@ -99,6 +102,12 @@ def package(project, output, spec, receipt):
                 actual = run_phase("pin check", ("git", "rev-parse", "HEAD"), cwd=checkout,
                                    timeout=5, capture_stdout=True).strip()
                 require(actual == pin, "unexpected_revision")
+            if regional:
+                shaders = resource_manifest(root / ".build/checkouts/aegis-engine", components=("Shaders",),
+                                            names=("Geometry", "PostProcessing"))
+                digest = hashlib.sha256(json.dumps(shaders, sort_keys=True).encode()).hexdigest()
+                require(digest == SHADER_MANIFEST, "unreviewed_shaders")
+                expected.update({f"{METAL}/{path}": value for path, value in shaders.items()})
             staged = root / app.name
             stage_application(products, staged, expected, bundles=bundles, executable=PRODUCT,
                               identifier="org.aegisengine.cleanroomgame", display_name="Clean Room Game",

@@ -50,7 +50,9 @@ handoff position and supports inspection, checkpointing, fresh-process
 resume and durable completion on the same fixed-input drive. Neither version accepts source code.
 The [local packaging command](../development/clean-room-recipe.md#package-a-generated-game-locally)
 verifies a pristine project, rebuilds its trusted inputs, and tests the
-relocated headless app after removing the build tree.
+relocated executable headlessly after removing the build tree. Version 2
+also provides [native keyboard play and offscreen inspection](../development/clean-room-recipe.md#play-and-inspect-the-regional-route)
+through public platform and renderer products.
 
 The original clean-room fixture exercises an older exact pin. The separate
 candidate-checkout smoke loads a static scene and one bundled mesh through a

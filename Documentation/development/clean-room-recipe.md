@@ -1,8 +1,8 @@
 # Generate and change a headless driving game
 
 A developer or coding agent can create a separate SwiftPM package, drive to
-a marker, move the destination and replay the result. The engine-owned route
-uses only `AegisCore` and `AegisAssets`. It needs macOS 14 or later, Python 3.9+
+a marker, move the destination and replay the result. Both engine-owned recipes use `AegisCore` and `AegisAssets`.
+The regional package also links `AegisPlatform` and `AegisMetal`. It needs macOS 14 or later, Python 3.9+
 and a compatible Swift 6 toolchain. SwiftPM needs the pinned repositories in
 its cache or network access to resolve them. No gateway or model service runs.
 
@@ -128,6 +128,56 @@ for `checkpoint`, and use the original matching recipe for `mismatch`.
 A `route` failure indicates a simulation or assignment invariant failed.
 Keep failed saves for inspection and retry under a fresh name.
 
+## Play and inspect the regional route
+
+After building the version 2 package, run the executable from a terminal
+in a graphical macOS session. Use the first path below for a SwiftPM build
+or the second for a locally packaged copy. Choose just one.
+
+```sh
+Courier/.build/release/CleanRoomGame --play
+Build/CleanRoomGame.app/Contents/MacOS/CleanRoomGame --play
+```
+
+The native host opens a window and takes focus. Move forward with W or
+Up. Steer with A/D or Left/Right. S or Down reverses. Walk close to the
+car, tap E to enter and drive across the amber line to the green delivery
+markings. The title displays instructions and completion. Stop before
+pressing E to exit. R resets the trip. Escape closes the window.
+Interactive steering uses the same layout and street simulation as the
+scripted trip. The live session has no disk writes. The checkpoint commands
+above accept the defined fixed-input route only.
+
+To inspect the same four stages without opening a window, use a fresh
+output directory and the executable from the regional package.
+
+```sh
+(
+set -eu
+game="$PWD/Build/CleanRoomGame.app/Contents/MacOS/CleanRoomGame"
+out="$(mktemp -d)"
+"$game" --play-render-check
+for stage in approach driving handoff delivered; do
+  "$game" --capture-stage "$stage" > "$out/$stage.png"
+done
+echo "$out"
+)
+```
+
+The control runs the scripted delivery, takes snapshots at start, boarding,
+transfer and delivery, and draws them with the same public street renderer
+and decorative mesh used by the window. The JSON reports the route and
+SHA-256 digests of 640 × 360 BGRA pixels. The four hashes must differ and
+a reset must reproduce the start. Capture writes one sRGB PNG to stdout
+only after these checks pass. Invalid names return `usage`. A `render`
+failure requires checking Metal access and the packaged shader bundle.
+`nativeStartup` indicates window startup failed.
+
+These are diagnostic street meshes and fixed offscreen frames. The test
+cannot establish live input, physical presentation, photorealism, smooth
+camera motion or sustained performance. Keep captures separate from the
+source project and any real saves.
+
 ## Verify before the first build
 
 Run `--verify` with the original recipe, trusted checkout and scene CLI.
@@ -190,8 +240,8 @@ The package duration includes building and testing. Child RSS is the
 largest child high-water mark on macOS, not aggregate memory. Keep a
 trusted copy for comparison. Local hashes and the ad-hoc signature do not
 establish publisher identity. Separate builds may have different signatures
-and metadata. Run the executable from a terminal. This headless app has
-no Finder gameplay window, distribution signature or notarization.
+and metadata. The default launch stays headless. Use `--play` explicitly
+for the regional window. There is no distribution signature or notarization.
 A newer host cannot establish launch compatibility on macOS 14.
 
 For `package.phase_failed`, inspect the failed phase on stderr, check the
@@ -250,7 +300,10 @@ generations, and byte preservation on repeated finish.
 Run `python3 -B Scripts/test-clean-room-packaging.py .build/release/aegis-scene`
 for both package versions. It tests input rejection before building,
 a second move into a path with spaces, signature and file inventory,
-invalid gameplay reports and deliberate scene damage.
+invalid gameplay reports and deliberate scene damage. On a Metal device
+append `--require-metal` for regional readback and PNG checks after the
+second move. Packaging alone verifies the pinned shader set but does not
+require GPU access.
 
 Native presentation, general game generation, packaged distribution, independent
 agent qualification and production hardware tiers remain open.

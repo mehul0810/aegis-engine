@@ -6,7 +6,7 @@ import Foundation
 /// Game-authored courier objective. Restore vehicle motion and ownership together.
 @main
 enum RegionalDrive {
-    enum Failure: String, Error { case usage, resources, route, checkpoint, mismatch }
+    enum Failure: String, Error { case usage, resources, route, checkpoint, mismatch, nativeStartup, render }
 
     struct Report: Encodable {
         let schemaVersion = 2
@@ -35,18 +35,24 @@ enum RegionalDrive {
         return 48 - Int(bytes[1])
     }
 
-    static func run(_ args: [String]) throws -> Report {
+    static func loadRoute() throws -> (StreetLayout, Int) {
+        let goal: Float
+        do { goal = try RouteGoal.load() } catch { throw Failure.resources }
+        let border = try boundary()
+        let layout = StreetLayout(footprint: Bounds([-12, -26], [12, 12]), buildings: [],
+                                  playerStart: [0, 7], carStart: [0, 2], goal: [0, goal])
+        return (layout, border)
+    }
+
+    static func run(_ args: [String], observe: (SceneSnapshot) -> Void = { _ in }) throws -> Report {
         let mode = args.first ?? ""
         guard args.isEmpty || args == ["--inspect"] ||
             (args.count == 2 && ["--save", "--resume", "--finish", "--inspect-save"].contains(mode) &&
              (1...48).contains(args[1].utf8.count) && args[1].utf8.allSatisfy {
                  (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
              }) else { throw Failure.usage }
-        let goal: Float
-        do { goal = try RouteGoal.load() } catch { throw Failure.resources }
-        let border = try boundary()
-        let layout = StreetLayout(footprint: Bounds([-12, -26], [12, 12]), buildings: [],
-                                  playerStart: [0, 7], carStart: [0, 2], goal: [0, goal])
+        let (layout, border) = try loadRoute()
+        let goal = layout.goal.y
         var sim = StreetSimulation(layout: layout)
         var tick: UInt64 = 0
         var crossing: UInt64 = 0
@@ -67,14 +73,17 @@ enum RegionalDrive {
         let store = try restoring ? CheckpointStore(directory: URL(fileURLWithPath: args[1], isDirectory: true)) : nil
 
         func driveToBoundary() throws {
+            observe(sim.snapshot)
             for _ in 0..<45 { advance(Controls(throttle: 1)) }
             advance(Controls(interact: true))
             guard sim.snapshot.driving else { throw Failure.route }
+            observe(sim.snapshot)
             while tick < 417 && sim.snapshot.car.position.y > Float(border) {
                 advance(Controls(throttle: 1))
             }
             guard tick < 417, !sim.snapshot.goalReached else { throw Failure.route }
             crossing = tick
+            observe(sim.snapshot)
         }
 
         // Recreate only the assignment and event ledger, never vehicle motion.
@@ -208,6 +217,7 @@ enum RegionalDrive {
             try district.advance(to: tick, maximumEvents: 1) { event, _ in event.value }
         }
         guard sim.snapshot.goalReached else { throw Failure.route }
+        observe(sim.snapshot)
         let record = try sim.checkpoint(contentID: contentID, tick: tick)
         let final = try completed(active, district: district, at: tick, record: record)
         if mode == "--finish", let store, let previous {
@@ -218,9 +228,15 @@ enum RegionalDrive {
         return report("completed", owner: 2, delivered: 1)
     }
 
-    static func main() {
+    @MainActor static func main() {
         do {
-            let result = try run(Array(CommandLine.arguments.dropFirst()))
+            let args = Array(CommandLine.arguments.dropFirst())
+            if args == ["--play"] { try play(); return }
+            if args == ["--play-render-check"] || args.first == "--capture-stage" {
+                try renderRoute(args)
+                return
+            }
+            let result = try run(args)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             print(String(decoding: try encoder.encode(result), as: UTF8.self))
