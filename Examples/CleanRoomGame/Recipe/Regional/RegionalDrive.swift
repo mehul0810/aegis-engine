@@ -3,8 +3,7 @@ import AegisCore
 import Darwin
 import Foundation
 
-/// Game-authored courier objective. Fixed inputs reconstruct the vehicle up
-/// to the crossing. The save owns the assignment, future event and recipient.
+/// Game-authored courier objective. Restore vehicle motion and ownership together.
 @main
 enum RegionalDrive {
     enum Failure: String, Error { case usage, resources, route, checkpoint, mismatch }
@@ -39,7 +38,7 @@ enum RegionalDrive {
     static func run(_ args: [String]) throws -> Report {
         let mode = args.first ?? ""
         guard args.isEmpty || args == ["--inspect"] ||
-            (args.count == 2 && ["--save", "--resume"].contains(mode) &&
+            (args.count == 2 && ["--save", "--resume", "--finish", "--inspect-save"].contains(mode) &&
              (1...48).contains(args[1].utf8.count) && args[1].utf8.allSatisfy {
                  (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
              }) else { throw Failure.usage }
@@ -62,57 +61,161 @@ enum RegionalDrive {
             sim.advance(elapsed: StreetSimulation.fixedStep, controls: controls)
             tick += 1
         }
-        for _ in 0..<45 { advance(Controls(throttle: 1)) }
-        advance(Controls(interact: true))
-        guard sim.snapshot.driving else { throw Failure.route }
+        // Version the route rules separately from the two bounded parameters.
+        let contentID = 0x10000 | (UInt64(-goal) << 8) | UInt64(-border)
+        let restoring = mode == "--resume" || mode == "--finish" || mode == "--inspect-save"
+        let store = try restoring ? CheckpointStore(directory: URL(fileURLWithPath: args[1], isDirectory: true)) : nil
 
-        var depot = WorldStatePage(region: 1, tick: tick)
-        try depot.set(entity: 1, cell: 1, value: 0)
-        try depot.set(entity: 2, cell: 1, value: Int64(border))
-        let assignment = try depot.beginActivity(for: 1, id: 1, goal: 1, target: 7)
-        try depot.advanceActivity(assignment)
-        while tick < 417 && sim.snapshot.car.position.y > Float(border) {
-            advance(Controls(throttle: 1))
+        func driveToBoundary() throws {
+            for _ in 0..<45 { advance(Controls(throttle: 1)) }
+            advance(Controls(interact: true))
+            guard sim.snapshot.driving else { throw Failure.route }
+            while tick < 417 && sim.snapshot.car.position.y > Float(border) {
+                advance(Controls(throttle: 1))
+            }
+            guard tick < 417, !sim.snapshot.goalReached else { throw Failure.route }
+            crossing = tick
         }
-        guard tick < 417, !sim.snapshot.goalReached else { throw Failure.route }
-        crossing = tick
-        try depot.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.route }
-        try depot.set(entity: 1, cell: 1, value: Int64(sim.snapshot.car.position.y.bitPattern))
-        try depot.enqueue(id: 1, tick: tick + 1, entity: 1, value: 1)
-        var district = WorldStatePage(region: 2, tick: tick)
-        try district.set(entity: 7, cell: 2, value: Int64(goal))
-        let prior = try WorldStateGroup([depot, district])
-        var active = prior
-        try active.transfer(entity: 1, from: 1, to: 2, cell: 2, observationSpace: 1)
-        if args.count == 2 {
-            if mode == "--save" && mkdir(args[1], 0o700) != 0 { throw Failure.checkpoint }
-            let store = try CheckpointStore(directory: URL(fileURLWithPath: args[1], isDirectory: true))
+
+        // Recreate only the assignment and event ledger, never vehicle motion.
+        func handoff(at step: UInt64, z: Float, record: Data?) throws -> WorldStateGroup {
+            var depot = WorldStatePage(region: 1, tick: 46)
+            try depot.set(entity: 1, cell: 1, value: 0)
+            try depot.set(entity: 2, cell: 1, value: Int64(border))
+            let assignment = try depot.beginActivity(for: 1, id: 1, goal: 1, target: 7)
+            try depot.advanceActivity(assignment)
+            try depot.advance(to: step, maximumEvents: 1) { _, _ in throw Failure.route }
+            try depot.set(entity: 1, cell: 1, value: Int64(z.bitPattern))
+            try depot.enqueue(id: 1, tick: step + 1, entity: 1, value: 1)
+            var district = WorldStatePage(region: 2, tick: step)
+            try district.set(entity: 7, cell: 2, value: Int64(goal))
+            if let record { return try WorldStateGroup([depot, district], simulation: record) }
+            return try WorldStateGroup([depot, district])
+        }
+        func transferred(_ prior: WorldStateGroup) throws -> WorldStateGroup {
+            var active = prior
+            try active.transfer(entity: 1, from: 1, to: 2, cell: 2, observationSpace: 1)
+            return active
+        }
+        func completed(_ active: WorldStateGroup, district: WorldStatePage, at end: UInt64,
+                       record: Data) throws -> WorldStateGroup {
+            var owner = district
+            guard var depot = active.pages[1],
+                  let task = owner.actorStates[1]?.activity, task.target == 7, task.step == 1,
+                  let recipient = owner.deltas[7], recipient.value == Int64(goal)
+            else { throw Failure.route }
+            try depot.set(entity: 3, cell: 1, value: Int64(depot.tick))
+            try depot.advance(to: end, maximumEvents: 1) { _, _ in throw Failure.route }
+            try owner.advance(to: end, maximumEvents: 1) { event, _ in event.value }
+            guard owner.pending.isEmpty, owner.deltas[1]?.value == 1,
+                  owner.deltas[1]?.cell == recipient.cell else { throw Failure.route }
+            try owner.finishActivity(task, relationship: 1)
+            guard owner.actorStates[1]?.relationships[7] == 1 else { throw Failure.route }
+            return try WorldStateGroup([depot, owner], simulation: record)
+        }
+
+        // In this straight lane the car accelerates at 6 m/s² from rest
+        // through at most 159 drive ticks, before reaching the speed cap.
+        // Sum the semi-implicit steps independently of the stored motion.
+        func referenceZ(_ n: Int) -> Double { 2 - Double(n * (n + 1)) / 1200 }
+        func firstCrossing(_ n: Int, threshold: Float) -> Bool {
+            (1...159).contains(n) && referenceZ(n) <= Double(threshold)
+                && referenceZ(n - 1) > Double(threshold)
+        }
+        func decode(_ bytes: Data, _ group: WorldStateGroup) throws -> StreetSimulation {
+            guard let depot = group.pages[1], (47...417).contains(depot.tick) else { throw Failure.mismatch }
+            var candidate = StreetSimulation(layout: layout)
+            do { try candidate.restoreCheckpoint(bytes, contentID: contentID, tick: depot.tick) }
+            catch { throw Failure.mismatch }
+            let state = candidate.snapshot
+            let z = state.car.position.y
+            let threshold = state.goalReached ? goal + 3 : Float(border)
+            let n = Int(depot.tick) - 46
+            guard firstCrossing(n, threshold: threshold),
+                  abs(Double(z) - referenceZ(n)) < 0.002, abs(Double(state.speed) - Double(n) / 10) < 0.002,
+                  abs(state.player.position.y - 4.525) < 0.0001,
+                  // AEGSTR01: whole steps, no held or pending interaction.
+                  bytes[48..<56].allSatisfy({ $0 == 0 }), bytes.suffix(2).allSatisfy({ $0 == 0 }),
+                  state.driving, state.car.position.x == 0, state.car.heading == 0,
+                  state.player.position.x == 0, state.player.heading == 0,
+                  z <= threshold, z + state.speed * Float(StreetSimulation.fixedStep) > threshold,
+                  !state.goalReached || z < threshold else { throw Failure.mismatch }
+            if state.goalReached {
+                guard let savedStep = depot.deltas[3]?.value, savedStep > 46, savedStep < Int64(depot.tick),
+                      firstCrossing(Int(savedStep) - 46, threshold: Float(border))
+                else { throw Failure.mismatch }
+                // The scheduled event overwrites the crossing Z on delivery.
+                let prior = try handoff(at: UInt64(savedStep), z: 0, record: bytes)
+                let expected = try transferred(prior)
+                guard let district = expected.pages[2],
+                      try completed(expected, district: district, at: depot.tick, record: bytes) == group
+                else { throw Failure.mismatch }
+            } else {
+                let prior = try handoff(at: depot.tick, z: z, record: bytes)
+                guard try group == prior || group == transferred(prior) else { throw Failure.mismatch }
+            }
+            return candidate
+        }
+        func validate(_ data: Data, _ group: WorldStateGroup) throws { _ = try decode(data, group) }
+
+        let active: WorldStateGroup
+        var previous: WorldStateGroup?
+        if let store {
+            guard let payload = try store.load() else { throw Failure.checkpoint }
+            let saved: WorldStateGroup
+            if payload.starts(with: "AEGGRP01".utf8) {
+                // Only a page-only legacy generation lacks simulation bytes.
+                guard let legacy = try WorldStateGroup.load(from: store) else { throw Failure.checkpoint }
+                try driveToBoundary()
+                let prior = try handoff(at: crossing, z: sim.snapshot.car.position.y, record: nil)
+                guard try legacy == prior || legacy == transferred(prior) else { throw Failure.mismatch }
+                saved = legacy
+            } else {
+                guard let group = try WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate),
+                      let bytes = group.simulation, let depot = group.pages[1] else { throw Failure.checkpoint }
+                sim = try decode(bytes, group)
+                tick = depot.tick
+                if sim.snapshot.goalReached {
+                    guard let value = depot.deltas[3]?.value else { throw Failure.mismatch }
+                    crossing = UInt64(value)
+                    return report("completed", owner: 2, delivered: 1)
+                }
+                crossing = tick
+                saved = group
+            }
+            previous = saved
+            fallback = saved.pages[1]?.deltas[1] != nil
+            if mode == "--inspect-save" {
+                return report("saved", owner: fallback ? 1 : 2, delivered: 0)
+            }
+            active = try fallback ? transferred(saved) : saved
+        } else {
+            try driveToBoundary()
+            let bytes = try sim.checkpoint(contentID: contentID, tick: tick)
+            let prior = try handoff(at: crossing, z: sim.snapshot.car.position.y, record: bytes)
+            active = try transferred(prior)
             if mode == "--save" {
-                try prior.save(to: store, replacing: nil)
-                try active.save(to: store, replacing: prior)
+                guard mkdir(args[1], 0o700) == 0 else { throw Failure.checkpoint }
+                let output = try CheckpointStore(directory: URL(fileURLWithPath: args[1], isDirectory: true))
+                try prior.save(to: output, replacing: nil, validatingSimulation: validate)
+                try active.save(to: output, replacing: prior, validatingSimulation: validate)
                 return report("saved", owner: 2, delivered: 0)
             }
-            guard var saved = try WorldStateGroup.load(from: store) else { throw Failure.checkpoint }
-            if saved == prior {
-                try saved.transfer(entity: 1, from: 1, to: 2, cell: 2, observationSpace: 1)
-                fallback = true
-            }
-            guard saved == active else { throw Failure.mismatch }
-            active = saved
         }
-        guard active.pages[1]?.deltas[1] == nil, var owner = active.pages[2],
-              let task = owner.actorStates[1]?.activity, task.target == 7, task.step == 1,
-              let recipient = owner.deltas[task.target], recipient.value == Int64(goal)
-        else { throw Failure.route }
+        guard var district = active.pages[2] else { throw Failure.route }
         while tick < 417 && !sim.snapshot.goalReached {
             advance(Controls(throttle: 1))
-            try owner.advance(to: tick, maximumEvents: 1) { event, _ in event.value }
+            try district.advance(to: tick, maximumEvents: 1) { event, _ in event.value }
         }
-        guard sim.snapshot.goalReached, owner.pending.isEmpty, owner.deltas[1]?.value == 1,
-              owner.deltas[1]?.cell == recipient.cell else { throw Failure.route }
-        try owner.finishActivity(task, relationship: 1)
-        guard let count = owner.actorStates[1]?.relationships[task.target] else { throw Failure.route }
-        return report("completed", owner: owner.region, delivered: count)
+        guard sim.snapshot.goalReached else { throw Failure.route }
+        let record = try sim.checkpoint(contentID: contentID, tick: tick)
+        let final = try completed(active, district: district, at: tick, record: record)
+        if mode == "--finish", let store, let previous {
+            try final.save(to: store, replacing: previous, validatingSimulation: validate)
+        } else {
+            try validate(record, final)
+        }
+        return report("completed", owner: 2, delivered: 1)
     }
 
     static func main() {

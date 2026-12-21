@@ -55,7 +55,7 @@ have a smaller `arrivalStep`.
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
 same goal range and 512-byte limit. Both versions reject extra or duplicate
-keys. Version 2 pins AEGIS to `ce1a30e61b783c4d0db25a83306b248376a21587`
+keys. Version 2 pins AEGIS to `321da71c8ba5ea555d2422de6e7d778a70a72c2e`
 with the same Jolt revision as version 1. From the engine root run
 
 ```sh
@@ -74,7 +74,10 @@ game="$work/Courier/.build/release/CleanRoomGame"
 "$game" --inspect
 "$game"
 "$game" --save Trip
+"$game" --inspect-save Trip
 "$game" --resume Trip
+"$game" --finish Trip
+"$game" --inspect-save Trip
 )
 ```
 
@@ -85,17 +88,39 @@ and resumed JSON reports. Both should cross at step 131 and finish at step
 197 with owner 2 and one delivery. The run ends at about −17.13 m for the
 −20 m objective.
 
-Use a fresh directory name for each save (1–48 ASCII letters, digits,
-underscores or hyphens in a trusted working directory). At the crossing,
-the game writes two generations of the same pair of regions, before and
-after transferring the courier, activity and scheduled event. Resume
-replays fixed inputs up to the boundary, checks the stored group including
-the exact vehicle Z bits, boundary and destination, then continues from the
-loaded group. If the newest generation is damaged, the prior generation
-can replay the transfer with `fallback: true`. Resume never writes back.
-Each completed run consumes the event and records the delivery in memory.
-Repeating resume replays that crossing. This example cannot restore arbitrary
-player inputs or persist the final result.
+Use a new directory name for each save (1–48 ASCII letters, digits,
+underscores or hyphens in a trusted working directory). Give the game
+exclusive use of that directory and its two slots and staging file.
+Run only one command at a time. Use disposable saves for testing.
+
+| Command | Behavior |
+| --- | --- |
+| `--save Trip` | Create two generations at the crossing, before and after transferring the courier, activity and scheduled event. Both capture the same moving vehicle. |
+| `--inspect-save Trip` | Read the selected generation without applying a transfer or finishing the objective. |
+| `--resume Trip` | Continue the saved trip in memory. Leave both generations unchanged. |
+| `--finish Trip` | Continue and atomically publish the completed objective, relationship, consumed event and final vehicle state. A repeated finish returns the completed report without writing again. |
+
+For new saves, [the simulation record](world-state.md#saving-simulation-state-with-regions)
+restores motion at the recorded tick without driving the approach again.
+The game checks the content ID, both pages, input state, and the analytic
+first crossing for the straight lane. After boarding on tick 46, drive tick
+`n` has speed `n/10` m/s and Z `2 − n(n+1)/1200` m before Float rounding.
+The supported trips finish within 159 drive ticks, below the speed cap.
+Acceptance requires the expected tick, less than 0.002 m and 0.002 m/s
+error for the car and less than 0.0001 m error for the boarding position.
+
+The report field `fallback` means the pre-transfer generation was selected
+and ownership needs transferring. If the final save is damaged and the
+post-transfer crossing survives, inspection reports `saved` and `fallback:
+false`. Finish again to restore completion. A failed write leaves the prior
+valid generation available. This sample has no external delivery side effects.
+
+Only old page-only saves from the previous regional recipe reconstruct
+the crossing by replaying the fixed inputs. Their pages must match the
+expected assignment exactly. Finish writes the new format. Keep a copy
+before migration because older binaries cannot read the new generation.
+Use the original generator checkout to verify previously generated source
+trees. This revision intentionally changes the regional source and pin.
 
 Failures exit 1 with JSON on stderr. Check arguments for `usage`, restore
 the verified bundle for `resources`, check the save location and generations
@@ -163,10 +188,11 @@ A follow-up sweep reached all 14 goals. The closest marker at −9 m took
 155 steps, the farthest at −22 m took 216, and an independently launched
 −18 m package took 200. Each simulation finished all 417 steps.
 
-The regional regression checks all five boundaries, verifies source and lock
-tamper detection, compares fresh-process resume with uninterrupted play,
-and tests truncated, unusable, linked and mismatched inputs followed by
-recovery. It runs a separate pinned release build.
+The regional regression uses a separate pinned release build. It compares
+all 70 boundary and destination combinations against uninterrupted play.
+It verifies source and lock tamper detection, legacy fixture hashes, refusal
+of inconsistent checksummed saves, staging failure, recovery from damaged
+generations, and byte preservation on repeated finish.
 
 Native presentation, general game generation, packaged distribution, independent
 agent qualification and production hardware tiers remain open.

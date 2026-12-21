@@ -46,8 +46,8 @@ SwiftPM package from one bounded objective. An agent can run the scene CLI,
 generate the project, launch the drive and verify a changed destination.
 The authoring tool, template, controls and dependencies are trusted inputs.
 Version 1 selects a marker position. Version 2 also selects a regional
-handoff position and supports inspection, checkpointing and fresh-process
-resume on the same fixed-input drive. Neither version accepts source code.
+handoff position and supports inspection, checkpointing, fresh-process
+resume and durable completion on the same fixed-input drive. Neither version accepts source code.
 
 The original clean-room fixture exercises an older exact pin. The separate
 candidate-checkout smoke loads a static scene and one bundled mesh through a

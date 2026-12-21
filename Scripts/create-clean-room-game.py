@@ -23,7 +23,7 @@ ORIGIN = 1_000_000_000_000
 # The reviewed lock also binds Package.swift through SwiftPM's originHash.
 # Refresh only with a reviewed recipe update and a real resolved build.
 RECIPE_LOCK_SHA256 = "e10369959d80708c30ea233e323aebca41bb7f329d42b0a041de03457bc237d1"
-REGIONAL_LOCK_SHA256 = "23ab9b76a195f1a1a66f405ec4678c45e0f617072f493f78da8161979fa6e96e"
+REGIONAL_LOCK_SHA256 = "d9e59bd7b024f0b4c31a45545b96bf049385278ee8398bd330cfb2b2e0a014d1"
 
 
 def recipe(raw):

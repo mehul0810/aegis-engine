@@ -83,7 +83,7 @@ def regional_route(root, cli, generate):
     report = generate("Courier", brief)
     require(report == generate("CourierCopy", brief), "Regional source provenance changed")
     pins = report["pins"]
-    require(pins == {"aegis-engine": "ce1a30e61b783c4d0db25a83306b248376a21587",
+    require(pins == {"aegis-engine": "321da71c8ba5ea555d2422de6e7d778a70a72c2e",
                      "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
             "Unexpected regional pin")
     for leaf in ("Package.swift", "Package.resolved", "Sources/CleanRoomGame/handoff.txt"):
@@ -123,14 +123,51 @@ def regional_route(root, cli, generate):
     trip = root / "Trip"
     files = {p: p.read_bytes() for p in trip.iterdir()}
     require(len(files) == 2, "Expected two generations")
+    require(launch("--inspect-save", "Trip") == saved, "Inspection advanced the crossing")
     launch("--save", "Trip", error="checkpoint")
     (root / "TripLink").symlink_to(trip, target_is_directory=True)
     launch("--resume", "TripLink", error="checkpoint")
+    launch("--finish", "TripLink", error="checkpoint")
     require(launch("--resume", "Trip") == full, "Resume diverged from uninterrupted play")
     require(files == {p: p.read_bytes() for p in trip.iterdir()}, "Restore modified a checkpoint")
     latest = trip / "checkpoint-0"
+    # Recreate the exact page-only generations written by the e0924c0 generator.
+    legacy = root / "Legacy"
+    legacy.mkdir()
+    old_hashes = {"checkpoint-0": "a32c56e9d83dcef9626b1806de2d978e1288527b7717e73b26c32de9e5e7e181",
+                  "checkpoint-1": "d5576b470ba287c1d41813606581b1170a965c240f30c5a76d9dd4c2cf4631a7"}
+    for path, raw in files.items():
+        require(raw[8:16] == b"AEGGRP02" and raw[-120:-112] == b"AEGSTR01", "Missing simulation state")
+        body = raw[:8] + b"AEGGRP01" + raw[16:-120]
+        old = body + hashlib.sha256(body).digest()
+        require(hashlib.sha256(old).hexdigest() == old_hashes[path.name], "Legacy fixture drift")
+        (legacy / path.name).write_bytes(old)
+    require(launch("--resume", "Legacy") == full and launch("--finish", "Legacy") == full
+            and launch("--inspect-save", "Legacy") == full, "Legacy migration failed")
+    # Intact checksum but wrong content, tick, or invalid simulation flags must fail closed.
+    for offset in (15, 23, 84, 80, 87):
+        body = bytearray(files[latest][:-32])
+        if offset == 80:
+            body[-8:-4] = bytes.fromhex("41200000")  # 10 m/s is legal but unreachable here
+        else:
+            body[-88 + offset] ^= 1
+        bad = body + hashlib.sha256(body).digest()
+        latest.write_bytes(bad)
+        launch("--finish", "Trip", error="mismatch")
+        require(latest.read_bytes() == bad, "Rejected save was overwritten")
+    # A crossing just inside tolerance can diverge during the remaining drive.
+    body = bytearray(files[latest][:-32])
+    body[-8:-4] = bytes.fromhex("410807c8")  # Float(8.5019)
+    drift = body + hashlib.sha256(body).digest()
+    latest.write_bytes(drift)
+    require(launch("--inspect-save", "Trip") == saved, "Drift control did not reach the suffix")
+    for action in ("--resume", "--finish"):
+        launch(action, "Trip", error="mismatch")
+        require(latest.read_bytes() == drift, "Divergent suffix changed the crossing")
     latest.write_bytes(files[latest][:-1])
     require(launch("--resume", "Trip") == dict(full, fallback=True), "Fallback diverged")
+    require(launch("--inspect-save", "Trip") == dict(saved, fallback=True, owner=1),
+            "Inspection applied a transfer")
     require(latest.read_bytes() == files[latest][:-1], "Fallback silently wrote a repair")
     (trip / "checkpoint-1").write_bytes(b"?")
     launch("--resume", "Trip", error="checkpoint")
@@ -164,8 +201,43 @@ def regional_route(root, cli, generate):
     launch("--resume", "Trip", error="mismatch")
     scene.write_bytes(original)
     require(launch("--resume", "Trip") == full, "Recovery failed")
+    # A refused staging file must preserve both committed slots.
+    staging = trip / "checkpoint.pending"
+    staging.mkdir()
+    launch("--finish", "Trip", error="checkpoint")
+    require(all(p.read_bytes() == data for p, data in files.items()), "Failed finish changed a slot")
+    staging.rmdir()
+    require(launch("--finish", "Trip") == full, "Delivery was not committed")
+    completed = {p: p.read_bytes() for p in trip.iterdir()}
+    require(completed != files and launch("--inspect-save", "Trip") == full
+            and launch("--finish", "Trip") == full and launch("--resume", "Trip") == full,
+            "Delivery did not survive restart")
+    require(completed == {p: p.read_bytes() for p in trip.iterdir()}, "Completion was published twice")
+    final_slot = trip / "checkpoint-1"
+    body = completed[final_slot][:-32]
+    field = b"".join(n.to_bytes(8, "big") for n in (3, 1, saved["steps"]))
+    require(body.count(field) == 1, "Expected one crossing tick in the completed depot")
+    body = body.replace(field, field[:-8] + (47).to_bytes(8, "big"))
+    final_slot.write_bytes(body + hashlib.sha256(body).digest())
+    launch("--inspect-save", "Trip", error="mismatch")
+    final_slot.write_bytes(b"?")
+    require(launch("--inspect-save", "Trip") == saved and launch("--finish", "Trip") == full
+            and launch("--inspect-save", "Trip") == full, "Completion recovery failed")
+    for distance in range(9, 23):
+        scene.write_bytes((root / f"Goal{distance}" / SCENE).read_bytes())
+        for border in range(1, 6):
+            marker.write_bytes(f"-{border}".encode())
+            name = f"Route{distance}_{border}"
+            control = launch()
+            crossing = launch("--save", name)
+            require(crossing["steps"] == crossings[border - 1] and control["goalZMeters"] == -distance
+                    and control["deliveries"] == 1 and abs(control["vehicleZMeters"] + distance) < 3
+                    and launch("--finish", name) == control and launch("--inspect-save", name) == control,
+                    f"Persistence diverged on {name}")
+    marker.write_bytes(b"-4")
+    scene.write_bytes(original)
     print(json.dumps({"pins": pins, "buildSeconds": seconds, "handoffSteps": crossings,
-                      "scope": report["scope"], "status": "passed", "result": full}))
+                      "scope": report["scope"], "routeCombinations": 70, "status": "passed", "result": full}))
 
 
 def run(root, cli):
