@@ -20,6 +20,45 @@ final class ResourceResidencyBudgetTests: XCTestCase {
         try XCTUnwrap(ResourceResidencyEstimate(logicalByteCount: logical, estimatedByteCount: estimated))
     }
 
+    @MainActor
+    func testDrainWaitsForCancelledAndLogicalOnlyLeasesUntilReleased() async throws {
+        let ledger = ResourceResidencyBudget(limits: try limits())
+        let pending = try ledger.admit(estimate(logical: 10, estimated: 40), to: .staging)
+        let logicalOnly = try ledger.admit(estimate(logical: 1, estimated: 0), to: .resident)
+        XCTAssertTrue(ledger.cancel(pending))
+        let before = ledger.snapshot
+        let timedOut = try await ledger.waitForDrain(timeout: .milliseconds(10))
+        XCTAssertNil(timedOut)
+        XCTAssertEqual(ledger.snapshot, before)
+        XCTAssertTrue(ledger.release(pending))
+        let immediate = try await ledger.waitForDrain(timeout: .zero)
+        XCTAssertNil(immediate)
+        let release = Task { @MainActor in ledger.release(logicalOnly) }
+        let drained = try await ledger.waitForDrain(timeout: .milliseconds(500))
+        let released = await release.value
+        XCTAssertTrue(released)
+        XCTAssertEqual(drained, ledger.snapshot)
+        XCTAssertEqual(drained?.peakEstimatedByteCount, 40)
+        XCTAssertEqual(drained?.liveLeaseCount, 0)
+        let retry = try ledger.admit(estimate(logical: 1, estimated: 1), to: .resident)
+        XCTAssertTrue(ledger.release(retry))
+        let done = try await ledger.waitForDrain(timeout: .zero)
+        XCTAssertEqual(done, ledger.snapshot)
+    }
+
+    func testCancellingDrainDoesNotReleaseAnotherOwnersLease() async throws {
+        let ledger = ResourceResidencyBudget(limits: try limits())
+        let lease = try ledger.admit(estimate(logical: 5, estimated: 10), to: .inFlightRetirement)
+        let wait = Task { try await ledger.waitForDrain(timeout: .seconds(1)) }
+        wait.cancel()
+        do {
+            _ = try await wait.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 1)
+        XCTAssertTrue(ledger.release(lease))
+    }
+
     func testBatchRetirementIsAtomicForInvalidLeasesAndCapacityFailure() throws {
         let ledger = ResourceResidencyBudget(limits: try limits(retirement: 90))
         let other = ResourceResidencyBudget(limits: try limits())

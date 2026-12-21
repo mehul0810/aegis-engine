@@ -530,13 +530,12 @@ extension ContinuityRoute {
                   history.withLock({ $0 }) == order + order else { throw RenderError.resources }
             pending = nil
             guard let ledger else { throw RouteResidency.Failure.missing }
-            for _ in 0..<100 where ledger.snapshot.liveLeaseCount > 0 {
-                try await Task.sleep(for: .milliseconds(5))
+            guard let end = try await ledger.waitForDrain(timeout: .milliseconds(500)) else {
+                print("Drain timed out, outstanding leases", ledger.snapshot.liveLeaseCount)
+                throw RouteResidency.Failure.leak
             }
-            let end = ledger.snapshot
             print("Peak estimated bytes", end.peakEstimatedByteCount, "outstanding", end.liveLeaseCount)
-            guard end.liveLeaseCount == 0, end.currentEstimatedByteCount == 0,
-                  end.inFlightRetirement.peakEstimatedByteCount >= 640 * 360 * 4
+            guard end.inFlightRetirement.peakEstimatedByteCount >= 640 * 360 * 4
             else { throw RouteResidency.Failure.leak }
             print("Session \(cycle + 1) rolled back, restarted, reset and drained")
         }

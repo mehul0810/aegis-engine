@@ -171,12 +171,9 @@ enum ReplaySessionCLI {
         guard await runtime.shutdownAndDrain(timeout: 5) == .drained, runtime.shutdown().completed else {
             throw Failure.drain
         }
-        guard let ledger else { throw Failure.drain }
-        for _ in 0..<100 where ledger.snapshot.liveLeaseCount > 0 {
-            try await Task.sleep(for: .milliseconds(5))
+        guard let ledger, try await ledger.waitForDrain(timeout: .milliseconds(500)) != nil else {
+            throw Failure.drain
         }
-        guard ledger.snapshot.liveLeaseCount == 0, ledger.snapshot.currentEstimatedByteCount == 0
-        else { throw Failure.drain }
         if let failure { throw failure }
         return images
     }

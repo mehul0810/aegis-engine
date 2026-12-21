@@ -232,7 +232,7 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
-    func testExternalTextureRemainsChargedDuringResizeRecovery() throws {
+    func testExternalTextureRemainsChargedDuringResizeRecovery() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device is required") }
         let probe = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
                                                      width: 64, height: 64, allocationBudgetBytes: 1_048_576)
@@ -248,8 +248,18 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
                                                                submissionsDrained: true))
         XCTAssertNotNil(texture)
         XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, cap)
-        texture = nil
         current = nil
+        let blocked = try await shared.waitForDrain(timeout: .milliseconds(10))
+        XCTAssertNil(blocked)
+        withExtendedLifetime(texture) {
+            XCTAssertNotNil(texture)
+            XCTAssertEqual(workingSet.targetBudget.reservedByteCount, cap)
+            XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, cap)
+        }
+        texture = nil
+        let drained = try await shared.waitForDrain(timeout: .milliseconds(500))
+        XCTAssertNotNil(drained)
+        XCTAssertEqual(workingSet.targetBudget.reservedByteCount, 0)
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
@@ -306,6 +316,10 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertEqual(frames.submittedCount, 1)
         XCTAssertEqual(frames.retiredCount, 1)
         XCTAssertNil(handle.resource)
+        // A retained-reference command can still hold a target through its
+        // completion callback. Require both ledgers to drain after it returns.
+        let drained = try await shared.waitForDrain(timeout: .milliseconds(500))
+        XCTAssertNotNil(drained)
         XCTAssertEqual(workingSet.targetBudget.reservedByteCount, 0)
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
         XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, 0)

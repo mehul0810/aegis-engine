@@ -25,11 +25,7 @@ final class Route4KCheck {
 
     static func run() async throws {
         let ledger = try await pairedSessions()
-        for _ in 0..<100 where ledger.snapshot.liveLeaseCount != 0 {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        let end = ledger.snapshot
-        guard end.currentEstimatedByteCount == 0, end.liveLeaseCount == 0 else {
+        guard let end = try await ledger.waitForDrain(timeout: .milliseconds(500)) else {
             throw RenderError.badCommand("4K control resources did not drain")
         }
         print("4K control outstanding leases", end.liveLeaseCount)

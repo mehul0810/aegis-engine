@@ -46,6 +46,18 @@ checks required identity and recovers the prefetch. Both debug sessions
 peaked at 15,672,144 estimated bytes and ended with zero leases. This is
 scripted shedding. No OS pressure delivery or physical memory claim is made.
 
+Frame retirement, runtime shutdown and the last Metal reference release
+can happen at different times. After stopping admission and dropping owned
+resources, the route, 4K control and replay use
+`try await ledger.waitForDrain(timeout: .milliseconds(500))`. The wait
+checks the shared budget immediately and at intervals of up to 5 ms of
+requested sleep. A late wake cannot certify a drain after the deadline.
+Success returns one snapshot with zero leases and zero logical
+and estimated bytes. A timeout returns `nil` and task cancellation throws.
+Neither frees a retained texture or forgives a charge. A caller sharing the
+ledger with other live sessions must coordinate their shutdown first.
+The snapshot cannot prevent later admission or certify physical GPU release.
+
 ## Bounded jobs
 
 The session uses one worker and two pending slots. A held worker makes the

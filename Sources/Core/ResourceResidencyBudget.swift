@@ -349,6 +349,30 @@ public final class ResourceResidencyBudget: @unchecked Sendable {
         return snapshotLocked()
     }
 
+    /// After stopping admission and dropping owned resources, wait for outstanding
+    /// owners to release their leases. Returns a point-in-time empty snapshot or
+    /// nil on timeout. Nonpositive timeouts check once. This never closes admission,
+    /// forces a release or waits for unrelated physical memory to return to the OS.
+    public func waitForDrain(timeout: Duration) async throws -> ResourceResidencyBudgetSnapshot? {
+        let start = ContinuousClock.now
+        while true {
+            try Task.checkCancellation()
+            let drained = lock.withLock { () -> ResourceResidencyBudgetSnapshot? in
+                guard records.isEmpty, currentLogicalBytes == 0, currentEstimatedBytes == 0 else { return nil }
+                return snapshotLocked()
+            }
+            try Task.checkCancellation()
+            if timeout <= .zero { return drained }
+            // A delayed wake must not credit a release observed after the deadline.
+            let elapsed = start.duration(to: .now)
+            guard timeout > elapsed else { return nil }
+            if let drained { return drained }
+            // Poll only during teardown. Keep lease release free of waiter lists
+            // and avoid blocking the executor that may own the last reference.
+            try await Task.sleep(for: min(.milliseconds(5), timeout - elapsed))
+        }
+    }
+
     /// Replace both readings and capture the ledger in one critical section.
     /// A failed read invalidates the current value but preserves its high-water mark.
     package func snapshot(processBytes: UInt64?, metalBytes: UInt64?) -> ResourceResidencyBudgetSnapshot {
