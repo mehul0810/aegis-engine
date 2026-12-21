@@ -2,6 +2,75 @@ import AegisPhysics
 import XCTest
 
 final class CharacterTraversalTests: XCTestCase {
+    func testCombinedTickDeliversContactsOnceAcrossInvalidInputAndRetry() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        try world.enableContactEvents()
+        _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [2, 0.5, 2], motion: .stationary)
+        _ = try world.createSphere(position: [0, 0.49, 0], radius: 0.5, motion: .dynamic)
+        let actor = try world.createCapsuleCharacter(feet: [1, 0, 0], radius: 0.3, cylinderHalfHeight: 0.5)
+        func advance(_ seconds: Float, jump: Float = 0) throws {
+            try world.step(seconds: seconds, moving: actor, horizontalVelocity: .zero,
+                           headingRadians: 0, jumpSpeed: jump)
+        }
+        try advance(1 / 60)
+        let grounded = try world.characterState(of: actor)
+        XCTAssertEqual(grounded.groundState, .onGround)
+        XCTAssertThrowsError(try advance(.nan)) { XCTAssertEqual($0 as? PhysicsError, .invalidInput) }
+        XCTAssertThrowsError(try advance(1 / 60, jump: -1)) { XCTAssertEqual($0 as? PhysicsError, .invalidInput) }
+        XCTAssertEqual(try world.characterState(of: actor), grounded)
+        try advance(1 / 60, jump: 4)
+        XCTAssertEqual(try world.characterState(of: actor).groundState, .inAir)
+        let batch = try world.drainContactEvents()
+        XCTAssertEqual(batch.discardedCount, 0)
+        XCTAssertEqual(batch.events.map(\.step), [1, 2])
+        XCTAssertEqual(batch.events.map(\.phase), [.began, .persisted])
+    }
+
+    func testCombinedTickRefusesBeforePushAndFinishesAcrossWatermark() throws {
+        let grant = max(PhysicsWorld.characterMoveScratchBoundBytes, PhysicsWorld.rigidStepScratchBoundBytes)
+        XCTAssertEqual(grant, PhysicsWorld.characterStepScratchBoundBytes)
+        let center: SIMD3<Float> = [0.56, 0.8, 0]
+        func run(combined: Bool) throws -> (PhysicsCharacterState, PhysicsTransform, SIMD3<Float>) {
+            let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+            let box = try world.createBox(position: center, halfExtent: [0.25, 0.8, 1], motion: .dynamic)
+            let actor = try world.createCapsuleCharacter(feet: .zero, radius: 0.3, cylinderHalfHeight: 0.5)
+            func tick(_ bytes: Int) throws {
+                try world.step(seconds: 1 / 60, moving: actor, horizontalVelocity: [3, 0, 0],
+                               headingRadians: 1, scratchBudgetBytes: bytes)
+            }
+            if combined {
+                let initial = try world.characterState(of: actor)
+                try world.setScratchWorkingLimit(bytes: 1)
+                XCTAssertThrowsError(try tick(grant - 1)) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+                XCTAssertEqual(try world.characterState(of: actor), initial)
+                XCTAssertEqual(try world.velocity(at: center, of: box), .zero)
+                XCTAssertEqual(world.peakScratchBytes, 0)
+                try tick(grant)
+                XCTAssertTrue(world.needsScratchRecovery)
+                let pushed = try world.characterState(of: actor)
+                let body = try world.transform(of: box)
+                XCTAssertGreaterThan(body.position.x, center.x)
+                XCTAssertThrowsError(try tick(grant)) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+                XCTAssertEqual(try world.characterState(of: actor), pushed)
+                XCTAssertEqual(try world.transform(of: box), body)
+                try world.setScratchWorkingLimit(bytes: world.peakScratchBytes)
+                try tick(grant)
+            } else {
+                for _ in 0..<2 {
+                    try world.moveCharacter(actor, horizontalVelocity: [3, 0, 0], headingRadians: 1, seconds: 1 / 60)
+                    try world.step(seconds: 1 / 60)
+                }
+            }
+            return (try world.characterState(of: actor), try world.transform(of: box),
+                    try world.velocity(at: center, of: box))
+        }
+        let expected = try run(combined: false)
+        let recovered = try run(combined: true)
+        XCTAssertEqual(recovered.0, expected.0)
+        XCTAssertEqual(recovered.1, expected.1)
+        XCTAssertEqual(recovered.2, expected.2)
+    }
+
     func testLocalContactLimitIncludesPeersAndRefusesBeforePush() throws {
         let limit = PhysicsWorld.maximumCharacterHits
         XCTAssertEqual(limit, 128)
@@ -30,14 +99,18 @@ final class CharacterTraversalTests: XCTestCase {
     }
 
     func testOverflowDuringMovementRequiresRebuild() throws {
-        func traverse(walls: Int) throws {
+        func traverse(walls: Int, combined: Bool = false) throws {
             let world = try PhysicsWorld(maxBodies: walls, gravity: .zero)
             for _ in 0..<walls {
                 _ = try world.createBox(position: [1, 0, 0], halfExtent: [0.1, 2, 2], motion: .stationary)
             }
             let actor = try world.createCapsuleCharacter(feet: .zero, radius: 0.3, cylinderHalfHeight: 0.5)
             func move() throws {
-                try world.moveCharacter(actor, horizontalVelocity: [20, 0, 2], headingRadians: 0, seconds: 0.05)
+                if combined {
+                    try world.step(seconds: 0.05, moving: actor, horizontalVelocity: [20, 0, 2], headingRadians: 0)
+                } else {
+                    try world.moveCharacter(actor, horizontalVelocity: [20, 0, 2], headingRadians: 0, seconds: 0.05)
+                }
             }
             if walls > PhysicsWorld.maximumCharacterHits {
                 for operation in [move, { _ = try world.characterState(of: actor) },
@@ -52,6 +125,7 @@ final class CharacterTraversalTests: XCTestCase {
             }
         }
         try traverse(walls: PhysicsWorld.maximumCharacterHits + 1)
+        try traverse(walls: PhysicsWorld.maximumCharacterHits + 1, combined: true)
         try traverse(walls: PhysicsWorld.maximumCharacterHits)
     }
 

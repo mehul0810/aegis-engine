@@ -90,6 +90,8 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// Conservative temporary stack grant for a single capsule move, including
     /// stair and floor probes. Excludes persistent contacts and heap allocations.
     public static let characterMoveScratchBoundBytes = Int(aegis_physics_character_move_scratch_bound())
+    /// A capsule move and rigid update run serially on the same temporary stack.
+    public static let characterStepScratchBoundBytes = max(characterMoveScratchBoundBytes, rigidStepScratchBoundBytes)
     /// Raw hits per capsule contact query, including sensors and other capsules.
     public static let maximumCharacterHits = Int(AEGIS_PHYSICS_MAX_CHARACTER_HITS)
     private let lock = NSLock()
@@ -414,6 +416,32 @@ public final class PhysicsWorld: @unchecked Sendable {
                               seconds: Float, scratchBudgetBytes: Int) throws {
         lock.lock()
         defer { lock.unlock() }
+        try moveCharacterLocked(character, horizontalVelocity: horizontalVelocity, headingRadians: headingRadians,
+                                jumpSpeed: jumpSpeed, seconds: seconds, scratchBudgetBytes: scratchBudgetBytes,
+                                requiredBytes: Self.characterMoveScratchBoundBytes)
+    }
+
+    /// Advance one capsule and the entire rigid world once under the same lock.
+    /// A capacity refusal consumes neither operation. A successful tick can cross
+    /// the working watermark, in which case restore it before the next tick.
+    /// Do not call step again for this tick. Rebuild on simulationFailed.
+    public func step(seconds: Float, moving character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
+                     headingRadians: Float, jumpSpeed: Float = 0,
+                     scratchBudgetBytes: Int = PhysicsWorld.characterStepScratchBoundBytes) throws {
+        let workerLimit = scheduling.currentLimit
+        lock.lock()
+        defer { lock.unlock() }
+        try moveCharacterLocked(character, horizontalVelocity: horizontalVelocity, headingRadians: headingRadians,
+                                jumpSpeed: jumpSpeed, seconds: seconds, scratchBudgetBytes: scratchBudgetBytes,
+                                requiredBytes: Self.characterStepScratchBoundBytes)
+        // The grant covered both phases. Checking the watermark again after
+        // transferring impulses could turn a partial tick into a retry.
+        try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
+    }
+
+    private func moveCharacterLocked(_ character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
+                                     headingRadians: Float, jumpSpeed: Float, seconds: Float,
+                                     scratchBudgetBytes: Int, requiredBytes: Int) throws {
         guard Self.valid(horizontalVelocity, limit: 100), abs(horizontalVelocity.y) <= 1.0e-4,
               headingRadians.isFinite, abs(headingRadians) <= 100_000,
               jumpSpeed.isFinite, (0...20).contains(jumpSpeed),
@@ -421,7 +449,7 @@ public final class PhysicsWorld: @unchecked Sendable {
             throw PhysicsError.invalidInput
         }
         let record = try find(character)
-        guard scratchBudgetBytes >= Self.characterMoveScratchBoundBytes else { throw PhysicsError.capacityReached }
+        guard scratchBudgetBytes >= requiredBytes else { throw PhysicsError.capacityReached }
         try admitSolver()
         let result = aegis_physics_try_move_character(native, record.native, Self.vector(horizontalVelocity),
                                                       headingRadians, jumpSpeed, seconds)
@@ -758,6 +786,10 @@ public final class PhysicsWorld: @unchecked Sendable {
         if let (body, value) = impulse {
             try applyImpulseLocked(value, to: body)
         }
+        try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
+    }
+
+    private func advanceRigidLocked(seconds: Float, workerLimit: Int) throws {
         let threshold: UInt32
         switch scheduling {
         case .serial: threshold = 1

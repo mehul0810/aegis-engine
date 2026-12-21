@@ -53,8 +53,13 @@ display quality, throughput or default renderer change follows from this check.
    direction change, then retry each with the exact bound. At tick 24, add a
    288-triangle floor patch in the spare slot. With the full grant, require
    [contact refusal](../adr/0235-capsule-contact-admission.md) without a state
-   change, remove the patch and resume on the original floor. Native exhaustion
-   and fatal paths remain untested.
+   change, remove the patch and resume on the original floor. Compare
+   separate movement and rigid calls with [one combined tick](../adr/0236-character-physics-tick.md).
+   Use two 1/120 s clock advances per tick. Match both retry runs against the
+   uninterrupted baseline. In each, refuse a grant short by one byte at
+   ticks 0 and 60 and retry the second half with that API's exact grant.
+   Both contact and grant refusal must preserve the pending half tick.
+   Native exhaustion and fatal paths remain untested.
 7. **Opening (#74).** Match open, disabled and grazing diffuse fractions to a
    128 by 128 midpoint integral within 0.002. The directional light changes the
    interior readback. Disabled means zero contribution. GI is outside scope.
