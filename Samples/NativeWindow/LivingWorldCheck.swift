@@ -41,6 +41,13 @@ enum LivingWorldCheck {
             return try Generation(manifest: manifest, render: .init(manifest: manifest, payload: 0),
                 collision: .init(manifest: manifest, payload: 0), walkability: .init(manifest: manifest, payload: grid))
         }
+        // Simulate cooking one summary at a time before the active window exists.
+        let summaries = try manifests.dropFirst().map { manifest -> Grid.Summary in
+            let request = Window.Request(id: manifest.sectorID, origin: manifest.origin,
+                residentBytes: manifest.residentBytes, generationID: manifest.generationID)
+            guard let summary = Grid.Summary(try load(request), endpoints: [[1, 0]]) else { throw Failure.setup }
+            return summary
+        }
         try window.reconcile(requests, validate: Generation.matches, load: load)
         let route = Grid.discover(in: window, from: .init(id: 1, generationID: 1), cell: .zero,
                                   to: .init(id: 3, generationID: 1), cell: [1, 0],
@@ -52,23 +59,26 @@ enum LivingWorldCheck {
             let east = manifests[3]
             let shifted = Array(requests.dropFirst()) + [Window.Request(id: east.sectorID, origin: east.origin,
                 residentBytes: east.residentBytes, generationID: east.generationID)]
-            do {
-                // A stale loader hands back the adjacent sector instead of the requested one.
-                try window.reconcile(shifted, validate: Generation.matches) { _ in try load(requests[2]) }
-                throw Failure.route
-            } catch Window.Rejection.payloadDoesNotMatchRequest {
-                guard window.residentCount == 2, window.residentBytes == 1024,
-                      window.payload(for: 2) != nil, window.payload(for: 3) != nil,
-                      window.payload(for: 4) == nil else { throw Failure.route }
-            }
             var loads = [UInt64]()
             func reload(_ request: Window.Request) throws -> Generation {
                 loads.append(request.id)
                 return try load(request)
             }
-            try window.reconcile(shifted, validate: Generation.matches, load: reload)
-            guard loads == [4], window.residentBytes == 1536 else { throw Failure.route }
-            try roundTrip(page, in: window)
+            try roundTrip(page, in: &window, summaries: summaries) { current, plan in
+                do {
+                    // A stale loader returns the adjacent sector. The walker must wait.
+                    try current.reconcile(shifted, validate: Generation.matches) { _ in try load(requests[2]) }
+                    throw Failure.route
+                } catch Window.Rejection.payloadDoesNotMatchRequest {
+                    guard current.residentCount == 2, current.residentBytes == 1024,
+                          current.payload(for: 2) != nil, current.payload(for: 3) != nil,
+                          current.payload(for: 4) == nil,
+                          plan.leg(in: current, at: 1, from: plan.sectors[1], cell: .zero,
+                                   maximumExpansions: 2) == .unavailable else { throw Failure.route }
+                }
+                try current.reconcile(shifted, validate: Generation.matches, load: reload)
+                guard loads == [4], current.residentBytes == 1536 else { throw Failure.route }
+            }
             try window.reconcile(requests, validate: Generation.matches, load: reload)
             guard loads == [4, 1], window.residentBytes == 1536, window.payload(for: 4) == nil,
                   case .path(_, 5) = Grid.discover(in: window, from: .init(id: 3, generationID: 1), cell: [1, 0],
@@ -79,20 +89,31 @@ enum LivingWorldCheck {
     }
 
     /// Sector 3 is the shared conflict zone. The walker leaves it before the lane opens.
-    private static func roundTrip(_ page: WorldStatePage, in window: Window) throws {
+    private static func roundTrip(_ page: WorldStatePage, in window: inout Window, summaries: [Grid.Summary],
+                                  shift: (inout Window, Grid.Corridor) throws -> Void) throws {
         guard let walker = page.deltas[1], walker == .init(cell: 2, value: 3),
               let drive = PlanarVehicleMotion.Configuration(forwardSpeedLimit: 1, reverseSpeedLimit: 1,
                 forwardAcceleration: 2, reverseAcceleration: 2, brakingAcceleration: 2,
                 rollingResistance: 0, linearDrag: 0, quadraticDrag: 0, directionChangeDelay: 0, poweredTaper: 0),
               var vehicle = PlanarVehicleMotion.State() else { throw Failure.setup }
-        func steps(from: UInt64, to: UInt64) throws -> [UInt64] {
-            let result = Grid.discover(in: window, from: .init(id: from, generationID: 1), cell: [1, 0],
-                to: .init(id: to, generationID: 1), cell: [1, 0], maximumRegions: 3, maximumExpansions: 5)
-            guard case let .path(segments, _) = result else { throw Failure.route }
-            return segments.flatMap { segment in segment.cells.map { _ in segment.sector.id } }
+        func itinerary(from: UInt64, to: UInt64) throws -> Grid.Corridor {
+            guard case let .corridor(plan) = Grid.plan(in: summaries,
+                from: .init(id: from, generationID: 1), cell: [1, 0],
+                to: .init(id: to, generationID: 1), cell: [1, 0], maximumRegions: 3),
+                plan.sectors.count == 3 else { throw Failure.route }
+            return plan
         }
-        let out = try steps(from: walker.cell, to: 4)
-        guard out == [2, 3, 3, 4, 4] else { throw Failure.route }
+        typealias Position = (sector: Grid.Sector, cell: Grid.Cell)
+        func steps(_ plan: Grid.Corridor, index: Int, from position: Position) throws -> [Position] {
+            let result = plan.leg(in: window, at: index, from: position.sector,
+                                  cell: position.cell, maximumExpansions: 2)
+            guard case let .path(segments, _) = result else { throw Failure.route }
+            return segments.flatMap { segment in segment.cells.map { (segment.sector, $0) } }
+        }
+        let plan = try itinerary(from: walker.cell, to: 4)
+        var position: Position = (.init(id: walker.cell, generationID: 1), [1, 0])
+        var out = try steps(plan, index: 0, from: position)
+        guard window.payload(for: 4) == nil, out.map({ $0.sector.id }) == [2, 3] else { throw Failure.route }
         var roster = try PopulationRoster(capacity: 2, maximumPerCell: 2, maximumChanges: 2)
         try roster.apply(tick: page.tick, spawning: [.init(id: 1, cell: walker.cell), .init(id: 2, cell: 2)])
         var gate = try IntersectionControl(movements: [.init(id: 1, kind: .crossing, zones: 1, priority: 1),
@@ -101,6 +122,14 @@ enum LivingWorldCheck {
         var x: Float = 2.5
         var tick = page.tick
         for second in 1...7 {
+            if second == 2 {
+                guard roster.cell(of: 1) == 3 else { throw Failure.route }
+                try shift(&window, plan)
+                out += try steps(plan, index: 1, from: position).dropFirst()
+            } else if second == 4 {
+                out += try steps(plan, index: 2, from: position).dropFirst()
+                guard out.map({ $0.sector.id }) == [2, 3, 3, 4, 4] else { throw Failure.route }
+            }
             tick += 1
             let arrivals: [IntersectionControl.Request] = second == 1
                 ? [.init(agent: 2, movement: 2), .init(agent: 1, movement: 1)] : []
@@ -117,7 +146,8 @@ enum LivingWorldCheck {
                 x += next.speed * 0.1
             }
             let lane = UInt64(x / 2) + 1
-            let pedestrian = out[min(second, out.count - 1)]
+            position = out[min(second, out.count - 1)]
+            let pedestrian = position.sector.id
             guard driving || x == 2.5, window.payload(for: lane) != nil,
                   lane != 3 || pedestrian != 3 else { throw Failure.conflict }
             let moves: [PopulationRoster.Member] = [.init(id: 1, cell: pedestrian), .init(id: 2, cell: lane)]
@@ -127,12 +157,18 @@ enum LivingWorldCheck {
               try gate.advance(tick: tick + 1, green: [], cleared: active).active.isEmpty else { throw Failure.state }
         tick += 1
         try roster.apply(tick: tick, despawning: [2])
-        let back = try steps(from: 4, to: walker.cell)
-        guard back == [4, 4, 3, 3, 2] else { throw Failure.route }
-        for cell in back.dropFirst() {
-            tick += 1
-            if roster.cell(of: 1) != cell { try roster.apply(tick: tick, moving: [.init(id: 1, cell: cell)]) }
+        let returning = try itinerary(from: 4, to: walker.cell)
+        var back = [position.sector.id]
+        for index in returning.sectors.indices {
+            for next in try steps(returning, index: index, from: position).dropFirst() {
+                tick += 1
+                let cell = next.sector.id
+                if roster.cell(of: 1) != cell { try roster.apply(tick: tick, moving: [.init(id: 1, cell: cell)]) }
+                position = next
+                back.append(cell)
+            }
         }
+        guard back == [4, 4, 3, 3, 2], position.cell == returning.goal else { throw Failure.route }
         guard roster.members == [.init(id: 1, cell: walker.cell)] else { throw Failure.state }
     }
 
@@ -511,6 +547,6 @@ enum LivingWorldCheck {
         _ = try path(continuing: page)
         let count = page.lastIssuedID
         let report = page.knowledge.isEmpty ? "legacy route" : "1 remembered call, 1 acknowledgement, departed call dismissed"
-        print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, \(count) dormant events, 5 spatial cues, \(report)\(social).")
+        print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, \(count) dormant events, 5 spatial cues, 1 unloaded destination, \(report)\(social).")
     }
 }

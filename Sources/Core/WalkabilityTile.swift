@@ -213,7 +213,7 @@ public struct SectorWalkability: Sendable {
             let grid = active.walkability.payload
             if index > 0 {
                 let seam = WorldSectorSeam(id: seamIDs[index - 1], neighborSectorID: sectors[index - 1].id)
-                guard active.manifest.seams.contains(seam),
+                guard active.manifest.hasSeam(seam),
                       let arrival = grid.portals[seam] else { return .invalidCorridor }
                 entry = arrival
                 guard used < maximumExpansions else { return .outOfBudget }
@@ -222,7 +222,7 @@ public struct SectorWalkability: Sendable {
             var exit = goal
             if index < seamIDs.count {
                 let seam = WorldSectorSeam(id: seamIDs[index], neighborSectorID: sectors[index + 1].id)
-                guard active.manifest.seams.contains(seam),
+                guard active.manifest.hasSeam(seam),
                       let departure = grid.portals[seam] else { return .invalidCorridor }
                 exit = departure
             }
@@ -241,6 +241,94 @@ public struct SectorWalkability: Sendable {
 }
 
 extension SectorWalkability {
+    /// Extract during loading or cooking. Keep only portal connectivity and
+    /// selected endpoint cells, never the tile or its render/collision payload.
+    public struct Summary: Sendable {
+        public let sector: Sector
+        fileprivate let links: [WorldSectorSeam: Int]
+        fileprivate let endpoints: [Cell: Int]
+
+        public init?<Render, Collision>(_ generation: WorldSectorGeneration<Render, Collision, SectorWalkability>,
+                                       endpoints: [Cell] = []) {
+            guard endpoints.count <= 64 else { return nil }
+            let grid = generation.walkability.payload
+            var selected: [Cell: Int] = [:]
+            for cell in endpoints {
+                guard let region = grid.regions[cell], selected[cell] == nil else { return nil }
+                selected[cell] = region
+            }
+            var links: [WorldSectorSeam: Int] = [:]
+            for seam in generation.manifest.seams {
+                if let cell = grid.portals[seam] { links[seam] = grid.regions[cell] }
+            }
+            sector = Sector(id: generation.manifest.sectorID, generationID: generation.manifest.generationID)
+            self.links = links
+            self.endpoints = selected
+        }
+    }
+
+    public enum Plan: Equatable, Sendable {
+        case corridor(Corridor)
+        case unavailable, unreachable, outOfBudget
+    }
+
+    /// A request itinerary only. Resolve each leg against the current window
+    /// before motion. Do not retain permission to cross after a window change.
+    public struct Corridor: Equatable, Sendable {
+        public let sectors: [Sector]
+        public let seamIDs: [UInt64]
+        public let start: Cell
+        public let goal: Cell
+
+        /// One leg per sector. Cross to the next arrival cell, or finish
+        /// within the destination. Advance index only after actual arrival.
+        public func leg<Render, Collision>(
+            in window: WorldSectorWindow<UInt64, WorldSectorGeneration<Render, Collision, SectorWalkability>>,
+            at index: Int, from sector: Sector, cell: Cell, maximumExpansions: UInt
+        ) -> Result {
+            guard sectors.indices.contains(index), sectors[index] == sector else { return .invalidCorridor }
+            func portal(_ current: Sector, _ neighbor: Sector, _ seam: UInt64) -> Cell? {
+                guard let active = window.payload(for: current.id),
+                      active.manifest.sectorID == current.id, active.manifest.generationID == current.generationID,
+                      window.payload(for: current.id, generationID: current.generationID) != nil else { return nil }
+                let link = WorldSectorSeam(id: seam, neighborSectorID: neighbor.id)
+                guard active.manifest.hasSeam(link) else { return nil }
+                return active.walkability.payload.portals[link]
+            }
+            if index == 0 {
+                guard cell == start else { return .invalidCorridor }
+            } else {
+                guard let entry = portal(sector, sectors[index - 1], seamIDs[index - 1]) else { return .unavailable }
+                guard entry == cell else { return .invalidCorridor }
+            }
+            if index == seamIDs.count {
+                return SectorWalkability.route(in: window, through: [sector], seamIDs: [],
+                                               from: cell, to: goal, maximumExpansions: maximumExpansions)
+            }
+            let next = sectors[index + 1], seam = seamIDs[index]
+            guard let arrival = portal(next, sector, seam) else { return .unavailable }
+            return SectorWalkability.route(in: window, through: [sector, next], seamIDs: [seam],
+                                           from: cell, to: arrival, maximumExpansions: maximumExpansions)
+        }
+    }
+
+    /// Plan across a bounded set of summaries even when tiles are not loaded.
+    /// Missing endpoints or ambiguous generations cannot authorize a corridor.
+    public static func plan(in summaries: [Summary], from source: Sector, cell start: Cell,
+                            to destination: Sector, cell goal: Cell, maximumRegions: Int) -> Plan {
+        guard summaries.count <= 256, (1...256).contains(maximumRegions) else { return .outOfBudget }
+        var index: [UInt64: Summary] = [:]
+        for summary in summaries {
+            guard index.updateValue(summary, forKey: summary.sector.id) == nil else { return .unavailable }
+        }
+        guard let first = index[source.id], first.sector == source, let initial = first.endpoints[start],
+              let last = index[destination.id], last.sector == destination, let target = last.endpoints[goal]
+        else { return .unavailable }
+        return search(from: source, start: start, initial: initial, to: destination, goal: goal,
+                      target: target, maximumRegions: maximumRegions, lookup: { index[$0] },
+                      identity: { $0.sector }, seams: { Array($0.links.keys) }, component: { $0.links[$1] })
+    }
+
     private struct Region: Hashable {
         let sector: UInt64
         let component: Int
@@ -266,6 +354,29 @@ extension SectorWalkability {
         else { return .unavailable }
         guard let initial = first.walkability.payload.regions[start],
               let target = last.walkability.payload.regions[goal] else { return .unreachable }
+        let result = search(from: source, start: start, initial: initial, to: destination, goal: goal,
+                            target: target, maximumRegions: maximumRegions, lookup: resident,
+                            identity: { Sector(id: $0.manifest.sectorID, generationID: $0.manifest.generationID) },
+                            seams: { $0.manifest.seams }, component: { active, seam in
+            let grid = active.walkability.payload
+            guard active.manifest.hasSeam(seam), let cell = grid.portals[seam] else { return nil }
+            return grid.regions[cell]
+        })
+        switch result {
+        case .unavailable: return .unavailable
+        case .unreachable: return .unreachable
+        case .outOfBudget: return .outOfBudget
+        case .corridor(let path):
+            return route(in: window, through: path.sectors, seamIDs: path.seamIDs,
+                         from: start, to: goal, maximumExpansions: maximumExpansions)
+        }
+    }
+
+    private static func search<Node>(
+        from source: Sector, start: Cell, initial: Int, to destination: Sector, goal: Cell,
+        target: Int, maximumRegions: Int, lookup: (UInt64) -> Node?, identity: (Node) -> Sector,
+        seams: (Node) -> [WorldSectorSeam], component: (Node, WorldSectorSeam) -> Int?
+    ) -> Plan {
         let root = Region(sector: source.id, component: initial)
         let end = Region(sector: destination.id, component: target)
         var queue = [root]
@@ -281,27 +392,24 @@ extension SectorWalkability {
                 var seams = [UInt64]()
                 while let (prior, seam) = parent[current] {
                     guard sectors.count < 65 else { return .outOfBudget }
-                    guard let previous = resident(prior.sector) else { return .unavailable }
-                    sectors.append(.init(id: prior.sector, generationID: previous.manifest.generationID))
+                    guard let previous = lookup(prior.sector) else { return .unavailable }
+                    sectors.append(identity(previous))
                     seams.append(seam)
                     current = prior
                 }
-                return route(in: window, through: sectors.reversed(), seamIDs: seams.reversed(),
-                             from: start, to: goal, maximumExpansions: maximumExpansions)
+                return .corridor(Corridor(sectors: sectors.reversed(), seamIDs: seams.reversed(),
+                                          start: start, goal: goal))
             }
-            guard let active = resident(node.sector) else { return .unavailable }
-            let grid = active.walkability.payload
-            let ordered = active.manifest.seams.sorted { ($0.neighborSectorID, $0.id) < ($1.neighborSectorID, $1.id) }
+            guard let active = lookup(node.sector) else { return .unavailable }
+            let ordered = seams(active).sorted { ($0.neighborSectorID, $0.id) < ($1.neighborSectorID, $1.id) }
             for seam in ordered {
-                guard let exit = grid.portals[seam], grid.regions[exit] == node.component else { continue }
-                guard let neighbor = resident(seam.neighborSectorID) else {
+                guard component(active, seam) == node.component else { continue }
+                guard let neighbor = lookup(seam.neighborSectorID) else {
                     incomplete = true
                     continue
                 }
                 let reverse = WorldSectorSeam(id: seam.id, neighborSectorID: node.sector)
-                let arrival = neighbor.walkability.payload
-                guard neighbor.manifest.seams.contains(reverse), let entry = arrival.portals[reverse],
-                      let component = arrival.regions[entry] else { continue }
+                guard let component = component(neighbor, reverse) else { continue }
                 let next = Region(sector: seam.neighborSectorID, component: component)
                 if next == root || parent[next] != nil { continue }
                 guard queue.count < maximumRegions else { return .outOfBudget }

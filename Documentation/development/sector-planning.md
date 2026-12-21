@@ -27,5 +27,41 @@ generation. Portals are game-authored and can join nonadjacent volumes.
 
 Use `swift test --filter 'WalkabilityTileTests|SectorPredictionTests'`
 to exercise reversal, remote origins, re-entry, unload and replacement.
-Runtime navigation mesh generation and long-distance route planning outside
-the resident window remain open under #82.
+
+## Routes through unloaded sectors
+
+For a journey extending beyond the active window, extract a
+`SectorWalkability.Summary` from each validated generation during cooking
+or loading. Supply up to 64 distinct walkable endpoint cells per summary.
+Only an origin or destination needs its endpoint listed. Intermediate
+sectors need their reciprocal portal connectivity. The summary retains
+a sector ID, generation ID and connected-component numbers for up to 64
+portals and 64 endpoints. It holds no tile or other generation payload.
+
+Pass up to 256 unique summaries to `SectorWalkability.plan`. Select a
+bounded district for each request. The shared search uses the same region
+budget, crossing limit and deterministic ties as `discover`. A successful
+corridor minimizes crossings within the supplied graph. It can omit a
+shortcut outside that graph. Duplicate IDs, unregistered endpoints and
+wrong endpoint generations yield `.unavailable`. An unresolved neighbor
+on an exhausted search also gives `.unavailable`. A complete disconnected
+search gives `.unreachable`. Budget exhaustion returns no partial itinerary.
+
+A corridor alone grants no movement. Use its sector IDs and generations
+to request the current and next tiles. Start at index zero and pass the
+actor's actual sector and cell to `corridor.leg`. The entry must match the
+start or the previous crossing's arrival cell. The existing bounded local
+search checks the live generations and both sides of each seam. One leg
+finishes at the arrival cell of the next sector. The last leg stays within
+the destination and finishes at the goal. Consecutive legs include their
+shared endpoint. Charge the returned expansions to the caller's budget.
+Advance the index only after reaching the end of the leg.
+
+Keep the window stable while following a leg. Stop on unload, retain the
+actual actor state and retry after admission. Refresh summaries and replan
+on generation change, deviation or a changed blocker. Never reuse a
+generation ID for different cells or seams. Simulation and collision
+remain authoritative. The [district crossing](living-world.md) exercises
+a rejected load and retry. Geometry-derived navigation meshes, durable
+itineraries, shared scheduling across districts and independent gameplay
+qualification remain open under #82.

@@ -109,6 +109,8 @@ public struct WorldSectorManifest: Equatable, Sendable {
         self.origin.relative(to: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
     }
 
+    func hasSeam(_ seam: WorldSectorSeam) -> Bool { seamSet.contains(seam) }
+
     public func connects(to other: Self) -> Bool {
         guard version == other.version, sectorID != other.sectorID else { return false }
         return seams.contains { seam in
