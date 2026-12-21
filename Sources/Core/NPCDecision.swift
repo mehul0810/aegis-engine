@@ -258,7 +258,9 @@ public struct NPCDecision: Sendable {
             self.tick = tick
             self.capacity = capacity
             self.memoryTicks = memoryTicks
-            self.observations = observations
+            // A regional save can retain hundreds of knowledge records while
+            // a worker runs. Do not pin a caller's oversized scratch buffer.
+            self.observations = observations.capacity > 64 ? observations.map { $0 } : observations
         }
     }
     public enum Route: Equatable, Sendable {

@@ -7,35 +7,53 @@ import Foundation
 public final class CheckpointWriter {
     public enum Failure: Error { case busy }
     public static let minimumReservation = 1_048_576
-    private let store: CheckpointStore
-    private let jobs: EngineJobSystem
-    private let estimatedMemoryBytes: Int
+    private let publication: CheckpointPublication
     private let validate: @Sendable (Data) throws -> Void
-    private var last: EngineJobHandle<Void>?
 
     /// Include the validator's captures and temporary allocations in the estimate.
     /// Validation runs on a worker for both the new and the prior payload.
     public init(store: CheckpointStore, jobs: EngineJobSystem,
                 estimatedMemoryBytes: Int, validate: @escaping @Sendable (Data) throws -> Void) throws {
-        guard estimatedMemoryBytes >= Self.minimumReservation else {
-            throw EngineJobSystemError.invalidMemoryEstimate
-        }
-        self.store = store
-        self.jobs = jobs
-        self.estimatedMemoryBytes = estimatedMemoryBytes
+        publication = try CheckpointPublication(store: store, jobs: jobs,
+            estimatedMemoryBytes: estimatedMemoryBytes, minimum: Self.minimumReservation)
         self.validate = validate
     }
 
     /// Copies at most 64 KiB. Never waits for storage or queues a second save.
     /// Retain the handle and check its outcome before acknowledging the save.
     public func submit(_ payload: Data) throws -> EngineJobHandle<Void> {
-        guard last == nil || last?.outcome != nil else { throw Failure.busy }
-        guard (1...CheckpointStore.maximumPayload).contains(payload.count) else {
-            throw CheckpointStore.Failure.invalid
+        try publication.submit {
+            guard (1...CheckpointStore.maximumPayload).contains(payload.count) else {
+                throw CheckpointStore.Failure.invalid
+            }
+            let snapshot = payload.withUnsafeBytes { Data($0) }
+            return { [validate] store in
+                try store.save(snapshot, validate: validate, beforePublish: { try Task.checkCancellation() })
+            }
         }
-        let snapshot = payload.withUnsafeBytes { Data($0) }
-        let handle = try jobs.submitPublication(estimatedMemoryBytes: estimatedMemoryBytes) { [store, validate] in
-            try store.save(snapshot, validate: validate, beforePublish: { try Task.checkCancellation() })
+    }
+}
+
+/// Shared admission for raw and regional saves. Build the snapshot only after
+/// checking the previous operation, without exposing a generic writer to games.
+final class CheckpointPublication {
+    private let store: CheckpointStore
+    private let jobs: EngineJobSystem
+    private let estimatedMemoryBytes: Int
+    private var last: EngineJobHandle<Void>?
+
+    init(store: CheckpointStore, jobs: EngineJobSystem, estimatedMemoryBytes: Int, minimum: Int) throws {
+        guard estimatedMemoryBytes >= minimum else { throw EngineJobSystemError.invalidMemoryEstimate }
+        self.store = store
+        self.jobs = jobs
+        self.estimatedMemoryBytes = estimatedMemoryBytes
+    }
+
+    func submit(_ prepare: () throws -> @Sendable (CheckpointStore) throws -> Void) throws -> EngineJobHandle<Void> {
+        guard last == nil || last?.outcome != nil else { throw CheckpointWriter.Failure.busy }
+        let operation = try prepare()
+        let handle = try jobs.submitPublication(estimatedMemoryBytes: estimatedMemoryBytes) { [store] in
+            try operation(store)
         }
         last = handle
         return handle

@@ -522,7 +522,7 @@ enum LivingWorldCheck {
     // Both pages are at the crossing tick. Persist the queued work before
     // moving it, so a restart can replay the transfer from either generation.
     private static func returnHome(west: WorldStatePage, east: WorldStatePage, cell: UInt64,
-                                   arguments: [String]) throws -> (WorldStateGroup, String) {
+                                   arguments: [String]) async throws -> (WorldStateGroup, String) {
         var home = west, away = east
         let due = home.tick + 1
         try home.enqueue(id: 6, tick: due, entity: 4, value: 1)
@@ -536,16 +536,36 @@ enum LivingWorldCheck {
         }
         let expected = try crossing(before)
         var result = expected
+        var candidate: WorldStateGroup?
         var report = ", 1 return"
         if let mode = arguments.first.flatMap(ReturnMode.init(rawValue:)) {
             let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
             if mode != .restore && mkdir(directory.path, 0o700) != 0 { throw Failure.storage }
             let store = try CheckpointStore(directory: directory)
-            if mode != .restore {
+            if mode == .record {
+                let bytes = WorldStateGroup.Writer.minimumReservation
+                guard let configuration = EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
+                    maximumQueuedJobs: 1, maximumOutstandingMemoryBytes: bytes) else { throw Failure.setup }
+                let jobs = EngineJobSystem(configuration: configuration)
+                do {
+                    let writer = try WorldStateGroup.Writer(store: store, jobs: jobs, estimatedMemoryBytes: bytes)
+                    try await writer.submit(before, replacing: nil).value()
+                    let ticket = try writer.submit(expected, replacing: before)
+                    // Advance a private candidate while storage owns the crossing snapshot.
+                    candidate = try deliverReturnEvents(expected, cell: cell, due: due)
+                    try await ticket.value()
+                } catch {
+                    await jobs.shutdown()
+                    throw error
+                }
+                await jobs.shutdown()
+                guard jobs.metrics.succeededCount == 2, jobs.metrics.reservedMemoryBytes == 0 else {
+                    throw Failure.storage
+                }
+                report += " via regional writer"
+            } else if mode == .interrupt {
                 try before.save(to: store, replacing: nil)
-                try expected.save(to: store, replacing: before, beforePublish: {
-                    if mode == .interrupt { _exit(73) }
-                })
+                try expected.save(to: store, replacing: before, beforePublish: { _exit(73) })
             }
             guard let saved = try WorldStateGroup.load(from: store) else { throw Failure.storage }
             if saved == before && mode == .restore {
@@ -556,7 +576,14 @@ enum LivingWorldCheck {
             }
             guard result == expected else { throw Failure.storage }
         }
-        // Continue from the loaded group. A one-event budget must deliver
+        let continued = try deliverReturnEvents(result, cell: cell, due: due)
+        if let candidate, candidate != continued { throw Failure.storage }
+        return (continued, report + ", 2 ordered return events")
+    }
+
+    private static func deliverReturnEvents(_ result: WorldStateGroup, cell: UInt64,
+                                            due: UInt64) throws -> WorldStateGroup {
+        // A one-event budget must deliver
         // the resident's event first, then the transferred event exactly once.
         guard var owner = result.pages[1], var other = result.pages[2], other.pending.isEmpty,
               owner.deltas[1] == .init(cell: cell, value: 7),
@@ -567,11 +594,11 @@ enum LivingWorldCheck {
               owner.deltas[1]?.value == 9, owner.pending.isEmpty,
               try owner.advance(to: due, maximumEvents: 1, apply: { _, _ in throw Failure.state })
         else { throw Failure.state }
-        return (try WorldStateGroup([owner, other]), report + ", 2 ordered return events")
+        return try WorldStateGroup([owner, other])
     }
 
-    static func run(_ arguments: [String]) throws {
-        do { try execute(arguments) }
+    static func run(_ arguments: [String]) async throws {
+        do { try await execute(arguments) }
         catch let error as DemoArgumentsError { throw error }
         catch let error as Failure { throw error }
         catch is CocoaError { throw Failure.storage }
@@ -580,7 +607,7 @@ enum LivingWorldCheck {
         catch { throw Failure.operation }
     }
 
-    private static func execute(_ arguments: [String]) throws {
+    private static func execute(_ arguments: [String]) async throws {
         let modes = ["--record", "--record-resolved", "--restore", "--record-transfer", "--restore-transfer"]
             + ReturnMode.allCases.map(\.rawValue)
         guard arguments.isEmpty || (arguments.count == 2 && modes.contains(arguments[0])
@@ -712,7 +739,7 @@ enum LivingWorldCheck {
             social = ", next contact 4 (control 6)"
         }
         var visiting: WorldStateGroup?
-        var returned = false
+        var returning: (WorldStatePage, WorldStatePage, UInt64)?
         _ = try path(continuing: page) { tick, from, to in
             guard !page.actorStates.isEmpty else { return }
             if from == 3 && to == 4 {
@@ -721,20 +748,22 @@ enum LivingWorldCheck {
                 visiting = group
                 social += ", " + report
             } else {
-                guard from == 4, to == 3, !returned, var west = visiting?.pages[1],
+                guard from == 4, to == 3, returning == nil, var west = visiting?.pages[1],
                       var east = visiting?.pages[2] else { throw Failure.state }
                 try west.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.state }
                 try east.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.state }
-                let (group, report) = try returnHome(west: west, east: east, cell: to, arguments: arguments)
-                guard group.pages[2]?.deltas[1] == nil, group.pages[1]?.deltas[1] == .init(cell: to, value: 9),
-                      group.pages[1]?.actorStates[1]?.relationships[4] == 2,
-                      group.pages[1]?.actorStates[1]?.activity == nil,
-                      group.pages[1]?.knowledge[1] == page.knowledge[1] else { throw Failure.state }
-                returned = true
-                social += report
+                returning = (west, east, to)
             }
         }
-        guard returned == !page.actorStates.isEmpty else { throw Failure.state }
+        guard (returning != nil) == !page.actorStates.isEmpty else { throw Failure.state }
+        if let (west, east, cell) = returning {
+            let (group, report) = try await returnHome(west: west, east: east, cell: cell, arguments: arguments)
+            guard group.pages[2]?.deltas[1] == nil, group.pages[1]?.deltas[1] == .init(cell: cell, value: 9),
+                  group.pages[1]?.actorStates[1]?.relationships[4] == 2,
+                  group.pages[1]?.actorStates[1]?.activity == nil,
+                  group.pages[1]?.knowledge[1] == page.knowledge[1] else { throw Failure.state }
+            social += report
+        }
         let count = page.lastIssuedID
         let report = page.knowledge.isEmpty ? "legacy route" : "1 remembered call, 1 acknowledgement, departed call dismissed"
         print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, \(count) dormant events, 5 spatial cues, 1 unloaded destination, 1 mid-leg eviction recovered, \(report)\(social).")

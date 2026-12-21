@@ -61,7 +61,7 @@ do {
         exit(await ReplaySessionCLI.run(routeArguments))
     }
     if routeArguments.first == "--living-world-check" {
-        try LivingWorldCheck.run(Array(routeArguments.dropFirst()))
+        try await LivingWorldCheck.run(Array(routeArguments.dropFirst()))
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--replay-input-check"] {

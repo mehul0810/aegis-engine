@@ -2,6 +2,16 @@ import AegisCore
 import XCTest
 
 final class NPCDecisionTests: XCTestCase {
+    func testKnowledgeDoesNotRetainOversizedObservationStorage() throws {
+        var items = [NPCDecision.Memory]()
+        items.reserveCapacity(65_536)
+        items.append(.init(id: 1, cell: .zero, sense: .sight, observedAt: 1, strength: 1))
+        let saved = try XCTUnwrap(NPCDecision.Knowledge(space: 1, tick: 1, capacity: 1,
+                                                       memoryTicks: 1, observations: items))
+        XCTAssertEqual(saved.observations, items)
+        XCTAssertLessThanOrEqual(saved.observations.capacity, 64)
+    }
+
     func testSweptFootprintDetoursSymmetricallyAndInvalidatesCachedRoute() throws {
         typealias Cell = NPCDecision.Cell
         for rotated in [false, true] {

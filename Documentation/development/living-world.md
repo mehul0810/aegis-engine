@@ -235,6 +235,12 @@ Use fresh disposable directories. Both writing modes refuse existing paths.
 "$demo" --living-world-check --restore-return "$work/home"
 ```
 
+Recording submits two [regional saves](world-state.md#scheduled-regional-saves)
+to one worker. Before awaiting the second result, the caller advances a
+private candidate. It requires the same continuation from the reloaded group
+and checks that shutdown releases the job reservation. The interruption
+control uses direct publication to stop at the exact pre-rename boundary.
+
 The first generation captures both regions at the return crossing with
 the walker still visiting. The second transfers the walker and remaps
 its future event behind a resident event at the same due tick. Restore

@@ -6,13 +6,13 @@ import XCTest
 final class CheckpointWriterTests: XCTestCase, @unchecked Sendable {
     private let bytes = CheckpointWriter.minimumReservation
 
-    private func scheduler() throws -> EngineJobSystem {
+    private func scheduler(reservation: Int? = nil) throws -> EngineJobSystem {
         EngineJobSystem(configuration: try XCTUnwrap(EngineJobSystemConfiguration(
-            maximumConcurrentJobs: 1, maximumQueuedJobs: 1, maximumOutstandingMemoryBytes: bytes + 1)))
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1, maximumOutstandingMemoryBytes: (reservation ?? bytes) + 1)))
     }
 
-    private func fixture(_ body: (CheckpointStore, EngineJobSystem) async throws -> Void) async throws {
-        let jobs = try scheduler()
+    private func fixture(reservation: Int? = nil, _ body: (CheckpointStore, EngineJobSystem) async throws -> Void) async throws {
+        let jobs = try scheduler(reservation: reservation)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -90,5 +90,62 @@ final class CheckpointWriterTests: XCTestCase, @unchecked Sendable {
         await jobs.shutdown()
         XCTAssertEqual(jobs.metrics.succeededCount, 1)
         XCTAssertEqual(jobs.metrics.cancelledCount, 1)
+    }
+
+    func testRegionalSnapshotIsolatedFromLaterTransferAndStaleRetry() async throws {
+        let estimate = WorldStateGroup.Writer.minimumReservation
+        try await fixture(reservation: estimate) { store, jobs in
+            XCTAssertThrowsError(try WorldStateGroup.Writer(store: store, jobs: jobs, estimatedMemoryBytes: estimate - 1))
+            let writer = try WorldStateGroup.Writer(store: store, jobs: jobs, estimatedMemoryBytes: estimate)
+            var west = WorldStatePage(region: 1, tick: 4)
+            try west.set(entity: 5, cell: 3, value: 7)
+            try west.enqueue(id: 1, tick: 5, entity: 5, value: 2)
+            let initial = try WorldStateGroup([west, WorldStatePage(region: 2, tick: 4)])
+            var moving = initial
+            let (stream, release) = AsyncStream<Void>.makeStream()
+            defer { release.finish() }
+            let blocker = try jobs.submit(estimatedMemoryBytes: 1) { for await _ in stream {} }
+            let first = try writer.submit(moving, replacing: nil)
+            try moving.transfer(entity: 5, from: 1, to: 2, cell: 4, observationSpace: 1)
+            XCTAssertThrowsError(try writer.submit(moving, replacing: initial)) {
+                guard case CheckpointWriter.Failure.busy = $0 else { return XCTFail("Expected busy") }
+            }
+            release.finish()
+            try await blocker.value()
+            try await first.value()
+            XCTAssertEqual(try WorldStateGroup.load(from: store), initial)
+            let stale = try writer.submit(moving, replacing: nil)
+            do { try await stale.value(); XCTFail("Overwrote newer state") } catch WorldStateGroup.Failure.stale {}
+            XCTAssertEqual(try WorldStateGroup.load(from: store), initial)
+            try await writer.submit(moving, replacing: initial).value()
+            XCTAssertEqual(try WorldStateGroup.load(from: store), moving)
+        }
+    }
+
+    func testRegionalSimulationValidationAndCancellationKeepPreviousGroup() async throws {
+        let estimate = WorldStateGroup.Writer.minimumReservation
+        try await fixture(reservation: estimate) { store, jobs in
+            let writer = try WorldStateGroup.Writer(store: store, jobs: jobs, estimatedMemoryBytes: estimate)
+            let pages = [WorldStatePage(region: 1, tick: 4), WorldStatePage(region: 2, tick: 4)]
+            let original = try WorldStateGroup(pages)
+            let attached = try WorldStateGroup(pages, simulation: Data([4]))
+            try await writer.submit(original, replacing: nil).value()
+            XCTAssertThrowsError(try writer.submit(attached, replacing: original))
+            XCTAssertThrowsError(try writer.submit(original, replacing: original) { _, _ in })
+            let invalid = try writer.submit(attached, replacing: original) { _, _ in throw WorldStateGroup.Failure.invalid }
+            do { try await invalid.value(); XCTFail("Invalid record saved") } catch WorldStateGroup.Failure.invalid {}
+            let cancelled = try writer.submit(attached, replacing: original) { _, _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+            do { try await cancelled.value(); XCTFail("Cancelled record saved") } catch is CancellationError {}
+            XCTAssertEqual(try WorldStateGroup.load(from: store), original)
+            let validate: @Sendable (Data, WorldStateGroup) throws -> Void = { data, group in
+                guard data == Data([4]), group.pages[1]?.tick == 4 else { throw WorldStateGroup.Failure.invalid }
+            }
+            try await writer.submit(attached, replacing: original, validatingSimulation: validate).value()
+            let downgrade = try writer.submit(original, replacing: attached)
+            do { try await downgrade.value(); XCTFail("Dropped simulation") } catch WorldStateGroup.Failure.invalid {}
+            XCTAssertEqual(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate), attached)
+        }
     }
 }

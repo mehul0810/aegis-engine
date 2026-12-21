@@ -181,6 +181,35 @@ adds 40 bytes per generation. Capacity refusal preserves the previous
 publication. Checksum failure can recover an entire earlier generation.
 An intact but invalid schema fails closed. See [ADR 0229](../adr/0229-region-group-publication.md).
 
+## Scheduled regional saves
+
+Use one `WorldStateGroup.Writer` for a private group directory in place of
+direct saves. Create the store and scheduler before play. Keep the writer
+on one serialized owner and retain both it and the scheduler until retirement.
+
+```swift
+let writer = try WorldStateGroup.Writer(store: store, jobs: jobs,
+    estimatedMemoryBytes: WorldStateGroup.Writer.minimumReservation)
+let ticket = try writer.submit(next, replacing: current)
+// Continue private simulation on a separate value. At a safe boundary:
+try await ticket.value()
+```
+
+Use `replacing: nil` only for the first save. For an attached simulation
+pass a pure sendable `validatingSimulation:` closure as described below.
+The proposal and comparison base are captured by value. Encoding, stale
+checks, validation and publication use the synchronous group implementation
+on a worker. The same 65,536-byte limit applies. Capacity or stale errors
+can arrive on the ticket. Do not acknowledge the transfer until success.
+If storage changed, reload and reconcile before submitting another proposal.
+
+The 16 MiB minimum job estimate accounts for retaining two bounded groups
+of up to 16 pages each, including candidates that fail encoding, and
+temporary validation data. Increase the estimate for validator captures
+and additional game work. This is a reservation, not measured RSS.
+NPC observations detach oversized backing buffers at capture.
+Overlap, cancellation and shutdown follow the [single-writer rules](sector-checkpoint.md#autosave).
+
 ## Saving simulation state with regions
 
 Use group V2 when the game needs a simulation record at the same completed

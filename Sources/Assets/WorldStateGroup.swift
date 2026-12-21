@@ -1,3 +1,4 @@
+import AegisCore
 import Foundation
 
 /// One atomic publication boundary for a bounded set of regions. Serialize
@@ -5,6 +6,38 @@ import Foundation
 public struct WorldStateGroup: Equatable, Sendable {
     public enum Failure: Error, Equatable { case invalid, capacity, stale }
     public static let maximumRegions = 16
+
+    /// One serialized owner per directory. Keep the last acknowledged group
+    /// as the comparison base until the returned job succeeds.
+    public final class Writer {
+        public static let minimumReservation = 16 * 1_048_576
+        private let publication: CheckpointPublication
+
+        public init(store: CheckpointStore, jobs: EngineJobSystem, estimatedMemoryBytes: Int) throws {
+            publication = try CheckpointPublication(store: store, jobs: jobs,
+                estimatedMemoryBytes: estimatedMemoryBytes, minimum: Self.minimumReservation)
+        }
+
+        /// Capture value snapshots. Encoding, stale checks, schema validation
+        /// and publication run on the worker. Supply the validator exactly
+        /// when the proposed group has a simulation record.
+        public func submit(_ group: WorldStateGroup, replacing previous: WorldStateGroup?,
+            validatingSimulation validate: (@Sendable (Data, WorldStateGroup) throws -> Void)? = nil
+        ) throws -> EngineJobHandle<Void> {
+            try publication.submit {
+                guard (group.simulation != nil) == (validate != nil) else { throw Failure.invalid }
+                return { store in
+                    if let validate {
+                        try group.save(to: store, replacing: previous, validatingSimulation: validate,
+                                       beforePublish: { try Task.checkCancellation() })
+                    } else {
+                        try group.save(to: store, replacing: previous,
+                                       beforePublish: { try Task.checkCancellation() })
+                    }
+                }
+            }
+        }
+    }
     private static let magic = Data("AEGGRP01".utf8)
     private static let simulationMagic = Data("AEGGRP02".utf8)
     /// A game-versioned record at the shared completed tick, if present.

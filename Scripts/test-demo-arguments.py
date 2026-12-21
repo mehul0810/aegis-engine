@@ -193,7 +193,7 @@ class DemoArgumentsTest(unittest.TestCase):
 
             page = Path(folder) / "home"
             check("--restore-return", 1)
-            self.assertIn("2 ordered return events", check("--record-return", 0))
+            self.assertIn("via regional writer, 2 ordered return events", check("--record-return", 0))
             committed = snapshot()
             self.assertEqual(set(committed), {"checkpoint-0", "checkpoint-1"})
             check("--interrupt-return", 1)
