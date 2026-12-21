@@ -882,6 +882,7 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertLessEqual(data["handAngle"], 0.001)
                     self.assertGreater(data["releasedDistance"], 0.1)
                     self.assertEqual(data["heldTicks"], 46)
+                    self.assertEqual(data["recoveredContacts"], 2 if course == "stairs" else 1)
                     self.assertEqual(data["frames"], 1153 if "--slow" in args else 577)
                     self.assertEqual(data["cameraStep"] == 0, "--fixed" in args)
                     return data["poseSHA256"]

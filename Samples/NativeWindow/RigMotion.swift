@@ -45,6 +45,7 @@ struct RigMotion {
     }
     static let delta = 1.0 / 60
     let rig: Skeleton
+    let body: SkeletalBody
     let performance: FacialPerformance?
     private(set) var neighbor: RigNeighbor?
     private(set) var secondary: RigSecondary?
@@ -57,7 +58,7 @@ struct RigMotion {
 
     /// Authored weights for the two diagnostic proportions only. The paired
     /// limb centers follow this rig's rest lengths, including retargeting.
-    func diagnosticBody() throws -> SkeletalBody {
+    private static func diagnosticBody(_ rig: Skeleton) throws -> SkeletalBody {
         var masses = [SkeletalBody.Segment]()
         var landmarks = [SkeletalBody.Landmark]()
         for bone in Bone.allCases {
@@ -276,6 +277,7 @@ struct RigMotion {
                                                 maximumClips: 6, maximumKeyframes: course == .legacy ? 1024 : 2048) else { throw RenderError.resources }
         keyCount = clips.reduce(0) { $0 + $1.keyframeCount }
         rig = destination
+        body = try Self.diagnosticBody(destination)
         player = playback
         pose = playback.pose
         uncorrected = playback.pose
@@ -401,6 +403,17 @@ struct RigMotion {
         try evaluate()
     }
 
+    func handContacts() throws -> [SkeletalBody.Contact] {
+        let yaw = simd_quatf(angle: heading, axis: Self.y)
+        return try hands.map { hand in
+            let bend = yaw.act(V(hand == .rightHand ? 0.45 : -0.45,-1,0))
+            guard let contact = SkeletalBody.Contact(landmarkID: UInt32(hand.rawValue),
+                target: handTarget(hand), orientationXYZW: palmOrientation(hand).vector, bendDirection: bend)
+            else { throw RenderError.badCommand("Invalid palm target") }
+            return contact
+        }
+    }
+
     private mutating func evaluate() throws {
         let yaw = simd_quatf(angle: heading, axis: Self.y)
         var locals = player.pose.locals
@@ -454,16 +467,12 @@ struct RigMotion {
         }
         if curb || extended, sampleTime > 335, sampleTime < 455 {
             let weight = Self.ease((sampleTime - 335) / 35) * Self.ease((455 - sampleTime) / 40)
-            for hand in hands {
-                let orientation = palmOrientation(hand)
-                let wrist = handTarget(hand) - orientation.act(Self.palmOffset)
-                let bend = yaw.act(V(hand == .rightHand ? 0.45 : -0.45,-1,0))
-                guard let holding = rig.fitting(fitted, tip: hand.rawValue, to: wrist,
-                                                bendDirection: bend, tipOrientation: orientation.vector),
-                      let blend = rig.blendedPose(from: fitted, to: holding, weight: weight)
-                else { throw RenderError.badCommand("Hand fit failed") }
-                fitted = blend
-            }
+            let contacts = try handContacts()
+            guard let holding = body.fitting(fitted, contacts: contacts, positionToleranceMetres: 0.003,
+                                             angleToleranceRadians: 0.001),
+                  let blend = rig.blendedPose(from: fitted, to: holding, weight: weight)
+            else { throw RenderError.badCommand("Hand fit failed") }
+            fitted = blend
         }
         pose = fitted
     }

@@ -48,6 +48,25 @@ public struct SkeletalBody: Sendable {
         public let landmarks: [UInt32: Frame]
     }
 
+    /// The target is the landmark point, not its owning joint's origin.
+    /// Orientation specifies the full owning joint rotation in skeleton space.
+    public struct Contact: Sendable {
+        public let landmarkID: UInt32
+        public let target: SIMD3<Float>
+        public let orientationXYZW: SIMD4<Float>
+        public let bendDirection: SIMD3<Float>
+
+        public init?(landmarkID: UInt32, target: SIMD3<Float>, orientationXYZW: SIMD4<Float>,
+                     bendDirection: SIMD3<Float>) {
+            guard let frame = Skeleton.Transform(translation: target, rotationXYZW: orientationXYZW),
+                  SkeletalBody.finite(bendDirection) else { return nil }
+            self.landmarkID = landmarkID
+            self.target = target
+            self.orientationXYZW = frame.rotationXYZW
+            self.bendDirection = bendDirection
+        }
+    }
+
     public let skeleton: Skeleton
     public let source: Source
     public let kilograms: Double
@@ -110,6 +129,54 @@ public struct SkeletalBody: Sendable {
             frames[marker.id] = Frame(point: point, axis: simd_normalize(axis))
         }
         return Sample(globals: globals, centerOfMass: center, landmarks: frames)
+    }
+
+    /// Fit one or two independent rigid chains atomically. A clamped reach
+    /// succeeds only if every final landmark meets both caller tolerances.
+    /// Blend toward the returned pose separately for acquisition and release.
+    public func fitting(_ pose: Skeleton.Pose, contacts: [Contact],
+                        positionToleranceMetres: Float, angleToleranceRadians: Float) -> Skeleton.Pose? {
+        guard (1...2).contains(contacts.count), positionToleranceMetres.isFinite, positionToleranceMetres >= 0,
+              (0...Float.pi).contains(angleToleranceRadians),
+              pose.skeletonID == skeleton.id, pose.locals.count == skeleton.joints.count,
+              pose.locals.allSatisfy({ $0.scale == SIMD3(repeating: 1) }) else { return nil }
+        var candidate = pose
+        var chains = [(tip: Int, root: Int)]()
+        for contact in contacts {
+            guard let (tip, marker) = markers.first(where: { $0.marker.id == contact.landmarkID }),
+                  let middle = skeleton.joints[tip].parentIndex,
+                  let root = skeleton.joints[middle].parentIndex else { return nil }
+            // Neither driven root may affect the other tip, even through a
+            // longer descendant chain whose three driven joints are distinct.
+            func affects(_ ancestor: Int, _ child: Int) -> Bool {
+                var index: Int? = child
+                while let current = index {
+                    if current == ancestor { return true }
+                    index = skeleton.joints[current].parentIndex
+                }
+                return false
+            }
+            if let first = chains.first, affects(first.root, tip) || affects(root, first.tip) { return nil }
+            let offset = simd_quatf(vector: contact.orientationXYZW).act(marker.localPoint)
+            guard let fit = skeleton.fitting(candidate, tip: tip, to: contact.target - offset,
+                                            bendDirection: contact.bendDirection,
+                                            tipOrientation: contact.orientationXYZW) else { return nil }
+            chains.append((tip, root))
+            candidate = fit
+        }
+        guard let result = sample(candidate) else { return nil }
+        for (contact, chain) in zip(contacts, chains) {
+            // Squaring a small Float residual can underflow to zero and
+            // incorrectly admit a near miss at exact contact tolerance.
+            guard let point = result.landmarks[contact.landmarkID]?.point,
+                  simd_distance(SIMD3<Double>(point), SIMD3<Double>(contact.target)) <= Double(positionToleranceMetres)
+            else { return nil }
+            let actual = simd_quatf(result.globals[chain.tip])
+            let delta = simd_quatd(vector: SIMD4<Double>(actual.vector)).conjugate
+                * simd_quatd(vector: SIMD4<Double>(contact.orientationXYZW))
+            guard 2 * atan2(simd_length(delta.imag), abs(delta.real)) <= Double(angleToleranceRadians) else { return nil }
+        }
+        return candidate
     }
 
     private static func finite(_ v: SIMD3<Float>) -> Bool {

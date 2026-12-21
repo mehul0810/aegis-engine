@@ -81,9 +81,11 @@ struct RigMeasurements: Encodable {
     }
     var handError: Float = 0, handAngle: Float = 0, releasedDistance: Float = 0
     var heldTicks = 0, highContacts = 0, lowContacts = 0
+    var recoveredContacts = 0
 
     var passed: Bool {
-        (!(curb || extended) || (heldTicks >= 30 && handError <= 0.003 && handAngle <= 0.001 && releasedDistance > 0.1))
+        (!(curb || extended) || (heldTicks >= 30 && handError <= 0.003 && handAngle <= 0.001 &&
+                                  releasedDistance > 0.1 && recoveredContacts > 0))
             && (!curb || (highContacts > 0 && lowContacts > 0))
             && (!fixed || cameraStep == 0) && footTiltError <= 0.001 && strideError <= 0.001
             && stances == (extended ? 12 : 10) && stanceDrift <= 0.002
@@ -543,7 +545,7 @@ extension RigLab {
         guard lab.displayed.tick == 35, session.pose?.locals != lab.initial.pose.locals, try draw(1).0 != start
         else { throw RenderError.badCommand("Interrupted transition did not move") }
         try verifyReset("Interrupted", slot: 2)
-        let massBinding = try lab.initial.diagnosticBody()
+        let massBinding = lab.initial.body
         var lastCenter: SIMD3<Double>?
         var bindingTimes = [Double]()
         var cpu = [Double](), gpu = [Double]()
@@ -614,6 +616,33 @@ extension RigLab {
             }
             let (pixels, ms) = try draw(i % 3)
             gpu.append(ms)
+            if (current.curb || current.extended) && i == 384 * stride {
+                // Reconstruct the input to the hold without disturbing leg IK.
+                var locals = current.pose.locals
+                for hand in current.hands {
+                    var index = hand.rawValue
+                    for _ in 0..<3 {
+                        locals[index] = current.uncorrected.locals[index]
+                        guard let parent = current.rig.joints[index].parentIndex else { throw RenderError.resources }
+                        index = parent
+                    }
+                }
+                let targets = try current.handContacts()
+                guard let input = current.rig.pose(localTransforms: locals), let last = targets.last,
+                      let miss = SkeletalBody.Contact(landmarkID: last.landmarkID, target: last.target + [0,3,0],
+                          orientationXYZW: last.orientationXYZW, bendDirection: last.bendDirection)
+                else { throw RenderError.resources }
+                var displaced = targets
+                displaced[targets.count - 1] = miss
+                guard massBinding.fitting(input, contacts: displaced, positionToleranceMetres: 0.003,
+                                          angleToleranceRadians: 0.001) == nil,
+                      let retry = massBinding.fitting(input, contacts: targets, positionToleranceMetres: 0.003,
+                                                       angleToleranceRadians: 0.001),
+                      retry.locals == current.pose.locals,
+                      try draw((i+1) % 3, override: retry).0 == pixels
+                else { throw RenderError.badCommand("Contact miss or recovery mismatch") }
+                result.recoveredContacts = targets.count
+            }
             if let reaction = current.reaction, i.isMultiple(of: stride) {
                 if let time = current.walkTime, let lastWalkTime, time < lastWalkTime,
                    (93...95).contains(current.tick) { crossedLoop = true }

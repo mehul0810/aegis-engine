@@ -134,7 +134,11 @@ course accepts an optional single curb.
 
 The vertical handle, horizontal rail and supported box use authored palm
 frames. Hold positions must stay within 3 mm and orientations within
-0.001 radians. The box checks both hands. The demo uses simplified rigid
+0.001 radians. The box checks both hands. At tick 384 the replay displaces
+the last target 3 m upwards on a copy of the hold input. The fit must fail
+as a whole. Retrying the original targets must reproduce every joint and
+the rendered frame exactly. `recoveredContacts` counts the restored markers
+(one for the handle or rail, two for the box). The demo uses simplified rigid
 hands and scripted support geometry. The checks do not cover fingers,
 grasp forces, body collisions, arbitrary terrain or freely navigated steps.
 
@@ -663,7 +667,36 @@ and axes in skeleton space. Positions include translation. Axes do not.
 Keep the profile and skeleton together. The application must give a new ID
 to a changed ordered rig and verify any measurement catalog and rights.
 
-Run `swift test --filter SkeletalBodyTests` for the analytic two-segment
+### One or two simultaneous contacts
+
+Use `SkeletalBody.Contact` for an authored palm or other landmark on a rigid
+two-link limb. Supply the point to reach in skeleton space, the **owning
+joint's** desired rotation (unit quaternion in XYZW order), and the bend
+direction in the same space. The landmark axis alone cannot specify roll.
+The body converts the point to a joint target using the rotated local offset.
+
+```swift
+guard let request = SkeletalBody.Contact(landmarkID: palmID, target: handlePoint,
+        orientationXYZW: wristRotation.vector, bendDirection: elbowDirection),
+      let held = body.fitting(pose, contacts: [request],
+        positionToleranceMetres: 0.003, angleToleranceRadians: 0.001)
+else { return pose }
+return held
+```
+
+For a two-handed hold, submit both contacts together. Each chain drives
+the owning joint and its two immediate ancestors. Neither driven root may
+be an ancestor of the other tip. Both final point and angular residuals
+must meet the supplied finite, nonnegative tolerances (angle at most π).
+An invalid, dependent or missed request returns nil without changing the
+input pose. This includes clamped reaches outside tolerance. Keep the
+accepted pose and object ownership separate from a proposed reach.
+Recompute moving targets each tick. Blend acquisition and release outside
+the fit and measure contact again on any subsequently modified pose.
+This is kinematic placement. It does not test collision, joint limits,
+finger closure or grip strength.
+
+Run `swift test --filter 'SkeletalBodyTests|SkeletalContactTests'` for the analytic two-segment
 case and refusal controls. The release replay uses the original diagnostic
 figure, 15 segments totalling 70 kg and four palm and sole landmarks.
 
