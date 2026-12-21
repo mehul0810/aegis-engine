@@ -17,6 +17,7 @@ extension InteractionSimulation {
     /// Wheel presentation can lose its grant. Chassis contact and lane ownership cannot.
     static func verifyVehicleCrossing(policy: OptionalWorkOrchestrator, configuration: ResourcePressurePolicy.Configuration) throws {
         try verifyHandling()
+        try verifyVehicleSeats()
         for count in [1, 3] {
             let serial = try convoy(count: count, batched: false)
             guard try convoy(count: count, batched: true) == serial else { throw Failure.verificationFailed }

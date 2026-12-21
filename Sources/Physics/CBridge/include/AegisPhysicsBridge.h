@@ -19,6 +19,8 @@ enum {
     AEGIS_PHYSICS_WORLD_CREATE_FAILED = 2
 };
 typedef struct { AegisPhysicsVector position; AegisPhysicsQuaternion rotation; } AegisPhysicsTransform;
+int aegis_physics_seat_path_clear(AegisPhysicsWorld *world, uint64_t chassis,
+    AegisPhysicsVector outside, AegisPhysicsVector inside, float radius, float halfHeight);
 int aegis_physics_capsule_clear(AegisPhysicsWorld *world, AegisPhysicsVector feet,
                                 float radius, float halfHeight);
 typedef struct {
@@ -122,6 +124,9 @@ typedef struct {
 /* Moves only. All starting queries precede movement. Never retry WORLD_FAILED. */
 int aegis_physics_try_move_characters(AegisPhysicsWorld *world, const AegisCharacterMove *moves,
                                       uint32_t count, float seconds);
+/* Public controller creation keys survive native capsule replacement. */
+int aegis_physics_try_move_characters_with_order(AegisPhysicsWorld *world, const AegisCharacterMove *moves,
+    const uint64_t *creation_keys, uint32_t count, float seconds);
 int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t character,
                                   AegisPhysicsCharacterState *out);
 int aegis_physics_character_floor_snap(AegisPhysicsWorld *world, uint64_t character, float distance);

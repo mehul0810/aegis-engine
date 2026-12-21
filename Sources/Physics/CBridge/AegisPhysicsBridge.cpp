@@ -1062,25 +1062,33 @@ int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t value,
 
 int aegis_physics_try_move_characters(AegisPhysicsWorld *world, const AegisCharacterMove *moves,
                                       uint32_t count, float seconds) {
+    return aegis_physics_try_move_characters_with_order(world, moves, nullptr, count, seconds);
+}
+
+int aegis_physics_try_move_characters_with_order(AegisPhysicsWorld *world, const AegisCharacterMove *moves,
+    const uint64_t *creation_keys, uint32_t count, float seconds) {
     if (!world || !moves || !count || count > AEGIS_PHYSICS_MAX_CHARACTERS) return AEGIS_CHARACTER_MOVE_INVALID;
-    AegisCharacterMove ordered[AEGIS_PHYSICS_MAX_CHARACTERS];
-    std::copy_n(moves, count, ordered);
-    // Tokens increase in creation order and are never reused.
-    std::sort(ordered, ordered + count, [](const auto &a, const auto &b) { return a.character < b.character; });
+    uint32_t order[AEGIS_PHYSICS_MAX_CHARACTERS];
+    auto key = [&](uint32_t i) { return creation_keys ? creation_keys[i] : moves[i].character; };
+    for (uint32_t i = 0; i < count; ++i) {
+        order[i] = i;
+        for (uint32_t j = 0; j < i; ++j)
+            if (moves[i].character == moves[j].character || key(i) == key(j)) return AEGIS_CHARACTER_MOVE_INVALID;
+    }
+    std::sort(order, order + count, [&](uint32_t a, uint32_t b) { return key(a) < key(b); });
     std::lock_guard guard(world->mutex);
     auto apply = [&](const AegisCharacterMove &move, bool check_only) {
         return move_character_locked(world, move.character, move.horizontal_velocity, move.heading_radians,
                                      move.jump_speed, seconds, check_only);
     };
     for (uint32_t i = 0; i < count; ++i) {
-        if (i && ordered[i - 1].character == ordered[i].character) return AEGIS_CHARACTER_MOVE_INVALID;
-        const int result = apply(ordered[i], true);
+        const int result = apply(moves[order[i]], true);
         if (result != AEGIS_CHARACTER_MOVE_OK) return result;
     }
     for (uint32_t i = 0; i < count; ++i) {
         // Earlier capsules can enter later queries. Recheck each starting
         // pose and never return a retryable refusal after an applied move.
-        const int result = apply(ordered[i], false);
+        const int result = apply(moves[order[i]], false);
         if (result != AEGIS_CHARACTER_MOVE_OK) {
             if (!i) return result;
             world->failed = true;
@@ -1281,9 +1289,47 @@ int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t value, Aegi
 }
 
 class SolidFilter final : public BodyFilter {
+    BodyID ignored;
 public:
+    explicit SolidFilter(BodyID excluded = BodyID()) : ignored(excluded) {}
+    bool ShouldCollide(const BodyID &id) const override { return id != ignored; }
     bool ShouldCollideLocked(const Body &body) const override { return !body.IsSensor(); }
 };
+
+// Both directions use the same segment, testing both triangle windings.
+// Only the interior and corridor may overlap the parked chassis.
+int aegis_physics_seat_path_clear(AegisPhysicsWorld *world, uint64_t chassis,
+    AegisPhysicsVector outside, AegisPhysicsVector inside, float radius, float halfHeight) {
+    if (!world || !valid_vector(outside, 100000) || !valid_vector(inside, 100000)
+        || !(radius >= 0.15f && radius <= 0.8f) || !(halfHeight >= 0.1f && halfHeight <= 1.2f)) return -1;
+    const Vec3 delta(inside.x - outside.x, inside.y - outside.y, inside.z - outside.z);
+    if (delta.LengthSq() < 1.0e-8f || delta.LengthSq() > 64) return -1;
+    std::lock_guard guard(world->mutex);
+    auto it = world->bodies.find(chassis);
+    if (world->failed || it == world->bodies.end()) return -1;
+    CapsuleShape shape(halfHeight, radius);
+    shape.SetEmbedded();
+    // Match CharacterVirtual's upward padding. Keep the unpadded feet clear too.
+    const RVec3 start(outside.x, outside.y + radius + halfHeight, outside.z);
+    const auto &query = world->system.GetNarrowPhaseQuery();
+    SolidFilter corridor(it->second.native);
+    auto blocked = [&](RVec3 center, const SolidFilter &filter) {
+        ClosestHitCollisionCollector<CollideShapeCollector> hit;
+        CollideShapeSettings settings;
+        settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
+        query.CollideShape(&shape, Vec3::sOne(), RMat44::sTranslation(center), settings,
+                           RVec3::sZero(), hit, BroadPhaseLayerFilter(), ObjectLayerFilter(), filter);
+        return hit.HadHit() && hit.mHit.mPenetrationDepth > 0.0001f;
+    };
+    const RVec3 padded = start + Vec3(0, 0.02f, 0);
+    if (blocked(start, SolidFilter()) || blocked(padded, SolidFilter()) || blocked(padded + delta, corridor)) return 0;
+    RShapeCast cast(&shape, Vec3::sOne(), RMat44::sTranslation(padded), delta);
+    ShapeCastSettings settings;
+    settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
+    AnyHitCollisionCollector<CastShapeCollector> hit;
+    query.CastShape(cast, settings, RVec3::sZero(), hit, BroadPhaseLayerFilter(), ObjectLayerFilter(), corridor);
+    return !hit.HadHit();
+}
 
 int aegis_physics_capsule_clear(AegisPhysicsWorld *world, AegisPhysicsVector feet,
                                 float radius, float halfHeight) {

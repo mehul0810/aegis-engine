@@ -83,6 +83,9 @@ int main() {
         || batch(moves, 0) != AEGIS_CHARACTER_MOVE_INVALID
         || batch(moves, UINT32_MAX) != AEGIS_CHARACTER_MOVE_INVALID
         || batch(moves, 2) != AEGIS_CHARACTER_MOVE_INVALID) return 9;
+    const uint64_t keys[] = {2, 1};
+    if (aegis_physics_try_move_characters_with_order(world.get(), moves, keys, 2, 1.0f / 60)
+        != AEGIS_CHARACTER_MOVE_INVALID) return 11;
     AegisPhysicsCharacterState state{};
     if (!aegis_physics_character_state(world.get(), first, &state) || state.transform.position.x != 0
         || batch(moves, 1) != AEGIS_CHARACTER_MOVE_OK

@@ -96,7 +96,13 @@ public enum PhysicsError: Error, Equatable {
 /// movement inputs and `step` together on their simulation executor.
 public final class PhysicsWorld: @unchecked Sendable {
     private struct Record { let native: UInt64; let motion: PhysicsMotion }
-    private struct CharacterRecord { let native: UInt64 }
+    private struct CharacterRecord {
+        var native: UInt64
+        let radius, halfHeight, slope, step: Float
+        var snap: Float
+    }
+    private var seated: [PhysicsBody: (driver: PhysicsCharacter, anchor: SIMD3<Float>,
+                                       record: CharacterRecord, seat: VehicleSeat)] = [:]
     public static let maximumCharacters = Int(AEGIS_PHYSICS_MAX_CHARACTERS)
     /// Process-wide slot cap. Each world takes one slot plus one for optional overflow.
     public static let maximumActiveWorlds = Int(aegis_physics_max_active_worlds())
@@ -215,7 +221,10 @@ public final class PhysicsWorld: @unchecked Sendable {
               (0...1).contains(surface.restitution),
               vertices.allSatisfy({ Self.valid($0, limit: 1000) }) else { throw PhysicsError.invalidInput }
         guard records.count < maximumBodies else { throw PhysicsError.capacityReached }
-        if let old { _ = try find(old) }
+        if let old {
+            _ = try find(old)
+            guard seated[old] == nil else { throw PhysicsError.invalidInput }
+        }
         let dynamic = indices.isEmpty
         let orientation = AegisPhysicsQuaternion(x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w)
         let points = vertices.map(Self.vector)
@@ -370,7 +379,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
-        guard characterRecords.isEmpty else { throw PhysicsError.charactersCannotBeCloned }
+        guard characterRecords.isEmpty, seated.isEmpty else { throw PhysicsError.charactersCannotBeCloned }
         try admitSolver()
         let cloneReservation = try reservation?.duplicate()
         let keys = records.keys.sorted()
@@ -415,13 +424,14 @@ public final class PhysicsWorld: @unchecked Sendable {
               abs(gravity.x) <= 1.0e-4, abs(gravity.z) <= 1.0e-4, gravity.y <= 1.0e-4 else {
             throw PhysicsError.invalidInput
         }
-        guard characterRecords.count < Self.maximumCharacters,
+        guard characterRecords.count + seated.count < Self.maximumCharacters,
               nextCharacterGeneration < .max else { throw PhysicsError.capacityReached }
         let id = aegis_physics_add_capsule_character(native, Self.vector(feet), radius,
             cylinderHalfHeight, maxSlopeDegrees, stepHeight)
         guard id != 0 else { throw PhysicsError.capacityReached }
         nextCharacterGeneration += 1
-        characterRecords[nextCharacterGeneration] = CharacterRecord(native: id)
+        characterRecords[nextCharacterGeneration] = CharacterRecord(native: id, radius: radius,
+            halfHeight: cylinderHalfHeight, slope: maxSlopeDegrees, step: stepHeight, snap: max(0.08, stepHeight))
         return PhysicsCharacter(world: identity, generation: nextCharacterGeneration)
     }
 
@@ -490,7 +500,14 @@ public final class PhysicsWorld: @unchecked Sendable {
             }
             guard scratchBudgetBytes >= Self.characterStepScratchBoundBytes else { throw PhysicsError.capacityReached }
             try admitSolver()
-            let result = aegis_physics_try_move_characters(native, moves.baseAddress, UInt32(inputs.count), seconds)
+            // A returning driver retains its public generation across native replacement.
+            let result = withUnsafeTemporaryAllocation(of: UInt64.self, capacity: inputs.count) { keys in
+                for (i, input) in inputs.enumerated() {
+                    keys.initializeElement(at: i, to: input.character.generation)
+                }
+                return aegis_physics_try_move_characters_with_order(native, moves.baseAddress, keys.baseAddress,
+                                                                   UInt32(inputs.count), seconds)
+            }
             guard result != AEGIS_CHARACTER_MOVE_INVALID else { throw PhysicsError.invalidInput }
             try checkCharacterMove(result)
         }
@@ -554,6 +571,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         guard aegis_physics_character_floor_snap(native, record.native, distance) != 0 else {
             throw PhysicsError.simulationFailed
         }
+        characterRecords[character.generation]?.snap = distance
     }
 
     public func removeCharacter(_ character: PhysicsCharacter) throws {
@@ -633,6 +651,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let record = try find(body)
+        guard seated[body] == nil else { throw PhysicsError.invalidInput }
         guard aegis_physics_remove(native, record.native) != 0 else { throw PhysicsError.simulationFailed }
         records.removeValue(forKey: body.generation)
     }
@@ -1075,5 +1094,120 @@ extension PhysicsWorld {
         guard !failed else { throw PhysicsError.simulationFailed }
         guard chain.world == identity,
               aegis_physics_release_chain(native, chain.token) != 0 else { throw PhysicsError.invalidInput }
+    }
+}
+
+extension PhysicsWorld {
+    /// Returns the current driver, if any. An occupied chassis cannot be unloaded.
+    public func driver(of chassis: PhysicsBody) throws -> PhysicsCharacter? {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = try find(chassis)
+        return seated[chassis]?.driver
+    }
+
+    /// A local feet anchor in metres defines the inside end of a straight door path.
+    /// Entry suspends the walking controller while reserving its slot and handle.
+    public func enterVehicle(_ chassis: PhysicsBody, character: PhysicsCharacter,
+                             seatFeet: SIMD3<Float>, maximumDistance: Float) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let body = try find(chassis)
+        let record = try find(character)
+        guard Self.valid(seatFeet, limit: 8), (0.01...8).contains(maximumDistance) else {
+            throw PhysicsError.invalidInput
+        }
+        guard seated[chassis] == nil, let pose = try parkedPose(body) else { return false }
+        let inside = pose.position + simd_quatf(vector: pose.rotation).act(seatFeet)
+        let outside = try feetLocked(record)
+        let distance = simd_distance(inside, outside)
+        guard distance >= 0.01, distance <= maximumDistance,
+              try doorClear(body, record, outside: outside, inside: inside) else { return false }
+        var seat = VehicleSeat()
+        guard seat.enter(), aegis_physics_remove_character(native, record.native) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+        seated[chassis] = (character, seatFeet, record, seat)
+        characterRecords.removeValue(forKey: character.generation)
+        return true
+    }
+
+    /// Offsets are relative to the seated feet in chassis axes. First clear
+    /// supported landing wins. On refusal the driver remains seated.
+    public func exitVehicle(_ chassis: PhysicsBody, character: PhysicsCharacter,
+                            offsets: [SIMD3<Float>], maximumDistance: Float) throws -> SIMD3<Float>? {
+        lock.lock()
+        defer { lock.unlock() }
+        let body = try find(chassis)
+        guard (0.01...8).contains(maximumDistance) else { throw PhysicsError.invalidInput }
+        guard var occupant = seated[chassis], occupant.driver == character,
+              let pose = try parkedPose(body) else { return nil }
+        let rotation = simd_quatf(vector: pose.rotation)
+        let inside = pose.position + rotation.act(occupant.anchor)
+        var record = occupant.record
+        guard let offset = try occupant.seat.exit(candidates: offsets, maximumDistance: maximumDistance,
+            isClear: { offset in
+                try doorClear(body, record, outside: inside + rotation.act(offset), inside: inside)
+            }) else { return nil }
+        let feet = inside + rotation.act(offset)
+        let id = aegis_physics_add_capsule_character(native, Self.vector(feet), record.radius,
+            record.halfHeight, record.slope, record.step)
+        guard id != 0 else { throw PhysicsError.capacityReached }
+        guard aegis_physics_character_floor_snap(native, id, record.snap) != 0 else {
+            if aegis_physics_remove_character(native, id) == 0 { failed = true }
+            throw PhysicsError.simulationFailed
+        }
+        record.native = id
+        characterRecords[character.generation] = record
+        seated.removeValue(forKey: chassis)
+        return feet
+    }
+
+    private func parkedPose(_ body: Record) throws -> PhysicsTransform? {
+        guard body.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
+        var linear = AegisPhysicsVector(), angular = AegisPhysicsVector()
+        guard aegis_physics_velocities(native, body.native, &linear, &angular) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+        guard simd_length(SIMD3(linear.x, linear.y, linear.z)) <= 0.05,
+              simd_length(SIMD3(angular.x, angular.y, angular.z)) <= 0.05 else { return nil }
+        return try transformLocked(body.native)
+    }
+
+    private func feetLocked(_ record: CharacterRecord) throws -> SIMD3<Float> {
+        var state = AegisPhysicsCharacterState()
+        guard aegis_physics_character_state(native, record.native, &state) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+        let p = state.transform.position
+        return [p.x, p.y, p.z]
+    }
+
+    private func doorClear(_ body: Record, _ record: CharacterRecord, outside: SIMD3<Float>,
+                           inside: SIMD3<Float>) throws -> Bool {
+        let delta = inside - outside
+        guard Self.valid(inside, limit: 100_000), Self.valid(outside, limit: 100_000),
+              (0.0001...64).contains(simd_length_squared(delta)) else { return false }
+        // Require stationary ground at the exterior feet. Never snap across a gap.
+        var hit = AegisPhysicsHit()
+        guard aegis_physics_cast_ray(native, Self.vector(outside + [0, 0.05, 0]),
+            Self.vector([0, -0.13, 0]), PhysicsRayFilter.stationary.rawValue, &hit) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+        guard hit.body != 0, hit.fraction > 0, hit.normal.y >= max(0.999, cos(record.slope * .pi / 180))
+        else { return false }
+        // Virtual controllers aren't rigid bodies. Conservatively reject even
+        // vertically separated peers whose horizontal projections overlap.
+        let segment = SIMD2(delta.x, delta.z)
+        for peer in characterRecords.values where peer.native != record.native {
+            let p = try feetLocked(peer) - outside
+            let point = SIMD2(p.x, p.z)
+            let t = min(1, max(0, simd_dot(point, segment) / max(1e-12, simd_length_squared(segment))))
+            guard simd_length(point - segment * t) > record.radius + peer.radius + 0.04 else { return false }
+        }
+        let result = aegis_physics_seat_path_clear(native, body.native, Self.vector(outside),
+            Self.vector(inside), record.radius, record.halfHeight)
+        guard result >= 0 else { throw PhysicsError.simulationFailed }
+        return result == 1
     }
 }

@@ -159,6 +159,21 @@ contacts and lengths. Require identical dry approaches. Apply the same
 The wet case models reduced grip only. Raycast wheels sample the top of
 the step and cannot establish sidewall impact or real tyre accuracy.
 
+### Parked driver handoff
+
+Run `--snapshot-interaction-check` on the same release build. After 120
+settling steps on the crossing car, the `Vehicle seats` line requires 32
+cycles alternating left and right. A 10 cm wall blocks entry even when
+the outside capsule is clear. Remove the wall, enter and advance the car
+one tick with disconnected input. Reinsert the wall. Require a refused
+exit and unload, then a successful exit on the other side with the same
+character handle. Reject stale entry after the final unload.
+
+The p95 limit is 10 ms per cycle including wall creation and removal,
+queries, controller replacement and the physics tick. Retain the release
+process RSS limit above. See [ADR 0253](../adr/0253-vehicle-seats.md) for
+ownership, coordinate conventions and collision limits.
+
 ### Fresh-process vehicle restart
 
 The same dry crossing supports a separate fixed-tick restart check.

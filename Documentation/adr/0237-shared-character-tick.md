@@ -26,7 +26,8 @@ for actor in [a, b] {
 Submit one to `PhysicsWorld.maximumCharacters` inputs per tick. Use the rigid
 step alone for zero inputs. Omitted controllers remain collision participants
 but receive no movement update. Reproduce character creation order on replay.
-Native tokens increase in that order. The bridge sorts a bounded copy, so
+[Seat handoffs](0253-vehicle-seats.md) can replace native tokens. The bridge
+sorts bounded indices using the public creation generations, so
 input array order cannot change which capsule moves first. Resolution is
 sequential and can favour the first mover. This is not crowd avoidance.
 
