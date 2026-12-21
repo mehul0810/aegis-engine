@@ -94,6 +94,32 @@ static constexpr size_t rigidStepScratchBound() {
 static_assert(collision_steps == 1 && rigidStepScratchBound() <= AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES,
               "Rigid update exceeds the primary scratch reservation");
 uint32_t aegis_physics_rigid_step_scratch_bound(void) { return uint32_t(rigidStepScratchBound()); }
+
+static constexpr uint32_t character_hits = 128;
+static constexpr uint32_t character_constraint_iterations = 12;
+
+// Pinned CharacterVirtual::ExtendedUpdate (ADR 0234). MoveToContact may
+// retain its list while UpdateSupportingContact solves a copy. WalkStairs
+// can keep steep normals live across both. Movement iterations are serial.
+static constexpr size_t characterMoveScratchBound() {
+    constexpr size_t contacts = character_hits + 1; // the extra floor/sweep contact
+    constexpr size_t constraints = 2 * contacts; // steep slopes add a second plane
+    // Constraint is private. Round each field separately to overestimate
+    // padding without depending on access to its internal representation.
+    constexpr size_t constraintBytes = scratchBlock(sizeof(CharacterContact *))
+        + 2 * scratchBlock(sizeof(float)) + scratchBlock(sizeof(Vec3))
+        + scratchBlock(sizeof(Plane)) + scratchBlock(sizeof(bool));
+    return 2 * scratchBlock(contacts * sizeof(CharacterContact))
+        + scratchBlock(contacts * sizeof(Vec3))
+        + scratchBlock(contacts * sizeof(CharacterContactKey))
+        + scratchBlock(constraints * constraintBytes)
+        + scratchBlock(constraints * sizeof(void *))
+        + scratchBlock(character_constraint_iterations * sizeof(void *));
+}
+static_assert(characterMoveScratchBound() <= AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES,
+              "Character movement exceeds the primary scratch reservation");
+uint32_t aegis_physics_character_move_scratch_bound(void) { return uint32_t(characterMoveScratchBound()); }
+
 static std::atomic<uint32_t> active_worlds{0};
 
 static bool reserve_world_slot() {
@@ -827,8 +853,8 @@ uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhys
         settings.mShapeOffset = Vec3(0, cylinder_half_height + radius, 0);
         settings.mMaxSlopeAngle = DegreesToRadians(max_slope_degrees);
         settings.mMaxCollisionIterations = 5;
-        settings.mMaxConstraintIterations = 12;
-        settings.mMaxNumHits = 128;
+        settings.mMaxConstraintIterations = character_constraint_iterations;
+        settings.mMaxNumHits = character_hits;
         Ref<CharacterVirtual> character = new CharacterVirtual(&settings,
             RVec3(feet.x, feet.y, feet.z), Quat::sIdentity(), token, &world->system);
         if (!character) return 0;
@@ -862,7 +888,7 @@ int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
         || seconds <= 0.0f || seconds > 0.05f) return 0;
     std::lock_guard guard(world->mutex);
     auto it = world->findCharacter(value);
-    if (world->failed || it == world->characters.end()) return 0;
+    if (world->failed || !world->temporary.idle() || it == world->characters.end()) return 0;
     CharacterVirtual &character = *it->second.native;
     const Vec3 currentVelocity = character.GetLinearVelocity();
     const bool onWalkableGround = character.GetGroundState() == CharacterBase::EGroundState::OnGround;

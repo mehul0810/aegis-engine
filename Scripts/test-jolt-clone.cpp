@@ -78,6 +78,31 @@ static bool scratchBoundary() {
     return active_worlds.load() == 0;
 }
 
+static bool characterScratch() {
+    AegisPhysicsWorldOwner world(aegis_physics_create(character_hits, {0, -9.81f, 0}, nullptr));
+    if (!world) return false;
+    // Distinct stationary bodies prevent same-body contact reduction.
+    for (uint32_t i = 0; i < character_hits; ++i) {
+        if (!aegis_physics_add_box_with_surface(world.get(), {0, -0.5f, 0}, {2, 0.5f, 2},
+                                                {0, 0, 0, 1}, 0, 1, 0.2f, 0)) return false;
+    }
+    const auto id = aegis_physics_add_capsule_character(world.get(), {}, 0.35f, 0.55f, 45, 0.3f);
+    if (!id) return false;
+    auto &actor = *world->findCharacter(id)->second.native;
+    auto &stack = world->temporary;
+    auto *occupied = stack.Allocate(1);
+    const auto move = [&] {
+        return aegis_physics_move_character(world.get(), id, {1, 0, 0}, 1, 0, 1.0f / 60);
+    };
+    if (move() || actor.GetRotation() != Quat::sIdentity() || !actor.GetActiveContacts().empty()) return false;
+    stack.Free(occupied, 1);
+    if (!move() || !stack.idle() || actor.GetMaxHitsExceeded()
+        || actor.GetActiveContacts().size() != character_hits
+        || stack.peak > characterMoveScratchBound()) return false;
+    std::printf("Capsule contacts=%u peak=%zu bound=%zu\n", character_hits, stack.peak, characterMoveScratchBound());
+    return true;
+}
+
 static bool compoundAdmission() {
     AegisPhysicsWorldOwner world(aegis_physics_create(1, {}, nullptr));
     if (!world) return false;
@@ -103,6 +128,7 @@ static bool compoundAdmission() {
 }
 
 int main() {
+    if (!characterScratch()) return 14;
     if (!compoundAdmission()) return 13;
     std::puts("Malformed compound children refused before single-slot recovery");
     if (!scratchAdmission()) return 12;

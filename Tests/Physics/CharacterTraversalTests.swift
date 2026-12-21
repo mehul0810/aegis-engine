@@ -2,6 +2,72 @@ import AegisPhysics
 import XCTest
 
 final class CharacterTraversalTests: XCTestCase {
+    func testScratchRefusalBeforeHeadingAndBodyImpulse() throws {
+        let grant = PhysicsWorld.characterMoveScratchBoundBytes
+        XCTAssertGreaterThan(grant, 0)
+        XCTAssertLessThanOrEqual(grant, PhysicsWorld.scratchAllocatorCapacityBytesPerWorld)
+        func push(refuse: Bool) throws -> (PhysicsCharacterState, SIMD3<Float>) {
+            let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+            let center: SIMD3<Float> = [0.56, 0.8, 0]
+            let box = try world.createBox(position: center, halfExtent: [0.25, 0.8, 1], motion: .dynamic)
+            let actor = try world.createCapsuleCharacter(feet: .zero, radius: 0.3, cylinderHalfHeight: 0.5)
+            func move(_ bytes: Int) throws {
+                try world.moveCharacter(actor, horizontalVelocity: [3, 0, 0], headingRadians: 1,
+                                        seconds: 1 / 60, scratchBudgetBytes: bytes)
+            }
+            let initial = try world.characterState(of: actor)
+            if refuse {
+                for bytes in [-1, 0, grant - 1] {
+                    XCTAssertThrowsError(try move(bytes)) {
+                        XCTAssertEqual($0 as? PhysicsError, bytes < 0 ? .invalidInput : .capacityReached)
+                    }
+                    XCTAssertEqual(try world.characterState(of: actor), initial)
+                    XCTAssertEqual(try world.velocity(at: center, of: box), .zero)
+                    XCTAssertEqual(world.peakScratchBytes, 0)
+                    XCTAssertFalse(world.needsScratchRecovery)
+                }
+                try move(grant)
+            } else {
+                try world.moveCharacter(actor, horizontalVelocity: [3, 0, 0], headingRadians: 1, seconds: 1 / 60)
+            }
+            let state = try world.characterState(of: actor)
+            let velocity = try world.velocity(at: center, of: box)
+            XCTAssertNotEqual(state.transform.rotation, initial.transform.rotation)
+            XCTAssertGreaterThan(velocity.x, 0)
+            XCTAssertLessThanOrEqual(world.peakScratchBytes, grant)
+            return (state, velocity)
+        }
+        let reference = try push(refuse: false)
+        let recovered = try push(refuse: true)
+        XCTAssertEqual(reference.0, recovered.0)
+        XCTAssertEqual(reference.1, recovered.1)
+    }
+
+    func testGroundedJumpNeedsBothGrantAndRecoveredWatermark() throws {
+        let world = try PhysicsWorld(maxBodies: 1)
+        _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [3, 0.5, 3], motion: .stationary)
+        let actor = try world.createCapsuleCharacter(feet: .zero, radius: 0.3, cylinderHalfHeight: 0.5)
+        try world.setScratchWorkingLimit(bytes: 1)
+        try world.moveCharacter(actor, horizontalVelocity: .zero, headingRadians: 0, seconds: 1 / 60)
+        let grounded = try world.characterState(of: actor)
+        XCTAssertEqual(grounded.groundState, .onGround)
+        XCTAssertTrue(world.needsScratchRecovery)
+        let grant = PhysicsWorld.characterMoveScratchBoundBytes
+        func jump(_ bytes: Int) throws {
+            try world.moveCharacter(actor, horizontalVelocity: .zero, headingRadians: 0, jumpSpeed: 4,
+                                    seconds: 1 / 60, scratchBudgetBytes: bytes)
+        }
+        XCTAssertThrowsError(try jump(grant)) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+        try world.setScratchWorkingLimit(bytes: grant)
+        XCTAssertThrowsError(try jump(grant - 1)) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+        XCTAssertEqual(try world.characterState(of: actor), grounded)
+        try jump(grant)
+        let airborne = try world.characterState(of: actor)
+        XCTAssertEqual(airborne.groundState, .inAir)
+        XCTAssertGreaterThan(airborne.transform.position.y, grounded.transform.position.y + 0.03)
+        XCTAssertLessThanOrEqual(world.peakScratchBytes, grant)
+    }
+
     func testFloorSnapCanBeDisabledAndRejectsInvalidDistances() throws {
         func cross(_ snap: Float) throws -> PhysicsCharacterState {
             let world = try PhysicsWorld(maxBodies: 2)

@@ -11,7 +11,8 @@ extension RoomRoute {
         }
         guard indices.count == 6 else { throw RenderError.badCommand("Missing floor") }
         let floor = indices.map { mesh.vertices[Int($0)].position }
-        var reference: [SIMD3<Float>] = []
+        var reference: [PhysicsCharacterState] = []
+        let grant = PhysicsWorld.characterMoveScratchBoundBytes
         for refuse in [false, true] {
             let world = try PhysicsWorld(maxBodies: 7)
             try Self.walls(Self.interior(false), world: world, offset: .zero)
@@ -33,10 +34,23 @@ extension RoomRoute {
                     try world.remove(spare)
                     _ = try reserve()
                 }
+                let velocity: SIMD3<Float> = [0, 0, tick < 60 ? -4 : 4]
+                if refuse && (tick == 0 || tick == 60) {
+                    let before = try world.characterState(of: actor)
+                    let peak = world.peakScratchBytes
+                    do {
+                        try world.moveCharacter(actor, horizontalVelocity: velocity, headingRadians: 0,
+                                                seconds: 1.0 / 60, scratchBudgetBytes: grant - 1)
+                        throw RenderError.badCommand("Unexpected capsule scratch admission")
+                    } catch PhysicsError.capacityReached { }
+                    guard try world.characterState(of: actor) == before, world.peakScratchBytes == peak else {
+                        throw RenderError.badCommand("Refused capsule input mutated the world")
+                    }
+                }
                 guard try host.runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60).fixedSteps == 1
                 else { throw RenderError.resources }
-                try world.moveCharacter(actor, horizontalVelocity: [0, 0, tick < 60 ? -4 : 4],
-                                        headingRadians: 0, seconds: 1.0 / 60)
+                try world.moveCharacter(actor, horizontalVelocity: velocity, headingRadians: 0,
+                                        seconds: 1.0 / 60, scratchBudgetBytes: grant)
                 try world.step(seconds: 1.0 / 60)
                 let state = try world.characterState(of: actor)
                 let p = state.transform.position
@@ -45,13 +59,13 @@ extension RoomRoute {
                     throw RenderError.badCommand("Capsule traversal at \(tick), \(p)")
                 }
                 if refuse {
-                    guard p == reference[tick] else { throw RenderError.badCommand("Lost physics step") }
+                    guard state == reference[tick] else { throw RenderError.badCommand("Lost physics step") }
                     if [0, 24, 59, 90, 119].contains(tick) {
                         _ = try await draw(scene(distance: Double(p.z)), display: true)
                     }
-                } else { reference.append(p) }
+                } else { reference.append(state) }
             }
         }
-        print("Room capsule 120 matched ticks, eighth body refused before native allocation")
+        print("Room capsule 120 matched ticks, eighth body refused before native allocation, two scratch refusals recovered at \(grant) bytes")
     }
 }

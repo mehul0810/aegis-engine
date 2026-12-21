@@ -46,9 +46,12 @@ display quality, throughput or default renderer change follows from this check.
 5. **Coordinates (#71, #88).** Destroy the runtime entity, reload sector 901
    under a shifted origin, preserve ID 700, tick and exact absolute position,
    and reject a duplicate. Mesh resources remain loaded in this process.
-6. **Physics (#13).** Match all 120 capsule ticks on the cooked floor against
-   an uninterrupted run. Reject body eight at the seven-body Swift limit and
-   reuse the released slot. Native exhaustion and fatal paths remain untested.
+6. **Physics (#13).** Match the full public capsule state for all 120 ticks on
+   the cooked floor against an uninterrupted run. Reject body eight at the
+   seven-body Swift limit and reuse the released slot. Refuse a [short scratch
+   grant](../adr/0234-character-move-scratch.md) before the first tick and the
+   direction change, then retry each with the exact bound. Native exhaustion
+   and fatal paths remain untested.
 7. **Opening (#74).** Match open, disabled and grazing diffuse fractions to a
    128 by 128 midpoint integral within 0.002. The directional light changes the
    interior readback. Disabled means zero contribution. GI is outside scope.

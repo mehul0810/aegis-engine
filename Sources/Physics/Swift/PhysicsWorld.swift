@@ -87,6 +87,9 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// Conservative aligned scratch for one rigid solver step on this build.
     /// Excludes capsule movement, shape cooking, heap allocations and worker stacks.
     public static let rigidStepScratchBoundBytes = Int(aegis_physics_rigid_step_scratch_bound())
+    /// Conservative temporary stack grant for a single capsule move, including
+    /// stair and floor probes. Excludes persistent contacts and heap allocations.
+    public static let characterMoveScratchBoundBytes = Int(aegis_physics_character_move_scratch_bound())
     private let lock = NSLock()
     private let identity = UUID()
     private let native: OpaquePointer
@@ -395,13 +398,25 @@ public final class PhysicsWorld: @unchecked Sendable {
     public func moveCharacter(_ character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
                               headingRadians: Float, jumpSpeed: Float = 0,
                               seconds: Float) throws {
+        try moveCharacter(character, horizontalVelocity: horizontalVelocity, headingRadians: headingRadians,
+                          jumpSpeed: jumpSpeed, seconds: seconds, scratchBudgetBytes: Self.characterMoveScratchBoundBytes)
+    }
+
+    /// Refuse an insufficient grant before changing heading, consuming a jump
+    /// or transferring an impulse to a body. The world reservation is unchanged.
+    public func moveCharacter(_ character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
+                              headingRadians: Float, jumpSpeed: Float = 0,
+                              seconds: Float, scratchBudgetBytes: Int) throws {
         lock.lock()
         defer { lock.unlock() }
         guard Self.valid(horizontalVelocity, limit: 100), abs(horizontalVelocity.y) <= 1.0e-4,
               headingRadians.isFinite, abs(headingRadians) <= 100_000,
               jumpSpeed.isFinite, (0...20).contains(jumpSpeed),
-              seconds.isFinite, seconds > 0, seconds <= 0.05 else { throw PhysicsError.invalidInput }
+              seconds.isFinite, seconds > 0, seconds <= 0.05, scratchBudgetBytes >= 0 else {
+            throw PhysicsError.invalidInput
+        }
         let record = try find(character)
+        guard scratchBudgetBytes >= Self.characterMoveScratchBoundBytes else { throw PhysicsError.capacityReached }
         try admitSolver()
         guard aegis_physics_move_character(native, record.native, Self.vector(horizontalVelocity),
                                             headingRadians, jumpSpeed, seconds) != 0 else {

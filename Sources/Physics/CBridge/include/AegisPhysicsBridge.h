@@ -39,6 +39,7 @@ void aegis_physics_scratch_limit(AegisPhysicsWorld *world, uint32_t bytes);
 uint32_t aegis_physics_reserve_peak(AegisPhysicsWorld *world);
 uint32_t aegis_physics_scratch_peak(AegisPhysicsWorld *world);
 uint32_t aegis_physics_rigid_step_scratch_bound(void);
+uint32_t aegis_physics_character_move_scratch_bound(void);
 void aegis_physics_destroy(AegisPhysicsWorld *world);
 /* Supply every live body exactly once. On success new_ids follows old_ids order.
    The ID buffers may overlap. Failure leaves new_ids unchanged.
