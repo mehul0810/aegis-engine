@@ -90,6 +90,8 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// Conservative temporary stack grant for a single capsule move, including
     /// stair and floor probes. Excludes persistent contacts and heap allocations.
     public static let characterMoveScratchBoundBytes = Int(aegis_physics_character_move_scratch_bound())
+    /// Raw hits per capsule contact query, including sensors and other capsules.
+    public static let maximumCharacterHits = Int(AEGIS_PHYSICS_MAX_CHARACTER_HITS)
     private let lock = NSLock()
     private let identity = UUID()
     private let native: OpaquePointer
@@ -395,6 +397,9 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// Advances the character through one bounded fixed step. Horizontal velocity is relative to
     /// the supporting ground; its velocity is added while supported. Jump speed is a one-step
     /// request and has an effect only on walkable ground.
+    /// An overloaded starting query throws capacityReached before mutation. Reduce
+    /// local collision detail before retry. Overflow during movement invalidates
+    /// the world with simulationFailed. Restore from a known-good world in that case.
     public func moveCharacter(_ character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
                               headingRadians: Float, jumpSpeed: Float = 0,
                               seconds: Float) throws {
@@ -418,9 +423,15 @@ public final class PhysicsWorld: @unchecked Sendable {
         let record = try find(character)
         guard scratchBudgetBytes >= Self.characterMoveScratchBoundBytes else { throw PhysicsError.capacityReached }
         try admitSolver()
-        guard aegis_physics_move_character(native, record.native, Self.vector(horizontalVelocity),
-                                            headingRadians, jumpSpeed, seconds) != 0 else {
+        let result = aegis_physics_try_move_character(native, record.native, Self.vector(horizontalVelocity),
+                                                      headingRadians, jumpSpeed, seconds)
+        switch Int(result) {
+        case AEGIS_CHARACTER_MOVE_OK: return
+        case AEGIS_CHARACTER_MOVE_CONTACT_LIMIT: throw PhysicsError.capacityReached
+        case AEGIS_CHARACTER_MOVE_WORLD_FAILED:
+            failed = true
             throw PhysicsError.simulationFailed
+        default: throw PhysicsError.simulationFailed
         }
     }
 

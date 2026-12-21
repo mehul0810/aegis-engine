@@ -24,6 +24,7 @@ extension RoomRoute {
             let spare = try reserve()
             var clock = FixedStepClock()
             for tick in 0..<120 {
+                let velocity: SIMD3<Float> = [0, 0, tick < 60 ? -4 : 4]
                 if tick == 24 {
                     if refuse {
                         do {
@@ -32,9 +33,21 @@ extension RoomRoute {
                         } catch PhysicsError.capacityReached { }
                     }
                     try world.remove(spare)
+                    if refuse {
+                        let before = try world.characterState(of: actor)
+                        let detail = try Self.denseFloorPatch(world, at: before.transform.position)
+                        do {
+                            try world.moveCharacter(actor, horizontalVelocity: velocity, headingRadians: 0,
+                                                    seconds: 1.0 / 60, scratchBudgetBytes: grant)
+                            throw RenderError.badCommand("Unexpected dense floor admission")
+                        } catch PhysicsError.capacityReached { }
+                        guard try world.characterState(of: actor) == before else {
+                            throw RenderError.badCommand("Dense floor refusal changed capsule state")
+                        }
+                        try world.remove(detail)
+                    }
                     _ = try reserve()
                 }
-                let velocity: SIMD3<Float> = [0, 0, tick < 60 ? -4 : 4]
                 if refuse && (tick == 0 || tick == 60) {
                     let before = try world.characterState(of: actor)
                     let peak = world.peakScratchBytes
@@ -66,6 +79,23 @@ extension RoomRoute {
                 } else { reference.append(state) }
             }
         }
-        print("Room capsule 120 matched ticks, eighth body refused before native allocation, two scratch refusals recovered at \(grant) bytes")
+        print("Room capsule 120 matched ticks, eighth body refused before native allocation, two scratch refusals recovered at \(grant) bytes, dense floor refused and removed")
+    }
+
+    // A temporary fine collision mesh in the spare slot. Keep the original
+    // cooked floor resident throughout refusal and recovery.
+    private static func denseFloorPatch(_ world: PhysicsWorld, at position: SIMD3<Float>) throws -> PhysicsBody {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        for z in 0...12 {
+            for x in 0...12 {
+                vertices.append([Float(x - 6) * 0.02, 0, Float(z - 6) * 0.02])
+                if x < 12 && z < 12 {
+                    let i = UInt32(z * 13 + x)
+                    indices += [i, i + 13, i + 1, i + 1, i + 13, i + 14]
+                }
+            }
+        }
+        return try world.createStaticMesh(position: position, vertices: vertices, indices: indices)
     }
 }

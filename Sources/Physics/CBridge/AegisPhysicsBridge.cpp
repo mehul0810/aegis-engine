@@ -95,7 +95,8 @@ static_assert(collision_steps == 1 && rigidStepScratchBound() <= AEGIS_PHYSICS_T
               "Rigid update exceeds the primary scratch reservation");
 uint32_t aegis_physics_rigid_step_scratch_bound(void) { return uint32_t(rigidStepScratchBound()); }
 
-static constexpr uint32_t character_hits = 128;
+static constexpr uint32_t character_hits = AEGIS_PHYSICS_MAX_CHARACTER_HITS;
+static constexpr float predictive_distance = 0.1f;
 static constexpr uint32_t character_constraint_iterations = 12;
 
 // Pinned CharacterVirtual::ExtendedUpdate (ADR 0234). MoveToContact may
@@ -153,7 +154,7 @@ class BroadFilter final : public ObjectVsBroadPhaseLayerFilter {
 public:
     bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override { return a == 1 || uint8(b) == 1; }
 };
-struct Record { BodyID native; int motion; float mass; };
+struct Record { BodyID native; int motion; float mass; uint32_t leaves; };
 struct JointRecord { Ref<TwoBodyConstraint> constraint; uint64_t bodyA; uint64_t bodyB; };
 static std::atomic<uint64_t> next_joint{1};
 struct CharacterRecord { Ref<CharacterVirtual> native; float stepHeight; float floorSnap; };
@@ -343,6 +344,28 @@ struct ContactBuffer final : public ContactListener {
     }
 };
 
+class CharacterHitCount final : public CollideShapeCollector {
+public:
+    uint32_t hits = 0;
+    void AddHit(const CollideShapeResult &) override {
+        if (++hits > character_hits) ForceEarlyOut();
+    }
+};
+
+// The pinned GetContactsAtPosition overwrites its flag after each query.
+// This callback runs once per query before that write, including when no
+// other characters are present. Preserve any earlier overflow in the move.
+class CharacterCollisions final : public CharacterVsCharacterCollisionSimple {
+public:
+    mutable bool earlierOverflow = false;
+    void CollideCharacter(const CharacterVirtual *actor, RMat44Arg transform,
+                          const CollideShapeSettings &settings, RVec3Arg offset,
+                          CollideShapeCollector &collector) const override {
+        earlierOverflow |= actor->GetMaxHitsExceeded();
+        CharacterVsCharacterCollisionSimple::CollideCharacter(actor, transform, settings, offset, collector);
+    }
+};
+
 struct AegisPhysicsWorld {
     Layers layers;
     PairFilter pairs;
@@ -362,7 +385,18 @@ struct AegisPhysicsWorld {
         return std::find_if(characters.begin(), characters.end(),
             [token](const auto &entry) { return entry.first == token; });
     }
-    CharacterVsCharacterCollisionSimple characterCollisions;
+    CharacterCollisions characterCollisions;
+    // One possible capsule hit per convex leaf or triangle, at most 256 * 4096.
+    uint32_t collisionLeaves = 0;
+    // Repeated single-body insertion can build a linear tree. Rebalance
+    // before dense casts exhaust Jolt's 128-entry local traversal stack.
+    uint32_t insertions = 0;
+    void didInsertBody() {
+        if (++insertions == 32) {
+            system.OptimizeBroadPhase();
+            insertions = 0;
+        }
+    }
     uint32_t maximum;
     uint32_t maximumCharacters;
     AegisPhysicsVector gravity;
@@ -493,7 +527,7 @@ static void wake_neighbors(BodyInterface &interface, BodyID id) {
 
 static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
                           AegisPhysicsQuaternion orientation, int dynamic, float mass,
-                          float friction, float restitution, const ShapeSettings &shape) {
+                          float friction, float restitution, const ShapeSettings &shape, uint32_t leaves = 1) {
     if (!world || !valid_vector(p, 100000)
         || !valid_quaternion(orientation)
         || !std::isfinite(friction) || friction < 0 || friction > 1
@@ -526,12 +560,14 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     if (!body) return 0;
     BodyID id = body->GetID();
     try {
-        world->bodies.emplace(token, Record{id, dynamic, mass});
+        world->bodies.emplace(token, Record{id, dynamic, mass, leaves});
     } catch (const std::bad_alloc &) {
         interface.DestroyBody(id);
         return 0;
     }
     interface.AddBody(id, dynamic ? EActivation::Activate : EActivation::DontActivate);
+    world->didInsertBody();
+    world->collisionLeaves += leaves;
     if (dynamic == 0) wake_neighbors(interface, id);
     return token;
 }
@@ -567,7 +603,7 @@ uint64_t aegis_physics_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector
     MeshShapeSettings mesh(std::move(vertices), std::move(triangles));
     // Never silently cook a partial collider if Jolt removed malformed faces.
     if (mesh.mIndexedTriangles.size() != index_count / 3) return 0;
-    return add_shape(world, p, orientation, 0, 1, friction, restitution, mesh);
+    return add_shape(world, p, orientation, 0, 1, friction, restitution, mesh, index_count / 3);
 }
 static bool valid_box(AegisPhysicsVector extent) {
     return valid_vector(extent, 1000) && extent.x >= .05f && extent.y >= .05f && extent.z >= .05f;
@@ -616,7 +652,7 @@ uint64_t aegis_physics_add_compound(AegisPhysicsWorld *world, AegisPhysicsVector
             const auto q = part.rotation;
             compound.AddShape(Vec3(t.x, t.y, t.z), Quat(q.x, q.y, q.z, q.w).Normalized(), child.GetPtr());
         }
-        return add_shape(world, p, rotation, motion, mass, friction, restitution, compound);
+        return add_shape(world, p, rotation, motion, mass, friction, restitution, compound, count);
     } catch (const std::bad_alloc &) { return 0; }
 }
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t value) {
@@ -631,6 +667,7 @@ int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t value) {
     if (it->second.motion == 0) wake_neighbors(interface, it->second.native);
     interface.RemoveBody(it->second.native);
     interface.DestroyBody(it->second.native);
+    world->collisionLeaves -= it->second.leaves;
     world->bodies.erase(it);
     return 1;
 }
@@ -755,7 +792,7 @@ uint32_t aegis_physics_drain_contacts(AegisPhysicsWorld *world, AegisContact *ev
                                       uint32_t capacity, uint32_t *discarded) {
     if (!world || !events || !discarded) return 0;
     std::lock_guard guard(world->mutex);
-    if (!world->contacts) return 0;
+    if (world->failed || !world->contacts) return 0;
     auto &buffer = *world->contacts;
     const uint32_t count = buffer.discarded || capacity < buffer.count ? 0 : buffer.count;
     *discarded = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(buffer.discarded) + buffer.count - count));
@@ -855,6 +892,7 @@ uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhys
         settings.mMaxCollisionIterations = 5;
         settings.mMaxConstraintIterations = character_constraint_iterations;
         settings.mMaxNumHits = character_hits;
+        settings.mPredictiveContactDistance = predictive_distance;
         Ref<CharacterVirtual> character = new CharacterVirtual(&settings,
             RVec3(feet.x, feet.y, feet.z), Quat::sIdentity(), token, &world->system);
         if (!character) return 0;
@@ -881,6 +919,12 @@ int aegis_physics_character_floor_snap(AegisPhysicsWorld *world, uint64_t value,
 int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
                                  AegisPhysicsVector horizontal_velocity, float heading_radians,
                                  float jump_speed, float seconds) {
+    return aegis_physics_try_move_character(world, value, horizontal_velocity, heading_radians,
+                                           jump_speed, seconds) == AEGIS_CHARACTER_MOVE_OK;
+}
+int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t value,
+                                     AegisPhysicsVector horizontal_velocity, float heading_radians,
+                                     float jump_speed, float seconds) {
     if (!world || !valid_vector(horizontal_velocity, 100.0f)
         || std::abs(horizontal_velocity.y) > 1.0e-4f || !std::isfinite(heading_radians)
         || std::abs(heading_radians) > 100000.0f || !std::isfinite(jump_speed)
@@ -888,8 +932,23 @@ int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
         || seconds <= 0.0f || seconds > 0.05f) return 0;
     std::lock_guard guard(world->mutex);
     auto it = world->findCharacter(value);
-    if (world->failed || !world->temporary.idle() || it == world->characters.end()) return 0;
+    if (world->failed) return AEGIS_CHARACTER_MOVE_WORLD_FAILED;
+    if (!world->temporary.idle() || it == world->characters.end()) return AEGIS_CHARACTER_MOVE_INVALID;
     CharacterVirtual &character = *it->second.native;
+    auto broadPhase = world->system.GetDefaultBroadPhaseLayerFilter(1);
+    auto objectLayer = world->system.GetDefaultLayerFilter(1);
+    BodyFilter bodyFilter;
+    ShapeFilter shapeFilter;
+    const auto heading = Quat::sRotation(Vec3::sAxisY(), heading_radians);
+    if (world->collisionLeaves + world->characters.size() - 1 > character_hits) {
+        // Count raw local hits before changing ground velocity or transferring
+        // impulses. Stop at the first excess hit, before order-dependent reduction.
+        CharacterHitCount count;
+        character.CheckCollision(character.GetPosition(), heading, Vec3::sZero(), predictive_distance,
+                                 character.GetShape(), character.GetPosition(), count,
+                                 broadPhase, objectLayer, bodyFilter, shapeFilter);
+        if (count.hits > character_hits) return AEGIS_CHARACTER_MOVE_CONTACT_LIMIT;
+    }
     const Vec3 currentVelocity = character.GetLinearVelocity();
     const bool onWalkableGround = character.GetGroundState() == CharacterBase::EGroundState::OnGround;
     if (onWalkableGround) character.UpdateGroundVelocity();
@@ -910,19 +969,20 @@ int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
                              AEGIS_PHYSICS_CHARACTER_MAX_VERTICAL_SPEED_MPS));
     if (!valid_vector({velocity.GetX(), velocity.GetY(), velocity.GetZ()}, 200.0f)) return 0;
     character.SetLinearVelocity(velocity);
-    character.SetRotation(Quat::sRotation(Vec3::sAxisY(), heading_radians));
+    character.SetRotation(heading);
 
     CharacterVirtual::ExtendedUpdateSettings update;
     update.mStickToFloorStepDown = Vec3(0, -it->second.floorSnap, 0);
     update.mWalkStairsStepUp = Vec3(0, it->second.stepHeight, 0);
     update.mWalkStairsStepDownExtra = Vec3(0, -it->second.stepHeight, 0);
-    auto broadPhase = world->system.GetDefaultBroadPhaseLayerFilter(1);
-    auto objectLayer = world->system.GetDefaultLayerFilter(1);
-    BodyFilter bodyFilter;
-    ShapeFilter shapeFilter;
     character.ExtendedUpdate(seconds, Vec3(world->gravity.x, world->gravity.y, world->gravity.z),
                              update, broadPhase, objectLayer, bodyFilter, shapeFilter, world->temporary);
-    return 1;
+    if (world->characterCollisions.earlierOverflow || character.GetMaxHitsExceeded()) {
+        // Later probes can already have applied impulses. Never retry in place.
+        world->failed = true;
+        return AEGIS_CHARACTER_MOVE_WORLD_FAILED;
+    }
+    return AEGIS_CHARACTER_MOVE_OK;
 }
 
 int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t value,
@@ -1026,13 +1086,15 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
             Body *created = destination.CreateBodyWithID(record.native, settings);
             if (!created) return nullptr;
             try {
-                copy->bodies.emplace(token, Record{created->GetID(), record.motion, record.mass});
+                copy->bodies.emplace(token, Record{created->GetID(), record.motion, record.mass, record.leaves});
+                copy->collisionLeaves += record.leaves;
             } catch (...) {
                 // The body has an ID but has not yet entered the broad phase.
                 destination.DestroyBody(record.native);
                 throw;
             }
             destination.AddBody(created->GetID(), EActivation::DontActivate);
+            copy->didInsertBody();
             pending[i] = token;
         }
         if (!copy->system.RestoreState(recorder) || recorder.IsFailed()) return nullptr;

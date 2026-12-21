@@ -2,6 +2,59 @@ import AegisPhysics
 import XCTest
 
 final class CharacterTraversalTests: XCTestCase {
+    func testLocalContactLimitIncludesPeersAndRefusesBeforePush() throws {
+        let limit = PhysicsWorld.maximumCharacterHits
+        XCTAssertEqual(limit, 128)
+        let world = try PhysicsWorld(maxBodies: limit + 2, gravity: .zero)
+        for _ in 0..<limit {
+            _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [2, 0.5, 2], motion: .stationary)
+        }
+        _ = try world.createBox(position: [20, 0, 0], halfExtent: [1, 1, 1], motion: .stationary)
+        let actor = try world.createCapsuleCharacter(feet: .zero, radius: 0.3, cylinderHalfHeight: 0.5)
+        let initial = try world.characterState(of: actor)
+        func move() throws {
+            try world.moveCharacter(actor, horizontalVelocity: [3, 0, 0], headingRadians: 1, seconds: 1 / 60)
+        }
+        let center: SIMD3<Float> = [0.56, 0.8, 0]
+        let box = try world.createBox(position: center, halfExtent: [0.25, 0.8, 1], motion: .dynamic)
+        XCTAssertThrowsError(try move()) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+        XCTAssertEqual(try world.velocity(at: center, of: box), .zero)
+        try world.remove(box)
+        let peer = try world.createCapsuleCharacter(feet: [0.5, 0, 0], radius: 0.3, cylinderHalfHeight: 0.5)
+        XCTAssertThrowsError(try move()) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+        XCTAssertEqual(try world.characterState(of: actor), initial)
+        XCTAssertEqual(world.peakScratchBytes, 0)
+        try world.removeCharacter(peer)
+        try move()
+        XCTAssertNotEqual(try world.characterState(of: actor).transform.rotation, initial.transform.rotation)
+    }
+
+    func testOverflowDuringMovementRequiresRebuild() throws {
+        func traverse(walls: Int) throws {
+            let world = try PhysicsWorld(maxBodies: walls, gravity: .zero)
+            for _ in 0..<walls {
+                _ = try world.createBox(position: [1, 0, 0], halfExtent: [0.1, 2, 2], motion: .stationary)
+            }
+            let actor = try world.createCapsuleCharacter(feet: .zero, radius: 0.3, cylinderHalfHeight: 0.5)
+            func move() throws {
+                try world.moveCharacter(actor, horizontalVelocity: [20, 0, 2], headingRadians: 0, seconds: 0.05)
+            }
+            if walls > PhysicsWorld.maximumCharacterHits {
+                for operation in [move, { _ = try world.characterState(of: actor) },
+                                  { try world.step(seconds: 1 / 60) }, { _ = try world.drainContactEvents() }, move] {
+                    XCTAssertThrowsError(try operation()) { XCTAssertEqual($0 as? PhysicsError, .simulationFailed) }
+                }
+            } else {
+                try move()
+                let x = try world.characterState(of: actor).transform.position.x
+                XCTAssertGreaterThan(x, 0.5)
+                XCTAssertLessThan(x, 0.61)
+            }
+        }
+        try traverse(walls: PhysicsWorld.maximumCharacterHits + 1)
+        try traverse(walls: PhysicsWorld.maximumCharacterHits)
+    }
+
     func testScratchRefusalBeforeHeadingAndBodyImpulse() throws {
         let grant = PhysicsWorld.characterMoveScratchBoundBytes
         XCTAssertGreaterThan(grant, 0)

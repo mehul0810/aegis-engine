@@ -50,7 +50,10 @@ display quality, throughput or default renderer change follows from this check.
    the cooked floor against an uninterrupted run. Reject body eight at the
    seven-body Swift limit and reuse the released slot. Refuse a [short scratch
    grant](../adr/0234-character-move-scratch.md) before the first tick and the
-   direction change, then retry each with the exact bound. Native exhaustion
+   direction change, then retry each with the exact bound. At tick 24, add a
+   288-triangle floor patch in the spare slot. With the full grant, require
+   [contact refusal](../adr/0235-capsule-contact-admission.md) without a state
+   change, remove the patch and resume on the original floor. Native exhaustion
    and fatal paths remain untested.
 7. **Opening (#74).** Match open, disabled and grazing diffuse fractions to a
    128 by 128 midpoint integral within 0.002. The directional light changes the

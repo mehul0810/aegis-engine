@@ -79,7 +79,7 @@ static bool scratchBoundary() {
 }
 
 static bool characterScratch() {
-    AegisPhysicsWorldOwner world(aegis_physics_create(character_hits, {0, -9.81f, 0}, nullptr));
+    AegisPhysicsWorldOwner world(aegis_physics_create(character_hits + 1, {0, -9.81f, 0}, nullptr));
     if (!world) return false;
     // Distinct stationary bodies prevent same-body contact reduction.
     for (uint32_t i = 0; i < character_hits; ++i) {
@@ -96,11 +96,61 @@ static bool characterScratch() {
     };
     if (move() || actor.GetRotation() != Quat::sIdentity() || !actor.GetActiveContacts().empty()) return false;
     stack.Free(occupied, 1);
+    const auto extra = aegis_physics_add_box_with_surface(world.get(), {0, -0.5f, 0}, {2, 0.5f, 2},
+                                                          {0, 0, 0, 1}, 0, 1, 0.2f, 0);
+    if (!extra) return false;
+    if (move()) {
+        std::fprintf(stderr, "Overloaded capsule moved, max hits exceeded=%d\n", actor.GetMaxHitsExceeded());
+        return false;
+    }
+    if (actor.GetRotation() != Quat::sIdentity() || !actor.GetActiveContacts().empty()
+        || !aegis_physics_remove(world.get(), extra)) return false;
     if (!move() || !stack.idle() || actor.GetMaxHitsExceeded()
         || actor.GetActiveContacts().size() != character_hits
         || stack.peak > characterMoveScratchBound()) return false;
     std::printf("Capsule contacts=%u peak=%zu bound=%zu\n", character_hits, stack.peak, characterMoveScratchBound());
     return true;
+}
+
+static bool intermediateOverflow() {
+    AegisPhysicsWorldOwner world(aegis_physics_create(character_hits + 1, {}, nullptr));
+    if (!world) return false;
+    // A glancing hit on a short wall leaves the final probe clear.
+    for (uint32_t i = 0; i <= character_hits; ++i) {
+        if (!aegis_physics_add_box_with_surface(world.get(), {1, 0, 1.15f}, {0.1f, 2, 0.15f},
+                                                {0, 0, 0, 1}, 0, 1, 0.2f, 0)) return false;
+    }
+    const auto id = aegis_physics_add_capsule_character(world.get(), {}, 0.3f, 0.5f, 45, 0.3f);
+    if (!id) return false;
+    const auto result = aegis_physics_try_move_character(world.get(), id, {20, 0, 40}, 0, 0, 0.05f);
+    return result == AEGIS_CHARACTER_MOVE_WORLD_FAILED && world->failed
+        && world->characterCollisions.earlierOverflow
+        && !world->findCharacter(id)->second.native->GetMaxHitsExceeded();
+}
+
+static bool clonedContactLimit() {
+    constexpr uint32_t count = character_hits / 2 + 1;
+    AegisPhysicsWorldOwner source(aegis_physics_create(count, {}, nullptr));
+    if (!source) return false;
+    const AegisPhysicsQuaternion identity{0, 0, 0, 1};
+    const AegisCompoundPart floor[] = {
+        {AEGIS_PART_BOX, {-1, -0.5f, 0}, {1, 0.5f, 2}, identity, 0},
+        {AEGIS_PART_BOX, { 1, -0.5f, 0}, {1, 0.5f, 2}, identity, 0}
+    };
+    uint64_t ids[count], mapped[count];
+    for (auto &id : ids) {
+        id = aegis_physics_add_compound(source.get(), {}, identity, floor, 2, 0, 1, 0.2f, 0);
+        if (!id) return false;
+    }
+    AegisPhysicsWorldOwner copy(aegis_physics_clone(source.get(), ids, mapped, count, nullptr));
+    if (!copy || copy->collisionLeaves != 2 * count) return false;
+    const auto actor = aegis_physics_add_capsule_character(copy.get(), {}, 0.3f, 0.5f, 45, 0.3f);
+    const auto move = [&] {
+        return aegis_physics_try_move_character(copy.get(), actor, {0, 0, 1}, 0, 0, 1.0f / 60);
+    };
+    return actor && move() == AEGIS_CHARACTER_MOVE_CONTACT_LIMIT
+        && aegis_physics_remove(copy.get(), mapped[0]) && copy->collisionLeaves == character_hits
+        && source->collisionLeaves == 2 * count && move() == AEGIS_CHARACTER_MOVE_OK;
 }
 
 static bool compoundAdmission() {
@@ -129,6 +179,9 @@ static bool compoundAdmission() {
 
 int main() {
     if (!characterScratch()) return 14;
+    if (!intermediateOverflow()) return 15;
+    if (!clonedContactLimit()) return 16;
+    std::puts("Intermediate overflow retained and cloned compound limit recovered");
     if (!compoundAdmission()) return 13;
     std::puts("Malformed compound children refused before single-slot recovery");
     if (!scratchAdmission()) return 12;

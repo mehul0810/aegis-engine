@@ -10,6 +10,7 @@ typedef struct { float x, y, z, w; } AegisPhysicsQuaternion;
 #define AEGIS_PHYSICS_CHARACTER_MAX_VERTICAL_SPEED_MPS 200.0f
 #define AEGIS_PHYSICS_MAX_ACTIVE_WORLDS 8
 #define AEGIS_PHYSICS_MAX_COMPOUND_PARTS 16
+#define AEGIS_PHYSICS_MAX_CHARACTER_HITS 128
 enum {
     AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES = 16 * 1024 * 1024,
     AEGIS_PHYSICS_WORLD_CREATE_OK = 0,
@@ -94,6 +95,16 @@ uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhys
 int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t character,
                                  AegisPhysicsVector horizontal_velocity, float heading_radians,
                                  float jump_speed, float seconds);
+enum {
+    AEGIS_CHARACTER_MOVE_INVALID = 0,
+    AEGIS_CHARACTER_MOVE_OK = 1,
+    AEGIS_CHARACTER_MOVE_CONTACT_LIMIT = 2,
+    AEGIS_CHARACTER_MOVE_WORLD_FAILED = 3
+};
+/* CONTACT_LIMIT precedes movement. WORLD_FAILED requires rebuilding the world. */
+int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t character,
+                                     AegisPhysicsVector horizontal_velocity, float heading_radians,
+                                     float jump_speed, float seconds);
 int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t character,
                                   AegisPhysicsCharacterState *out);
 int aegis_physics_character_floor_snap(AegisPhysicsWorld *world, uint64_t character, float distance);
