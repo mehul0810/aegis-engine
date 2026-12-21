@@ -13,6 +13,13 @@ final class RigPlayback {
     static let handle = SceneMeshResourceTable.Handle(rawValue: 1)
     let initial: RigMotion
     let skin: StreetMeshSkin
+    // One live ring and one independent readback probe. Upload serially.
+    static let ringLimit = 2 * 1024 * 1024
+    let skinLedger = ResourceResidencyBudget(limits: ResourceResidencyBudgetLimits(
+        maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: ringLimit,
+        maximumResidentEstimatedBytes: 2 * ringLimit, maximumInFlightRetirementEstimatedBytes: 0,
+        maximumTotalEstimatedBytes: 3 * ringLimit, maximumTotalLogicalBytes: 3 * ringLimit,
+        maximumLiveLeaseCount: 3)!)
     let table: SceneMeshResourceTable
     let neighbor: RigNeighbor.Poses?
     let slow: Bool
@@ -100,7 +107,7 @@ final class RigPlayback {
         accepted = motion
         displayed = motion
         self.table = table
-        var stream = StreetMeshSkin(handle: Self.handle, binding: binding, framesInFlight: 3, budgetBytes: 2 * 1024 * 1024,
+        var stream = StreetMeshSkin(handle: Self.handle, binding: binding, framesInFlight: 3, budgetBytes: Self.ringLimit,
                                     deformation: volume ? .rigidDualQuaternion : .linear)
         stream.usesSurfaceGradients = true
         if diffusion {
@@ -110,7 +117,7 @@ final class RigPlayback {
             else { throw RenderError.resources }
             stream.diffusion = profile
         }
-        skin = stream
+        skin = stream.withResidencyBudget(skinLedger)
     }
 
     /// Reconstruct one preview frame without advancing the live session or

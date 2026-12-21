@@ -1,7 +1,7 @@
 import AegisCore
 import Foundation
 import Metal
-import simd
+import ObjectiveC
 import simd
 
 /// Serial CPU access to one queue's skinned mesh buffers. Slot outputs may be read
@@ -42,7 +42,8 @@ package final class SkinDeformationPass {
     package let logicalBufferBytes: Int
 
     package init(skin: SkinBinding, queue: any MTLCommandQueue, framesInFlight: Int, budgetBytes: Int,
-                 deformation: StreetMeshSkin.Deformation = .linear) throws {
+                 deformation: StreetMeshSkin.Deformation = .linear,
+                 sharedBudget: ResourceResidencyBudget? = nil) throws {
         self.deformation = deformation
         if deformation == .rigidDualQuaternion {
             guard skin.skeleton.joints.allSatisfy({ $0.restLocal.scale == SIMD3(repeating: 1) })
@@ -63,6 +64,18 @@ package final class SkinDeformationPass {
               [vertexBytes, tangentBytes, jointBytes, weightBytes, paletteBytes].allSatisfy({ $0 <= device.maxBufferLength })
         else { throw Rejection.invalidBudget }
         logicalBufferBytes = immutableBytes + framesInFlight * slotBytes
+
+        // One resident generation, including unused slots. Reserve before
+        // mapping the source arrays or allocating any of the Metal buffers.
+        func charge(_ bytes: Int, _ phase: ResourceResidencyPhase) throws -> ResourceResidencyLease? {
+            guard let sharedBudget else { return nil }
+            guard let estimate = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)
+            else { throw Rejection.invalidBudget }
+            return try sharedBudget.admit(estimate, to: phase)
+        }
+        let resident = try charge(logicalBufferBytes, .resident)
+        let staging = try charge(immutableBytes, .staging)
+        defer { withExtendedLifetime(staging) {} }
 
         guard let shader = Bundle.module.url(forResource: "SkinDeformation", withExtension: "metal",
                                               subdirectory: "Geometry") else { throw RenderError.resources }
@@ -102,6 +115,21 @@ package final class SkinDeformationPass {
             throw Rejection.invalidBudget
         }
         self.grid = grid
+
+        // The pass can die before a retained-reference command or a borrowed
+        // output. Keep the whole ring charged until the last buffer dies.
+        if let resident {
+            let key = Unmanaged.passUnretained(SkinLeaseKey.shared).toOpaque()
+            func retainCharge(_ buffer: any MTLBuffer) {
+                objc_setAssociatedObject(buffer, key, resident, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            }
+            for buffer in [positions, tangents, joints, weights] { retainCharge(buffer) }
+            for slot in slots {
+                retainCharge(slot.palette)
+                retainCharge(slot.output.vertices)
+                retainCharge(slot.output.tangents)
+            }
+        }
     }
 
     /// After a successful encode the caller must submit the command. A slot becomes
@@ -137,4 +165,8 @@ package final class SkinDeformationPass {
         slots[slot].command = command
         return buffers.output
     }
+}
+
+private final class SkinLeaseKey: NSObject, @unchecked Sendable {
+    static let shared = SkinLeaseKey()
 }

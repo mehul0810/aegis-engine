@@ -10,6 +10,16 @@ public struct StreetMeshSkin: Sendable {
     public let binding: SkinBinding
     public let framesInFlight: Int
     public let budgetBytes: Int
+    private(set) var residencyBudget: ResourceResidencyBudget?
+
+    /// Also charge the shared ledger for the deformation buffer set and
+    /// temporary upload arrays. Each renderer admits its own set. The local
+    /// buffer limit still applies. This excludes mesh-table and driver costs.
+    public func withResidencyBudget(_ budget: ResourceResidencyBudget) -> Self {
+        var copy = self
+        copy.residencyBudget = budget
+        return copy
+    }
     /// Lab opt-in for per-primitive texture footprints on mapped skin draws.
     package var usesSurfaceGradients = false
     package var diffusion: SkinDiffuseProfile?

@@ -10,7 +10,7 @@ struct RouteRig {
     let meshes: [SceneRenderMesh]
     let pose: SceneRenderPose
 
-    init(base: WorldPosition, device: any MTLDevice) throws {
+    init(base: WorldPosition, device: any MTLDevice, ledger: ResourceResidencyBudget) throws {
         let asset = try SkinnedMeshPack.bundledLab()
         let source = asset.binding
         // Rebind the sample geometry to a route-owned hierarchy and clip pair.
@@ -42,7 +42,8 @@ struct RouteRig {
               ], maximumKeyframes: 2),
               let a = lower.sample(at: 1), let b = lift.sample(at: 1)
         else { throw RenderError.badCommand("Clip rejection or recovery failed") }
-        let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1, budgetBytes: 8192)
+        let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1,
+                                           budgetBytes: 8192, sharedBudget: ledger)
         meshes = try (0...8).map { step in
             guard let blend = skeleton.blendedPose(from: a, to: b, weight: Float(step) / 8),
                   let palette = skin.palette(for: blend),

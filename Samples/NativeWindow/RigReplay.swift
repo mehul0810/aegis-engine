@@ -10,6 +10,7 @@ import simd
 /// Diagnostics for the original lab figure only. All distances are metres,
 /// angles radians, durations milliseconds. No drawable or display is involved.
 struct RigMeasurements: Encodable {
+    var residentSkinBytes = 0, peakSkinBytes = 0
     typealias V = SIMD3<Float>
     var frames = 0, samples = 0, plants = 0, stances = 0, taggedPoseSteps = 0
     var stanceDrift: Float = 0
@@ -509,7 +510,8 @@ extension RigLab {
         } catch SkinDeformationPass.Rejection.invalidBudget {}
         // Separate readback probe. It never lends a slot to the live renderer.
         let probe = try SkinDeformationPass(skin: binding, queue: renderer.queue, framesInFlight: 3,
-                                            budgetBytes: lab.skin.budgetBytes, deformation: lab.skin.deformation)
+                                            budgetBytes: lab.skin.budgetBytes, deformation: lab.skin.deformation,
+                                            sharedBudget: lab.skinLedger)
         var result = RigMeasurements()
         result.slow = lab.slow
         result.neighborPoses = lab.neighbor?.entries.count ?? 0
@@ -528,6 +530,13 @@ extension RigLab {
         result.warm = lab.warm
         result.curb = lab.initial.curb
         result.logicalSkinBytes = probe.logicalBufferBytes
+        let ledger = lab.skinLedger.snapshot
+        result.residentSkinBytes = ledger.resident.estimatedByteCount
+        result.peakSkinBytes = ledger.peakEstimatedByteCount
+        guard ledger.liveLeaseCount == 2, ledger.staging.estimatedByteCount == 0,
+              result.residentSkinBytes == 2 * probe.logicalBufferBytes else {
+            throw RenderError.badCommand("Skin buffer accounting mismatch")
+        }
         result.gripCheck = lab.initial.grip.map {
             RigGripCheck(size: $0.size.rawValue, opposition: $0.opposed ? .init() : nil,
                          cup: lab.initial.cup == nil ? nil : RigCupCheck())

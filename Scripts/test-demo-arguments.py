@@ -1272,6 +1272,9 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(detail["poseSHA256"], close["poseSHA256"])
         self.assertEqual(base["rootSHA256"], detail["rootSHA256"])
         self.assertGreater(detail["vertices"], base["vertices"])
+        for report in (base, detail, close):
+            self.assertEqual(report["residentSkinBytes"], 2 * report["logicalSkinBytes"])
+            self.assertEqual(report["peakSkinBytes"], report["residentSkinBytes"] + 88 * report["vertices"])
         self.assertEqual(detail["materialCount"], 13)
         self.assertLessEqual(detail["indices"], 12288)
         self.assertLessEqual(detail["submeshCount"], 64)

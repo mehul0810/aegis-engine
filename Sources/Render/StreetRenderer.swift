@@ -287,7 +287,8 @@ public final class StreetRenderer {
         queue = q
         skinnedMesh = try skin.map {
             let pass = try SkinDeformationPass(skin: $0.binding, queue: q, framesInFlight: $0.framesInFlight,
-                                               budgetBytes: $0.budgetBytes, deformation: $0.deformation)
+                                               budgetBytes: $0.budgetBytes, deformation: $0.deformation,
+                                               sharedBudget: $0.residencyBudget)
             return ($0.handle, pass)
         }
         guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")

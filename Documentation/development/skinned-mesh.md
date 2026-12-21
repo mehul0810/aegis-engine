@@ -125,6 +125,26 @@ limits are 3/8 ms for the scene update. Serial GPU draw and readback p95
 must stay within 33.34 ms. The explicit Metal test also compares the
 mannequin against the empty stage under both lights.
 
+Use `skin.withResidencyBudget(ledger)` when constructing the renderer to
+share its deformation charges with other resource owners. Pass the returned
+`StreetMeshSkin` to the renderer or native scene. The original value keeps
+its previous choice. This option is independent of the mesh table upload
+budget. Each pass reserves these payload estimates before Metal allocation.
+
+- Resident bytes cover 88 bytes per source vertex plus, for each slot,
+  64 bytes per joint and 64 bytes per output vertex. The entire set stays
+  charged while any of its buffers survives, including command references.
+- Staging reserves another 88 bytes per source vertex during initialization
+  for all four upload arrays. Rejection releases any earlier admission.
+
+The locomotion lab shares one ledger across the renderer and the independent replay
+probe. The limits are 4 MiB resident, 2 MiB staging, 6 MiB combined and
+three simultaneous leases. `residentSkinBytes` must include both sets in
+replay. `peakSkinBytes` includes the second upload. The snapshot route
+charges its one-slot bake to the existing session ledger. These estimates
+exclude driver alignment, pipeline compilation, CPU pose evaluation and
+source asset storage. They cannot establish physical memory pressure.
+
     python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal DemoArgumentsTest.test_rig_locomotion_at_matching_ticks_and_lighting
 
 Use [SkeletalClipPlayer](../../Sources/Core/SkeletalClip.swift) for a

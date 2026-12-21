@@ -28,6 +28,70 @@ final class SkinDeformationPassTests: XCTestCase {
         for lane in 0..<4 { XCTAssertEqual(actual[lane], expected[lane], accuracy: 0.00001, file: file, line: line) }
     }
 
+    func testSharedRingAdmissionRollbackAndLastBufferRelease() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+              let gate = device.makeSharedEvent() else { throw XCTSkip("Metal shared event unavailable") }
+        defer { gate.signaledValue = 1 }
+        let skin = try fixture()
+        // Three 88-byte source rows and two (128-byte palette + 192-byte output) slots.
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 264,
+            maximumResidentEstimatedBytes: 904, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: 1168, maximumTotalLogicalBytes: 1168, maximumLiveLeaseCount: 3)))
+        func ring() throws -> SkinDeformationPass {
+            try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 2,
+                                    budgetBytes: 904, sharedBudget: ledger)
+        }
+        let pressure = try ledger.admit(XCTUnwrap(ResourceResidencyEstimate(logicalByteCount: 1,
+                                                                           estimatedByteCount: 1)), to: .staging)
+        XCTAssertThrowsError(try ring()) {
+            XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                           .phaseBudgetExceeded(phase: .staging, requiredEstimatedByteCount: 265, limit: 264))
+        }
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 1)
+        XCTAssertEqual(ledger.snapshot.resident.estimatedByteCount, 0)
+        XCTAssertTrue(ledger.release(pressure))
+
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        command.encodeWaitForEvent(gate, value: 1)
+        try autoreleasepool {
+            let pass = try ring()
+            XCTAssertEqual(ledger.snapshot.peakEstimatedByteCount, 1168)
+            XCTAssertEqual(ledger.snapshot.staging.estimatedByteCount, 0)
+            _ = try pass.encode(pose: skin.skeleton.restPose, slot: 1, command: command)
+            command.commit()
+        }
+        XCTAssertEqual(ledger.snapshot.currentEstimatedByteCount, 904)
+        XCTAssertThrowsError(try ring()) {
+            XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                           .phaseBudgetExceeded(phase: .resident, requiredEstimatedByteCount: 1808, limit: 904))
+        }
+        gate.signaledValue = 1
+        await command.completed()
+        XCTAssertEqual(command.status, .completed)
+        let drained = try await ledger.waitForDrain(timeout: .milliseconds(500))
+        XCTAssertNotNil(drained)
+
+        // A caller can also retain a single output independently of the pass.
+        var borrowed: (any MTLBuffer)? = try autoreleasepool {
+            let pass = try ring()
+            let next = try XCTUnwrap(queue.makeCommandBuffer())
+            let output = try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: next)
+            next.commit()
+            next.waitUntilCompleted()
+            XCTAssertEqual(next.status, .completed)
+            return output.tangents
+        }
+        let blocked = try await ledger.waitForDrain(timeout: .milliseconds(10))
+        withExtendedLifetime(borrowed) {
+            XCTAssertNil(blocked)
+            XCTAssertEqual(ledger.snapshot.currentLogicalByteCount, 904)
+        }
+        borrowed = nil
+        let final = try await ledger.waitForDrain(timeout: .milliseconds(500))
+        XCTAssertNotNil(final)
+    }
+
     func testAbandonedCommandReleasesOnlyItsUnsubmittedSkinSlot() throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue()
         else { throw XCTSkip("Metal unavailable") }

@@ -63,7 +63,7 @@ final class ContinuityRoute {
         self.runtime = runtime
         (collision, floor) = lane
         guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.resources }
-        rig = try RouteRig(base: Self.base, device: device)
+        rig = try RouteRig(base: Self.base, device: device, ledger: assets.ledger)
         ground = try RouteGround(base: Self.base)
         self.assets = assets
         guard let first = assets.required else { throw RouteResidency.Failure.missing }
