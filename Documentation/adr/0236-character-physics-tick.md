@@ -48,6 +48,6 @@ The operation provides no rollback after a native failure.
 The [room route](../development/room-route.md) stages a value copy of its
 clock for one due tick and commits it after success. A host catching up
 multiple ticks must track accepted ticks individually. Do not replay
-previous successes or call the combined API once per actor. Multiple
-character inputs, other world mutations and external game state remain
-outside this single-input admission contract.
+previous successes or call the combined API once per actor. For multiple
+capsules use [one shared tick](0237-shared-character-tick.md). Other world
+mutations and external game state remain outside this admission contract.

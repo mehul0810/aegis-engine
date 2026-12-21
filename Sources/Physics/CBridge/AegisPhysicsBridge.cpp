@@ -485,7 +485,7 @@ uint32_t aegis_physics_max_active_worlds(void) { return maximum_active_worlds; }
 AegisPhysicsWorld *aegis_physics_create(uint32_t maximum, AegisPhysicsVector gravity, int32_t *out_result) {
     if (out_result) *out_result = AEGIS_PHYSICS_WORLD_CREATE_FAILED;
     if (maximum < 1 || maximum > maximum_bodies || !valid_vector(gravity, 1000)) return nullptr;
-    return create_world(maximum, 16, gravity, out_result).release();
+    return create_world(maximum, AEGIS_PHYSICS_MAX_CHARACTERS, gravity, out_result).release();
 }
 int aegis_physics_fund_reserve(AegisPhysicsWorld *world) {
     if (!world) return 0;
@@ -922,15 +922,14 @@ int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
     return aegis_physics_try_move_character(world, value, horizontal_velocity, heading_radians,
                                            jump_speed, seconds) == AEGIS_CHARACTER_MOVE_OK;
 }
-int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t value,
-                                     AegisPhysicsVector horizontal_velocity, float heading_radians,
-                                     float jump_speed, float seconds) {
+static int move_character_locked(AegisPhysicsWorld *world, uint64_t value,
+                                 AegisPhysicsVector horizontal_velocity, float heading_radians,
+                                 float jump_speed, float seconds, bool check_only) {
     if (!world || !valid_vector(horizontal_velocity, 100.0f)
         || std::abs(horizontal_velocity.y) > 1.0e-4f || !std::isfinite(heading_radians)
         || std::abs(heading_radians) > 100000.0f || !std::isfinite(jump_speed)
         || jump_speed < 0.0f || jump_speed > 20.0f || !std::isfinite(seconds)
         || seconds <= 0.0f || seconds > 0.05f) return 0;
-    std::lock_guard guard(world->mutex);
     auto it = world->findCharacter(value);
     if (world->failed) return AEGIS_CHARACTER_MOVE_WORLD_FAILED;
     if (!world->temporary.idle() || it == world->characters.end()) return AEGIS_CHARACTER_MOVE_INVALID;
@@ -949,6 +948,7 @@ int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t value,
                                  broadPhase, objectLayer, bodyFilter, shapeFilter);
         if (count.hits > character_hits) return AEGIS_CHARACTER_MOVE_CONTACT_LIMIT;
     }
+    if (check_only) return AEGIS_CHARACTER_MOVE_OK;
     const Vec3 currentVelocity = character.GetLinearVelocity();
     const bool onWalkableGround = character.GetGroundState() == CharacterBase::EGroundState::OnGround;
     if (onWalkableGround) character.UpdateGroundVelocity();
@@ -967,7 +967,8 @@ int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t value,
     }
     velocity.SetY(std::clamp(velocity.GetY(), -AEGIS_PHYSICS_CHARACTER_MAX_VERTICAL_SPEED_MPS,
                              AEGIS_PHYSICS_CHARACTER_MAX_VERTICAL_SPEED_MPS));
-    if (!valid_vector({velocity.GetX(), velocity.GetY(), velocity.GetZ()}, 200.0f)) return 0;
+    if (!valid_vector({velocity.GetX(), velocity.GetY(), velocity.GetZ()}, 200.0f))
+        return AEGIS_CHARACTER_MOVE_VELOCITY_LIMIT;
     character.SetLinearVelocity(velocity);
     character.SetRotation(heading);
 
@@ -981,6 +982,46 @@ int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t value,
         // Later probes can already have applied impulses. Never retry in place.
         world->failed = true;
         return AEGIS_CHARACTER_MOVE_WORLD_FAILED;
+    }
+    return AEGIS_CHARACTER_MOVE_OK;
+}
+
+int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t value,
+                                     AegisPhysicsVector horizontal_velocity, float heading_radians,
+                                     float jump_speed, float seconds) {
+    if (!world) return AEGIS_CHARACTER_MOVE_INVALID;
+    std::lock_guard guard(world->mutex);
+    const int result = move_character_locked(world, value, horizontal_velocity, heading_radians, jump_speed, seconds, false);
+    // Preserve the original C status for callers of the single-move API.
+    return result == AEGIS_CHARACTER_MOVE_VELOCITY_LIMIT ? AEGIS_CHARACTER_MOVE_INVALID : result;
+}
+
+int aegis_physics_try_move_characters(AegisPhysicsWorld *world, const AegisCharacterMove *moves,
+                                      uint32_t count, float seconds) {
+    if (!world || !moves || !count || count > AEGIS_PHYSICS_MAX_CHARACTERS) return AEGIS_CHARACTER_MOVE_INVALID;
+    AegisCharacterMove ordered[AEGIS_PHYSICS_MAX_CHARACTERS];
+    std::copy_n(moves, count, ordered);
+    // Tokens increase in creation order and are never reused.
+    std::sort(ordered, ordered + count, [](const auto &a, const auto &b) { return a.character < b.character; });
+    std::lock_guard guard(world->mutex);
+    auto apply = [&](const AegisCharacterMove &move, bool check_only) {
+        return move_character_locked(world, move.character, move.horizontal_velocity, move.heading_radians,
+                                     move.jump_speed, seconds, check_only);
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i && ordered[i - 1].character == ordered[i].character) return AEGIS_CHARACTER_MOVE_INVALID;
+        const int result = apply(ordered[i], true);
+        if (result != AEGIS_CHARACTER_MOVE_OK) return result;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        // Earlier capsules can enter later queries. Recheck each starting
+        // pose and never return a retryable refusal after an applied move.
+        const int result = apply(ordered[i], false);
+        if (result != AEGIS_CHARACTER_MOVE_OK) {
+            if (!i) return result;
+            world->failed = true;
+            return AEGIS_CHARACTER_MOVE_WORLD_FAILED;
+        }
     }
     return AEGIS_CHARACTER_MOVE_OK;
 }

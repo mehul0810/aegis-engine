@@ -55,10 +55,15 @@ display quality, throughput or default renderer change follows from this check.
    [contact refusal](../adr/0235-capsule-contact-admission.md) without a state
    change, remove the patch and resume on the original floor. Compare
    separate movement and rigid calls with [one combined tick](../adr/0236-character-physics-tick.md).
-   Use two 1/120 s clock advances per tick. Match both retry runs against the
+   Use two 1/120 s clock advances per tick. Match all three retry runs against the
    uninterrupted baseline. In each, refuse a grant short by one byte at
    ticks 0 and 60 and retry the second half with that API's exact grant.
    Both contact and grant refusal must preserve the pending half tick.
+   The [pair run](../adr/0237-shared-character-tick.md) submits the follower
+   first and puts the dense patch under it. Preserve both states on refusal,
+   then check matching ground state and one metre of separation along +Z
+   within 1 mm throughout. Keep the floor's shared triangle indices so its
+   internal diagonal does not create a false ridge.
    Native exhaustion and fatal paths remain untested.
 7. **Opening (#74).** Match open, disabled and grazing diffuse fractions to a
    128 by 128 midpoint integral within 0.002. The directional light changes the

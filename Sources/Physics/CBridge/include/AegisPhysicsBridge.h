@@ -11,6 +11,7 @@ typedef struct { float x, y, z, w; } AegisPhysicsQuaternion;
 #define AEGIS_PHYSICS_MAX_ACTIVE_WORLDS 8
 #define AEGIS_PHYSICS_MAX_COMPOUND_PARTS 16
 #define AEGIS_PHYSICS_MAX_CHARACTER_HITS 128
+#define AEGIS_PHYSICS_MAX_CHARACTERS 16
 enum {
     AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES = 16 * 1024 * 1024,
     AEGIS_PHYSICS_WORLD_CREATE_OK = 0,
@@ -99,12 +100,21 @@ enum {
     AEGIS_CHARACTER_MOVE_INVALID = 0,
     AEGIS_CHARACTER_MOVE_OK = 1,
     AEGIS_CHARACTER_MOVE_CONTACT_LIMIT = 2,
-    AEGIS_CHARACTER_MOVE_WORLD_FAILED = 3
+    AEGIS_CHARACTER_MOVE_WORLD_FAILED = 3,
+    AEGIS_CHARACTER_MOVE_VELOCITY_LIMIT = 4
 };
 /* CONTACT_LIMIT precedes movement. WORLD_FAILED requires rebuilding the world. */
 int aegis_physics_try_move_character(AegisPhysicsWorld *world, uint64_t character,
                                      AegisPhysicsVector horizontal_velocity, float heading_radians,
                                      float jump_speed, float seconds);
+typedef struct {
+    uint64_t character;
+    AegisPhysicsVector horizontal_velocity;
+    float heading_radians, jump_speed;
+} AegisCharacterMove;
+/* Moves only. All starting queries precede movement. Never retry WORLD_FAILED. */
+int aegis_physics_try_move_characters(AegisPhysicsWorld *world, const AegisCharacterMove *moves,
+                                      uint32_t count, float seconds);
 int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t character,
                                   AegisPhysicsCharacterState *out);
 int aegis_physics_character_floor_snap(AegisPhysicsWorld *world, uint64_t character, float distance);

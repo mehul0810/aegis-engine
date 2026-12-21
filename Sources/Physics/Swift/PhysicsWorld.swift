@@ -12,6 +12,23 @@ public struct PhysicsCharacter: Hashable, Sendable {
     fileprivate let generation: UInt64
 }
 
+/// One capsule's input for a shared fixed tick. Velocity is relative to
+/// supporting ground. A jump is requested only for the submitted tick.
+public struct PhysicsCharacterInput: Equatable, Sendable {
+    public let character: PhysicsCharacter
+    public let horizontalVelocity: SIMD3<Float>
+    public let headingRadians: Float
+    public let jumpSpeed: Float
+
+    public init(character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
+                headingRadians: Float, jumpSpeed: Float = 0) {
+        self.character = character
+        self.horizontalVelocity = horizontalVelocity
+        self.headingRadians = headingRadians
+        self.jumpSpeed = jumpSpeed
+    }
+}
+
 public struct PhysicsTransform: Equatable, Sendable {
     public let position: SIMD3<Float>
     /// Quaternion components in x, y, z, w order.
@@ -80,7 +97,7 @@ public enum PhysicsError: Error, Equatable {
 public final class PhysicsWorld: @unchecked Sendable {
     private struct Record { let native: UInt64; let motion: PhysicsMotion }
     private struct CharacterRecord { let native: UInt64 }
-    public static let maximumCharacters = 16
+    public static let maximumCharacters = Int(AEGIS_PHYSICS_MAX_CHARACTERS)
     /// Process-wide slot cap. Each world takes one slot plus one for optional overflow.
     public static let maximumActiveWorlds = Int(aegis_physics_max_active_worlds())
     public static let scratchAllocatorCapacityBytesPerWorld = Int(AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES)
@@ -439,6 +456,35 @@ public final class PhysicsWorld: @unchecked Sendable {
         try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
     }
 
+    /// Move one to maximumCharacters distinct capsules in creation order,
+    /// then advance the whole rigid world once. Omitted capsules are not moved.
+    /// Retry capacityReached only after correcting the grant or contact load.
+    /// A failure after movement begins requires rebuilding the world.
+    public func step(seconds: Float, moving inputs: [PhysicsCharacterInput],
+                     scratchBudgetBytes: Int = PhysicsWorld.characterStepScratchBoundBytes) throws {
+        guard (1...Self.maximumCharacters).contains(inputs.count),
+              seconds.isFinite, seconds > 0, seconds <= 0.05, scratchBudgetBytes >= 0 else {
+            throw PhysicsError.invalidInput
+        }
+        let workerLimit = scheduling.currentLimit
+        lock.lock()
+        defer { lock.unlock() }
+        try withUnsafeTemporaryAllocation(of: AegisCharacterMove.self, capacity: inputs.count) { moves in
+            for (i, input) in inputs.enumerated() {
+                let record = try find(input.character)
+                moves.initializeElement(at: i, to: AegisCharacterMove(
+                    character: record.native, horizontal_velocity: Self.vector(input.horizontalVelocity),
+                    heading_radians: input.headingRadians, jump_speed: input.jumpSpeed))
+            }
+            guard scratchBudgetBytes >= Self.characterStepScratchBoundBytes else { throw PhysicsError.capacityReached }
+            try admitSolver()
+            let result = aegis_physics_try_move_characters(native, moves.baseAddress, UInt32(inputs.count), seconds)
+            guard result != AEGIS_CHARACTER_MOVE_INVALID else { throw PhysicsError.invalidInput }
+            try checkCharacterMove(result)
+        }
+        try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
+    }
+
     private func moveCharacterLocked(_ character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
                                      headingRadians: Float, jumpSpeed: Float, seconds: Float,
                                      scratchBudgetBytes: Int, requiredBytes: Int) throws {
@@ -453,6 +499,10 @@ public final class PhysicsWorld: @unchecked Sendable {
         try admitSolver()
         let result = aegis_physics_try_move_character(native, record.native, Self.vector(horizontalVelocity),
                                                       headingRadians, jumpSpeed, seconds)
+        try checkCharacterMove(result)
+    }
+
+    private func checkCharacterMove(_ result: Int32) throws {
         switch Int(result) {
         case AEGIS_CHARACTER_MOVE_OK: return
         case AEGIS_CHARACTER_MOVE_CONTACT_LIMIT: throw PhysicsError.capacityReached
