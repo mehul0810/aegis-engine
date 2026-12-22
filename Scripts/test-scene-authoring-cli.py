@@ -34,6 +34,88 @@ def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
+def check_composition(command, directory, fixture, scene, manifest):
+    template = copy.deepcopy(fixture)
+    for view in template["views"]:
+        view["camera"]["positionMeters"] = view["worldOriginMeters"] = [0, 0, 0]
+    child, parent = template["instances"]
+    child["positionMeters"] = [2, 0, 0]
+    parent["positionMeters"] = [0, 0, -4]
+    source = directory / "local.json"
+    write_json(source, template)
+    original = scene.read_bytes(), source.read_bytes(), manifest.read_bytes()
+    prefix = ["compose-v1", source, "--into", scene, "--assets", manifest, "--seed", 42]
+    hierarchy = ["--parent", 3, 4]
+    origin = 10**12
+
+    def placement(index):
+        return ["--copy", index, 0 if index == 2 else 100, origin, 0, origin, 0, 0, 0, 1, 1]
+
+    override = ["--mesh", 3, 12, "--pose", 4, 0, 3, -4, 0, 1, 0, 0, 1]
+    ids = [*range(1, 64), 2**32 - 1]
+    copies = [placement(i) + (override if i == 2 else []) for i in ids]
+    start = time.perf_counter()
+    result = run(command, *prefix, *hierarchy, *sum(copies, []))
+    elapsed = time.perf_counter() - start
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    print(f"scene compose {elapsed*1000:.2f} ms, cumulative child RSS upper bound {peak} bytes on macOS")
+    if "--measure" in sys.argv:
+        require(sys.platform == "darwin" and elapsed <= 2 and 0 < peak <= 128 * 1024**2,
+                "Reference Mac composition budget exceeded")
+    require(result.returncode == 0, result.stderr)
+    combined = json.loads(result.stdout)
+    rows = combined["instances"]
+    require(combined["views"] == fixture["views"] and rows[:2] == fixture["instances"]
+            and len(rows) == 130, "Destination was changed or lost")
+    require([row["identifier"] for row in rows[2:]] == [(i << 32) | node for i in ids for node in (4, 3)]
+            and [row["entityIdentifier"] for row in rows[2:]] == [(i << 32) | node for i in ids for node in (8, 7)]
+            and all(row["visibilityMask"] == 2**64-1 for row in rows), "Identity or mask changed")
+    require(rows[5]["positionMeters"] == [origin-2, 3, origin-4] and rows[5]["meshIdentifier"] == 12
+            and rows[3]["meshIdentifier"] == 9 and rows[3]["positionMeters"][1] == 0,
+            "Parent rotation, override or copy isolation failed")
+    output = directory / "composed.json"
+    output.write_text(result.stdout)
+    valid = run(command, "validate", output, "--assets", manifest)
+    require(valid.returncode == 0, valid.stdout + valid.stderr)
+    for args in [
+        [*hierarchy, "--parent", 4, 3, *placement(1)],
+        [*hierarchy, *hierarchy, *placement(1)],
+        [*placement(1), *placement(1)], [*placement(1), "--mesh", 3, 999],
+        [*placement(1), "--mesh", 99, 12], [*placement(1), *override, *override],
+        [*placement(1)[:-1], "nan"], [*placement(1)[:-1]], [*placement(1), "--pose", 3],
+        [*placement(1)[:3], origin+200, *placement(1)[4:]],
+        sum([placement(i) for i in range(1, 258)], []),
+    ]:
+        refused = run(command, *prefix, *args)
+        require(refused.returncode == 2 and not refused.stdout and refused.stderr,
+                f"Invalid composition accepted or partially published: {args[:12]}")
+    output.write_text('{"instances":[],' + json.dumps(fixture)[1:])
+    ambiguous = run(command, *prefix[:3], output, *prefix[4:], *placement(1))
+    require(ambiguous.returncode == 2 and not ambiguous.stdout, "Conflicting instance lists accepted")
+    output.write_text(r'{"instanc\u0065s":[],' + json.dumps(template)[1:])
+    ambiguous_template = run(command, prefix[0], output, *prefix[2:], *placement(1))
+    require(ambiguous_template.returncode == 2 and not ambiguous_template.stdout
+            and "ambiguous" in ambiguous_template.stderr, "Escaped duplicate key accepted")
+    long_seed = run(command, *prefix[:-1], "0"*65, *placement(1))
+    require(long_seed.returncode == 2 and not long_seed.stdout, "Oversized seed accepted")
+    output.write_text("{")
+    for index, label in [(1, "Template"), (3, "Destination")]:
+        malformed = prefix.copy()
+        malformed[index] = output
+        failure = run(command, *malformed, *placement(1))
+        require(failure.returncode == 2 and not failure.stdout and label in failure.stderr
+                and "scene." in failure.stderr, "Malformed input was not identified")
+    conflict = copy.deepcopy(fixture)
+    conflict["instances"][0]["entityIdentifier"] = (1 << 32) | 7
+    write_json(output, conflict)
+    collision = run(command, *prefix[:3], output, *prefix[4:], *placement(1))
+    require(collision.returncode == 2 and not collision.stdout and "entity collides" in collision.stderr,
+            "Destination entity collision accepted")
+    replay = run(command, *prefix, *hierarchy, *sum(reversed(copies), []))
+    require(replay.returncode == 0 and replay.stdout == result.stdout, "Composition recovery mismatch")
+    require(original == (scene.read_bytes(), source.read_bytes(), manifest.read_bytes()), "Input modified")
+
+
 def main() -> None:
     if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[2] == "--measure"):
         raise SystemExit("Usage: python3 Scripts/test-scene-authoring-cli.py <aegis-scene-executable>")
@@ -76,6 +158,7 @@ def main() -> None:
         }
         write_json(manifest_path, manifest)
 
+        check_composition(command, directory, fixture, scene_path, manifest_path)
         inspected = run(command, "inspect", scene_path)
         require(inspected.returncode == 0, f"Human inspect failed: {inspected.stderr.strip()}")
         require("2 views" in inspected.stdout and "2 instances" in inspected.stdout,

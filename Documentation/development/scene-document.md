@@ -124,3 +124,48 @@ reserved. Runtime took 0.75 s with peak RSS of 24,838,144 bytes against
 5 s and 256 MiB limits. This tests separate renderer instances for
 authored states of one triangle. In-place live editing, GUI behavior
 and independent game validation remain outside the result.
+
+## Compose a local hierarchy into a scene
+
+Use the release CLI to append static copies without writing Swift. Supply a
+local V1 template, a destination V1 document and the destination mesh
+manifest. Both documents must decode independently with unique JSON object keys. Only the destination
+views survive. They must accommodate the combined instances.
+
+```sh
+.build/release/aegis-scene compose-v1 local.json --into scene.json \
+  --assets assets.json --seed 42 --parent 3 4 \
+  --copy 1 0 0 0 0 0 0 0 1 1 \
+  --copy 2 0 5 0 0 0 0 0 1 1 --mesh 3 12 --pose 4 0 3 -4 0 1 0 0 1 \
+  > candidate.json &&
+.build/release/aegis-scene validate candidate.json --assets assets.json
+```
+
+Here node 3 is a child of 4. The second copy switches node 3 to mesh 12,
+lifts its parent and rotates it half a turn around Y. Replace the IDs
+and positions with those in your inputs. Keep the destination and
+candidate paths distinct because shell redirection truncates its target.
+
+- Give all `--parent CHILD PARENT` links before the first copy.
+  Use each child once. Omit links for roots.
+- Each `--copy ID JITTER_CM POSE` starts a new group. IDs are unique
+  nonzero UInt32 values. Jitter is a UInt16 radius in centimetres per
+  horizontal axis. The seed is UInt64.
+- Within that group use `--mesh NODE MESH` and `--pose NODE POSE` at
+  most once each per node. Each pose is XYZ metres, quaternion XYZW and
+  one uniform scale. The copy pose is world-space and overrides are local.
+- The [existing prefab limits](scene-prefabs.md) apply. The CLI accepts
+  1–256 copies, up to 4,096 arguments including the command, and up to
+  64 UTF-8 bytes per number. The combined document must fit V1 limits.
+  Copy IDs share the destination identity space. Avoid existing entity
+  and instance IDs. All resulting mesh references must resolve.
+
+The command generates once without a cache. Record the input file
+hashes, CLI revision and arguments separately for reproducibility. It
+preserves destination order, appends copies sorted by ID, checks the
+serialized result and validates assets before emitting V1 JSON to stdout.
+A rejected recipe exits 2 with a diagnostic on stderr and no scene.
+Retry from the original destination. Run
+`python3 Scripts/test-scene-authoring-cli.py .build/release/aegis-scene --measure`
+on the reference Mac for the two-view, 64-copy case at 10¹² metres.
+The process budget is two seconds and 128 MiB cumulative child peak RSS.

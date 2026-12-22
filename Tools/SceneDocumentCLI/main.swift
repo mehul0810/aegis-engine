@@ -2,6 +2,7 @@ import AegisAssets
 import AegisCore
 import Darwin
 import Foundation
+import simd
 
 private enum SceneCommand: String {
     case inspect
@@ -267,6 +268,9 @@ private enum CLIUsageError: Error, CustomStringConvertible {
 
 private let usage = """
 Usage:
+  aegis-scene compose-v1 TEMPLATE --into SCENE --assets MANIFEST --seed N [--parent CHILD PARENT]...
+    (--copy ID JITTER_CM POSE [--mesh NODE MESH | --pose NODE POSE]...)...
+    POSE = X Y Z QX QY QZ QW UNIFORM_SCALE
   aegis-scene color-v1 <mesh.json> R G B
   aegis-scene edit-v1 <scene.json> --assets <manifest.json> [--set INSTANCE ENTITY MESH X Y Z | --undo]...
   aegis-scene inspect <scene.json> [--format human|json]
@@ -869,12 +873,154 @@ private func editScene(_ args: [String]) throws -> Data {
     throw CLIUsageError.invalid("At most eight edits are supported.")
 }
 
+private struct Composition {
+    var parents = [UInt64: UInt64]()
+    var placements = [SeededSceneV1.Placement]()
+    var meshes = Set<UInt64>()
+
+    init(_ arguments: ArraySlice<String>) throws {
+        var tokens = arguments
+        let invalid = CLIUsageError.invalid("Invalid or repeated composition argument.\n" + usage)
+        func number<T: LosslessStringConvertible>() throws -> T {
+            guard let token = tokens.popFirst(), token.utf8.count <= 64, let value = T(token) else { throw invalid }
+            return value
+        }
+        func pose() throws -> SceneRenderPose {
+            let xyz = try SIMD3<Double>(number(), number(), number())
+            let xyzw = try SIMD4<Float>(number(), number(), number(), number())
+            let scale: Float = try number()
+            guard let position = WorldPosition(meters: xyz),
+                  let orientation = SceneRenderOrientation(xyzw: xyzw),
+                  let value = SceneRenderPose(position: position, orientation: orientation,
+                                              scale: SIMD3(repeating: scale)) else { throw invalid }
+            return value
+        }
+        while tokens.first == "--parent" {
+            tokens.removeFirst()
+            let child: UInt64 = try number()
+            guard parents.count < 64, parents[child] == nil else { throw invalid }
+            parents[child] = try number()
+        }
+        var copies = Set<UInt32>()
+        while let flag = tokens.popFirst() {
+            guard flag == "--copy", placements.count < 256 else { throw invalid }
+            let copy: UInt32 = try number()
+            guard copy != 0, copies.insert(copy).inserted else {
+                throw CLIUsageError.invalid("Copy IDs must be unique and nonzero.")
+            }
+            let jitter: UInt16 = try number()
+            let root = try pose()
+            var replacements = [UInt64: UInt64]()
+            var poses = [UInt64: SceneRenderPose]()
+            while let option = tokens.first, option != "--copy" {
+                tokens.removeFirst()
+                let node: UInt64 = try number()
+                switch option {
+                case "--mesh" where replacements[node] == nil && replacements.count < 64:
+                    let mesh: UInt64 = try number()
+                    replacements[node] = mesh
+                    meshes.insert(mesh)
+                case "--pose" where poses[node] == nil && poses.count < 64:
+                    poses[node] = try pose()
+                default: throw invalid
+                }
+            }
+            placements.append(try .init(copy: copy, root: root, jitterCentimeters: jitter,
+                                        meshOverrides: replacements, poseOverrides: poses))
+        }
+        guard !placements.isEmpty else { throw invalid }
+    }
+}
+
+private func sceneRow(_ instance: SceneRenderInstance) -> [String: Any] {
+    let pose = instance.currentPose
+    let p = pose.position.meters
+    let q = pose.orientation.xyzw
+    return ["identifier": instance.identifier.rawValue, "entityIdentifier": instance.entityIdentifier.rawValue,
+            "meshIdentifier": instance.meshIdentifier.rawValue, "positionMeters": [p.x, p.y, p.z],
+            "orientationXYZW": [q.x, q.y, q.z, q.w], "scale": [pose.scale.x, pose.scale.y, pose.scale.z],
+            "visibilityMask": instance.visibilityMask]
+}
+
+// A dictionary decoder may silently collapse repeated keys, including escaped
+// spellings. On already validated, depth-bounded JSON, every colon outside a
+// string is one member. Compare that count with the materialized object.
+private func memberCount(_ data: Data) -> Int {
+    var count = 0, quoted = false, escaped = false
+    for byte in data {
+        if escaped { escaped = false }
+        else if quoted && byte == 0x5c { escaped = true }
+        else if byte == 0x22 { quoted.toggle() }
+        else if !quoted && byte == 0x3a { count += 1 }
+    }
+    return count
+}
+
+private func compositionInput(_ data: Data, role: String) throws -> (SceneDocument, [String: Any]) {
+    switch SceneDocument.decodeWithDiagnostics(data) {
+    case let .success(document):
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              memberCount(data) == (try memberCount(JSONSerialization.data(withJSONObject: root))) else {
+            throw CLIUsageError.invalid("\(role) contains ambiguous JSON object keys.")
+        }
+        return (document, root)
+    case let .failure(issue):
+        throw CLIUsageError.invalid("\(role) \(issue.code) at \(issue.sourceField): \(issue.message)")
+    }
+}
+
+private func composeScene(_ args: [String]) throws -> Data {
+    guard (9...4096).contains(args.count), args[2] == "--into", args[4] == "--assets",
+          args[6] == "--seed", args[7].utf8.count <= 64, let seed = UInt64(args[7]) else { throw CLIUsageError.invalid(usage) }
+    let recipe = try Composition(args.dropFirst(8))
+    let invocation = try parseInvocation(["validate", args[3], "--assets", args[5]])
+    let local = try readBoundedFile(at: URL(fileURLWithPath: args[1]), maximumBytes: SceneDocument.maximumEncodedBytes)
+    let (template, _) = try compositionInput(local, role: "Template")
+    let prefab = try ScenePrefabV1(document: template, parents: recipe.parents,
+        meshes: recipe.meshes.union(template.instances.map { $0.meshIdentifier.rawValue }))
+    let data = try readBoundedFile(at: invocation.sceneURL, maximumBytes: SceneDocument.maximumEncodedBytes)
+    let (base, destination) = try compositionInput(data, role: "Destination")
+    // One-shot expansion has no previous result or persisted recipe digest.
+    let result = try SeededSceneV1(prefab: prefab, sourceRevision: 1, seed: seed, placements: recipe.placements,
+                                   maximumInstances: SceneDocument.maximumInstanceCount - base.instances.count)
+    let existing = Set(base.instances.map { $0.entityIdentifier })
+    guard result.instances.allSatisfy({ !existing.contains($0.entityIdentifier) }) else {
+        throw CLIUsageError.invalid("Generated entity collides with the destination. Choose other copy IDs.")
+    }
+    var root = destination
+    guard var rows = root["instances"] as? [[String: Any]] else { throw CLIUsageError.invalid("Invalid destination.") }
+    rows.append(contentsOf: result.instances.map(sceneRow))
+    root["instances"] = rows
+    let output = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+    let checked = report(for: invocation, sceneData: output)
+    guard checked.status == "valid" else { throw CLIUsageError.invalid(humanOutput(checked)) }
+    let combined = try SceneDocument.decode(output)
+    let appended = combined.instances.dropFirst(base.instances.count)
+    guard combined.views == base.views, combined.instances.starts(with: base.instances),
+          appended.count == result.instances.count,
+          zip(appended, result.instances).allSatisfy({ actual, expected in
+              actual.identifier == expected.identifier && actual.entityIdentifier == expected.entityIdentifier
+                  && actual.meshIdentifier == expected.meshIdentifier && actual.visibilityMask == expected.visibilityMask
+                  && actual.currentPose.position == expected.currentPose.position
+                  && actual.currentPose.scale == expected.currentPose.scale
+                  // V1 normalizes each quaternion again when decoding.
+                  && simd_distance(actual.currentPose.orientation.xyzw, expected.currentPose.orientation.xyzw) <= 1e-6
+          }) else {
+        throw CLIUsageError.invalid("Destination did not round-trip unchanged.")
+    }
+    return output
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--help"] || arguments == ["help"] {
     print(usage)
     exit(EXIT_SUCCESS)
 }
 do {
+    if arguments.first == "compose-v1" {
+        try FileHandle.standardOutput.write(contentsOf: composeScene(arguments))
+        exit(EXIT_SUCCESS)
+    }
     if arguments.first == "color-v1" {
         try FileHandle.standardOutput.write(contentsOf: editColor(arguments))
         exit(EXIT_SUCCESS)

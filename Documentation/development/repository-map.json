@@ -151,7 +151,7 @@
       "command": "swift run aegis-scene validate SCENE.json --assets ASSETS.json",
       "tests": "Scripts/test-scene-authoring-cli.py",
       "docs": "Documentation/development/scene-document.md",
-      "scope": "CPU-only inspection and game-owned mesh-manifest validation using the bounded scene decoder and asset catalog budgets; this is not a production editor or runtime reload path."
+      "scope": "Offline inspection, edit-v1, color-v1 and compose-v1. Seeded hierarchy copies and game-owned mesh validation use bounded V1 documents. Live reload is outside this scope."
     },
     {
       "topic": "Metal shader compilation",
