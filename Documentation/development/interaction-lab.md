@@ -603,3 +603,20 @@ sampling attempts the cap returns to 32×32. The same shared buffer
 remains allocated. This changes GPU work and CPU readback processing,
 without reclaiming residency or altering resolution. The thresholds are
 experimental. Validate exposure stability on varied scenes before adoption.
+
+### Serial resolution feedback
+
+Run `.build/release/aegis-demo --snapshot-interaction-metal-check --adaptive-resolution`
+on a Metal device. This separate offscreen check keeps a 640×360 sRGB
+destination while the HDR scene changes size. The deliberately tiny
+0.000001 ms budget forces transitions using real GPU intervals including
+the readback. Expect four intervals per downshift to 480×270 and 320×180
+on supported devices, nonuniform images, different outputs at successive
+scales and byte-identical native recovery for the fixed snapshot. Devices
+without spatial support exercise the native path only.
+
+The check also abandons a pending frame, fills the 32 MiB shared ledger
+to deny resize and scaler allocation, retries a resize to 320×180, steps
+the simulation and resets the view. The ledger must return to its starting
+renderer charge. See [ADR 0258](../adr/0258-adaptive-snapshot-resolution.md)
+for usage and exclusions. No window or fresh presentation is measured.

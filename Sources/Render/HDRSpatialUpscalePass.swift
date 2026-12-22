@@ -28,8 +28,19 @@ public final class HDRSpatialUpscalePass {
         let scaler: any MTLFXSpatialScaler
     }
 
-    public init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
+    public convenience init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
                 outputWidth: Int, outputHeight: Int, maximumOutputBytes: Int) throws {
+        try self.init(device: device, inputWidth: inputWidth, inputHeight: inputHeight,
+                      outputWidth: outputWidth, outputHeight: outputHeight,
+                      maximumOutputBytes: maximumOutputBytes) { descriptor in
+            guard let output = device.makeTexture(descriptor: descriptor) else { throw Failure.allocation }
+            return output
+        }
+    }
+
+    init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
+         outputWidth: Int, outputHeight: Int, maximumOutputBytes: Int,
+         allocate: (MTLTextureDescriptor) throws -> any MTLTexture) throws {
         guard (1...4096).contains(outputWidth), (1...4096).contains(outputHeight),
               (1...outputWidth).contains(inputWidth), (1...outputHeight).contains(inputHeight),
               inputWidth < outputWidth || inputHeight < outputHeight,
@@ -50,7 +61,7 @@ public final class HDRSpatialUpscalePass {
             width: outputWidth, height: outputHeight, mipmapped: false)
         texture.storageMode = .private
         texture.usage = [.shaderRead, scaler.outputTextureUsage]
-        guard let output = device.makeTexture(descriptor: texture) else { throw Failure.allocation }
+        let output = try allocate(texture)
         output.label = "AEGIS HDR spatial output"
         self.output = output
         self.scaler = scaler

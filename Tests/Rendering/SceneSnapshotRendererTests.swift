@@ -617,6 +617,74 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         _ = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [mesh])
     }
 
+    func testAdaptiveTargetsFollowSubmissionAndDroppedFrame() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let event = device.makeSharedEvent()
+        else { throw XCTSkip("Metal shared events unavailable") }
+        defer { event.signaledValue = 1 }
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
+            meshes: [SceneRenderMesh(identifier: identifier(3), mesh: makeQuad(color: [1, 0, 0]))])
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: 1 << 20, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: 1 << 20, maximumTotalLogicalBytes: 1 << 20, maximumLiveLeaseCount: 4)))
+        let snapshot = makeSnapshot(views: [makeView(1)], instances: [makeInstance(2, mesh: 3, x: 0, mask: 1)])
+        let target = try XCTUnwrap(makeTarget(device: device, format: ToneMapPass.outputFormat, size: 64))
+        let invalid = try XCTUnwrap(makeTarget(device: device, format: .rgba16Float, size: 64))
+        XCTAssertThrowsError(try AdaptiveSceneResolution(renderer: renderer, ledger: ledger, budgetMilliseconds: 0))
+        var view: AdaptiveSceneResolution? = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger,
+                                                                        budgetMilliseconds: 16)
+        var dropped: SceneSnapshotFrame? = try renderer.beginFrame()
+        let other = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
+            meshes: [SceneRenderMesh(identifier: identifier(3), mesh: makeQuad(color: [1, 0, 0]))])
+        let unrelated = try other.beginFrame()
+        try unrelated.withBlitCommandEncoder { _ in }
+        XCTAssertThrowsError(try view?.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                              output: target, frame: unrelated)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .incompatibleFrame)
+        }
+        try unrelated.submit()
+        try unrelated.waitUntilCompleted()
+        XCTAssertEqual(unrelated.status, .completed)
+        weak var weakFrame = dropped
+        XCTAssertThrowsError(try view?.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                              output: invalid, frame: XCTUnwrap(dropped))) {
+            XCTAssertEqual($0 as? AdaptiveSceneResolution.Failure, .invalidOutput)
+        }
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 0)
+        _ = try view?.encode(snapshot: snapshot, viewIdentifier: identifier(1), output: target,
+                             frame: XCTUnwrap(dropped))
+        dropped = nil
+        XCTAssertNil(weakFrame)
+        let smaller = try XCTUnwrap(makeTarget(device: device, format: ToneMapPass.outputFormat, size: 32))
+        let before = ledger.snapshot.currentLogicalByteCount
+        let badView = try renderer.beginFrame()
+        XCTAssertThrowsError(try view?.encode(snapshot: snapshot, viewIdentifier: identifier(99),
+                                              output: smaller, frame: badView))
+        badView.abandon()
+        XCTAssertEqual(ledger.snapshot.currentLogicalByteCount, before)
+        let free = (1 << 20) - ledger.snapshot.currentEstimatedByteCount
+        let pressure = try ledger.admit(XCTUnwrap(ResourceResidencyEstimate(logicalByteCount: free,
+            estimatedByteCount: free)), to: .resident)
+        let frame = try renderer.beginFrame()
+        try frame.wait(for: event, value: 1)
+        let result = try XCTUnwrap(view?.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                                 output: target, frame: frame, spatialEnabled: false))
+        XCTAssertNil(result.previousGPUTimeMS)
+        XCTAssertEqual(result.mode, .unavailable)
+        XCTAssertTrue(ledger.release(pressure))
+        try frame.submit()
+        XCTAssertThrowsError(try view?.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                              output: target, frame: renderer.beginFrame())) {
+            XCTAssertEqual($0 as? AdaptiveSceneResolution.Failure, .busy)
+        }
+        view = nil
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 2)
+        event.signaledValue = 1
+        try frame.waitUntilCompleted()
+        XCTAssertEqual(frame.status, .completed)
+        XCTAssertEqual(ledger.snapshot.currentEstimatedByteCount, 0)
+    }
+
     func testFrameAbandonmentAndSubmittedMultiViewRetirement() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for generic frame lifetime validation.")

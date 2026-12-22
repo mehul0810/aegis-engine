@@ -1460,6 +1460,41 @@ public final class SceneSnapshotFrame {
         resources.releaseBeforeSubmission(object)
     }
 
+    // Observe the submission without preventing automatic abandonment on frame drop.
+    struct Observation {
+        fileprivate let resources: SceneSnapshotFrameResources
+        var wasAbandoned: Bool { resources.wasAbandoned }
+        var status: MTLCommandBufferStatus { resources.commandStatus }
+        var gpuStartTime: CFTimeInterval { resources.commandGPUStartTime }
+        var gpuEndTime: CFTimeInterval { resources.commandGPUEndTime }
+    }
+
+    var observation: Observation { Observation(resources: resources) }
+
+    func validateEncoding(for renderer: SceneSnapshotRenderer) throws {
+        _ = try beginEncoding(for: renderer)
+        endEncoding()
+    }
+
+    func resolveAdaptiveScene(owner: AnyObject, input: any MTLTexture, scaler: HDRSpatialUpscalePass?,
+                              tone: ToneMapPass, output: any MTLTexture) throws {
+        _ = try retainUntilCompleted(owner)
+        try withCommandEncoding { command in
+            let source: any MTLTexture
+            if let scaler {
+                guard let scaled = scaler.encode(source: input, command: command) else {
+                    throw AdaptiveSceneResolution.Failure.resolve
+                }
+                source = scaled
+            } else {
+                source = input
+            }
+            guard tone.encode(source: source, output: output, command: command) else {
+                throw AdaptiveSceneResolution.Failure.resolve
+            }
+        }
+    }
+
     private func withCommandEncoding<Result>(
         _ encode: (any MTLCommandBuffer) throws -> Result
     ) throws -> Result {
@@ -1508,6 +1543,12 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
         self.rendererLease = rendererLease
         slots.reserveCapacity(maximumSlots)
         retainedObjects.reserveCapacity(maximumRetainedObjects)
+    }
+
+    var wasAbandoned: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return state == .abandoned
     }
 
     var commandStatus: MTLCommandBufferStatus {
