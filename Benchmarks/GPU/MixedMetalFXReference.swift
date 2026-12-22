@@ -17,7 +17,7 @@ struct MixedFXCapture {
 }
 
 @available(macOS 14.4, *)
-private final class MixedFXHarness {
+final class MixedFXHarness {
     static let width = 640, height = 360
     let renderer: StreetRenderer
     private let probe: RegisteredMeshMotionDiagnostic
@@ -198,7 +198,7 @@ private final class MixedFXHarness {
     }
 }
 
-private func mixedFXRGB(_ value: SIMD4<Float16>) -> SIMD3<Float> {
+func mixedFXRGB(_ value: SIMD4<Float16>) -> SIMD3<Float> {
     SIMD3(Float(value.x), Float(value.y), Float(value.z))
 }
 
@@ -236,15 +236,29 @@ private func verifyDroppedFootprintScaleFailsClosed() throws {
     }
 }
 
-private struct MixedFXReferencePathFootprintControl {
+struct MixedFXReferencePathFootprintControl {
     let error: MixedFXImageError
     let sampleCount: Int
     let logicalTransientBytes: Int
     let generationMilliseconds: Double
 }
 
+func mixedFXScaleControls(scaleMatches: Bool, footprintControl: MixedFXAnalyticFootprintControl,
+                          pathControl: MixedFXReferencePathFootprintControl) -> (MixedFXReferenceVerdict, MixedFXReferenceVerdict) {
+    let probeMatched = MixedFXReferenceVerdict(
+        footprintMatched: scaleMatches && footprintControl.matchedMaximumError <= 0.001,
+        convergenceRMS: [Float(footprintControl.matchedMaximumError)], convergenceTolerance: 0.001)
+    let wrongScale = MixedFXReferenceVerdict(
+        footprintMatched: footprintControl.mismatchedPeakError <= 0.001,
+        convergenceRMS: [0], convergenceTolerance: 0.001)
+    let actualFootprintVerdict = mixedFXReferenceFootprintVerdict(
+        matchedControl: probeMatched, wrongScaleControl: wrongScale,
+        actualWrongScaleError: pathControl.error, tolerance: 0.001)
+    return (actualFootprintVerdict, wrongScale)
+}
+
 @available(macOS 14.4, *)
-private func measureReferencePathFootprint(device: any MTLDevice, layout: StreetLayout,
+func measureReferencePathFootprint(device: any MTLDevice, layout: StreetLayout,
                                            material: StreetFrontageMaterial,
                                            table: SceneMeshResourceTable,
                                            snapshot: BoxSceneSnapshot,
@@ -448,11 +462,11 @@ private final class MixedFXEvidence {
     }
 }
 
-private func mixedFXActor(_ value: SIMD4<Float16>) -> Bool {
+func mixedFXActor(_ value: SIMD4<Float16>) -> Bool {
     Float(value.x) > Float(value.y) * 2 + 0.05
 }
 
-private func mixedFXMaskFingerprint(_ pixels: [Int]) -> String {
+func mixedFXMaskFingerprint(_ pixels: [Int]) -> String {
     var hash: UInt64 = 0xcbf29ce484222325
     for pixel in pixels {
         for shift in stride(from: 0, through: 24, by: 8) {
@@ -464,7 +478,7 @@ private func mixedFXMaskFingerprint(_ pixels: [Int]) -> String {
 }
 
 @available(macOS 14.4, *)
-private func checkMixedFXMotion(_ frame: MixedFXCapture, delta: SIMD2<Float>) throws -> Int {
+func checkMixedFXMotion(_ frame: MixedFXCapture, delta: SIMD2<Float>) throws -> Int {
     let width = MixedFXHarness.width
     var paired = 0
     for pixel in frame.engineMotion.indices {
@@ -620,15 +634,8 @@ private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareI
                 let expectedScale = SIMD2(Float(outWidth) / Float(width), Float(height * 2) / Float(height))
                 let scaleMatches = oracle.textureFootprintScale == expectedScale
                 guard let footprintControl else { throw RenderError.badCommand("Known-frequency footprint control was not run") }
-                let probeMatched = MixedFXReferenceVerdict(
-                    footprintMatched: scaleMatches && footprintControl.matchedMaximumError <= 0.001,
-                    convergenceRMS: [Float(footprintControl.matchedMaximumError)], convergenceTolerance: 0.001)
-                let wrongScale = MixedFXReferenceVerdict(
-                    footprintMatched: footprintControl.mismatchedPeakError <= 0.001,
-                    convergenceRMS: [0], convergenceTolerance: 0.001)
-                let actualFootprintVerdict = mixedFXReferenceFootprintVerdict(
-                    matchedControl: probeMatched, wrongScaleControl: wrongScale,
-                    actualWrongScaleError: pathControl.error, tolerance: 0.001)
+                let (actualFootprintVerdict, wrongScale) = mixedFXScaleControls(
+                    scaleMatches: scaleMatches, footprintControl: footprintControl, pathControl: pathControl)
                 let referenceStarted = ProcessInfo.processInfo.systemUptime
                 var maskReference = try oracle.mean(scene: snapshot, grid: 4)
                 // Freeze one wall-only subset from a deterministic reference pass

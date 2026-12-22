@@ -2821,6 +2821,14 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         }
         try check(18, 2, 0, nil, distant: true)
         try admit(1024)
+
+        // A native interval can reuse the next logical frame identifier.
+        try check(19, 2, 0, nil, distant: true)
+        try check(20, 2, 0.5, -step/10, distant: true)
+        scaler.invalidateHistory()
+        scaler.invalidateHistory()
+        try check(21, 2, 0, nil, distant: true)
+        try check(22, 2, 0.5, -step/10, distant: true)
     }
 
     private func makeTexturedQuad(baseColor: SceneMesh.BaseColor,

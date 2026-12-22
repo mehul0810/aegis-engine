@@ -618,6 +618,11 @@ class DemoArgumentsTest(unittest.TestCase):
             return
         if reports == ["Boarding reveal unavailable"]:
             return
+        bypass = [line.split() for line in stdout.splitlines() if line.startswith("Native glass changed pixels ")]
+        self.assertEqual(len(bypass), 1)
+        self.assertGreater(int(bypass[0][4]), 100)
+        self.assertEqual(bypass[0][8], "0")
+        self.assertGreaterEqual(int(bypass[0][9]), 20)
         self.assertEqual(len(reports), 1)
         row = reports[0].split()
         self.assertEqual(row[3], "marked")

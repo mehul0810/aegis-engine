@@ -129,6 +129,16 @@ through the next pose key, must each move at least 20 pixels by over 0.1 px.
 Initial, held, cut and post-rejection frames must stay within 0.05 px of zero.
 The rejected frame uses glass. The next pair must resume motion.
 
+On the reactive reveal path, the lab then bypasses reconstruction explicitly.
+Call `HDRTemporalUpscalePass.invalidateHistory()` before native rendering when
+skipping temporal work without advancing the frame ID. This invalidates reuse
+even for a consecutive ID. It does not wait for completion or release resources.
+The lab uses `SceneSnapshotRenderer.encode` with the native 1280×720 targets
+for identical opaque and glazed views. All channels must be finite and more
+than 100 pixels must differ by over 0.001 in at least one linear RGB channel.
+Retrying that logical frame without glass must reset motion, and the next pose
+must move again. This checks fallback and recovery only.
+
 Use one serial scaler per view. Clear and store opaque HDR and depth, consume
 output on the frame, submit and check completion before reuse. At most 1,024
 input instances and 2 million visible indices are supported. A skipped frame,

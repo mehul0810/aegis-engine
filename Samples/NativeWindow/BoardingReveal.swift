@@ -66,6 +66,33 @@ struct BoardingReveal {
         }
     }
 
+    /// Reuse the two staging planes only after the reveal files have been copied.
+    func verifyNativeGlass(opaque: RenderSceneSnapshot, glass: RenderSceneSnapshot,
+                           renderer: SceneSnapshotRenderer, view: SceneRenderIdentifier) throws -> Int {
+        let failure = InteractionSimulation.Failure.verificationFailed
+        func draw(_ snapshot: RenderSceneSnapshot, into plane: Plane) throws {
+            let frame = try renderer.beginFrame()
+            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: view, pass: native, frame: frame)
+            guard let color = native.colorAttachments[0].texture else { throw failure }
+            try copy(color, to: plane, on: frame)
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            guard frame.status == .completed else { throw failure }
+        }
+        try draw(opaque, into: .candidate)
+        try draw(glass, into: .corrected)
+        let before = readback.contents().advanced(by: Plane.candidate.offset).assumingMemoryBound(to: SIMD4<Float16>.self)
+        let after = readback.contents().advanced(by: Plane.corrected.offset).assumingMemoryBound(to: SIMD4<Float16>.self)
+        var changed = 0
+        for i in 0..<Self.pixels {
+            let delta = abs(SIMD4<Float>(after[i]) - SIMD4<Float>(before[i]))
+            guard delta.x.isFinite, delta.y.isFinite, delta.z.isFinite, delta.w.isFinite else { throw failure }
+            if max(delta.x, delta.y, delta.z) > 0.001 { changed += 1 }
+        }
+        guard changed > 100 else { throw failure }
+        return changed
+    }
+
     func captureEmptyScene(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRenderer,
                            view: SceneRenderIdentifier) throws {
         let frame = try renderer.beginFrame()

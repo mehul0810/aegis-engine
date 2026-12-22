@@ -102,3 +102,30 @@ motion. Use the [boarding comparison](../development/interaction-lab.md#boarding
 to check a second development scene and the existing fallback on
 unsupported devices. No default renderer change or tier qualification
 follows from the benchmark.
+
+### Moving edge challenge
+
+Run `aegis-benchmark --mixed-metalfx-motion` on macOS 14.4 or newer
+with reactive temporal MetalFX. The oblique checker is behind nine vertical
+slats 35, 55 and 75 mm wide on 190 mm centers. The camera translates
+18 mm per tick. The slats move 55 mm per tick and reverse after tick 4.
+The lab renders seven frames at 640×360 and reconstructs 1280×720.
+
+For ticks 3 through 6, reproject current background inputs to the previous
+jittered image and select locations previously covered by red slats. Require
+over 100 history pairs and 101–32,768 reveals, each reactive with over
+0.1 px horizontal motion after jitter removal. Freeze the odd/odd output
+sample in each selected 2×2 block before comparing colors. This fixed phase
+can sample an adjacent input under jitter. It deliberately includes edges
+and partial coverage. It does not isolate wall shading or prove which
+samples received correction.
+
+Keep the analytic and actual wrong-footprint controls. For every tick
+require decreasing RMS differences across 4, 8, 16 and 32 samples per
+axis and a final RMS difference at most max(0.001, 10% of current-only
+RMS error). Withhold scores when the reference fails. Compare the same
+locations for bilinear, reset, raw and corrected results. Corrected RMS
+must beat or tie bilinear. Corrected RMS and peak must each stay within
+the respective reference uncertainty of reset. Any missing or failed
+tick blocks a pass. Keep native rendering available independently of
+these offscreen measurements.

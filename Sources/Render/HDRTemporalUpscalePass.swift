@@ -42,10 +42,18 @@ public final class HDRTemporalUpscalePass {
     }
     private var snapshotHistory: SnapshotHistory?
 
+    /// Call on the encoding thread when bypassing reconstruction, even if the
+    /// next snapshot will have a consecutive identifier. The next successful
+    /// encode starts fresh. This does not retire outstanding GPU work.
+    public func invalidateHistory() {
+        snapshotHistory = nil
+        discontinuity = true
+    }
+
     // Consume the receipt before attempting the next frame. A failed
     // admission must invalidate even a subsequent camera-only encode.
     func takeSnapshotHistory() -> SnapshotHistory? {
-        defer { snapshotHistory = nil; discontinuity = true }
+        defer { invalidateHistory() }
         guard !discontinuity, previous?.command.status == .completed else { return nil }
         return snapshotHistory
     }
@@ -252,8 +260,7 @@ public final class HDRTemporalUpscalePass {
                         reset: Bool, jitter: SIMD2<Float>, rigidDraws: [RigidDraw] = [],
                         reactiveMask: (any MTLTexture)?, command: any MTLCommandBuffer) -> (any MTLTexture)? {
         let clear = reset || discontinuity || snapshotHistory != nil || previous?.command.status != .completed
-        snapshotHistory = nil
-        discontinuity = true
+        invalidateHistory()
         func valid(_ t: any MTLTexture, _ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> Bool {
             t.device === output.device && t.textureType == .type2D && t.sampleCount == 1 &&
                 t.width == inputWidth && t.height == inputHeight && !t.isFramebufferOnly &&

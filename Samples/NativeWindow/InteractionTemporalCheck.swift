@@ -100,6 +100,20 @@ func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State],
     try check(8, 4, reset: true)
     try check(9, 5)
     print("Temporal boarding moving pixels", counts)
+    if let comparison {
+        func variant(glass: Bool) throws -> RenderSceneSnapshot {
+            guard let snapshot = scene.snapshot(route[start + 4], aspect: Float(width)/Float(height), frame: 10,
+                showGlass: glass, inspectionYaw: 0.72, inspectionFocus: route[start].focus) else { throw failure }
+            return snapshot
+        }
+        scaler.invalidateHistory()
+        let changed = try comparison.verifyNativeGlass(opaque: variant(glass: false), glass: variant(glass: true),
+            renderer: renderer, view: SnapshotLabScene.viewID)
+        // Retry the same logical frame without glass. No ID gap or cut forces a reset.
+        try check(10, 4, reset: true)
+        try check(11, 5)
+        print("Native glass changed pixels", changed, "reentry moving pixels", counts[9], counts[10])
+    }
     return revealFiles
 }
 
