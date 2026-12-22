@@ -7,6 +7,25 @@
 
 namespace aegis {
 
+// Only synchronous admission sites with an enclosing rollback handler may
+// turn a failed system allocation into an exception. Never throw into a
+// solver worker or a partially published tree on behalf of another thread.
+class JoltAdmissionScope {
+    inline static thread_local bool active = false;
+    const bool previous = active;
+public:
+    enum class Mode { checked, forward };
+    explicit JoltAdmissionScope(Mode mode = Mode::checked) noexcept { active = mode == Mode::checked; }
+    ~JoltAdmissionScope() { active = previous; }
+    JoltAdmissionScope(const JoltAdmissionScope &) = delete;
+    JoltAdmissionScope &operator=(const JoltAdmissionScope &) = delete;
+
+    static void *checked(void *block, size_t bytes) {
+        if (!block && bytes && active) throw std::bad_alloc();
+        return block;
+    }
+};
+
 // Snapshot the dispatch table installed by Jolt. A matching factory alone
 // cannot guarantee that allocations and releases use compatible functions.
 struct JoltOwner {
@@ -45,6 +64,23 @@ inline bool registerJolt() noexcept {
                 JPH::AlignedAllocate || JPH::AlignedFree) return {};
 #endif
             JPH::RegisterDefaultAllocator();
+#ifndef JPH_DISABLE_CUSTOM_ALLOCATOR
+            // Capture once, before registration publishes any worlds. Keep
+            // the matching deallocators and never swap hooks around a call.
+            static const auto allocate = JPH::Allocate;
+            static const auto aligned = JPH::AlignedAllocate;
+            static const auto reallocate = JPH::Reallocate;
+            if (!allocate || !aligned || !reallocate || !JPH::Free || !JPH::AlignedFree) return {};
+            JPH::Allocate = [](size_t n) {
+                return JoltAdmissionScope::checked(allocate(n), n);
+            };
+            JPH::AlignedAllocate = [](size_t n, size_t alignment) {
+                return JoltAdmissionScope::checked(aligned(n, alignment), n);
+            };
+            JPH::Reallocate = [](void *block, size_t oldSize, size_t n) {
+                return JoltAdmissionScope::checked(reallocate(block, oldSize, n), n);
+            };
+#endif
             // The factory outlives every world. Avoid Jolt's unchecked heap
             // allocator for this object and static destruction order at exit.
             alignas(JPH::Factory) static unsigned char storage[sizeof(JPH::Factory)];

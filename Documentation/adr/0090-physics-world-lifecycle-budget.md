@@ -82,7 +82,7 @@ a world slot and surfaces as `PhysicsError.simulationFailed`.
 Registration mutates global dispatch tables. On a thrown failure, subsequent
 creates in the process continue to fail. Discard the process and correct the
 configuration before starting a fresh host. Other libraries must not mutate
-Jolt global state while the bridge is active. After installing the defaults,
+Jolt global state while the bridge is active. After installing the defaults and the admission checks below,
 the bridge records the factory and the five allocation, reallocation and
 release function pointers. Every create and clone checks these identities
 before taking a native slot. A mismatch returns the existing creation
@@ -112,6 +112,48 @@ restores the originals to verify source state, clone mapping and stepping.
 Restoration is safe in this fixture because the replacements forward to
 the original allocator and no simulation runs during substitution.
 
+## Null allocation during admission
+
+The pinned macOS defaults return the results of `malloc`, `realloc` and
+`posix_memalign`. A nonzero request can return null without throwing.
+Before registering types the sole Jolt owner wraps those three functions
+once and keeps the matching deallocators. The ownership check includes
+the installed wrappers. No hook changes when a world starts or stops.
+
+On the calling thread, rigid body preparation and capsule construction
+convert a null result for a nonzero request into `std::bad_alloc` inside
+their rollback handlers. A failed resize leaves the old block with its
+caller. The scope ends before broad-phase finalization or publishing the
+capsule collision pointer. Nested scopes restore the previous policy.
+Outside admission, including other threads and solver jobs, the wrappers
+forward the original result. This requires Jolt custom allocator support
+as enabled by the pinned build.
+
+The [isolated control](../../Scripts/test-jolt-clone.cpp) substitutes
+refusing defaults before registration in its own translation unit. It
+checks failed resize ownership, the first three dynamic box requests,
+initial mesh and hull storage and the first two capsule requests. Require slot
+reuse, an intact survivor and successful stepping. The registration
+probe also checks zero-size forwarding and concurrent thread isolation.
+
+Only input staging, primitive preparation, body creation, layer preparation
+and capsule admission use this conversion. Deep hull, mesh and compound
+cooks keep Jolt's original policy. In the pinned `ConvexHullBuilder.cpp`
+a planar face can own an incomplete edge ring during construction. Its
+destructor expects a closed ring, so injecting an exception there risks a
+fatal unwind. Reject clearly flat hulls before staging. The bridge measures
+width along a normal from a long edge and a point far from that edge.
+A width below 1 cm cannot contain the existing minimum 1 cm radius sphere.
+The isolated test requires rejection of an oblique plane without a single
+Jolt allocation. This geometric check does not predict every internal
+degeneracy decision or make general third-party cooking safe under pressure.
+
+These controls inject null results with memory available for exception
+handling. They cannot establish recovery under actual system exhaustion.
+In particular the periodic tree rebuild in ADR 0235 holds Jolt locks and
+can already be modifying nodes when allocation fails. Catching an exception
+there cannot safely restore the old tree. It remains outside admission.
+
 ## Rigid body admission
 
 The bridge prepares shapes, creates the body, records its owner and prepares
@@ -137,7 +179,7 @@ substitution confined to that serial test process.
 
 This covers exceptions that unwind to the bridge before publication.
 It does not establish leak-free unwinding inside arbitrary third-party
-cooks, recovery from null or fatal internal allocations, solver scratch
+cooks, recovery from fatal internal allocations, solver scratch
 exhaustion or failures after broad-phase publication.
 
 ## Capsule character admission

@@ -551,6 +551,7 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     BodyID id;
     BodyInterface::AddState prepared;
     try {
+        aegis::JoltAdmissionScope admission;
         auto result = cook();
         if (!result.IsValid()) return 0;
         if (dynamic == 1 && (!(result.Get()->GetInnerRadius() >= 0.01f)
@@ -593,6 +594,33 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     if (dynamic == 0) wake_neighbors(interface, id);
     return token;
 }
+
+// A hull containing the required 1 cm sphere spans at least 2 cm on every
+// axis. Reject clearly thinner inputs before Jolt builds a planar edge ring.
+// Pick a stable plane in linear time. This is only a necessary condition.
+static bool hasHullDepth(const AegisPhysicsVector *points, uint32_t count) {
+    const auto point = [points](uint32_t i) { return DVec3(points[i].x, points[i].y, points[i].z); };
+    const DVec3 origin = point(0);
+    DVec3 edge = DVec3::sZero(), normal = DVec3::sZero();
+    for (uint32_t i = 1; i < count; ++i) {
+        const DVec3 delta = point(i) - origin;
+        if (delta.LengthSq() > edge.LengthSq()) edge = delta;
+    }
+    for (uint32_t i = 1; i < count; ++i) {
+        const DVec3 candidate = edge.Cross(point(i) - origin);
+        if (candidate.LengthSq() > normal.LengthSq()) normal = candidate;
+    }
+    if (normal.LengthSq() == 0) return false;
+    normal = normal.Normalized();
+    double low = 0, high = 0;
+    for (uint32_t i = 1; i < count; ++i) {
+        const double projection = normal.Dot(point(i) - origin);
+        low = std::min(low, projection);
+        high = std::max(high, projection);
+    }
+    return high - low >= 0.01;
+}
+
 uint64_t aegis_physics_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector p,
     AegisPhysicsQuaternion orientation, const AegisPhysicsVector *points, uint32_t count,
     const uint32_t *indices, uint32_t index_count, int dynamic, float mass,
@@ -610,13 +638,14 @@ uint64_t aegis_physics_try_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVe
     for (uint32_t i = 0; i < count; ++i)
         if (!valid_vector(points[i], 1000)) return 0;
     if (dynamic) {
-        if (indices || index_count) return 0;
+        if (indices || index_count || !hasHullDepth(points, count)) return 0;
         auto cook = [&] {
             Array<Vec3> vertices;
             vertices.reserve(count);
             for (uint32_t i = 0; i < count; ++i)
                 vertices.emplace_back(points[i].x, points[i].y, points[i].z);
             ConvexHullShapeSettings hull(vertices);
+            aegis::JoltAdmissionScope deepCook(aegis::JoltAdmissionScope::Mode::forward);
             return hull.Create();
         };
         return add_shape(world, p, orientation, 1, mass, friction, restitution, cook, 1,
@@ -635,6 +664,7 @@ uint64_t aegis_physics_try_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVe
             if (a >= count || b >= count || c >= count) return {};
             triangles.emplace_back(a, b, c, 0);
         }
+        aegis::JoltAdmissionScope deepCook(aegis::JoltAdmissionScope::Mode::forward);
         MeshShapeSettings mesh(std::move(vertices), std::move(triangles));
         // Never silently cook a partial collider if Jolt removed malformed faces.
         if (mesh.mIndexedTriangles.size() != index_count / 3) return {};
@@ -716,6 +746,7 @@ uint64_t aegis_physics_add_compound(AegisPhysicsWorld *world, AegisPhysicsVector
             const auto q = part.rotation;
             compound.AddShape(Vec3(t.x, t.y, t.z), Quat(q.x, q.y, q.z, q.w).Normalized(), child.GetPtr());
         }
+        aegis::JoltAdmissionScope deepCook(aegis::JoltAdmissionScope::Mode::forward);
         return compound.Create();
     };
     return add_shape(world, p, rotation, motion, mass, friction, restitution, cook, count);
@@ -980,6 +1011,7 @@ uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhys
     if (token == UINT64_MAX) return 0;
 
     try {
+        aegis::JoltAdmissionScope admission;
         CapsuleShapeSettings capsule(cylinder_half_height, radius);
         auto shapeResult = capsule.Create();
         if (shapeResult.HasError()) return 0;

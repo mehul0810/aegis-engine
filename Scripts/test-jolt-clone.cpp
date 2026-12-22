@@ -1,14 +1,96 @@
 // Isolated process only. Compile the bridge here to reach token exhaustion
 // without introducing a production hook or issuing billions of handles.
 #include <sys/mman.h>
-// Redirect only this test translation unit's calls. No process hooks.
+// Supply a refusing allocator beneath the bridge in this executable only.
+// Never change the installed table while worlds are live.
+#include <Jolt/Jolt.h>
+static thread_local unsigned denyRequest;
+static bool denied() { return denyRequest && --denyRequest == 0; }
+namespace JPH {
+static AllocateFunction baseAllocate;
+static AlignedAllocateFunction baseAligned;
+static ReallocateFunction baseReallocate;
+static void *testAllocate(size_t n) { return denied() ? nullptr : baseAllocate(n); }
+static void installTestDefaults() {
+    RegisterDefaultAllocator();
+    baseAllocate = Allocate;
+    baseAligned = AlignedAllocate;
+    baseReallocate = Reallocate;
+    Allocate = testAllocate;
+    AlignedAllocate = [](size_t n, size_t a) { return denied() ? nullptr : baseAligned(n, a); };
+    Reallocate = [](void *p, size_t old, size_t n) {
+        return denied() ? nullptr : baseReallocate(p, old, n);
+    };
+}
+}
+#define RegisterDefaultAllocator installTestDefaults
 static bool denyMapping = false, denyAccess = false;
 #define mmap(...) (denyMapping ? MAP_FAILED : ::mmap(__VA_ARGS__))
 #define mprotect(...) (denyAccess ? -1 : ::mprotect(__VA_ARGS__))
 #include "../Sources/Physics/CBridge/AegisPhysicsBridge.cpp"
+#undef RegisterDefaultAllocator
 #undef mprotect
 #undef mmap
 #include <cstdio>
+
+static bool nullAdmission() {
+    int32_t result = 0;
+    AegisPhysicsWorldOwner owner(aegis_physics_create(2, {}, &result));
+    auto *world = owner.get();
+    // Never pass a null allocation into unchecked Jolt code on the old bridge.
+    if (!world || JPH::Allocate == JPH::testAllocate) return false;
+    auto *storage = static_cast<unsigned char *>(JPH::Allocate(16));
+    if (!storage) return false;
+    storage[0] = 42;
+    denyRequest = 1;
+    try {
+        aegis::JoltAdmissionScope scope;
+        JPH::Reallocate(storage, 16, 32);
+        return false;
+    } catch (const std::bad_alloc &) {}
+    if (denyRequest || storage[0] != 42) return false;
+    JPH::Free(storage);
+
+    const auto prior = aegis_physics_add_sphere(world, {9, 0, 0}, 0.5f, 1, 1, 0.2f, 0);
+    if (!prior) return false;
+    const AegisPhysicsQuaternion q{0, 0, 0, 1};
+    auto box = [&] { return aegis_physics_add_box(world, {}, {1, 1, 1}, q, 1, 1); };
+    for (unsigned n : {1u, 2u, 3u}) {
+        denyRequest = n;
+        if (box() || denyRequest || world->bodies.size() != 1) return false;
+        const auto id = box();
+        if (!id || !aegis_physics_remove(world, id)) return false;
+    }
+    AegisPhysicsVector points[] = {{}, {1, 0, 0}, {0, 0, 1}};
+    uint32_t indices[] = {0, 1, 2};
+    int32_t capacity = -1;
+    const AegisPhysicsVector planar[] = {{}, {1, 1, 0}, {1, 0, 1}, {2, 1, 1}};
+    denyRequest = 1;
+    if (aegis_physics_try_add_geometry(world, {}, q, planar, 4, nullptr, 0, 1, 1, 0.2f, 0,
+                                       &capacity) || denyRequest != 1 || capacity) return false;
+    const AegisPhysicsVector volume[] = {{}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    auto hull = [&] {
+        return aegis_physics_try_add_geometry(world, {}, q, volume, 4, nullptr, 0, 1, 1, 0.2f, 0, &capacity);
+    };
+    if (hull() || denyRequest || capacity != 1) return false;
+    const auto recovered = hull();
+    if (!recovered || capacity || !aegis_physics_remove(world, recovered)) return false;
+    auto mesh = [&] {
+        return aegis_physics_try_add_geometry(world, {}, q, points, 3, indices, 3, 0, 1, 0.2f, 0, &capacity);
+    };
+    denyRequest = 1;
+    if (mesh() || denyRequest || capacity != 1 || !mesh() || capacity != 0) return false;
+    auto spawn = [&] { return aegis_physics_add_capsule_character(world, {}, 0.35f, 0.55f, 45, 0.3f); };
+    for (unsigned n : {1u, 2u}) {
+        denyRequest = n;
+        if (spawn() || denyRequest || !world->characters.empty()) return false;
+        const auto id = spawn();
+        if (!id || !aegis_physics_remove_character(world, id)) return false;
+    }
+    AegisPhysicsTransform pose{};
+    return aegis_physics_transform(world, prior, &pose) && pose.position.x == 9
+        && !aegis_physics_step(world, 1.0f / 60);
+}
 
 static bool scratchAdmission() {
     int32_t result = 0;
@@ -178,6 +260,8 @@ static bool compoundAdmission() {
 }
 
 int main() {
+    if (!nullAdmission()) return 18;
+    std::puts("Seven null allocation refusals recovered with the original world");
     if (!characterScratch()) return 14;
     if (!intermediateOverflow()) return 15;
     if (!clonedContactLimit()) return 16;

@@ -29,6 +29,19 @@ final class CookedGeometryTests: XCTestCase {
         XCTAssertEqual(try clone.transform(of: other).position.y, 0, accuracy: 0.05)
     }
 
+    func testObliquePlanarHullRefusalPreservesSlotForVolume() throws {
+        let world = try PhysicsWorld(maxBodies: 1)
+        let flat: [SIMD3<Float>] = [.zero, [1, 1, 0], [1, 0, 1], [2, 1, 1]]
+        for points in [flat, Array(flat.reversed()), Array(repeating: .zero, count: 128)] {
+            XCTAssertThrowsError(try world.createConvexHull(position: .zero, points: points)) {
+                XCTAssertEqual($0 as? PhysicsError, .invalidInput)
+            }
+        }
+        let body = try world.createConvexHull(position: .zero, points: flat + [[0, 0, 1]])
+        try world.step(seconds: 1 / 60)
+        XCTAssertLessThan(try world.transform(of: body).position.y, 0)
+    }
+
     func testRejectedGeometryConsumesNoBodySlot() throws {
         let world = try PhysicsWorld(maxBodies: 1)
         for indices: [UInt32] in [[], [1, 2], [0, 1, .max], [0, 1, 1], [0, 1, 2, 0, 1, 2]] {
