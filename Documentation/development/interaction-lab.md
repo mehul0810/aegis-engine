@@ -152,6 +152,43 @@ reject a premature lift, lateral slip or missed cushion. Use the displayed
 mesh and live root together. These bounds describe fixture anchors.
 They do not measure anatomical accuracy or guarantee mesh clearance.
 
+### Boarding reveal reference
+
+On macOS 14.4 or later with reactive MetalFX support, the same door command
+also compares two serial HDR scalers. Enable the candidate with
+`HDRTemporalUpscalePass(..., depthReactivity: true, maximumTextureBytes: ...)`.
+Allow five additional logical bytes per input pixel for the previous
+depth and R8 mask. The lab allows 10 MiB for that scaler. The caller
+still owns input targets. On unsupported devices keep the original
+initializer or the established native/spatial fallback. An unavailable
+comparison has no quality verdict.
+
+The fixed bend-48 camera and root show weight zero, weight one, then a
+hold. The mask must reject the entire initial frame, mark 20 through
+23,040 of 230,400 inputs during the change and clear completely on hold.
+The comparison uses zero jitter to isolate deformation. The analytic
+moving quad test separately changes both pose and jitter. The lab copies
+the following little-endian, row-major planes in the existing new-only
+`aegis-door-captures` folder alongside the ordinary BGRA captures.
+
+| Files with the `reveal-` prefix | Contents |
+| --- | --- |
+| `before.depth32f`, `after.depth32f`, `empty.depth32f` | 1280×720 native depth before and after the change and with the actor removed |
+| `reference.rgba16f`, `baseline.rgba16f`, `candidate.rgba16f` | 1280×720 native color and the original and masked 640×360 reconstructions on the changed frame |
+| `mask.r8` | 640×360 candidate reactivity on the changed frame, 255 for rejection |
+
+Compare RGB after mapping each nonnegative channel x to x/(1+x), clamping
+negative values to zero first. Report mean absolute error over the full
+image, over native depth increases above 0.0002 and over the subset where
+the final depth matches the empty scene within 2⁻²⁴. This last control
+excludes receding body surfaces. Require at least 20 samples in each
+region. A candidate error more than 0.002 above baseline in any region
+prints `comparison rejected`. Command success means capture and measurement
+succeeded. The separate comparison verdict is diagnostic and grants no
+rollout. This discontinuous pose change cannot establish continuous motion
+quality, physical frame costs or the mixed MetalFX reveal gates.
+
+
 ### Replay and inspect
 
 `--snapshot-interaction-check` replays 688 ticks each through the keyboard

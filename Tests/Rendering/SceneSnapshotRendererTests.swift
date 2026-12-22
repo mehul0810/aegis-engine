@@ -2677,6 +2677,66 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         return count
     }
 
+    func testTemporalDepthMaskFollowsMovingQuadAndRejectsReveals() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let bytes = 1280 * 720 * 8 + 640 * 360 * 9
+        func makeScaler(_ budget: Int) throws -> HDRTemporalUpscalePass {
+            try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
+                outputWidth: 1280, outputHeight: 720, depthReactivity: true, maximumTextureBytes: budget)
+        }
+        XCTAssertThrowsError(try makeScaler(bytes-1)) {
+            XCTAssertEqual($0 as? HDRTemporalUpscalePass.Failure, .budget)
+        }
+        guard #available(macOS 14.4, *), MTLFXTemporalScalerDescriptor.supportsDevice(device) else {
+            XCTAssertThrowsError(try makeScaler(bytes)) {
+                XCTAssertEqual($0 as? HDRTemporalUpscalePass.Failure, .unsupported)
+            }
+            throw XCTSkip("Depth reactivity unavailable")
+        }
+        let scaler = try makeScaler(bytes)
+        let mask = try XCTUnwrap(scaler.depthReactiveMask)
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: [
+            SceneRenderMesh(identifier: identifier(1), mesh: makeQuad(color: [1, 0, 0]))
+        ])
+        let view = makeView(1, aspectRatio: Float(640)/360)
+        func target(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> any MTLTexture {
+            let info = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 640, height: 360, mipmapped: false)
+            info.storageMode = .private
+            info.usage = [.renderTarget, usage]
+            return try XCTUnwrap(device.makeTexture(descriptor: info))
+        }
+        let pass = try makePass(color: target(.rgba16Float, scaler.requiredInputUsage),
+                                depth: target(.depth32Float, scaler.requiredDepthUsage))
+        pass.depthAttachment.storeAction = .store
+        let buffer = try XCTUnwrap(device.makeBuffer(length: 768, options: .storageModeShared))
+        func row(_ tick: UInt64, _ x: Double, _ jitter: Float) throws -> [UInt8] {
+            let snapshot = makeSnapshot(frameIdentifier: tick, views: [view],
+                                        instances: [makeInstance(1, mesh: 1, x: x, mask: 1)])
+            let frame = try renderer.beginFrame()
+            _ = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
+                                            frame: frame, scaler: scaler, cameraCutEpoch: 0, jitter: [jitter, 0])
+            try frame.withBlitCommandEncoder {
+                $0.copy(from: mask, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 180, z: 0),
+                        sourceSize: MTLSize(width: 640, height: 1, depth: 1), to: buffer,
+                        destinationOffset: 0, destinationBytesPerRow: 768, destinationBytesPerImage: 768)
+            }
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            guard frame.status == .completed else { throw SceneSnapshotRendererError.invalidRenderTarget }
+            return Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt8.self), count: 640))
+        }
+        XCTAssertEqual(try row(1, 0, -0.4), Array(repeating: 255, count: 640))
+        let moving = try row(2, 2, 0.4)
+        XCTAssertEqual(moving[0], 255)   // Previous jittered pixel falls outside the image.
+        XCTAssertEqual(moving[80], 0)    // Stable background.
+        XCTAssertEqual(moving[320], 255) // Old quad now exposes the background.
+        XCTAssertEqual(moving[445], 0)   // Quad velocity maps to its old position.
+        XCTAssertEqual(try row(3, 2, 0.4), Array(repeating: 0, count: 640))
+        XCTAssertThrowsError(try row(4, 2, .nan))
+        XCTAssertEqual(try row(4, 2, 0.4), Array(repeating: 255, count: 640))
+        XCTAssertEqual(try row(5, 2, 0.4), Array(repeating: 0, count: 640))
+    }
+
     func testTemporalSnapshotVertexMotionAndRecovery() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Temporal unavailable") }

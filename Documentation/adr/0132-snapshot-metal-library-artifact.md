@@ -352,3 +352,19 @@ reset over inferring correspondence between unrelated meshes. The
 [boarding check](../development/interaction-lab.md) records the depth
 tolerance, exclusions and offscreen test conditions. The offline tracer
 and standalone rigid snapshot path retain their previous limits.
+
+### Optional depth reactivity
+
+For serial opaque HDR reconstruction, compare the previous depth at the
+motion-reprojected raster sample against the camera prediction of the
+current point's previous depth. Remove current jitter and add previous
+jitter before the nearest-texel lookup. Mark invalid, off-image and reset
+samples reactive. Use a fixed 0.0002 projected-depth tolerance for this
+experiment. It can miss small depth changes or over-reject moving surfaces
+with axial displacement. MetalFX decides how to use the mask.
+
+One R8 mask and one depth32 texture suffice because the compare dispatch
+precedes the depth copy on the same tracked command. Reuse requires
+completed submission. The optional path needs macOS 14.4 and a compatible
+scaler. It does not change the caller-supplied mask path, default
+initializer or snapshot library ABI. See the [matched native comparison](../development/interaction-lab.md#boarding-reveal-reference).

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -610,6 +611,60 @@ class DemoArgumentsTest(unittest.TestCase):
             else:
                 self.assertGreater(int(row[6]), 100)
 
+    def check_boarding_reveal(self, frames, stdout):
+        reports = [row for row in stdout.splitlines() if row.startswith("Boarding reveal ")]
+        if "Temporal boarding skipped: MetalFX temporal unavailable" in stdout:
+            self.assertEqual(reports, [])
+            return
+        if reports == ["Boarding reveal unavailable"]:
+            return
+        self.assertEqual(len(reports), 1)
+        row = reports[0].split()
+        self.assertEqual(row[3], "marked")
+        self.assertEqual((row[5], row[8], row[11]), ("MAE", "whole", "comparison"))
+        mask = frames.pop("reveal-mask.r8")
+        self.assertEqual(len(mask), 640 * 360)
+        self.assertEqual(set(mask), {0, 255})
+        self.assertEqual(mask.count(255), int(row[4]))
+        self.assertTrue(20 <= int(row[4]) <= 23040)
+        depths = [memoryview(frames.pop("reveal-" + name + ".depth32f")).cast("f")
+                  for name in ("before", "after", "empty")]
+        images = [frames.pop("reveal-" + name + ".rgba16f") for name in ("reference", "baseline", "candidate")]
+        self.assertTrue(all(len(depth) == 1280 * 720 for depth in depths))
+        self.assertTrue(all(len(image) == 1280 * 720 * 8 for image in images))
+        revealed = [i for i, (a, b) in enumerate(zip(*depths[:2])) if b - a > 0.0002]
+        exposed = {i for i in revealed if abs(depths[1][i] - depths[2][i]) <= 2**-24}
+        background = [line.split() for line in stdout.splitlines() if line.startswith("Exposed background ")]
+        self.assertEqual(len(background), 1)
+        self.assertEqual(len(exposed), int(background[0][2]))
+        self.assertGreaterEqual(len(exposed), 20)
+        self.assertGreaterEqual(len(revealed), 20)
+        self.assertEqual(len(revealed), int(row[2]))
+        errors = [0.0, 0.0]
+        background_errors = [0.0, 0.0]
+
+        def mapped(image, index):
+            values = struct.unpack_from("<3e", image, index * 8)
+            self.assertTrue(all(math.isfinite(x) for x in values))
+            return [max(x, 0) / (1 + max(x, 0)) for x in values]
+        for i in revealed:
+            reference = mapped(images[0], i)
+            for j in range(2):
+                delta = sum(abs(a - b) for a, b in zip(reference, mapped(images[j+1], i))) / 3
+                errors[j] += delta
+                if i in exposed:
+                    background_errors[j] += delta
+        old, new = map(float, background[0][4:6])
+        for error, reported in zip(background_errors, (old, new)):
+            self.assertAlmostEqual(error / len(exposed), reported, delta=1e-6)
+        baseline, candidate = map(float, row[6:8])
+        for error, reported in zip(errors, (baseline, candidate)):
+            self.assertAlmostEqual(error / len(revealed), reported, delta=1e-6)
+        whole, masked = map(float, row[9:11])
+        self.assertTrue(0 <= whole <= 1 and 0 <= masked <= 1)
+        within = new <= old + 0.002 and candidate <= baseline + 0.002 and masked <= whole + 0.002
+        self.assertEqual(row[12], "within-budget" if within else "rejected")
+
     @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
     def test_snapshot_interaction_capture_preserves_existing_files(self):
         for flag, folder, names in [
@@ -628,6 +683,7 @@ class DemoArgumentsTest(unittest.TestCase):
                 frames = {p.name: p.read_bytes() for p in output.iterdir()}
                 expected = {name + ".bgra" for name in names}
                 if flag == "--capture-door":
+                    self.check_boarding_reveal(frames, result.stdout)
                     bodies = ["enter-lower", "enter-pivot", "exit-pivot", "exit-lower",
                               "enter-plant", "enter-seat", "exit-seat", "exit-plant"]
                     expected.update(name + "-" + end + ".bgra" for name in ("enter-plant", "exit-plant")

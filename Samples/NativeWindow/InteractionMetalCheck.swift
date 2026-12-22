@@ -88,6 +88,7 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
     }
     let trace = try SnapshotInteractionLab.driveReplay(controller: false)
     var captures = [(String, Data)]()
+    var revealFiles = [(String, Data)]()
     func render(_ state: VehicleTrip.State, tick: Int, car: Bool = true, walker: Bool = true, cabin: Bool = false, driver: Bool = true,
                 neutral: Bool = false, fixRim: Bool = false, glass: Bool = true, inspectionYaw: Float? = nil, inspectionBlend: Float? = nil) throws -> [UInt32] {
         guard let scene = tripScene.snapshot(state, aspect: Float(width) / Float(height),
@@ -112,7 +113,7 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
         guard let transfer = route.firstIndex(where: { $0.driving }), transfer >= VehicleTrip.Door.ticks + CoupeBoarding.ticks,
               let last = route.lastIndex(where: { $0.driving })
         else { throw SnapshotLabSceneError.invalidFixture }
-        try verifyBoardingMotion(tripScene, route: route, transfer: transfer)
+        revealFiles = try verifyBoardingMotion(tripScene, route: route, transfer: transfer)
         let zero = WorldPosition(meters: .zero)!
         var previous = [UInt64: SIMD3<Float>]()
         var forward = [Int: SIMD3<Float>]()
@@ -262,6 +263,9 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
         let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(captureDoor ? "aegis-door-captures" : captureGrip ? "aegis-grip-captures" : captureCabin ? "aegis-cabin-captures" : "aegis-drive-captures")
         guard mkdir(directory.path, 0o700) == 0 else { throw RenderError.badCommand("Capture folder must be new") }
+        for (name, bytes) in revealFiles {
+            try bytes.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
+        }
         for (name, bytes) in captures {
             try bytes.write(to: directory.appendingPathComponent(name + ".bgra"), options: .withoutOverwriting)
         }

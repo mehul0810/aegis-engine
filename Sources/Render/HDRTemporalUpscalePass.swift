@@ -101,7 +101,14 @@ public final class HDRTemporalUpscalePass {
             self.previousModel = previousModel
         }
     }
-    private var previous: (command: any MTLCommandBuffer, vp: simd_float4x4)?
+    private struct DepthHistory {
+        let depth, mask: any MTLTexture
+        let pipeline: any MTLComputePipelineState
+    }
+    private let depthHistory: DepthHistory?
+    /// Read-only diagnostic R8 texture. Copy on the encoding command before reuse.
+    public var depthReactiveMask: (any MTLTexture)? { depthHistory?.mask }
+    private var previous: (command: any MTLCommandBuffer, vp: simd_float4x4, jitter: SIMD2<Float>)?
     private var discontinuity = true
 
     private struct Lifetime: @unchecked Sendable {
@@ -117,15 +124,25 @@ public final class HDRTemporalUpscalePass {
                       maximumTextureBytes: maximumTextureBytes)
     }
 
+    /// Opt in to GPU depth rejection on macOS 14.4 or later. Adds five logical
+    /// bytes per input pixel. On unsupported devices use the original initializer.
+    public convenience init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
+                            outputWidth: Int, outputHeight: Int, depthReactivity: Bool,
+                            maximumTextureBytes: Int) throws {
+        try self.init(device: device, inputWidth: inputWidth, inputHeight: inputHeight,
+                      outputWidth: outputWidth, outputHeight: outputHeight, reactive: false,
+                      depthReactivity: depthReactivity, maximumTextureBytes: maximumTextureBytes)
+    }
+
     /// A reactive pass requires an input-sized R8 mask from the caller on every frame.
     package init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
-                outputWidth: Int, outputHeight: Int, reactive: Bool,
+                outputWidth: Int, outputHeight: Int, reactive: Bool, depthReactivity: Bool = false,
                 maximumTextureBytes: Int) throws {
         guard (1...4096).contains(outputWidth), (1...4096).contains(outputHeight),
               inputWidth > 0, inputHeight > 0, inputWidth < outputWidth, inputHeight < outputHeight,
               inputWidth * 2 >= outputWidth, inputWidth * outputHeight == inputHeight * outputWidth
         else { throw Failure.invalidExtent }
-        guard outputWidth * outputHeight * 8 + inputWidth * inputHeight * 4 <= maximumTextureBytes
+        guard outputWidth * outputHeight * 8 + inputWidth * inputHeight * (depthReactivity ? 9 : 4) <= maximumTextureBytes
         else { throw Failure.budget }
         guard MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw Failure.unsupported }
         let info = MTLFXTemporalScalerDescriptor()
@@ -137,7 +154,8 @@ public final class HDRTemporalUpscalePass {
         info.depthTextureFormat = .depth32Float
         info.motionTextureFormat = .rg16Float
         info.outputTextureFormat = .rgba16Float
-        if reactive {
+        if reactive || depthReactivity {
+            guard !(reactive && depthReactivity) else { throw Failure.unsupported }
             guard #available(macOS 14.4, *) else { throw Failure.unsupported }
             info.isReactiveMaskTextureEnabled = true
             info.reactiveMaskTextureFormat = .r8Unorm
@@ -154,13 +172,24 @@ public final class HDRTemporalUpscalePass {
             guard let result = device.makeTexture(descriptor: descriptor) else { throw Failure.allocation }
             return result
         }
-        motion = try texture(inputWidth, inputHeight, .rg16Float, [.shaderWrite, .renderTarget, effect.motionTextureUsage])
+        var motionUsage: MTLTextureUsage = [.shaderWrite, .renderTarget, effect.motionTextureUsage]
+        if depthReactivity { motionUsage.insert(.shaderRead) }
+        motion = try texture(inputWidth, inputHeight, .rg16Float, motionUsage)
         output = try texture(outputWidth, outputHeight, .rgba16Float, [.shaderRead, effect.outputTextureUsage])
         let options = MTLCompileOptions()
         options.fastMathEnabled = false
         let library = try device.makeLibrary(source: Self.kernel, options: options)
         guard let function = library.makeFunction(name: "cameraReprojection") else { throw Failure.allocation }
         pipeline = try device.makeComputePipelineState(function: function)
+        if #available(macOS 14.4, *), depthReactivity {
+            guard let compare = library.makeFunction(name: "depthReactivity") else { throw Failure.allocation }
+            depthHistory = try DepthHistory(
+                depth: texture(inputWidth, inputHeight, .depth32Float, .shaderRead),
+                mask: texture(inputWidth, inputHeight, .r8Unorm, [.shaderWrite, effect.reactiveTextureUsage]),
+                pipeline: device.makeComputePipelineState(function: compare))
+        } else {
+            depthHistory = nil
+        }
         let rigid = MTLRenderPipelineDescriptor()
         rigid.vertexFunction = library.makeFunction(name: "rigidProjection")
         rigid.fragmentFunction = library.makeFunction(name: "rigidVelocity")
@@ -273,6 +302,30 @@ public final class HDRTemporalUpscalePass {
             }
             draw.endEncoding()
         }
+        if #available(macOS 14.4, *), let history = depthHistory {
+            guard let check = command.makeComputeCommandEncoder() else { return nil }
+            check.label = "Compare reprojected opaque depth"
+            check.setComputePipelineState(history.pipeline)
+            check.setTexture(depth, index: 0)
+            check.setTexture(history.depth, index: 1)
+            check.setTexture(motion, index: 2)
+            check.setTexture(history.mask, index: 3)
+            let oldShift = previous?.jitter ?? .zero
+            var offsets = SIMD4<Float>(jitter.x, jitter.y, oldShift.x, oldShift.y)
+            var resetFlag: UInt32 = clear ? 1 : 0
+            check.setBytes(&transform, length: MemoryLayout<simd_float4x4>.stride, index: 0)
+            check.setBytes(&offsets, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+            check.setBytes(&resetFlag, length: MemoryLayout<UInt32>.stride, index: 2)
+            check.dispatchThreadgroups(MTLSize(width: (inputWidth+7)/8, height: (inputHeight+7)/8, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+            check.endEncoding()
+            guard let save = command.makeBlitCommandEncoder() else { return nil }
+            save.copy(from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                      sourceSize: MTLSize(width: inputWidth, height: inputHeight, depth: 1),
+                      to: history.depth, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
+            save.endEncoding()
+            scaler.reactiveMaskTexture = history.mask
+        }
         if #available(macOS 14.4, *), let reactiveMask { scaler.reactiveMaskTexture = reactiveMask }
         scaler.colorTexture = source
         scaler.depthTexture = depth
@@ -290,7 +343,7 @@ public final class HDRTemporalUpscalePass {
         scaler.encode(commandBuffer: command)
         let lifetime = Lifetime(scaler: scaler)
         command.addCompletedHandler { _ in withExtendedLifetime(lifetime) {} }
-        previous = (command, viewProjection)
+        previous = (command, viewProjection, jitter)
         lastReset = clear
         discontinuity = false
         return output
@@ -324,6 +377,28 @@ public final class HDRTemporalUpscalePass {
         float2 size = float2(depth.get_width(),depth.get_height());
         float2 oldPixel = (v.oldClip.xy/v.oldClip.w*float2(.5,-.5)+.5)*size;
         return half2(clamp(oldPixel - (v.position.xy-jitter),-size,size));
+    }
+    /// The motion field excludes jitter. Restore the previous sample offset when
+    /// indexing its depth image. Camera reprojection predicts static-surface Z,
+    /// so movement along the view axis can conservatively flag a moving surface.
+    kernel void depthReactivity(depth2d<float,access::read> depth [[texture(0)]],
+        depth2d<float,access::read> history [[texture(1)]], texture2d<half,access::read> motion [[texture(2)]],
+        texture2d<float,access::write> mask [[texture(3)]], constant float4x4& transform [[buffer(0)]],
+        constant float4& jitter [[buffer(1)]], constant uint& reset [[buffer(2)]],
+        uint2 p [[thread_position_in_grid]]) {
+        if (p.x >= depth.get_width() || p.y >= depth.get_height()) return;
+        float2 size = float2(depth.get_width(),depth.get_height());
+        float2 center = float2(p)+0.5-jitter.xy;
+        float2 previousPixel = center + float2(motion.read(p).xy) + jitter.zw;
+        bool reject = reset != 0 || !all(isfinite(previousPixel)) || any(previousPixel < 0.f) || any(previousPixel >= size);
+        if (!reject) {
+            float2 ndc = (center/size-0.5)*float2(2,-2);
+            float4 old = transform * float4(ndc,depth.read(p),1);
+            float stored = history.read(uint2(previousPixel));
+            reject = !all(isfinite(old)) || old.w <= 1e-6f || old.z < 0.f || old.z > old.w ||
+                     !isfinite(stored) || abs(stored - old.z/old.w) > 0.0002f;
+        }
+        mask.write(float4(reject ? 1.f : 0.f),p);
     }
     kernel void cameraReprojection(depth2d<float,access::read> depth [[texture(0)]],
         texture2d<half,access::write> motion [[texture(1)]], constant float4x4& transform [[buffer(0)]],

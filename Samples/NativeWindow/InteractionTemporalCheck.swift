@@ -1,3 +1,4 @@
+import Foundation
 import AegisCore
 import AegisMetal
 import Metal
@@ -6,10 +7,10 @@ import simd
 
 /// Lock the camera and vary only the vertex weight before replaying the key boundary.
 @MainActor
-func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State], transfer: Int) throws {
+func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State], transfer: Int) throws -> [(String, Data)] {
     let failure = InteractionSimulation.Failure.verificationFailed
     guard let device = MTLCreateSystemDefaultDevice(), MTLFXTemporalScalerDescriptor.supportsDevice(device)
-    else { print("Temporal boarding skipped: MetalFX temporal unavailable"); return }
+    else { print("Temporal boarding skipped: MetalFX temporal unavailable"); return [] }
     let limits = try HomeScene.limits()
     let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: scene.meshes,
         budget: limits.rendererBudget, sharedBudget: limits.sharedBudget)
@@ -35,6 +36,20 @@ func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State],
     guard let buffer = device.makeBuffer(length: bytes + 256, options: .storageModeShared) else { throw failure }
     let start = transfer - CoupeBoarding.ticks + CoupeBoarding.approach + 48
     guard route.indices.contains(start), start + 5 < transfer else { throw failure }
+    let comparison: BoardingReveal?
+    do {
+        comparison = try BoardingReveal(device: device)
+    } catch HDRTemporalUpscalePass.Failure.unsupported {
+        print("Boarding reveal unavailable")
+        comparison = nil
+    }
+    var revealFiles = [(String, Data)]()
+    if let comparison {
+        guard let empty = scene.snapshot(route[start], aspect: Float(width)/Float(height), frame: 1,
+            showWalker: false, showDriver: false, showGlass: false, inspectionYaw: 0.72,
+            inspectionFocus: route[start].focus) else { throw failure }
+        try comparison.captureEmptyScene(empty, renderer: renderer, view: SnapshotLabScene.viewID)
+    }
     var counts = [Int]()
     func check(_ tick: UInt64, _ offset: Int, blend: Float? = nil, reset: Bool = false,
                hold: Bool = false, glass: Bool = false) throws {
@@ -45,6 +60,7 @@ func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State],
         let output = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
             pass: pass, frame: frame, scaler: scaler, cameraCutEpoch: tick < 7 ? 0 : 1)
         guard !glass, scaler.lastReset == reset else { throw failure }
+        if tick == 2 { try comparison?.captureBaseline(output, frame: frame) }
         try copyBoardingDiagnostics(frame: frame, motion: scaler.motion, output: output, buffer: buffer)
         try frame.submit()
         try frame.waitUntilCompleted()
@@ -65,6 +81,10 @@ func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State],
             throw failure
         }
         counts.append(moving)
+        if tick <= 3, let comparison {
+            try comparison.compare(snapshot, renderer: renderer, input: pass, view: SnapshotLabScene.viewID)
+            if tick == 2 { revealFiles = comparison.files() }
+        }
     }
     try check(1, 0, blend: 0, reset: true)
     try check(2, 0, blend: 1)
@@ -80,6 +100,7 @@ func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State],
     try check(8, 4, reset: true)
     try check(9, 5)
     print("Temporal boarding moving pixels", counts)
+    return revealFiles
 }
 
 /// Keep the synchronous Metal copies outside the nested main-actor replay closure.
