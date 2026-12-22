@@ -29,6 +29,23 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
         XCTAssertEqual(SceneSnapshotShaderLibraryLoader.sourceURL()?.lastPathComponent, "Street.metal")
     }
 
+    func testMissingEngineBundleRejectsSourceAndNeverUsesConsumerDecoy() throws {
+        XCTAssertNil(SceneSnapshotShaderLibraryLoader.sourceURL(in: nil))
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.load(device: device, bundle: nil)) { error in
+            XCTAssertTrue(error is MetalShaderResources.Unavailable)
+            XCTAssertEqual(error.localizedDescription,
+                           "Missing or invalid AegisEngine_AegisMetal.bundle. Restore the matching Metal resources.")
+        }
+        let fixture = try makeConsumerBundleFixture()
+        try FileManager.default.removeItem(at: fixture.libraryURL)
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.load(
+            device: device, bundle: nil, shaderLibraryBundle: fixture.bundle, mode: .bundledWithSourceFallback
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotShaderLibraryError, .sourceUnavailable)
+        }
+    }
+
     func testConsumerBundleMissingLibraryFallsBackToEngineSourceNotConsumerDecoy() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for consumer fallback ownership validation.")

@@ -77,7 +77,7 @@ package final class SkinDeformationPass {
         let staging = try charge(immutableBytes, .staging)
         defer { withExtendedLifetime(staging) {} }
 
-        guard let shader = Bundle.module.url(forResource: "SkinDeformation", withExtension: "metal",
+        guard let shader = try MetalShaderResources.require().url(forResource: "SkinDeformation", withExtension: "metal",
                                               subdirectory: "Geometry") else { throw RenderError.resources }
         let options = MTLCompileOptions()
         // The shader explicitly detects overflow in the blended position and basis.

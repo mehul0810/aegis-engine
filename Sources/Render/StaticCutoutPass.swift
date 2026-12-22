@@ -19,7 +19,7 @@ public final class StaticCutoutPass {
               mesh.normalMap == nil, mesh.metallicRoughnessMap == nil,
               let levels = MaterialMipChain.makeCutout(width: base.width, height: base.height,
                   rgba: base.rgba, cutoff: cutoff, factor: factor),
-              let url = Bundle.module.url(forResource: "Cutout", withExtension: "metal",
+              let url = try MetalShaderResources.require().url(forResource: "Cutout", withExtension: "metal",
                                           subdirectory: "Geometry") else { throw RenderError.resources }
         let shader = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
         let descriptor = MTLRenderPipelineDescriptor()

@@ -98,7 +98,7 @@ public final class StreetMotionDiagnostic {
         self.owner = owner; self.device = device; self.queue = queue
         self.validateStaticHistory = validateStaticHistory
         self.historySampling = historySampling
-        guard let url = Bundle.module.url(forResource: "StreetMotion", withExtension: "metal", subdirectory: "Geometry")
+        guard let url = try MetalShaderResources.require().url(forResource: "StreetMotion", withExtension: "metal", subdirectory: "Geometry")
         else { throw StreetMotionDiagnosticError.resources }
         let source = try String(contentsOf: url, encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)

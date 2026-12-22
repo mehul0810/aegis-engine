@@ -126,8 +126,8 @@ package final class RegisteredMeshMotionDiagnostic {
         let compare = MTLDepthStencilDescriptor()
         compare.depthCompareFunction = .equal
         compare.isDepthWriteEnabled = false
-        guard let url = Bundle.module.url(forResource: "StreetMotion", withExtension: "metal", subdirectory: "Geometry"),
-              let geometryURL = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry"),
+        guard let url = try MetalShaderResources.require().url(forResource: "StreetMotion", withExtension: "metal", subdirectory: "Geometry"),
+              let geometryURL = try MetalShaderResources.require().url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry"),
               let texture = device.makeTexture(descriptor: descriptor),
               let coverage = device.makeTexture(descriptor: coverageDescriptor),
               let sampled0 = device.makeTexture(descriptor: sampledDescriptor),

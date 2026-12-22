@@ -13,6 +13,7 @@ On Apple Silicon, use Xcode with Swift 6 and run:
     swift run -c release aegis-demo --snapshot-interaction-check
     swift run -c release aegis-demo --snapshot-interaction-metal-check
     swift run -c release aegis-benchmark --scene-snapshot-culling-report
+    python3 Scripts/test-metal-bundle-recovery.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
     swift run -c release aegis-demo --adaptive-report
     swift run -c release aegis-benchmark 3840 2160 240
     swift run -c release aegis-demo --window-smoke

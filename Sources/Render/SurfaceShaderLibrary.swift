@@ -10,7 +10,7 @@ public enum SurfaceShaderLibrary {
     public static func makeLibrary(device: any MTLDevice, source: String) throws -> any MTLLibrary {
         guard !source.isEmpty, source.utf8.prefix(262_145).count <= 262_144,
               !source.utf8.contains(0) else { throw Failure.invalidSource }
-        guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal",
+        guard let url = try MetalShaderResources.require().url(forResource: "Street", withExtension: "metal",
                                            subdirectory: "Geometry") else { throw RenderError.resources }
         let shared = try String(contentsOf: url, encoding: .utf8)
         let prefix = "#define AEGIS_SURFACE_LIBRARY 1\n" + shared

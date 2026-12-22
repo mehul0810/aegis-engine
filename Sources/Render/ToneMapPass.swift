@@ -67,7 +67,7 @@ public final class ToneMapPass {
 
     private init(device: any MTLDevice, style: Style, display: DisplayTarget?) throws {
         self.display = display
-        guard let shader = Bundle.module.url(forResource: "ToneMap", withExtension: "metal",
+        guard let shader = try MetalShaderResources.require().url(forResource: "ToneMap", withExtension: "metal",
                                              subdirectory: "PostProcessing") else { throw RenderError.resources }
         let fragment: String
         let options: MTLCompileOptions?

@@ -291,7 +291,7 @@ public final class StreetRenderer {
                                                sharedBudget: $0.residencyBudget)
             return ($0.handle, pass)
         }
-        guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
+        guard let url = try MetalShaderResources.require().url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
         let source = try String(contentsOf: url, encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)

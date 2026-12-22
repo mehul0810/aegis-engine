@@ -36,7 +36,7 @@ public final class ScreenSpaceContactOcclusionPass {
     private let pipeline: any MTLRenderPipelineState
 
     public init(device: any MTLDevice) throws {
-        guard let shader = Bundle.module.url(forResource: "ContactOcclusion", withExtension: "metal",
+        guard let shader = try MetalShaderResources.require().url(forResource: "ContactOcclusion", withExtension: "metal",
                                              subdirectory: "PostProcessing") else { throw RenderError.resources }
         let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: nil)
         let descriptor = MTLRenderPipelineDescriptor()

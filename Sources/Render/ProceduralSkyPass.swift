@@ -47,7 +47,7 @@ public final class ProceduralSkyPass {
     private let colorFormat: MTLPixelFormat
     public init(device: any MTLDevice, colorFormat: MTLPixelFormat) throws {
         guard colorFormat == .rgba16Float || colorFormat == .bgra8Unorm_srgb,
-              let shader = Bundle.module.url(forResource: "ProceduralSky", withExtension: "metal",
+              let shader = try MetalShaderResources.require().url(forResource: "ProceduralSky", withExtension: "metal",
                                                subdirectory: "PostProcessing") else { throw RenderError.resources }
         let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: nil)
         let descriptor = MTLRenderPipelineDescriptor()

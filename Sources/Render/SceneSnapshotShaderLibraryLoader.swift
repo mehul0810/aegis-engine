@@ -73,15 +73,18 @@ enum SceneSnapshotShaderLibraryLoader {
     ]
 
     static func load(device: any MTLDevice,
-                     bundle: Bundle = .module,
+                     bundle: Bundle? = MetalShaderResources.locate(),
                      shaderLibraryBundle: Bundle? = nil,
                      mode: SceneSnapshotShaderLibraryMode = .source,
                      requireArtifact: Bool = false) throws -> SceneSnapshotShaderLibraryLoadResult {
+        // A verified consumer artifact can stand alone without source resources.
         let sourceURL = requireArtifact ? nil : sourceURL(in: bundle)
         guard mode == .bundledWithSourceFallback else {
+            guard bundle != nil else { throw MetalShaderResources.Unavailable() }
             return try load(device: device, libraryURL: nil, manifestURL: nil, sourceURL: sourceURL, mode: .source)
         }
-        let resources = artifactURLs(in: shaderLibraryBundle ?? bundle)
+        guard let artifactBundle = shaderLibraryBundle ?? bundle else { throw MetalShaderResources.Unavailable() }
+        let resources = artifactURLs(in: artifactBundle)
         let libraryURL = resources.libraryURL
         let manifestURL = resources.manifestURL
         return try load(device: device, libraryURL: libraryURL, manifestURL: manifestURL,
@@ -97,8 +100,8 @@ enum SceneSnapshotShaderLibraryLoader {
         )
     }
 
-    static func sourceURL(in bundle: Bundle = .module) -> URL? {
-        bundle.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
+    static func sourceURL(in bundle: Bundle? = MetalShaderResources.locate()) -> URL? {
+        bundle?.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
     }
 
     static func load(device: any MTLDevice,

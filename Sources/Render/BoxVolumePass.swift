@@ -37,7 +37,7 @@ final class SurfaceGridKernel {
 
     init(_ queue: any MTLCommandQueue, _ width: Int, _ height: Int, _ name: String) throws {
         guard let grid = SerialComputeGrid(queue: queue, width: width, height: height),
-              let url = Bundle.module.url(forResource: name, withExtension: "metal", subdirectory: "Geometry")
+              let url = try MetalShaderResources.require().url(forResource: name, withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
         let library = try queue.device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
         guard let function = library.makeFunction(name: name) else { throw RenderError.resources }

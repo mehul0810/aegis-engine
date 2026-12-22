@@ -88,7 +88,7 @@ public final class SceneTraceRenderer {
         outputHeight = height * reconstructionScale
         self.meshes = meshes
         func pipeline(_ resource: String, _ name: String) throws -> any MTLComputePipelineState {
-            guard let url = Bundle.module.url(forResource: resource, withExtension: "metal",
+            guard let url = try MetalShaderResources.require().url(forResource: resource, withExtension: "metal",
                                                subdirectory: "PostProcessing") else { throw RenderError.resources }
             let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
             guard let function = library.makeFunction(name: name) else { throw RenderError.resources }
