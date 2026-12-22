@@ -1,3 +1,4 @@
+import AegisCore
 import Foundation
 
 /// Fixed-schema local diagnostics for native snapshot failures. Dynamic error descriptions
@@ -57,7 +58,7 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     static let capacity = 3
     private let lock = NSLock()
     private let completionGroup = DispatchGroup()
-    private let retirementSignal = FrameRetirementSignal()
+    private let retirementSignal = EngineRetirementSignal()
     private let owner = Owner()
     private var slots = Array(repeating: Slot.free, count: capacity)
     private var serial: UInt64 = 0
@@ -257,11 +258,11 @@ final class NativeFrameSubmissions: @unchecked Sendable {
         }
     }
 
-    /// Waits off the caller's executor. Close admission first; timeouts remove their waiter while
-    /// sharing the single completion observer registered by close.
+    /// Only confirmed retirement permits release. Cancellation, timeout and excess
+    /// callers leave the session closed and its outstanding work owned for a retry.
     func waitForRetirement(timeout: TimeInterval) async -> Bool {
         guard lock.withLock({ closed }) else { return false }
-        return await retirementSignal.wait(timeout: timeout)
+        return await retirementSignal.wait(timeout: timeout) == .completed
     }
 
     var pendingRetirementWaiterCount: Int { retirementSignal.pendingWaiterCount }
@@ -272,74 +273,5 @@ final class NativeFrameSubmissions: @unchecked Sendable {
 
     private func increment(_ value: inout UInt64) {
         if value < UInt64.max { value += 1 }
-    }
-}
-
-private final class FrameRetirementSignal: @unchecked Sendable {
-    private struct Waiter {
-        let continuation: CheckedContinuation<Bool, Never>
-        let timeout: DispatchWorkItem?
-    }
-
-    private let lock = NSLock()
-    private var completed = false
-    private var waiters: [UUID: Waiter] = [:]
-
-    var pendingWaiterCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return waiters.count
-    }
-
-    func wait(timeout: TimeInterval) async -> Bool {
-        let seconds = timeout.isFinite ? min(max(0, timeout), 60) : 0
-        return await withCheckedContinuation { continuation in
-            let identifier = UUID()
-            let timeoutWork = DispatchWorkItem { [weak self] in
-                self?.resolve(identifier, completed: false)
-            }
-
-            lock.lock()
-            guard !completed else {
-                lock.unlock()
-                timeoutWork.cancel()
-                continuation.resume(returning: true)
-                return
-            }
-            waiters[identifier] = Waiter(continuation: continuation, timeout: timeoutWork)
-            lock.unlock()
-
-            DispatchQueue.global(qos: .utility).asyncAfter(
-                deadline: .now() + seconds, execute: timeoutWork
-            )
-        }
-    }
-
-    func complete() {
-        lock.lock()
-        guard !completed else {
-            lock.unlock()
-            return
-        }
-        completed = true
-        let waiting = Array(waiters.values)
-        waiters.removeAll(keepingCapacity: false)
-        lock.unlock()
-
-        for waiter in waiting {
-            waiter.timeout?.cancel()
-            waiter.continuation.resume(returning: true)
-        }
-    }
-
-    private func resolve(_ identifier: UUID, completed: Bool) {
-        lock.lock()
-        guard let waiter = waiters.removeValue(forKey: identifier) else {
-            lock.unlock()
-            return
-        }
-        lock.unlock()
-        waiter.timeout?.cancel()
-        waiter.continuation.resume(returning: completed)
     }
 }

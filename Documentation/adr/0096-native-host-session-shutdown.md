@@ -29,6 +29,14 @@ and only then releases registered references. Each wait is bounded. The host bac
 interval to 30 seconds while retaining the view, runtime, and renderer owner. A late frame ticket
 belongs to its originating tracker and cannot free a new session's slot.
 
+Frame and job drains use separate instances of the same one-shot retirement signal.
+Each accepts up to 64 concurrent timed waits. A cancelled or timed-out wait releases
+its timer and slot. Excess frame callers return immediately. While retirement is
+unconfirmed, the host reports `waitingForFrames` and retains resources for a retry.
+Only the completion observer can confirm that all submitted work retired, including
+after an individual GPU failure closed admission. This bounds waiting state without
+imposing a deadline on GPU ownership.
+
 Hooks must leave lifecycle decisions to their caller. As a defensive measure, the subsystem
 graph rejects nested starts and ignores nested shutdown during startup, rollback, and teardown.
 If a stop hook calls runtime shutdown, the nested call reports incomplete and releases nothing.

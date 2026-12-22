@@ -73,6 +73,60 @@ final class NativeHostLifecycleTests: XCTestCase {
         }
     }
 
+    func testStalledFrameBoundsShutdownWaitsAndRetainsResourcesThroughCancellation() async throws {
+        let runtime = try makeRuntime(graph: [])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let handle = try runtime.retainResource(MarkerResource())
+        let frames = lifecycle.submissions
+        let frame = try XCTUnwrap(frames.reserve())
+        XCTAssertTrue(frames.submit(frame))
+        let failed = try XCTUnwrap(frames.reserve())
+        XCTAssertTrue(frames.submit(failed))
+        XCTAssertTrue(frames.failGPUCompletion(failed))
+
+        func expectWaiters(_ count: Int) async {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while frames.pendingRetirementWaiterCount != count && ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            XCTAssertEqual(frames.pendingRetirementWaiterCount, count)
+        }
+
+        var waits = (0..<64).map { _ in Task { await lifecycle.shutdown(timeout: 20) } }
+        await expectWaiters(64)
+        let start = ContinuousClock.now
+        let overflow = await lifecycle.shutdown(timeout: 3)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        XCTAssertEqual(overflow, .waitingForFrames(frames.metrics))
+
+        let cancelled = waits.removeLast()
+        let cancellationStart = ContinuousClock.now
+        cancelled.cancel()
+        let cancelledResult = await cancelled.value
+        guard case .waitingForFrames = cancelledResult else {
+            return XCTFail("Cancelled caller should have returned before retirement")
+        }
+        await expectWaiters(63)
+        waits.append(Task { await lifecycle.shutdown(timeout: 20) })
+        await expectWaiters(64)
+        XCTAssertLessThan(cancellationStart.duration(to: .now), .seconds(2))
+        XCTAssertEqual(frames.retirementObserverRegistrationCount, 1)
+        XCTAssertEqual(frames.pending, 1)
+        XCTAssertNotNil(handle.resource)
+
+        frames.complete(frame)
+        for wait in waits {
+            guard case let .stopped(released, metrics, _) = await wait.value else {
+                return XCTFail("Expected retirement after the final callback")
+            }
+            XCTAssertEqual(released, 1)
+            XCTAssertEqual(metrics.retiredCount, 2)
+        }
+        XCTAssertEqual(frames.pendingRetirementWaiterCount, 0)
+        XCTAssertNil(handle.resource)
+    }
+
     func testConcurrentShutdownWaitersShareTheOriginalReleaseCount() async throws {
         let runtime = try makeRuntime(graph: [])
         let lifecycle = NativeHostLifecycle(runtime: runtime)

@@ -165,7 +165,7 @@ extension EngineRuntime: EnginePublicationScheduler {}
 /// ownership transfers to the returned handle and is outside the scheduler reservation.
 /// Dependencies must refer to existing jobs. Completed jobs are retained only by their handles.
 public final class EngineJobSystem: EnginePublicationScheduler, @unchecked Sendable {
-    static let maximumDrainWaiters = EngineJobRetirementSignal.maximumWaiters
+    static let maximumDrainWaiters = EngineRetirementSignal.maximumWaiters
     private struct Job {
         let identifier: UInt64
         let dependencies: [EngineJobDependency]
@@ -182,7 +182,7 @@ public final class EngineJobSystem: EnginePublicationScheduler, @unchecked Senda
     private let lock = NSLock()
     private let clock = ContinuousClock()
     private let runningCompletionGroup = DispatchGroup()
-    private let retirementSignal = EngineJobRetirementSignal()
+    private let retirementSignal = EngineRetirementSignal()
     private let systemIdentifier = UUID()
     private let configuration: EngineJobSystemConfiguration
     private var nextIdentifier: UInt64 = 1
@@ -716,8 +716,9 @@ private struct ReadyJobHeap {
     }
 }
 
-private final class EngineJobRetirementSignal: @unchecked Sendable {
-    enum WaitResult: Equatable {
+/// One-shot completion shared by bounded job and frame drains. Each owner has its own signal.
+package final class EngineRetirementSignal: @unchecked Sendable {
+    package enum WaitResult: Equatable, Sendable {
         case completed
         case timedOut
         case cancelled
@@ -728,7 +729,7 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
 
     private struct Waiter {
         let continuation: CheckedContinuation<WaitResult, Never>
-        let timeout: DispatchSourceTimer?
+        let timeout: DispatchSourceTimer
     }
 
     private let lock = NSLock()
@@ -736,14 +737,16 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
     private var waiters: [UUID: Waiter] = [:]
     private var shutdownContinuation: CheckedContinuation<Void, Never>?
 
-    var pendingWaiterCount: Int {
+    package init() {}
+
+    package var pendingWaiterCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return waiters.count
     }
 
-    func wait(timeout: TimeInterval?) async -> WaitResult {
-        let seconds = timeout.map { $0.isFinite ? min(max(0, $0), 60) : 0 }
+    package func wait(timeout: TimeInterval) async -> WaitResult {
+        let seconds = timeout.isFinite ? min(max(0, timeout), 60) : 0
         let identifier = UUID()
         let cancellation = EngineJobWaitCancellationFlag()
         let registerWaiter: () async -> WaitResult = {
@@ -756,11 +759,11 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
             await registerWaiter()
         } onCancel: {
             cancellation.cancel()
-            cancel(identifier)
+            resolve(identifier, result: .cancelled)
         }
     }
 
-    func waitForCompletion() async {
+    fileprivate func waitForCompletion() async {
         await withCheckedContinuation { continuation in
             lock.lock()
             if completed {
@@ -776,7 +779,7 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
     private func register(_ identifier: UUID,
                           cancellation: EngineJobWaitCancellationFlag,
                           continuation: CheckedContinuation<WaitResult, Never>,
-                          seconds: TimeInterval?) {
+                          seconds: TimeInterval) {
         lock.lock()
         if completed {
             lock.unlock()
@@ -793,29 +796,15 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
             continuation.resume(returning: .tooManyWaiters(Self.maximumWaiters))
             return
         }
-        let timeoutSource = seconds.map { seconds in
-            let source = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-            source.setEventHandler { [weak self] in self?.resolve(identifier, result: .timedOut) }
-            source.schedule(deadline: .now() + seconds)
-            return source
-        }
-        waiters[identifier] = Waiter(continuation: continuation, timeout: timeoutSource)
-        timeoutSource?.resume()
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.setEventHandler { [weak self] in self?.resolve(identifier, result: .timedOut) }
+        timer.schedule(deadline: .now() + seconds)
+        waiters[identifier] = Waiter(continuation: continuation, timeout: timer)
+        timer.resume()
         lock.unlock()
     }
 
-    private func cancel(_ identifier: UUID) {
-        lock.lock()
-        guard let waiter = waiters.removeValue(forKey: identifier) else {
-            lock.unlock()
-            return
-        }
-        lock.unlock()
-        waiter.timeout?.cancel()
-        waiter.continuation.resume(returning: .cancelled)
-    }
-
-    func complete() {
+    package func complete() {
         lock.lock()
         guard !completed else {
             lock.unlock()
@@ -829,7 +818,7 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
         lock.unlock()
 
         for waiter in waiting {
-            waiter.timeout?.cancel()
+            waiter.timeout.cancel()
             waiter.continuation.resume(returning: .completed)
         }
         shutdownWaiter?.resume()
@@ -842,7 +831,7 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
             return
         }
         lock.unlock()
-        waiter.timeout?.cancel()
+        waiter.timeout.cancel()
         waiter.continuation.resume(returning: result)
     }
 }

@@ -160,7 +160,7 @@ final class NativeFrameSubmissionsTests: XCTestCase {
         XCTAssertEqual(newSession.metrics.retiredCount, 1)
     }
 
-    func testMetalCompletionClearsPendingWorkAfterClose() throws {
+    func testMetalCompletionClearsPendingWorkAfterClose() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
@@ -183,8 +183,14 @@ final class NativeFrameSubmissionsTests: XCTestCase {
         submissions.close()
         XCTAssertNil(submissions.reserve())
         XCTAssertEqual(submissions.pending, 1)
+        let premature = await submissions.waitForRetirement(timeout: 0.01)
+        XCTAssertFalse(premature)
+        XCTAssertEqual(submissions.pendingRetirementWaiterCount, 0)
+        XCTAssertEqual(submissions.pending, 1)
         gate.signaledValue = 1
-        wait(for: [completed], timeout: 5)
+        let retired = await submissions.waitForRetirement(timeout: 5)
+        XCTAssertTrue(retired)
+        await fulfillment(of: [completed], timeout: 5)
         XCTAssertEqual(submissions.pending, 0)
         XCTAssertEqual(buffer.contents().load(as: UInt8.self), 0xA5)
     }
