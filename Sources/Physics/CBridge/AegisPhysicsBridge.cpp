@@ -525,52 +525,69 @@ static void wake_neighbors(BodyInterface &interface, BodyID id) {
                                     SpecifiedObjectLayerFilter(1));
 }
 
+template<class Cook>
 static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
                           AegisPhysicsQuaternion orientation, int dynamic, float mass,
-                          float friction, float restitution, const ShapeSettings &shape, uint32_t leaves = 1,
-                          Vec3 linear = Vec3::sZero(), Vec3 angular = Vec3::sZero()) {
+                          float friction, float restitution, Cook cook, uint32_t leaves = 1,
+                          Vec3 linear = Vec3::sZero(), Vec3 angular = Vec3::sZero(),
+                          int32_t *out_capacity = nullptr) {
     if (!world || !valid_vector(p, 100000)
         || !valid_quaternion(orientation)
         || !std::isfinite(friction) || friction < 0 || friction > 1
         || !std::isfinite(restitution) || restitution < 0 || restitution > 1
         || (dynamic < 0 || dynamic > 3) || !std::isfinite(mass) || mass < .001f || mass > 100000) return 0;
     std::lock_guard guard(world->mutex);
-    if (world->failed || world->bodies.size() >= world->maximum) return 0;
+    if (world->failed) return 0;
+    auto capacityFailure = [out_capacity]() -> uint64_t {
+        if (out_capacity) *out_capacity = 1;
+        return 0;
+    };
+    if (world->bodies.size() >= world->maximum) return capacityFailure();
     uint64_t token = next_body.load(std::memory_order_relaxed);
     while (token != UINT64_MAX &&
            !next_body.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
-    if (token == UINT64_MAX) return 0;
-    auto result = shape.Create();
-    if (result.HasError()) return 0;
-    if (dynamic == 1 && (!(result.Get()->GetInnerRadius() >= 0.01f)
-        || !(result.Get()->GetVolume() > 0.000001f))) return 0;
-    const Quat rotation = Quat(orientation.x, orientation.y, orientation.z, orientation.w).Normalized();
-    BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), rotation,
-        dynamic == 1 ? EMotionType::Dynamic : dynamic >= 2 ? EMotionType::Kinematic : EMotionType::Static, dynamic ? 1 : 0);
-    if (linear.LengthSq() > settings.mMaxLinearVelocity * settings.mMaxLinearVelocity ||
-        angular.LengthSq() > settings.mMaxAngularVelocity * settings.mMaxAngularVelocity) return 0;
-    settings.mLinearVelocity = linear;
-    settings.mAngularVelocity = angular;
-    settings.mUserData = token;
-    settings.mIsSensor = dynamic == 3;
-    settings.mFriction = friction;
-    settings.mRestitution = restitution;
-    if (dynamic == 1) {
-        settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
-        settings.mMassPropertiesOverride.mMass = mass;
-        settings.mMotionQuality = EMotionQuality::LinearCast;
-    }
+    if (token == UINT64_MAX) return capacityFailure();
     auto &interface = world->system.GetBodyInterface();
-    Body *body = interface.CreateBody(settings);
-    if (!body) return 0;
-    BodyID id = body->GetID();
+    BodyID id;
+    BodyInterface::AddState prepared;
     try {
+        auto result = cook();
+        if (!result.IsValid()) return 0;
+        if (dynamic == 1 && (!(result.Get()->GetInnerRadius() >= 0.01f)
+            || !(result.Get()->GetVolume() > 0.000001f))) return 0;
+        const Quat rotation = Quat(orientation.x, orientation.y, orientation.z, orientation.w).Normalized();
+        BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), rotation,
+            dynamic == 1 ? EMotionType::Dynamic : dynamic >= 2 ? EMotionType::Kinematic : EMotionType::Static, dynamic ? 1 : 0);
+        if (linear.LengthSq() > settings.mMaxLinearVelocity * settings.mMaxLinearVelocity ||
+            angular.LengthSq() > settings.mMaxAngularVelocity * settings.mMaxAngularVelocity) return 0;
+        settings.mLinearVelocity = linear;
+        settings.mAngularVelocity = angular;
+        settings.mUserData = token;
+        settings.mIsSensor = dynamic == 3;
+        settings.mFriction = friction;
+        settings.mRestitution = restitution;
+        if (dynamic == 1) {
+            settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+            settings.mMassPropertiesOverride.mMass = mass;
+            settings.mMotionQuality = EMotionQuality::LinearCast;
+        }
+        Body *body = interface.CreateBody(settings);
+        if (!body) return capacityFailure();
+        id = body->GetID();
         world->bodies.emplace(token, Record{id, dynamic, mass, leaves});
+        // Jolt allocates layer state even for one body. Keep this last so
+        // successful preparation is followed immediately by finalization.
+        prepared = interface.AddBodiesPrepare(&id, 1);
     } catch (const std::bad_alloc &) {
-        interface.DestroyBody(id);
-        return 0;
+        if (!id.IsInvalid()) {
+            world->bodies.erase(token);
+            interface.DestroyBody(id);
+        }
+        return capacityFailure();
     }
-    interface.AddBody(id, dynamic ? EActivation::Activate : EActivation::DontActivate);
+    // From here on the broad phase may observe the body. Never classify a
+    // failure after publication as a recoverable admission refusal.
+    interface.AddBodiesFinalize(&id, 1, prepared, dynamic ? EActivation::Activate : EActivation::DontActivate);
     world->didInsertBody();
     world->collisionLeaves += leaves;
     if (dynamic == 0) wake_neighbors(interface, id);
@@ -580,35 +597,51 @@ uint64_t aegis_physics_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector
     AegisPhysicsQuaternion orientation, const AegisPhysicsVector *points, uint32_t count,
     const uint32_t *indices, uint32_t index_count, int dynamic, float mass,
     float friction, float restitution) {
+    return aegis_physics_try_add_geometry(world, p, orientation, points, count, indices, index_count,
+                                          dynamic, mass, friction, restitution, nullptr);
+}
+uint64_t aegis_physics_try_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector p,
+    AegisPhysicsQuaternion orientation, const AegisPhysicsVector *points, uint32_t count,
+    const uint32_t *indices, uint32_t index_count, int dynamic, float mass,
+    float friction, float restitution, int32_t *out_capacity) {
+    if (out_capacity) *out_capacity = 0;
     if (!world || !points || (dynamic != 0 && dynamic != 1)
         || count < (dynamic ? 4u : 3u) || count > (dynamic ? 128u : 2048u)) return 0;
     for (uint32_t i = 0; i < count; ++i)
         if (!valid_vector(points[i], 1000)) return 0;
     if (dynamic) {
         if (indices || index_count) return 0;
-        Array<Vec3> vertices;
+        auto cook = [&] {
+            Array<Vec3> vertices;
+            vertices.reserve(count);
+            for (uint32_t i = 0; i < count; ++i)
+                vertices.emplace_back(points[i].x, points[i].y, points[i].z);
+            ConvexHullShapeSettings hull(vertices);
+            return hull.Create();
+        };
+        return add_shape(world, p, orientation, 1, mass, friction, restitution, cook, 1,
+                         Vec3::sZero(), Vec3::sZero(), out_capacity);
+    }
+    if (!indices || index_count < 3 || index_count > 12288 || index_count % 3) return 0;
+    auto cook = [&]() -> ShapeSettings::ShapeResult {
+        VertexList vertices;
         vertices.reserve(count);
         for (uint32_t i = 0; i < count; ++i)
             vertices.emplace_back(points[i].x, points[i].y, points[i].z);
-        ConvexHullShapeSettings hull(vertices);
-        return add_shape(world, p, orientation, 1, mass, friction, restitution, hull);
-    }
-    if (!indices || index_count < 3 || index_count > 12288 || index_count % 3) return 0;
-    VertexList vertices;
-    vertices.reserve(count);
-    for (uint32_t i = 0; i < count; ++i)
-        vertices.emplace_back(points[i].x, points[i].y, points[i].z);
-    IndexedTriangleList triangles;
-    triangles.reserve(index_count / 3);
-    for (uint32_t i = 0; i < index_count; i += 3) {
-        uint32_t a = indices[i], b = indices[i+1], c = indices[i+2];
-        if (a >= count || b >= count || c >= count) return 0;
-        triangles.emplace_back(a, b, c, 0);
-    }
-    MeshShapeSettings mesh(std::move(vertices), std::move(triangles));
-    // Never silently cook a partial collider if Jolt removed malformed faces.
-    if (mesh.mIndexedTriangles.size() != index_count / 3) return 0;
-    return add_shape(world, p, orientation, 0, 1, friction, restitution, mesh, index_count / 3);
+        IndexedTriangleList triangles;
+        triangles.reserve(index_count / 3);
+        for (uint32_t i = 0; i < index_count; i += 3) {
+            uint32_t a = indices[i], b = indices[i+1], c = indices[i+2];
+            if (a >= count || b >= count || c >= count) return {};
+            triangles.emplace_back(a, b, c, 0);
+        }
+        MeshShapeSettings mesh(std::move(vertices), std::move(triangles));
+        // Never silently cook a partial collider if Jolt removed malformed faces.
+        if (mesh.mIndexedTriangles.size() != index_count / 3) return {};
+        return mesh.Create();
+    };
+    return add_shape(world, p, orientation, 0, 1, friction, restitution, cook, index_count / 3,
+                     Vec3::sZero(), Vec3::sZero(), out_capacity);
 }
 static bool valid_box(AegisPhysicsVector extent) {
     return valid_vector(extent, 1000) && extent.x >= .05f && extent.y >= .05f && extent.z >= .05f;
@@ -621,7 +654,7 @@ uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysi
                                int dynamic, float mass, float friction, float restitution) {
     if (!valid_box(extent)) return 0;
     BoxShapeSettings box(Vec3(extent.x, extent.y, extent.z));
-    return add_shape(world, p, orientation, dynamic, mass, friction, restitution, box);
+    return add_shape(world, p, orientation, dynamic, mass, friction, restitution, [&] { return box.Create(); });
 }
 int aegis_physics_valid_motion(AegisPhysicsVector p, AegisPhysicsQuaternion orientation,
     AegisPhysicsVector linear, AegisPhysicsVector angular) {
@@ -634,7 +667,7 @@ uint64_t aegis_physics_add_moving_box(AegisPhysicsWorld *world, AegisPhysicsVect
     float restitution, AegisPhysicsVector linear, AegisPhysicsVector angular) {
     if (!valid_box(extent) || !aegis_physics_valid_motion(p, orientation, linear, angular)) return 0;
     BoxShapeSettings box(Vec3(extent.x, extent.y, extent.z));
-    return add_shape(world, p, orientation, 1, mass, friction, restitution, box, 1,
+    return add_shape(world, p, orientation, 1, mass, friction, restitution, [&] { return box.Create(); }, 1,
                      Vec3(linear.x, linear.y, linear.z), Vec3(angular.x, angular.y, angular.z));
 }
 int aegis_physics_velocities(AegisPhysicsWorld *world, uint64_t value, AegisPhysicsVector *linear,
@@ -653,7 +686,7 @@ uint64_t aegis_physics_add_sphere(AegisPhysicsWorld *world, AegisPhysicsVector p
                                   int dynamic, float mass, float friction, float restitution) {
     if (!valid_radius(radius)) return 0;
     SphereShapeSettings sphere(radius);
-    return add_shape(world, p, {0, 0, 0, 1}, dynamic, mass, friction, restitution, sphere);
+    return add_shape(world, p, {0, 0, 0, 1}, dynamic, mass, friction, restitution, [&] { return sphere.Create(); });
 }
 uint64_t aegis_physics_add_compound(AegisPhysicsWorld *world, AegisPhysicsVector p,
     AegisPhysicsQuaternion rotation, const AegisCompoundPart *parts, uint32_t count,
@@ -666,7 +699,7 @@ uint64_t aegis_physics_add_compound(AegisPhysicsWorld *world, AegisPhysicsVector
             if (!valid_box(part.half_extent)) return 0;
         } else if (part.kind != AEGIS_PART_SPHERE || !valid_radius(part.radius)) return 0;
     }
-    try {
+    auto cook = [&] {
         // StaticCompound fixes the children relative to one another. The body
         // itself can move. Jolt retains the child settings until cooking.
         StaticCompoundShapeSettings compound;
@@ -683,8 +716,9 @@ uint64_t aegis_physics_add_compound(AegisPhysicsWorld *world, AegisPhysicsVector
             const auto q = part.rotation;
             compound.AddShape(Vec3(t.x, t.y, t.z), Quat(q.x, q.y, q.z, q.w).Normalized(), child.GetPtr());
         }
-        return add_shape(world, p, rotation, motion, mass, friction, restitution, compound, count);
-    } catch (const std::bad_alloc &) { return 0; }
+        return compound.Create();
+    };
+    return add_shape(world, p, rotation, motion, mass, friction, restitution, cook, count);
 }
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t value) {
     if (!world) return 0;

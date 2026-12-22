@@ -32,11 +32,15 @@ final class CookedGeometryTests: XCTestCase {
     func testRejectedGeometryConsumesNoBodySlot() throws {
         let world = try PhysicsWorld(maxBodies: 1)
         for indices: [UInt32] in [[], [1, 2], [0, 1, .max], [0, 1, 1], [0, 1, 2, 0, 1, 2]] {
-            XCTAssertThrowsError(try world.createStaticMesh(position: .zero, vertices: floor, indices: indices))
+            XCTAssertThrowsError(try world.createStaticMesh(position: .zero, vertices: floor, indices: indices)) {
+                XCTAssertEqual($0 as? PhysicsError, .invalidInput)
+            }
         }
         for points in [floor, Array(pyramid.prefix(3)), pyramid + [[.nan, 0, 0]],
                        Array(repeating: SIMD3<Float>.zero, count: 129)] {
-            XCTAssertThrowsError(try world.createConvexHull(position: .zero, points: points))
+            XCTAssertThrowsError(try world.createConvexHull(position: .zero, points: points)) {
+                XCTAssertEqual($0 as? PhysicsError, .invalidInput)
+            }
         }
         _ = try world.createConvexHull(position: .zero, points: pyramid)
         XCTAssertThrowsError(try world.createStaticMesh(position: .zero, vertices: floor, indices: triangles)) {

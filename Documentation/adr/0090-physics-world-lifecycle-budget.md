@@ -112,6 +112,34 @@ restores the originals to verify source state, clone mapping and stepping.
 Restoration is safe in this fixture because the replacements forward to
 the original allocator and no simulation runs during substitution.
 
+## Rigid body admission
+
+The bridge prepares shapes, creates the body, records its owner and prepares
+the broad phase under the world lock. A thrown `std::bad_alloc` before
+finalization refuses admission. If recording the owner or allocating the
+single-body layer state fails, the bridge removes any owner record and
+destroys the unpublished body. A refusal can
+consume a token. It does not remove an existing collider during replacement.
+
+The original geometry entry point still returns zero on refusal. The Swift
+mesh and hull path uses `aegis_physics_try_add_geometry` to distinguish
+`capacityReached` from `invalidInput`. The optional capacity output is
+cleared on entry and set for exhausted body slots or tokens and caught
+allocation failures. Supply separate storage for that output.
+
+The [linked control](../../Scripts/test-jolt-character-admission.cpp) injects
+a throwing first allocation for each supported shape path and the second
+and third allocations for a dynamic box (body and broad-phase layer state)
+with the pinned solver. Each case must refuse
+the token, preserve a second body, reuse the remaining slot and step the
+two-body world. Run it through the release checks below. Keep allocator
+substitution confined to that serial test process.
+
+This covers exceptions that unwind to the bridge before publication.
+It does not establish leak-free unwinding inside arbitrary third-party
+cooks, recovery from null or fatal internal allocations, solver scratch
+exhaustion or failures after broad-phase publication.
+
 ## Capsule character admission
 
 The bridge reserves both the owning records and Jolt's non-owning collision

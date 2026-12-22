@@ -62,7 +62,82 @@ static bool ownershipAdmission() {
         && !aegis_physics_step(source.get(), 1.0f / 60);
 }
 
+// Exercise the linked C entry points in this process only. Catch an escaping
+// exception here so a regression fails the test without reaching Swift.
+static bool bodyAdmission() {
+    int32_t status = 0;
+    std::unique_ptr<AegisPhysicsWorld, decltype(&aegis_physics_destroy)> owner(
+        aegis_physics_create(2, {}, &status), aegis_physics_destroy);
+    auto *world = owner.get();
+    if (!world) return false;
+    const auto survivor = aegis_physics_add_sphere(world, {9, 0, 0}, 0.5f, 1, 1, 0.2f, 0);
+    if (!survivor) return false;
+
+    static auto allocate = JPH::Allocate;
+    static auto aligned = JPH::AlignedAllocate;
+    static unsigned remaining;
+    int32_t capacity = -1;
+    auto check = [&](const char *name, unsigned request, auto add, bool reportsCapacity = false) {
+        capacity = -1;
+        remaining = request;
+        JPH::Allocate = [](size_t size) -> void * {
+            if (remaining && --remaining == 0) throw std::bad_alloc();
+            return allocate(size);
+        };
+        JPH::AlignedAllocate = [](size_t size, size_t alignment) -> void * {
+            if (remaining && --remaining == 0) throw std::bad_alloc();
+            return aligned(size, alignment);
+        };
+        uint64_t refused = 0;
+        bool escaped = false;
+        try { refused = add(); } catch (const std::bad_alloc &) { escaped = true; }
+        JPH::Allocate = allocate;
+        JPH::AlignedAllocate = aligned;
+        if (escaped || remaining || refused || (reportsCapacity && capacity != 1)) {
+            std::fprintf(stderr, "%s: escaped=%d remaining=%u published=%d\n",
+                         name, escaped, remaining, refused != 0);
+            return false;
+        }
+        AegisPhysicsTransform pose{};
+        if (!aegis_physics_transform(world, survivor, &pose) || pose.position.x != 9) return false;
+        const auto accepted = add();
+        if (!accepted || accepted == survivor || (reportsCapacity && capacity != 0)
+            || aegis_physics_step(world, 1.0f / 60)
+            || !aegis_physics_remove(world, accepted)) return false;
+        std::printf("%s: allocation refused, slot reused and world stepped\n", name);
+        return true;
+    };
+    const AegisPhysicsQuaternion identity{0, 0, 0, 1};
+    const AegisPhysicsVector points[] = {{}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    const uint32_t indices[] = {0, 1, 2};
+    const AegisCompoundPart parts[] = {{AEGIS_PART_BOX, {}, {1, 1, 1}, identity, 0},
+                                       {AEGIS_PART_SPHERE, {2, 0, 0}, {}, identity, 0.5f}};
+    const uint32_t invalid[] = {0, 1, 3};
+    if (aegis_physics_try_add_geometry(world, {}, identity, points, 3, invalid, 3, 0, 1, 0.2f, 0,
+                                       &capacity) || capacity != 0) return false;
+    auto box = [&] { return aegis_physics_add_box(world, {}, {1, 1, 1}, identity, 1, 1); };
+    const auto occupied = box();
+    if (!occupied || aegis_physics_try_add_geometry(world, {}, identity, points, 3, indices, 3,
+                                                    0, 1, 0.2f, 0, &capacity)
+        || capacity != 1 || !aegis_physics_remove(world, occupied)) return false;
+    return check("box shape", 1, box) && check("dynamic body", 2, box)
+        && check("broad phase preparation", 3, box)
+        && check("moving box", 1, [&] {
+            return aegis_physics_add_moving_box(world, {}, {1, 1, 1}, identity, 1, 0.2f, 0, {1, 0, 0}, {});
+        }) && check("sphere", 1, [&] {
+            return aegis_physics_add_sphere(world, {}, 1, 1, 1, 0.2f, 0);
+        }) && check("hull", 1, [&] {
+            return aegis_physics_add_geometry(world, {}, identity, points, 4, nullptr, 0, 1, 1, 0.2f, 0);
+        }) && check("mesh", 1, [&] {
+            return aegis_physics_try_add_geometry(world, {}, identity, points, 3, indices, 3, 0, 1,
+                                                   0.2f, 0, &capacity);
+        }, true) && check("compound", 1, [&] {
+            return aegis_physics_add_compound(world, {}, identity, parts, 2, 1, 1, 0.2f, 0);
+        });
+}
+
 int main() {
+    if (!bodyAdmission()) return 11;
     if (!ownershipAdmission()) return 8;
     std::puts("Displaced factory and five allocator hooks refused creation and cloning, restored ownership succeeded");
     int32_t result = 0;

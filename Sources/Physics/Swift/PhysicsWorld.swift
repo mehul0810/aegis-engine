@@ -228,12 +228,15 @@ public final class PhysicsWorld: @unchecked Sendable {
         let dynamic = indices.isEmpty
         let orientation = AegisPhysicsQuaternion(x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w)
         let points = vertices.map(Self.vector)
+        var capacity: Int32 = 0
         let id = indices.withUnsafeBufferPointer { buffer in
-            aegis_physics_add_geometry(native, Self.vector(position), orientation, points, UInt32(points.count),
-                                       dynamic ? nil : buffer.baseAddress, UInt32(buffer.count), dynamic ? 1 : 0,
-                                       mass, surface.friction, surface.restitution)
+            aegis_physics_try_add_geometry(native, Self.vector(position), orientation, points, UInt32(points.count),
+                                           dynamic ? nil : buffer.baseAddress, UInt32(buffer.count), dynamic ? 1 : 0,
+                                           mass, surface.friction, surface.restitution, &capacity)
         }
-        guard id != 0 else { throw PhysicsError.invalidInput }
+        guard id != 0 else {
+            throw capacity != 0 ? PhysicsError.capacityReached : PhysicsError.invalidInput
+        }
         if let old {
             guard aegis_physics_remove(native, old.generation) != 0 else {
                 if aegis_physics_remove(native, id) == 0 { failed = true }

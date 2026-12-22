@@ -56,6 +56,12 @@ typedef struct { uint64_t body; float depth; AegisPhysicsVector normal; } AegisP
 int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsOverlap *out);
 int aegis_physics_cast_dynamic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector displacement, AegisPhysicsHit *out);
 int aegis_physics_move_kinematic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector target, float seconds);
+/* Zero token on refusal. Optional out_capacity distinguishes a thrown
+   allocation failure or unavailable body slot from malformed geometry. */
+uint64_t aegis_physics_try_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector p,
+    AegisPhysicsQuaternion orientation, const AegisPhysicsVector *points, uint32_t count,
+    const uint32_t *indices, uint32_t index_count, int dynamic, float mass,
+    float friction, float restitution, int32_t *out_capacity);
 uint64_t aegis_physics_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector p,
     AegisPhysicsQuaternion orientation, const AegisPhysicsVector *points, uint32_t count,
     const uint32_t *indices, uint32_t index_count, int dynamic, float mass,
