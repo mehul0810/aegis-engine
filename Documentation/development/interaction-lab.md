@@ -119,6 +119,26 @@ at the trailing sole or the pelvis ring center. Allow 15 mm sole height error
 and 10 mm horizontal drift at the ankle projected onto the sole plane.
 Keep ground support through bend tick 62. During ground support, limit
 both ankle and sole cap center displacement to 10 mm per tick in 3D.
+On devices supporting temporal MetalFX, the same `--capture-door` check also
+runs nine offscreen HDR frames through `SceneSnapshotRenderer.encodeTemporal`.
+It fixes the side camera, omits the window shell and reads motion in 640×360
+input pixels plus a finite, nonblack center sample of the 1280×720 output.
+The scaler output and motion have a 9 MiB logical texture budget, excluding
+input targets and MetalFX internals. Changing only the blend, then replaying
+through the next pose key, must each move at least 20 pixels by over 0.1 px.
+Initial, held, cut and post-rejection frames must stay within 0.05 px of zero.
+The rejected frame uses glass. The next pair must resume motion.
+
+Use one serial scaler per view. Clear and store opaque HDR and depth, consume
+output on the frame, submit and check completion before reuse. At most 1,024
+input instances and 2 million visible indices are supported. A skipped frame,
+identity change, unrelated mesh, rebase or cut resets history for the view.
+Adjacent registered poses require identical materials to carry history.
+Use a new cut epoch for semantic discontinuities. Motion uses 2⁻²⁴ depth
+agreement. Equal-depth ties cannot identify the winning primitive and
+rounding differences can retain camera motion. This check does not qualify
+general skinning, transparency, temporal image quality or presentation.
+
 Compare each plant view with both endpoint meshes under the same root,
 camera and lighting. All three images must differ. The endpoint files
 use `-lower.bgra` and `-upper.bgra` after the plant view name. Each

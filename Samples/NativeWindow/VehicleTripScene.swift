@@ -106,14 +106,15 @@ struct VehicleTripScene {
     func snapshot(_ state: VehicleTrip.State, aspect: Float, frame: UInt64,
                   cabin: Bool = false, showCar: Bool = true, showWalker: Bool = true,
                   showDriver: Bool = true, neutral: Bool = false,
-                  fixRim: Bool = false, showGlass: Bool = true, inspectionYaw: Float? = nil, inspectionBlend: Float? = nil) -> RenderSceneSnapshot? {
+                  fixRim: Bool = false, showGlass: Bool = true, inspectionYaw: Float? = nil, inspectionBlend: Float? = nil,
+                  inspectionFocus: SIMD3<Float>? = nil) -> RenderSceneSnapshot? {
         let up = SIMD3<Float>(0, 1, 0)
         let turn = simd_quatf(angle: inspectionYaw ?? state.yaw, axis: up)
         let car = state.car.transform
         let chassisRotation = simd_quatf(vector: car.rotation)
         let origin = car.position - chassisRotation.act(up * 0.75)
         let eye = cabin ? origin + chassisRotation.act([0.54, 1.14, -0.24])
-                        : state.focus + turn.act([-4.0, 2.0, -4.75])
+                        : (inspectionFocus ?? state.focus) + turn.act([-4.0, 2.0, -4.75])
         let look = cabin ? chassisRotation * simd_quatf(angle: 1.84, axis: up)
             * simd_quatf(angle: -0.23, axis: [1, 0, 0]) : turn * simd_quatf(angle: Float.pi + 0.70, axis: up)
             * simd_quatf(angle: -0.18, axis: [1, 0, 0])

@@ -6,6 +6,7 @@ import AegisPhysics
 import CryptoKit
 import Dispatch
 import Metal
+import MetalFX
 import simd
 import XCTest
 
@@ -2674,6 +2675,92 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
             }
         }
         return count
+    }
+
+    func testTemporalSnapshotVertexMotionAndRecovery() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Temporal unavailable") }
+        let scaler = try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
+            outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20)
+        let meshes: [SceneRenderMesh] = (1...3).map { (i: Int) -> SceneRenderMesh in
+            let mesh = makeOffsetQuad(color: [1, 1, 1], xOffset: Float(i) * 0.5 - 2)
+            let target: SceneRenderIdentifier? = i < 3 ? identifier(UInt64(i+1)) : nil
+            return SceneRenderMesh(identifier: identifier(UInt64(i)), mesh: mesh, vertexTarget: target)
+        }
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: meshes)
+        func target(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> any MTLTexture {
+            let info = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 640, height: 360, mipmapped: false)
+            info.storageMode = .private
+            info.usage = [.renderTarget, usage]
+            return try XCTUnwrap(device.makeTexture(descriptor: info))
+        }
+        let pass = try makePass(color: target(.rgba16Float, scaler.requiredInputUsage),
+                                depth: target(.depth32Float, scaler.requiredDepthUsage))
+        pass.depthAttachment.storeAction = .store
+        let result = try XCTUnwrap(device.makeBuffer(length: 256, options: .storageModeShared))
+        let view = makeView(1, aspectRatio: Float(640)/360)
+        func check(_ tick: UInt64, _ mesh: UInt64, _ weight: Float, _ expected: Float?,
+                   cut: UInt64 = 0, covered: Bool = false, invalid: Bool = false, id: UInt64 = 10,
+                   distant: Bool = false, line: UInt = #line) throws {
+            var items = [try XCTUnwrap(makeInstance(id, mesh: mesh, x: 0, mask: 1, z: distant ? -50 : -5).blendingVertices(by: weight))]
+            if covered { items.append(makeInstance(11, mesh: 2, x: 0, mask: 1, z: distant ? -49.995 : -4)) }
+            let snapshot = makeSnapshot(frameIdentifier: tick, views: [view], instances: items)
+            let frame = try renderer.beginFrame()
+            let jitter: SIMD2<Float> = [invalid ? 0.6 : (tick.isMultiple(of: 2) ? 0.25 : -0.25), 0.125]
+            _ = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
+                frame: frame, scaler: scaler, cameraCutEpoch: cut, jitter: jitter)
+            XCTAssertEqual(scaler.lastReset, expected == nil, line: line)
+            try frame.withBlitCommandEncoder {
+                $0.copy(from: scaler.motion, sourceSlice: 0, sourceLevel: 0,
+                        sourceOrigin: MTLOrigin(x: 320, y: 180, z: 0), sourceSize: MTLSize(width: 1, height: 1, depth: 1),
+                        to: result, destinationOffset: 0, destinationBytesPerRow: 256, destinationBytesPerImage: 256)
+            }
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            guard frame.status == .completed else { return XCTFail("Motion command failed", line: line) }
+            let velocity = SIMD2<Float>(result.contents().load(as: SIMD2<Float16>.self))
+            XCTAssertEqual(velocity.x, expected ?? 0, accuracy: 0.05, line: line)
+            XCTAssertEqual(velocity.y, 0, accuracy: 0.05, line: line)
+        }
+        let step = Float(180) / tan(Float.pi/6) * 0.25 / 5
+        try check(1, 1, 0.25, nil)
+        try check(2, 1, 0.75, -step)
+        try check(3, 2, 0.25, -step)
+        try check(4, 1, 0.75, step)
+        try check(5, 3, 0, nil)
+        try check(7, 2, 0.5, nil)
+        try check(8, 2, 0, nil, cut: 1)
+        XCTAssertThrowsError(try check(9, 2, 0.5, nil, cut: 1, invalid: true))
+        try check(9, 2, 0.5, nil, cut: 1)
+        try check(10, 2, 0, step, cut: 1)
+        try check(11, 2, 0.5, nil, cut: 1, id: 12)
+        try check(12, 2, 0, nil, cut: 1, covered: true)
+        try check(13, 2, 0.5, 0, cut: 1, covered: true)
+        try check(14, 2, 0, nil, covered: true, distant: true)
+        try check(15, 2, 0.5, 0, covered: true, distant: true)
+        try check(16, 2, 0, nil, distant: true)
+        try check(17, 2, 0.5, -step/10, distant: true)
+
+        // Count every input before filtering, including instances outside the view mask.
+        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1025,
+                                                             maximumLogicalBytes: 1_048_576))
+        let restricted = makeView(1, mask: 1, aspectRatio: Float(640)/360)
+        let hidden = (0..<1025).map { makeInstance(UInt64($0 + 20), mesh: 1, x: 0, mask: 2) }
+        func admit(_ count: Int) throws {
+            let snapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 18, interpolationAlpha: 0,
+                views: [restricted], instances: Array(hidden.prefix(count)), budget: budget))
+            let frame = try renderer.beginFrame()
+            _ = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
+                frame: frame, scaler: scaler, cameraCutEpoch: 0)
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed)
+        }
+        XCTAssertThrowsError(try admit(1025)) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .invalidRenderTarget)
+        }
+        try check(18, 2, 0, nil, distant: true)
+        try admit(1024)
     }
 
     private func makeTexturedQuad(baseColor: SceneMesh.BaseColor,

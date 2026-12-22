@@ -82,6 +82,7 @@ public final class SceneSnapshotRenderer {
     private let budget: SceneSnapshotRendererBudget
     fileprivate let residencyLease: ResourceResidencyLease?
     private let meshes: [SceneRenderIdentifier: MeshResources]
+    private let continuousBlendSources: Set<SceneRenderIdentifier>
     private let blendSources: Set<SceneRenderIdentifier>
     private let meshIdentifiers: Set<SceneRenderIdentifier>
     private let submeshCounts: [SceneRenderIdentifier: Int]
@@ -237,6 +238,11 @@ public final class SceneSnapshotRenderer {
         self.budget = budget
         lodGroups = resolvedLODGroups
         logicalResourceByteCount = plannedBytes
+        // Material equality can visit texture bytes. Bound that work by admission first.
+        continuousBlendSources = sources.filter { id in
+            guard let input = table[id], let next = input.vertexTarget, let target = table[next] else { return false }
+            return input.mesh.materials == target.mesh.materials
+        }
 
         let depthDescriptor = MTLDepthStencilDescriptor()
         depthDescriptor.depthCompareFunction = .less
@@ -514,6 +520,81 @@ public final class SceneSnapshotRenderer {
                           maximumProjectedErrorPixels: maximumProjectedErrorPixels,
                           cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
                           cameraIndex: cameraIndex, graphTargets: nil)
+    }
+
+    /// Serial, full-detail opaque snapshots. Use a dedicated nonreactive scaler,
+    /// store both targets, and consume the result on this frame before submitting.
+    /// Wait for completion before reuse. Recreate the scaler after abandoning a frame.
+    /// Advance cameraCutEpoch for teleports, lighting discontinuities and semantic edits.
+    public func encodeTemporal(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                               pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
+                               scaler: HDRTemporalUpscalePass, cameraCutEpoch: UInt64,
+                               jitter: SIMD2<Float> = .zero, reset: Bool = false) throws -> any MTLTexture {
+        typealias History = HDRTemporalUpscalePass.SnapshotHistory
+        let previous = scaler.takeSnapshotHistory()
+        let invalid = SceneSnapshotRendererError.invalidRenderTarget
+        guard snapshot.instances.count <= min(1024, budget.maximumInstances),
+              snapshot.glazing == nil, snapshot.rasterPanes.isEmpty, snapshot.rain == nil,
+              scaler.requiredReactiveUsage == nil, scaler.motion.device === device,
+              let color = pass.colorAttachments[0].texture, let depth = pass.depthAttachment.texture,
+              color.width == scaler.inputWidth, color.height == scaler.inputHeight,
+              color.usage.contains(scaler.requiredInputUsage), depth.usage.contains(scaler.requiredDepthUsage),
+              pass.colorAttachments[0].loadAction == .clear, pass.depthAttachment.loadAction == .clear,
+              pass.depthAttachment.clearDepth == 1,
+              let view = snapshot.views.first(where: { $0.identifier == viewIdentifier }),
+              let key = TemporalHistoryFrameKey(view: viewIdentifier, width: scaler.inputWidth,
+                  height: scaler.inputHeight, worldOrigin: view.worldOrigin, cameraCutEpoch: cameraCutEpoch)
+        else { throw invalid }
+
+        var compatible = !reset && previous?.owner === frameIdentity &&
+            snapshot.frameIdentifier > 0 && previous?.frame == snapshot.frameIdentifier - 1 &&
+            TemporalHistoryContract.frameDecision(previous: previous?.key, current: key) == .framesCompatible
+        var placements = [SceneRenderIdentifier: History.Placement]()
+        var draws = [HDRTemporalUpscalePass.RigidDraw]()
+        var remaining = 2_000_000
+        let stride = MemoryLayout<SnapshotVertex>.stride
+        for item in snapshot.instances where item.isVisible(in: view) {
+            let id = item.meshIdentifier
+            guard let mesh = meshes[id], !mesh.isShell, let triangles = meshTriangleCounts[id],
+                  triangles <= remaining / 3,
+                  let pose = item.pose(at: snapshot.interpolationAlpha),
+                  let local = item.localPosition(in: view, at: snapshot.interpolationAlpha),
+                  SceneSnapshotSubmissionPlan.validatedScale(pose, local: local) != nil
+            else { throw invalid }
+            remaining -= triangles * 3
+            var model = simd_float4x4(simd_quatf(vector: pose.orientation.xyzw))
+            model.columns.0 *= pose.scale.x
+            model.columns.1 *= pose.scale.y
+            model.columns.2 *= pose.scale.z
+            model.columns.3 = SIMD4(local, 1)
+            placements[item.identifier] = .init(entity: item.entityIdentifier, mesh: id,
+                                                 model: model, weight: item.vertexBlend)
+            guard compatible, let old = previous?.placements[item.identifier],
+                  old.entity == item.entityIdentifier, let prior = meshes[old.mesh],
+                  old.mesh == id || (prior.vertexTarget == id && continuousBlendSources.contains(old.mesh))
+                    || (mesh.vertexTarget == old.mesh && continuousBlendSources.contains(id))
+            else { compatible = false; continue }
+            if old.mesh == id, old.weight == item.vertexBlend, simd_equal(old.model, model) { continue }
+            guard var draw = HDRTemporalUpscalePass.RigidDraw(vertices: mesh.vertices,
+                vertexCount: mesh.vertices.length / stride, stride: stride, currentModel: model,
+                previousModel: old.model, indices: mesh.indices, indexCount: triangles * 3)
+            else { throw invalid }
+            draw.pair = .init(target: mesh.vertexTarget.flatMap { meshes[$0]?.vertices } ?? mesh.vertices,
+                              previous: prior.vertices,
+                              previousTarget: prior.vertexTarget.flatMap { meshes[$0]?.vertices } ?? prior.vertices,
+                              weights: [item.vertexBlend, old.weight])
+            draws.append(draw)
+        }
+        compatible = compatible && previous?.placements.count == placements.count
+        let history = History(owner: frameIdentity, frame: snapshot.frameIdentifier, key: key, placements: placements)
+        let vp = try encodeTemporalInput(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: pass,
+                                         frame: frame, jitter: jitter)
+        let command = try frame.beginEncoding(for: self)
+        defer { frame.endEncoding() }
+        guard let output = scaler.encodeSnapshot(history, source: color, depth: depth, viewProjection: vp,
+            reset: !compatible, jitter: jitter, draws: compatible ? draws : [], command: command)
+        else { throw invalid }
+        return output
     }
 
     /// Serial HDR camera-only reconstruction. Return the unshifted matrix used

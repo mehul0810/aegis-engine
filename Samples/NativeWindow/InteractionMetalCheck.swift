@@ -112,6 +112,7 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
         guard let transfer = route.firstIndex(where: { $0.driving }), transfer >= VehicleTrip.Door.ticks + CoupeBoarding.ticks,
               let last = route.lastIndex(where: { $0.driving })
         else { throw SnapshotLabSceneError.invalidFixture }
+        try verifyBoardingMotion(tripScene, route: route, transfer: transfer)
         let zero = WorldPosition(meters: .zero)!
         var previous = [UInt64: SIMD3<Float>]()
         var forward = [Int: SIMD3<Float>]()

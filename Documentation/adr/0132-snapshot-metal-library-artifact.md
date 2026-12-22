@@ -338,3 +338,17 @@ falls back to the source normal. Static pipelines and their bindings stay
 unchanged. Rebuild the optional library and manifest together with
 `Scripts/snapshot-metallib.py`. ABI 15 artifacts follow the existing
 source fallback policy. Required-artifact mode rejects stale bundles.
+
+### Serial opaque temporal consumer
+
+The opt-in `SceneSnapshotRenderer.encodeTemporal` path pairs the last
+completed snapshot with the current one on a dedicated HDR scaler. It uses
+the existing separate velocity shader, so the snapshot library ABI stays
+at 16. The renderer supplies both vertex pairs and weights. Only the
+same registered mesh or a direct target edge in either direction with
+matching materials can reuse an instance's history. A mismatch discards
+history for the whole view. This favors bounded storage and a predictable
+reset over inferring correspondence between unrelated meshes. The
+[boarding check](../development/interaction-lab.md) records the depth
+tolerance, exclusions and offscreen test conditions. The offline tracer
+and standalone rigid snapshot path retain their previous limits.

@@ -636,6 +636,16 @@ class DemoArgumentsTest(unittest.TestCase):
                     expected.update(name + "-control.bgra" for name in names + bodies)
                 self.assertEqual(set(frames), expected)
                 if flag == "--capture-door":
+                    temporal = [line for line in result.stdout.splitlines() if line.startswith("Temporal boarding ")]
+                    self.assertEqual(len(temporal), 1)
+                    if temporal[0] != "Temporal boarding skipped: MetalFX temporal unavailable":
+                        counts = json.loads(temporal[0].removeprefix("Temporal boarding moving pixels "))
+                        self.assertEqual(len(counts), 9)
+                        for i, count in enumerate(counts):
+                            if i in (0, 2, 6, 7):
+                                self.assertEqual(count, 0)
+                            else:
+                                self.assertTrue(20 <= count <= 640 * 360)
                     blends = [line.split() for line in result.stdout.splitlines() if line.startswith("Vertex blend ")]
                     self.assertEqual([row[2] for row in blends], ["enter-plant", "exit-plant"])
                     self.assertTrue(all(int(row[4]) > 0 and int(row[6]) > 0 for row in blends))
