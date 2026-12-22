@@ -11,7 +11,7 @@
     "AegisPlatform": "AppKit host, native input collection, presentation, and lifecycle integration.",
     "AegisDemo": "Interactive native engineering sample; procedural fixtures are not production game content.",
     "AegisBenchmark": "Offscreen Metal experiments, asset compiler commands, and engineering measurements.",
-    "AegisSceneCLI": "Headless scene inspection and game-owned mesh-manifest validation command.",
+    "AegisSceneCLI": "Headless scene authoring, mesh-manifest validation and optional Metal PNG preview.",
     "AegisCoreTests": "Unit and security tests for Core and Assets.",
     "AegisRenderTests": "Rendering, Metal, and Platform tests."
   },
@@ -151,7 +151,7 @@
       "command": "swift run aegis-scene validate SCENE.json --assets ASSETS.json",
       "tests": "Scripts/test-scene-authoring-cli.py",
       "docs": "Documentation/development/scene-document.md",
-      "scope": "Offline inspection, edit-v1, color-v1 and compose-v1. Seeded hierarchy copies and game-owned mesh validation use bounded V1 documents. Live reload is outside this scope."
+      "scope": "Offline inspection, edit-v1, color-v1, compose-v1 and offscreen preview-v1. Seeded hierarchy copies and game-owned mesh validation use bounded V1 documents. Live reload is outside this scope."
     },
     {
       "topic": "Metal shader compilation",

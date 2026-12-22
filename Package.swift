@@ -44,7 +44,7 @@ let package = Package(
                           path: "Samples/NativeWindow", resources: [.copy("SectorFixtures"), .copy("HouseFixtures")]),
         .executableTarget(name: "AegisBenchmark", dependencies: ["AegisCore", "AegisMetal", "AegisAssets"],
                           path: "Benchmarks/GPU"),
-        .executableTarget(name: "AegisSceneCLI", dependencies: ["AegisCore", "AegisAssets"],
+        .executableTarget(name: "AegisSceneCLI", dependencies: ["AegisCore", "AegisAssets", "AegisMetal"],
                           path: "Tools/SceneDocumentCLI"),
         .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"],
                     path: "Tests", exclude: ["Physics", "Rendering", "Fixtures"], sources: ["Unit", "Security"]),

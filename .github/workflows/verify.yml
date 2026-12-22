@@ -82,8 +82,8 @@ jobs:
         run: python3 -B Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
       - name: Check sector save interruption, file limits and recovery
         run: python3 -B Scripts/test-sector-checkpoint.py
-      - name: Check headless scene authoring diagnostics
-        run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene"
+      - name: Check headless scene authoring and Metal previews
+        run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene" --with-metal
       - name: Compile Metal shader sources
         run: python3 Scripts/compile-metal-shaders.py
       - name: Validate synthetic shadow image evidence controls

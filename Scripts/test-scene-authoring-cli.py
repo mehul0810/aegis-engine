@@ -116,9 +116,71 @@ def check_composition(command, directory, fixture, scene, manifest):
     require(original == (scene.read_bytes(), source.read_bytes(), manifest.read_bytes()), "Input modified")
 
 
+def check_preview(command, directory, fixture, manifest, changed):
+    # A non-aligned row width catches stride bugs. Use the shipped PNG decoder
+    # to compare pixel data rather than relying on stable compression metadata.
+    source = directory / "preview.json"
+    candidate = copy.deepcopy(fixture)
+    candidate["views"][1]["camera"]["positionMeters"][0] += 1
+    write_json(source, candidate)
+
+    def capture(path, view=1, width=336, height=189):
+        return subprocess.run([command, "preview-v1", path, "--assets", manifest, "--view",
+                               str(view), str(width), str(height)], capture_output=True, timeout=30)
+
+    def save(name, path, view=1):
+        result = capture(path, view)
+        require(result.returncode == 0 and f"Offscreen view={view} size=336x189".encode() in result.stderr,
+                f"Preview failed: {result.stderr!r}")
+        (directory / name).write_bytes(result.stdout)
+
+    save("original.png", source)
+    save("alternate.png", source, 2)
+    save("changed.png", changed)
+    for rejected in [capture(source, 99), capture(source, width=337), capture(source, width=0),
+                     capture(source, width=3840, height=2161), capture(source, width=2**63)]:
+        require(rejected.returncode == 2 and not rejected.stdout and rejected.stderr, "Bad preview request accepted")
+    mismatch = capture(source, width=114, height=64)
+    require(mismatch.returncode == 2 and not mismatch.stdout and b"aspect ratio" in mismatch.stderr,
+            "Small target missed renderer aspect rejection")
+    invalid = directory / "invalid-preview.json"
+    candidate["instances"][1]["meshIdentifier"] = 999
+    write_json(invalid, candidate)
+    failure = capture(invalid)
+    require(failure.returncode == 2 and not failure.stdout and b"999" in failure.stderr,
+            "Preview published despite invalid assets")
+    save("recovered.png", source)
+    names = ["original.png", "alternate.png", "changed.png", "recovered.png"]
+    decoded = subprocess.run(["swift", ROOT / "Scripts/compare-route-png.swift", "--inspect",
+                              "336", "189", directory, *names], capture_output=True, check=True, timeout=90)
+    hashes = [frame["rgba"] for frame in json.loads(decoded.stdout)["frames"]]
+    require(len(set(hashes[:3])) == 3 and hashes[0] == hashes[3], "Camera, edit or recovery pixels incorrect")
+    # An asymmetric, red triangle begins at screen center and extends up and right.
+    # This catches a flipped image or swapped channels even if replay is consistent.
+    clear = directory / "clear"
+    clear.mkdir()
+    sample = copy.deepcopy(fixture)
+    sample["instances"] = [sample["instances"][1]]
+    sample["views"][0]["directionalLight"]["intensity"] = 1
+    write_json(source, sample)
+    save("triangle.png", source)
+    sample["instances"] = []
+    write_json(source, sample)
+    save("clear/triangle.png", source)
+    comparison = subprocess.run(["swift", ROOT / "Scripts/compare-route-png.swift", "--measure",
+                                 "336", "189", clear, directory, "triangle.png"],
+                                capture_output=True, check=True, timeout=90)
+    frame = json.loads(comparison.stdout)["frames"][0]
+    red, green, blue = frame["candidate"]["meanLinearRGB"]
+    require(frame["reference"]["meanLuminance"] == 0 and red > green > blue
+            and 167 <= frame["firstChange"]["x"] <= 169 and 35 <= frame["firstChange"]["row"] <= 39,
+            f"Unexpected triangle framing or color: {frame}")
+    print("Offscreen preview passed selected camera, edit, rejection, geometry, color and exact pixel recovery.")
+
+
 def main() -> None:
-    if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[2] == "--measure"):
-        raise SystemExit("Usage: python3 Scripts/test-scene-authoring-cli.py <aegis-scene-executable>")
+    if len(sys.argv) < 2 or set(sys.argv[2:]) - {"--measure", "--with-metal"}:
+        raise SystemExit("Usage: python3 Scripts/test-scene-authoring-cli.py <aegis-scene-executable> [--measure] [--with-metal]")
     command = Path(sys.argv[1]).resolve()
     require(command.is_file(), f"Scene authoring executable does not exist: {command}")
 
@@ -280,6 +342,8 @@ def main() -> None:
                 "Unsupported edit version")
         require(run(command, *edit, *change).stdout == changed.stdout and scene_path.read_bytes() == original
                 and mesh_12.read_bytes() == source_pack, "Nondeterministic recovery or input mutation")
+        if "--with-metal" in sys.argv:
+            check_preview(command, directory, fixture, manifest_path, saved)
         mesh_12.write_bytes(mesh_contents)
 
         invalid_fixture = copy.deepcopy(fixture)

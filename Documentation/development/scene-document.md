@@ -22,7 +22,7 @@ The [candidate consumer](../../Examples/SceneDocumentConsumer/main.swift) maps i
 
 ## Headless authoring preflight
 
-The root SwiftPM package provides `aegis-scene`, a CPU-only command that depends on `AegisCore` and `AegisAssets` and does not create a renderer or GPU device. Build and run it from an AEGIS checkout:
+The root SwiftPM package provides `aegis-scene`. Inspection, validation and edits use `AegisCore` and `AegisAssets` without creating a GPU device. Only `preview-v1` initializes the linked `AegisMetal` renderer. Build and run it from an AEGIS checkout:
 
 ```sh
 swift build -c release
@@ -169,3 +169,48 @@ Retry from the original destination. Run
 `python3 Scripts/test-scene-authoring-cli.py .build/release/aegis-scene --measure`
 on the reference Mac for the two-view, 64-copy case at 10¹² metres.
 The process budget is two seconds and 128 MiB cumulative child peak RSS.
+
+## Inspect an authored view as a PNG
+
+`preview-v1` consumes the exact V1 document and mesh catalog loaded by the
+validator. Use an ID from `inspect`, then provide the desired pixel width
+and height in that order. For example, from the checkout with a new
+scratch directory and a built release CLI:
+
+```sh
+scratch=$(mktemp -d) || exit 1
+cp Examples/SceneDocumentConsumer/mesh-9.json "$scratch/"
+printf '%s\n' '{"schemaVersion":1,"assets":[{"meshIdentifier":9,"path":"mesh-9.json"}]}' > "$scratch/assets.json"
+.build/release/aegis-scene preview-v1 Examples/SceneDocumentConsumer/scene-v1.json \
+  --assets "$scratch/assets.json" --view 1 320 180 > "$scratch/frame.png" &&
+swift Scripts/compare-route-png.swift --inspect 320 180 "$scratch" frame.png
+```
+
+The CLI writes a single opaque sRGB PNG to stdout and reports the
+offscreen view, size, submitted instances and draw count on stderr.
+An invalid request or render failure exits 2 before writing image bytes.
+Always redirect to a new file. A shell truncates an existing file before
+starting the command. Preserve the last accepted image until the new one
+decodes successfully. Compare decoded pixels on the same device and
+configuration. PNG metadata and compression can vary.
+
+- Requires a Metal device and the matching AegisMetal resource bundle.
+  No window, screen recording or system capture permission is involved.
+- Both dimensions must be 64–3840 pixels, with at most 8,294,400 pixels.
+  Width must match camera aspect ratio times height within half a pixel.
+  The renderer also limits aspect error to the greater of 0.001 and
+  0.1% of target aspect. Empty scenes render the clear color.
+  No scaling, temporal reconstruction or display presentation occurs.
+- The standard catalog budgets apply. A selected visibility mask may
+  admit up to two million triangles including repeated instances before
+  frustum culling. Allow 4,096 draw calls, 128 MiB of logical renderer
+  resources and a separate 128 MiB render target budget. Readback uses
+  four bytes per pixel with rows padded to 256 bytes. PNG encoding,
+  driver allocations and host data are additional.
+- This previews V1 static meshes and authored camera lighting. A valid
+  camera may see no geometry. Inspect the image as well as the exit code.
+  It does not run gameplay or measure interactive performance.
+
+Run `python3 Scripts/test-scene-authoring-cli.py .build/release/aegis-scene --with-metal`
+to check non-aligned readback rows, two cameras, an edit, rejection
+and exact decoded pixel recovery.

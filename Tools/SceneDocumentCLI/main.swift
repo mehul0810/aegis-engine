@@ -268,6 +268,7 @@ private enum CLIUsageError: Error, CustomStringConvertible {
 
 private let usage = """
 Usage:
+  aegis-scene preview-v1 SCENE --assets MANIFEST --view ID WIDTH HEIGHT  (PNG on stdout)
   aegis-scene compose-v1 TEMPLATE --into SCENE --assets MANIFEST --seed N [--parent CHILD PARENT]...
     (--copy ID JITTER_CM POSE [--mesh NODE MESH | --pose NODE POSE]...)...
     POSE = X Y Z QX QY QZ QW UNIFORM_SCALE
@@ -618,7 +619,9 @@ private func assetDiagnostic(code: String, message: String, identifier: UInt64,
                            assetIdentifier: identifier, assetPath: mapping?.url.path)
 }
 
-private func report(for invocation: Invocation) -> SceneCommandReport {
+private typealias ValidatedScene = (SceneDocument, SceneMeshAssetCatalog) -> Void
+
+private func report(for invocation: Invocation, validated: ValidatedScene? = nil) -> SceneCommandReport {
     let scene = invocation.sceneURL
     let sceneData: Data
     do {
@@ -637,10 +640,11 @@ private func report(for invocation: Invocation) -> SceneCommandReport {
                                   scene: scene, diagnostics: [diagnostic])
     }
 
-    return report(for: invocation, sceneData: sceneData)
+    return report(for: invocation, sceneData: sceneData, validated: validated)
 }
 
-private func report(for invocation: Invocation, sceneData: Data) -> SceneCommandReport {
+private func report(for invocation: Invocation, sceneData: Data,
+                    validated: ValidatedScene? = nil) -> SceneCommandReport {
     let scene = invocation.sceneURL
     let document: SceneDocument
     switch SceneDocument.decodeWithDiagnostics(sceneData) {
@@ -717,6 +721,7 @@ private func report(for invocation: Invocation, sceneData: Data) -> SceneCommand
                                      in: manifestDirectory,
                                      maximumBytes: maximumBytes)
         })
+        validated?(document, catalog)
         let assets = catalog.assets.map { asset in
             SceneAssetSummary(identifier: asset.identifier.rawValue,
                               path: mappings[asset.identifier.rawValue]?.url.path ?? "")
@@ -1011,12 +1016,33 @@ private func composeScene(_ args: [String]) throws -> Data {
     return output
 }
 
+private func previewScene(_ args: [String]) throws -> Data {
+    guard args.count == 8, args[2] == "--assets", args[4] == "--view",
+          args[5...].allSatisfy({ $0.utf8.count <= 20 }),
+          let id = UInt64(args[5]), id != 0, let width = Int(args[6]), let height = Int(args[7]),
+          (64...3840).contains(width), (64...3840).contains(height), width * height <= 3840 * 2160 else {
+        throw CLIUsageError.invalid(usage)
+    }
+    let invocation = try parseInvocation(["validate", args[1], "--assets", args[3]])
+    // Render the exact inputs admitted by validate. Never reopen a manifest or asset.
+    var inputs: (SceneDocument, SceneMeshAssetCatalog)?
+    let checked = report(for: invocation) { inputs = ($0, $1) }
+    guard checked.status == "valid", let (document, catalog) = inputs else {
+        throw CLIUsageError.invalid(humanOutput(checked))
+    }
+    return try ScenePreview.png(document, catalog: catalog, viewID: id, width: width, height: height)
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--help"] || arguments == ["help"] {
     print(usage)
     exit(EXIT_SUCCESS)
 }
 do {
+    if arguments.first == "preview-v1" {
+        try FileHandle.standardOutput.write(contentsOf: previewScene(arguments))
+        exit(EXIT_SUCCESS)
+    }
     if arguments.first == "compose-v1" {
         try FileHandle.standardOutput.write(contentsOf: composeScene(arguments))
         exit(EXIT_SUCCESS)
