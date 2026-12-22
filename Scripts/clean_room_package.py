@@ -1,10 +1,12 @@
 """Local, headless packaging for the two trusted driving templates."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import resource
 import sys
 import tempfile
@@ -71,7 +73,84 @@ def smoke(executable, spec, cwd):
     return full
 
 
-def package(project, output, spec, receipt):
+STAGES = ("approach", "driving", "handoff", "delivered")
+
+
+def validate_render_report(raw, control):
+    """Check the packaged consumer's fixed route, reset and stride contract."""
+    require(len(raw) <= 4096, "oversized_render_report")
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_fields)
+        require(type(data) is dict and set(data) == {"scope", "width", "height", "pixelsSHA256",
+                                                     "strideCheck", "resetMatched", "route"}
+                and data["scope"] == "offscreen" and data["resetMatched"] is True
+                and type(data["width"]) is int and type(data["height"]) is int
+                and (data["width"], data["height"]) == (640, 360)
+                and data["route"] == control
+                and all(type(data["route"][key]) is type(value) for key, value in control.items()),
+                "render_route_mismatch")
+        hashes = data["pixelsSHA256"]
+        require(type(hashes) is dict and set(hashes) == set(STAGES)
+                and all(re.fullmatch("[0-9a-f]{64}", value) for value in hashes.values())
+                and len(set(hashes.values())) == len(STAGES), "invalid_stage_hashes")
+        gait = data["strideCheck"]
+        require(set(gait) == {"plantedDriftMeters", "swingClearanceMeters", "oppositePosePixels", "arms"}
+                and type(gait["plantedDriftMeters"]) in (int, float)
+                and type(gait["swingClearanceMeters"]) in (int, float)
+                and type(gait["oppositePosePixels"]) is int
+                and 0 <= gait["plantedDriftMeters"] <= 0.002 and 0.06 <= gait["swingClearanceMeters"] < 0.2
+                and 100 <= gait["oppositePosePixels"] <= 640 * 360, "invalid_stride")
+        arms = gait["arms"]
+        measurements = {"minimumWristTravelMeters", "minimumElbowRangeRadians", "maximumWristStepMeters",
+                        "sleeveMarginMeters", "minimumDigitTravelMeters"}
+        require(set(arms) == measurements | {"jointCount", "vertexCount", "minimumArmPixels", "cycleSHA256"}
+                and all(type(arms[key]) in (int, float) and math.isfinite(arms[key]) for key in measurements)
+                and arms["minimumWristTravelMeters"] >= 0.35 and arms["minimumElbowRangeRadians"] >= 0.25
+                and 0 < arms["maximumWristStepMeters"] <= 0.15 and arms["sleeveMarginMeters"] >= 0.001
+                and arms["minimumDigitTravelMeters"] >= 0.002
+                and type(arms["jointCount"]) is int and arms["jointCount"] == 25
+                and type(arms["vertexCount"]) is int and arms["vertexCount"] == 2080
+                and type(arms["minimumArmPixels"]) is int and 40 <= arms["minimumArmPixels"] <= 640 * 360
+                and re.fullmatch("[0-9a-f]{64}", arms["cycleSHA256"]), "invalid_arm_motion")
+    except (KeyError, TypeError, OverflowError, RecursionError, json.JSONDecodeError):
+        raise ValueError("package.invalid_render_report") from None
+    return data
+
+
+def verify_preview_pixels(directory, hashes):
+    reader = Path(__file__).resolve().with_name("compare-route-png.swift")
+    decoded = run_phase("decode previews", ["swift", reader, "--inspect-bgra", "640", "360",
+                        directory.resolve(), *(s + ".png" for s in STAGES)], timeout=60, capture_stdout=True)
+    expected = [{"name": s + ".png", "bgra": hashes[s]} for s in STAGES]
+    require(json.loads(decoded, object_pairs_hook=unique_fields) ==
+            dict(mode="inspect-bgra", width=640, height=360, frames=expected), "preview_pixels_mismatch")
+
+
+def capture_previews(executable, cwd, directory, control):
+    """Run only the relocated, verified app. No foreground window or screen capture."""
+    def render():
+        raw = run_phase("offscreen route", [executable, "--play-render-check"], cwd=cwd,
+                        env={"PATH": os.defpath}, timeout=30, capture_stdout=True)
+        return validate_render_report(raw, control)
+
+    first = render()
+    directory.mkdir()
+    digests = {}
+    for stage in STAGES:
+        image = directory / (stage + ".png")
+        with image.open("xb") as stream:
+            run_phase("offscreen " + stage, [executable, "--capture-stage", stage], cwd=cwd,
+                      env={"PATH": os.defpath}, timeout=30, stdout_target=stream)
+        with image.open("rb") as stream:
+            encoded = stream.read(2_000_001)
+        require(0 < len(encoded) <= 2_000_000, "invalid_preview_size")
+        digests[image.name] = hashlib.sha256(encoded).hexdigest()
+    verify_preview_pixels(directory, first["pixelsSHA256"])
+    require(render() == first, "render_restart_mismatch")
+    return {"render": first, "pngSHA256": digests, "restartMatched": True}
+
+
+def package(project, output, spec, receipt, *, with_previews=False):
     """Consume only a newly generated private tree, never the submitted directory."""
     start = time.monotonic()
     regional = spec["schemaVersion"] == 2
@@ -127,13 +206,16 @@ def package(project, output, spec, receipt):
         swift = run_phase("toolchain", ("swift", "--version"), timeout=10, capture_stdout=True)
         with tempfile.TemporaryDirectory(dir=output.parent) as runtime:
             result = smoke(executable.resolve(), spec, runtime)
+            extra = {}
+            if with_previews:
+                extra["previews"] = capture_previews(executable.resolve(), runtime, output / "previews", result)
         return {"schemaVersion": 1, "scope": "local_headless_app",
                 "buildSeconds": build_seconds, "packageAndCheckSeconds": time.monotonic() - start,
                 "maxChildRSSBytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
                 "signatureVerified": True, "headlessChecksPassed": True, "signing": "ad-hoc", "minimumOS": minimum,
                 "hostOS": platform.mac_ver()[0], "architectures": arch.split(), "swift": swift.strip(),
                 "recipe": spec, "inputs": receipt, "appSHA256ByPath": resource_manifest(app),
-                "result": result}
+                "result": result, **extra}
     except PhaseError as error:
         print(error, file=sys.stderr)
         raise ValueError("package.phase_failed") from None

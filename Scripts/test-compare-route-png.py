@@ -36,6 +36,16 @@ with tempfile.TemporaryDirectory() as folder:
         if result.returncode != int(bool(expected)) or expected not in result.stderr:
             raise RuntimeError((result.returncode, result.stdout, result.stderr))
 
+    def inspect_bgra():
+        return subprocess.run([tool, "--inspect-bgra", "2", "1", second, name], capture_output=True, timeout=15)
+
+    image.write_bytes(png(17))
+    inspection = json.loads(inspect_bgra().stdout)
+    digest = hashlib.sha256(bytes([3, 2, 1, 255, 0, 0, 17, 255])).hexdigest()
+    assert inspection["frames"] == [{"name": name, "bgra": digest}]
+    image.write_bytes(png(17, pixels=bytes([0, 1, 2, 3, 255, 17, 0, 0, 254])))
+    assert b"expected opaque" in inspect_bgra().stderr
+    image.unlink()
     check("cannot open", name)
     image.write_bytes(png(17, 0))
     check("", name)

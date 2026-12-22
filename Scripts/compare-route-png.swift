@@ -12,12 +12,13 @@ func fail(_ message: String) -> Never {
 }
 
 var args = CommandLine.arguments
-let mode = ["--measure", "--replay", "--quality", "--sequence", "--inspect"].contains(args.dropFirst().first ?? "") ? args.remove(at: 1) : nil
-if mode == "--inspect", args.count >= 5 { args.insert("",at:4) }
+let mode = ["--measure", "--replay", "--quality", "--sequence", "--inspect", "--inspect-bgra"].contains(args.dropFirst().first ?? "") ? args.remove(at: 1) : nil
+let inspection = mode == "--inspect" || mode == "--inspect-bgra"
+if inspection, args.count >= 5 { args.insert("",at:4) }
 guard (6...37).contains(args.count), let width = Int(args[1]), let height = Int(args[2]),
       (1...4096).contains(width), (1...4096).contains(height),
       width * height * (args.count - 5) <= 64 * 1024 * 1024 else {
-    fail("usage: swift Scripts/compare-route-png.swift [--measure|--replay|--quality|--sequence] WIDTH HEIGHT FIRST SECOND FRAME.png [FRAME.png ...] or --inspect WIDTH HEIGHT DIRECTORY FRAME.png ...")
+    fail("usage: swift Scripts/compare-route-png.swift [--measure|--replay|--quality|--sequence] WIDTH HEIGHT FIRST SECOND FRAME.png [FRAME.png ...] or --inspect|--inspect-bgra WIDTH HEIGHT DIRECTORY FRAME.png ...")
 }
 let names = args.dropFirst(5)
 guard Set(names).count == names.count, names.allSatisfy({
@@ -180,8 +181,17 @@ var drift = false
 for name in names {
     autoreleasepool {
         let (a, firstHash) = pixels(args[3], name)
-        if mode == "--inspect" {
-            frames.append(["name":name, "rgba":SHA256.hash(data:a).map { String(format:"%02x",$0) }.joined()])
+        if inspection {
+            var pixels = a
+            if mode == "--inspect-bgra" {
+                // RegionalDrive hashes opaque Metal bytes before the PNG conversion.
+                for offset in stride(from: 0, to: pixels.count, by: 4) {
+                    guard pixels[offset + 3] == 255 else { fail("expected opaque BGRA checkpoint") }
+                    pixels.swapAt(offset, offset + 2)
+                }
+            }
+            let key = mode == "--inspect-bgra" ? "bgra" : "rgba"
+            frames.append(["name":name, key:SHA256.hash(data:pixels).map { String(format:"%02x",$0) }.joined()])
             return
         }
         let (b, secondHash) = pixels(args[4], name)
@@ -208,7 +218,7 @@ for name in names {
 }
 if let mode {
     var report: [String: Any] = ["mode": String(mode.dropFirst(2)), "width": width, "height": height, "frames": frames]
-    if mode != "--inspect" { report["allPixelsMatched"] = !drift }
+    if !inspection { report["allPixelsMatched"] = !drift }
     let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
     FileHandle.standardOutput.write(data)
     FileHandle.standardOutput.write(Data([10]))

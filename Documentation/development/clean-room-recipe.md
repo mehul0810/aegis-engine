@@ -342,7 +342,7 @@ parent. The two-job release build has a 300-second deadline. The tool checks
 both Git checkout pins and the manifest and lock hashes, verifies the copied
 resources, then ad-hoc signs the app. It moves the app and removes the build
 tree before checking the signature, macOS 14 deployment metadata and
-headless gameplay. Each launch gets five seconds. The regional checks also
+headless gameplay. Each headless gameplay check gets five seconds. The regional checks also
 inspect, save, resume, finish and reload in a disposable directory.
 
 Only a successful run publishes the new directory. It contains the app and
@@ -360,6 +360,44 @@ For `package.phase_failed`, inspect the failed phase on stderr, check the
 local Swift toolchain, dependency access and signing tools, and retry with
 a free output name. A failed check must never be bypassed by launching an
 unverified submitted project.
+
+### Inspect the packaged regional route
+
+For a version 2 project on a Metal host, add `--with-previews` to
+the package invocation above. For example, inside that same shell,
+use a fresh output name and keep the generated Courier tree pristine.
+
+```sh
+python3 -B "$engine/Scripts/create-clean-room-game.py" Courier \
+  --recipe "$spec" --scene-cli "$cli" --package Review --with-previews &&
+swift "$engine/Scripts/compare-route-png.swift" --inspect-bgra 640 360 Review/previews \
+  approach.png driving.png handoff.png delivered.png
+```
+
+This runs the relocated, ad-hoc signed executable after removing its
+build tree. It renders the scripted trip twice in fresh processes, with
+four separate stage captures in between. The tool compares the route
+with headless completion and checks the stride, reset and stage hashes.
+It decodes each opaque PNG to sRGB BGRA and compares its exact pixel
+hash with the corresponding stage. Each render invocation has a
+30-second deadline. The shared PNG reader has 60 seconds. The tool checks
+returned render reports against 4,096 characters and completed PNGs
+against 2,000,000 bytes each. These checks apply to the trusted template.
+
+The optional `previews` object in `receipt.json` contains the render
+report, `restartMatched` and `pngSHA256` keyed by filename. Use
+`previews.render.pixelsSHA256` for decoded pixels and `result.deliveries`
+for the actual objective. A picture alone does not indicate completion.
+The four images live in the output's `previews/` directory outside the
+signed app. Retain the receipt separately when comparing copies.
+
+A rejected check leaves the requested output absent. For
+`package.preview_pixels_mismatch`, inspect the selected camera and
+color encoding. For `package.render_restart_mismatch`, compare two
+fresh `--play-render-check` reports. Use the default package command
+when only headless validation is required. It omits previews entirely.
+The version 1 recipe and verification-only mode reject `--with-previews`.
+This offscreen check opens no window and makes no display claim.
 
 ## Rejection and recovery
 
@@ -413,9 +451,10 @@ Run `python3 -B Scripts/test-clean-room-packaging.py .build/release/aegis-scene`
 for both package versions. It tests input rejection before building,
 a second move into a path with spaces, signature and file inventory,
 invalid gameplay reports and deliberate scene damage. On a Metal device
-append `--require-metal` for regional readback and PNG checks after the
-second move. Packaging alone verifies the pinned shader set but does not
-require GPU access.
+append `--require-metal` to exercise the regional preview package,
+reject swapped stages and independently verify stride-cycle readback and
+PNG output after the second move. Default packaging verifies the pinned
+shader set without requiring GPU access.
 
 Native presentation, general game generation, packaged distribution, independent
 agent qualification and production hardware tiers remain open.

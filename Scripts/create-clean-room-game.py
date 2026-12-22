@@ -122,7 +122,9 @@ def verify_project(name, staged):
         raise ValueError("verification.unreadable_or_unsafe_entry") from None
 
 
-def create(name, spec, cli, *, verify=False, package_output=None):
+def create(name, spec, cli, *, verify=False, package_output=None, with_previews=False):
+    if with_previews and (package_output is None or spec["schemaVersion"] != 2):
+        raise ValueError("previews.require_regional_package")
     if sys.platform != "darwin":
         raise ValueError("host.requires_macos")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", name):
@@ -186,7 +188,7 @@ def create(name, spec, cli, *, verify=False, package_output=None):
             if package_output is not None:
                 from clean_room_package import package
                 output = parent / "output"
-                report = package(root, output, spec, receipt)
+                report = package(root, output, spec, receipt, with_previews=with_previews)
                 (output / "receipt.json").write_bytes(json_bytes(report))
                 publish(output, package_output)
                 return report
@@ -201,6 +203,8 @@ def main():
     parser.add_argument("--recipe", required=True, help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20} '
                         'or {"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4} for save/resume')
     parser.add_argument("--scene-cli", type=Path, required=True, help="Trusted built aegis-scene executable")
+    parser.add_argument("--with-previews", action="store_true",
+                        help="For --package with recipe 2, check Metal playback and export four offscreen PNGs.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--package", metavar="OUTPUT", help="Verify a pristine project, build a fresh copy "
                       "and test a local ad-hoc signed app in a new output directory.")
@@ -209,7 +213,7 @@ def main():
     args = parser.parse_args()
     try:
         result = create(args.destination, recipe(args.recipe), args.scene_cli.resolve(),
-                        verify=args.verify, package_output=args.package)
+                        verify=args.verify, package_output=args.package, with_previews=args.with_previews)
     except FileExistsError:
         code = "destination.exists_choose_an_unused_name"
     except subprocess.TimeoutExpired:

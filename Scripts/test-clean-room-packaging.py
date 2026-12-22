@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Exercise pristine verification, signed relocation and recovery for both recipes."""
 import argparse
+import copy
 import hashlib
 import json
-import math
 import os
-import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from clean_room_package import validate_report
+from clean_room_package import STAGES, validate_report, validate_render_report, verify_preview_pixels
 
 CREATE = Path(__file__).resolve().with_name("create-clean-room-game.py")
 
@@ -21,7 +20,7 @@ def check(condition, message):
         raise SystemExit(message)
 
 
-def render_check(binary, cwd, control):
+def render_check(binary, cwd, control, previews):
     def run(*args):
         return subprocess.run([binary, *args], cwd=cwd, env={"PATH": os.defpath},
                               timeout=30, capture_output=True)
@@ -29,34 +28,43 @@ def render_check(binary, cwd, control):
     def report():
         process = run("--play-render-check")
         process.check_returncode()
-        data = json.loads(process.stdout)
-        check(data["route"] == control and data["scope"] == "offscreen"
-              and (data["width"], data["height"]) == (640, 360) and data["resetMatched"] is True,
-              "Render route disagrees with gameplay")
-        hashes = data["pixelsSHA256"]
-        check(set(hashes) == {"approach", "driving", "handoff", "delivered"}
-              and len(set(hashes.values())) == 4
-              and all(re.fullmatch("[0-9a-f]{64}", value) for value in hashes.values()),
-              "Missing or indistinguishable render checkpoints")
-        gait = data["strideCheck"]
-        check(type(gait["plantedDriftMeters"]) in (int, float)
-              and type(gait["swingClearanceMeters"]) in (int, float)
-              and type(gait["oppositePosePixels"]) is int
-              and 0 <= gait["plantedDriftMeters"] <= 0.002 and 0.06 <= gait["swingClearanceMeters"] < 0.2
-              and 100 <= gait["oppositePosePixels"] <= 640 * 360, "Invalid flat-road stride")
-        arms = gait["arms"]
-        for name in ("minimumWristTravelMeters", "minimumElbowRangeRadians", "maximumWristStepMeters",
-                     "sleeveMarginMeters", "minimumDigitTravelMeters"):
-            check(type(arms[name]) in (int, float) and math.isfinite(arms[name]), "Invalid arm measurement")
-        check(arms["minimumWristTravelMeters"] >= 0.35 and arms["minimumElbowRangeRadians"] >= 0.25
-              and 0 < arms["maximumWristStepMeters"] <= 0.15 and arms["sleeveMarginMeters"] >= 0.001
-              and arms["minimumDigitTravelMeters"] >= 0.002
-              and arms["jointCount"] == 25 and arms["vertexCount"] == 2080
-              and type(arms["minimumArmPixels"]) is int and 40 <= arms["minimumArmPixels"] <= 640 * 360,
-              "Invalid articulated stride")
-        return hashes, gait
+        data = validate_render_report(process.stdout, control)
+        return data["pixelsSHA256"], data["strideCheck"]
 
     hashes, gait = report()
+    check(previews["restartMatched"] is True and previews["render"]["route"] == control
+          and previews["render"]["pixelsSHA256"] == hashes and previews["render"]["strideCheck"] == gait,
+          "Second relocation changed the preview evidence")
+    files = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in (cwd / "previews").iterdir()}
+    check(files == previews["pngSHA256"] and set(files) == {stage + ".png" for stage in STAGES},
+          "Published image inventory mismatch")
+    swapped = dict(hashes, approach=hashes["driving"], driving=hashes["approach"])
+    try:
+        verify_preview_pixels(cwd / "previews", swapped)
+    except ValueError as error:
+        check(str(error) == "package.preview_pixels_mismatch", "Unexpected rejection of swapped stages")
+    else:
+        raise SystemExit("Accepted swapped preview stages")
+    verify_preview_pixels(cwd / "previews", hashes)
+    for path, value in [
+        (("scope",), "presented"), (("resetMatched",), 1), (("width",), 640.0),
+        (("route", "owner"), 2.0), (("route", "deliveries"), True),
+        (("pixelsSHA256", "handoff"), hashes["approach"]),
+        (("pixelsSHA256", "delivered"), "0"), (("strideCheck", "plantedDriftMeters"), 0.003),
+        (("strideCheck", "arms", "minimumArmPixels"), 39),
+        (("strideCheck", "arms", "minimumDigitTravelMeters"), float("inf")),
+    ]:
+        bad = copy.deepcopy(previews["render"])
+        target = bad
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+        try:
+            validate_render_report(json.dumps(bad), control)
+        except ValueError:
+            continue
+        raise SystemExit(f"Accepted inconsistent render field {path}")
+
     def capture(*args):
         cycle = run("--capture-cycle", *args)
         cycle.check_returncode()
@@ -96,7 +104,10 @@ def exercise(root, cli, spec, require_metal):
     def invoke(*args, error=None):
         command = [sys.executable, "-B", CREATE, "Project", "--scene-cli", cli,
                    "--recipe", json.dumps(spec), *args]
-        child = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, timeout=540)
+        # Let each of the six render subprocesses and the PNG reader enforce
+        # its own deadline and clean up its process group before the outer cap.
+        timeout = 800 if "--with-previews" in args else 540
+        child = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, timeout=timeout)
         report = json.loads(child.stdout)
         if error:
             check(child.returncode == 1 and report["code"].startswith(error), str(report))
@@ -104,6 +115,9 @@ def exercise(root, cli, spec, require_metal):
             check(child.returncode == 0, str(report))
         return report
 
+    invoke("--with-previews", error="previews.require_regional_package")
+    if spec["schemaVersion"] == 1:
+        invoke("--package", "Build", "--with-previews", error="previews.require_regional_package")
     created = invoke()
     check(created.pop("status") == "created", "Project generation failed")
     project = root / "Project"
@@ -123,7 +137,10 @@ def exercise(root, cli, spec, require_metal):
     check(not output.exists() and not (project / ".build").exists(), "Rejected tree built or published")
     manifest.unlink()
     manifest.write_bytes(original)
-    receipt = invoke("--package", "Build")
+    preview = require_metal and spec["schemaVersion"] == 2
+    receipt = invoke("--package", "Build", *(["--with-previews"] if preview else []))
+    check(("previews" in receipt) == preview and (output / "previews").exists() == preview,
+          "Unexpected preview mode")
     check(receipt.pop("status") == "packaged" and receipt["inputs"] == created
           and receipt["minimumOS"] == "14.0" and receipt["architectures"]
           and receipt == json.loads((output / "receipt.json").read_bytes()), "Wrong package evidence")
@@ -145,7 +162,7 @@ def exercise(root, cli, spec, require_metal):
     if spec["schemaVersion"] == 2:
         check(sum(path.endswith(".metal") for path in actual) == 11, "Missing shader resources")
         if require_metal:
-            render_check(binary, output, full)
+            render_check(binary, output, full, receipt["previews"])
         changes.extend([dict(deliveries=True), dict(vehicleZMeters=float("nan")),
                         dict(crossingStep=full["steps"]), dict(owner=False)])
     else:
