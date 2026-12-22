@@ -2,9 +2,21 @@ import AegisCore
 import AegisMetal
 import Foundation
 
-/// Shadow decisions only. Keep mandatory route work and its v2 report independent.
+/// Keep optional admission and diagnostics separate from the mandatory v2 report.
 struct SectorFeedback {
+    enum Mode: String {
+        case shadow = "--feedback"
+        case prefetch = "--prefetch"
+    }
+
     typealias Coordinator = OptionalWorkOrchestrator.Coordinator
+    private var latest: Coordinator.Decision?
+
+    mutating func takeDecision() -> Coordinator.Decision? {
+        defer { latest = nil }
+        return latest
+    }
+
     private var coordinator: Coordinator
     private var memory: ResourcePressurePolicy
     private let budgets: Coordinator.TimingBudgets
@@ -61,6 +73,7 @@ struct SectorFeedback {
             activePhysics: 0, physicsBytes: 0, streamingBytes: tileBytes, currentRank: 0,
             minimumRank: 0, preferredRank: 0, overlapBytes: tileBytes, transitionCooldown: 0)
         else { throw RenderError.resources }
+        latest = decision
         let row: [String: Any] = [
             "routeFrameId": "route-\(step)", "windowNS": now - start, "peakUpdateNS": peakUpdate,
             "settlementNS": settlement, "gpuNS": gpu ?? 0, "thermalRaw": thermal.rawValue,
@@ -68,6 +81,10 @@ struct SectorFeedback {
             "optionalTileBytes": decision.plan.streamingAdmissionBytes,
             "workerHeadroom": decision.allowsPhysicsWorkers(atMonotonicTimeNanoseconds: now)
         ]
+        try Self.write(row)
+    }
+
+    static func write(_ row: [String: Any]) throws {
         var line = try JSONSerialization.data(withJSONObject: row, options: .sortedKeys)
         line.append(10)
         try FileHandle.standardError.write(contentsOf: line)

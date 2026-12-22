@@ -37,7 +37,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         public let residentBytes: Int
         public let loadingCount: Int
         public let loadingBytes: Int
-        /// Requested generations waiting after scheduler queue saturation. These hold no lease.
+        /// Generations awaiting queue capacity or a renewed optional grant. These hold no new lease.
         public let deferredCount: Int
     }
 
@@ -70,6 +70,8 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     private var residentLeases: [Key: ResourceResidencyLease] = [:]
     private var isStopped = false
     private var requested: [Request] = []
+    // A completion can schedule required work, but cannot renew an optional grant.
+    private var automaticCount = 0
     private var requestedByKey: [Key: Request] = [:]
     private var requestedGenerationsByID: [ID: Set<UInt64>] = [:]
     private var jobs: [Key: Job] = [:]
@@ -219,6 +221,11 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     /// capacity and byte budget. A configured payload validator rejects stale or mis-keyed loader results.
     /// An obsolete job keeps its reservation until the supplied loader actually returns.
     public func update(_ requested: [Request], retryFailedLoads: Bool = false) throws {
+        try install(requested, automaticCount: requested.count, retryFailedLoads: retryFailedLoads) { false }
+    }
+
+    private func install(_ requested: [Request], automaticCount: Int, retryFailedLoads: Bool,
+                         canStartOptional: () -> Bool) throws {
         guard !isStopped else { throw WorldSectorStreamError.stopped }
         if let runtimeOwner {
             try applyRuntimeUpdate(requested, retryFailedLoads: retryFailedLoads, runtime: runtimeOwner)
@@ -232,7 +239,15 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             jobs[key]?.obsolete = true
             job.cancel(in: residencyBudget)
         }
-        schedule()
+        self.automaticCount = automaticCount
+        schedule(canStartOptional: canStartOptional)
+        for request in requested.dropFirst(automaticCount) {
+            let key = Key(id: request.id, generationID: request.generationID)
+            if !window.contains(request.id, generationID: request.generationID),
+               jobs[key]?.obsolete != false, failures[key] == nil {
+                deferred[key] = request
+            }
+        }
     }
 
     /// List optional generations in descending priority. Admission scans forward and
@@ -243,6 +258,13 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     @discardableResult
     public func update(required: [Request], optional: [Request], pressure: ResourcePressurePolicy.Decision,
                        retryFailedLoads: Bool = false) throws -> [Request] {
+        let target = try select(required: required, optional: optional, pressure: pressure)
+        try update(target, retryFailedLoads: retryFailedLoads)
+        return target
+    }
+
+    private func select(required: [Request], optional: [Request],
+                        pressure: ResourcePressurePolicy.Decision) throws -> [Request] {
         guard !isStopped else { throw WorldSectorStreamError.stopped }
         guard required.count <= window.maximumSectors,
               optional.count <= window.maximumSectors - required.count else {
@@ -281,7 +303,23 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
                 target.append(request)
             }
         }
-        try update(target, retryFailedLoads: retryFailedLoads)
+        return target
+    }
+
+    /// Apply the latest coordinated grant once, on this actor after any queue delay.
+    /// Supply the coordinator's monotonic nanosecond clock. The clock must not block.
+    /// The consumer serializes updates and owns the required/optional split.
+    /// The target includes selections awaiting a slot. Resubmit with a fresh grant
+    /// for deferred optional loads. Required loads still schedule automatically.
+    @discardableResult
+    public func update(required: [Request], optional: [Request],
+                       decision: OptionalWorkOrchestrator.Coordinator.Decision,
+                       now: @Sendable () -> UInt64, retryFailedLoads: Bool = false) throws -> [Request] {
+        let target = try select(required: required, optional: optional, pressure: decision.streamingPressure(at: now()))
+        try install(target, automaticCount: required.count, retryFailedLoads: retryFailedLoads) {
+            if case .allow = decision.streamingPressure(at: now()).optionalAdmission { return true }
+            return false
+        }
         return target
     }
 
@@ -385,7 +423,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
                                   estimatedByteCount: request.residentBytes)!
     }
 
-    private func schedule() {
+    private func schedule(canStartOptional: () -> Bool = { false }) {
         for (index, request) in requested.enumerated() {
             let key = Key(id: request.id, generationID: request.generationID)
             guard jobs.count < maximumLoads else { return }
@@ -395,6 +433,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             // Canceled jobs retain their charge until retirement. Keep scanning
             // in priority order for smaller requests that fit in the meantime.
             guard request.residentBytes <= remaining else { continue }
+            guard index < automaticCount || canStartOptional() else { return }
             let lease: ResourceResidencyLease?
             do {
                 lease = try residencyBudget?.admit(estimate(for: request), to: .staging)

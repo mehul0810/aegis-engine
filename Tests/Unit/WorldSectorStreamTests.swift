@@ -156,6 +156,91 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
+    func testMeasuredGrantAtActorAdmissionPreservesRequiredAndReleasesPrefetch() async throws {
+        let shared = try budget(total: 400, resident: 400)
+        var memory = try pressurePolicy(shared)
+        let stream = try XCTUnwrap(Stream(maximumSectors: 3, maximumSectorBytes: 100,
+            maximumResidentBytes: 300, maximumConcurrentLoads: 1, residencyBudget: shared) { $0.id })
+        let required = try request(1)
+        let optional = try request(2)
+        var coordinator = OptionalWorkOrchestrator.Coordinator(policy: try XCTUnwrap(
+            .init(maximumPhysicsBodies: 1, maximumPhysicsChanges: 1, cpuWarningRatio: 0.8, cpuCriticalRatio: 1)))
+        let budgets = try XCTUnwrap(OptionalWorkOrchestrator.Coordinator.TimingBudgets(cpu: 5, gpu: 5, storage: 5))
+        func grant(_ start: UInt64, load: UInt64 = 1) throws -> OptionalWorkOrchestrator.Coordinator.Decision {
+            let pressure = memory.evaluate(.init(residency: shared.snapshot, systemPressure: .normal,
+                                                 monotonicTimeNanoseconds: start + 1))
+            return try XCTUnwrap(coordinator.evaluateMeasured(pressure: pressure, budgets: budgets,
+                cpuNanoseconds: 1, gpuNanoseconds: 1, storageNanoseconds: load, thermalLimited: false,
+                startedAt: start, now: start + 5, maximumAge: 10, activePhysics: 0, physicsBytes: 0,
+                streamingBytes: 100, currentRank: 0, minimumRank: 0, preferredRank: 0,
+                overlapBytes: 100, transitionCooldown: 0))
+        }
+        let loader = Loader()
+        let started = expectation(description: "required load occupies the only slot")
+        let blocked = try XCTUnwrap(Stream(maximumSectors: 2, maximumSectorBytes: 100,
+            maximumResidentBytes: 200, maximumConcurrentLoads: 1, residencyBudget: shared) { request in
+                try await loader.load(request.id, start: request.id == 1 ? started : nil)
+            })
+        let later = try request(3)
+        let selected = try await blocked.update(required: [required], optional: [later],
+            decision: grant(1), now: { 6 })
+        XCTAssertEqual(selected, [required, later])
+        await fulfillment(of: [started], timeout: 2)
+        await loader.release()
+        await blocked.waitForLoads()
+        let attempts = await loader.attempts(later.id)
+        let usage = await blocked.usage
+        XCTAssertEqual(attempts, 0)
+        XCTAssertEqual(usage.deferredCount, 1)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        try await blocked.update(required: [required], optional: [later], decision: grant(12), now: { 17 })
+        await blocked.waitForLoads()
+        let recovered = await blocked.payload(for: later)
+        XCTAssertEqual(recovered, 301)
+        try await blocked.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+
+        // Memory is still fresh at +11. The older work window has already expired.
+        for (start, offset, load): (UInt64, UInt64, UInt64) in [(20, 4, 1), (30, 11, 1), (50, 6, 4)] {
+            let selected = try await stream.update(required: [required], optional: [optional],
+                decision: grant(start, load: load), now: { start + offset })
+            XCTAssertEqual(selected, [required])
+            await stream.waitForLoads()
+            let value = await stream.payload(for: required)
+            XCTAssertEqual(value, required.id)
+            XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        }
+        final class ExpiringClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var first = true
+
+            func read() -> UInt64 {
+                lock.withLock {
+                    defer { first = false }
+                    return first ? 65 : 71
+                }
+            }
+        }
+        let clock = ExpiringClock()
+        let expired = try await stream.update(required: [required], optional: [optional],
+            decision: grant(60), now: { clock.read() })
+        XCTAssertEqual(expired, [required, optional])
+        let deferred = await stream.usage
+        XCTAssertEqual(deferred.deferredCount, 1)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        let accepted = try await stream.update(required: [required], optional: [optional],
+            decision: grant(75), now: { 85 })
+        XCTAssertEqual(accepted, [required, optional])
+        await stream.waitForLoads()
+        let prefetched = await stream.payload(for: optional)
+        XCTAssertEqual(prefetched, optional.id)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 2)
+        try await stream.update([required, optional])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 2)
+        try await stream.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
     func testTimedPressureAdmissionExpiresAndRecoversWithoutEvictingRequiredSectors() async throws {
         let shared = try budget(total: 400, resident: 400)
         var policy = try pressurePolicy(shared)

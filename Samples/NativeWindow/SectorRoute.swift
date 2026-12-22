@@ -566,7 +566,7 @@ final class SectorRoute {
     }
 
     static func verifyStreamed(measure: Bool = false, mappedGoalPack: URL? = nil,
-                               twoCellStorefront: Bool = false, feedback: Bool = false) async throws -> Data {
+                               twoCellStorefront: Bool = false, feedback: SectorFeedback.Mode? = nil) async throws -> Data {
         let replay = try await replayStreamed(measure: measure, mappedGoalPack: mappedGoalPack,
                                               twoCellStorefront: twoCellStorefront, feedback: feedback)
         let encoder = JSONEncoder()
@@ -581,7 +581,7 @@ final class SectorRoute {
     }
 
     private static func replayStreamed(measure: Bool, mappedGoalPack: URL?,
-                                       twoCellStorefront: Bool, feedback: Bool) async throws -> StreamedReplay {
+                                       twoCellStorefront: Bool, feedback: SectorFeedback.Mode?) async throws -> StreamedReplay {
         guard !twoCellStorefront || (measure && mappedGoalPack != nil) else { throw RenderError.resources }
         do {
             _ = try loadPack(sector: 0, url: packURL(for: 0), reservedBytes: 1)
@@ -597,7 +597,7 @@ final class SectorRoute {
               let device = MTLCreateSystemDefaultDevice(),
               let plan = OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 1024 * 1024) else { throw RenderError.resources }
-        var observer = feedback ? try SectorFeedback(ledger: meshBudget, tileBytes: UInt64(route.sectorBytes)) : nil
+        var observer = feedback != nil ? try SectorFeedback(ledger: meshBudget, tileBytes: UInt64(route.sectorBytes)) : nil
         var measurements = measure ? StreamedSectorMeasurements() : nil
         measurements?.recordPhase("beforeRenderer", memory: .init(device: device), logicalMeshBytes: 0, installedHandles: [])
         let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
@@ -844,6 +844,15 @@ final class SectorRoute {
             }
         }
         for _ in 0..<cycles {
+            if feedback == .prefetch {
+                guard let decision = observer?.takeDecision(),
+                      let next = try route.requests(around: 1).first(where: { $0.id == 2 }) else {
+                    throw RenderError.resources
+                }
+                let admitted = try await loads.prefetch(next, decision: decision)
+                try SectorFeedback.write(["prefetchAfter": "route-\(replayStep)", "sector": next.id,
+                                          "residentBeforeMovement": admitted])
+            }
             for _ in 0..<SectorRouteReplayTrace.stepsToMiddle { advance(right) }
             try await settle(around: 1)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {

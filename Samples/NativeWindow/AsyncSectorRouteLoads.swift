@@ -1,5 +1,6 @@
 import AegisCore
 import AegisMetal
+import Dispatch
 
 struct SectorRouteMesh: Equatable, Sendable {
     typealias Lane = WorldSectorGeneration<SceneMeshResourceTable.Entry, ClosedRange<Double>, WalkabilityTile>
@@ -92,6 +93,38 @@ final class AsyncSectorRouteLoads {
               snapshot.resident.estimatedByteCount == usage.residentBytes else {
             throw RenderError.badCommand("Sector reservations did not settle to the requested window")
         }
+    }
+
+    /// Offscreen replay only. The next window will require this generation.
+    /// Keep the mirror unchanged until that handoff, even if the load finishes early.
+    func prefetch(_ next: Stream.Request, decision: OptionalWorkOrchestrator.Coordinator.Decision) async throws -> Bool {
+        guard settled, work == nil, applied == desired, ready[next.id] == nil,
+              desired.count == ready.count else { throw RenderError.resources }
+        let required = desired
+        guard await stream.payload(for: next) == nil else { throw RenderError.resources }
+        func permitsLoad() -> Bool {
+            let grant = decision.plan.streamingPressureDecision(atMonotonicTimeNanoseconds: DispatchTime.now().uptimeNanoseconds)
+            guard case let .allow(limit) = grant.optionalAdmission else { return false }
+            return limit >= UInt64(next.residentBytes)
+        }
+        let permittedBefore = permitsLoad()
+        let target = try await stream.update(required: required, optional: [next], decision: decision,
+                                             now: { DispatchTime.now().uptimeNanoseconds })
+        let usage = await stream.usage
+        let admitted = target.contains(next) && usage.deferredCount == 0
+        // The decision can expire during the actor hop but cannot regain freshness.
+        guard admitted ? permittedBefore : !permitsLoad() else { throw RenderError.resources }
+        await stream.waitForLoads()
+        let resident = await stream.payload(for: next) != nil
+        guard desired == required, ready[next.id] == nil, resident == admitted,
+              budget.snapshot.liveLeaseCount == required.count + (resident ? 1 : 0) else { throw RenderError.resources }
+        for request in required {
+            guard let payload = await stream.payload(for: request), payload == ready[request.id] else {
+                throw RenderError.badCommand("Prefetch displaced a required sector")
+            }
+        }
+        applied = target
+        return resident
     }
 
     func finishPoll() async { await work?.value }

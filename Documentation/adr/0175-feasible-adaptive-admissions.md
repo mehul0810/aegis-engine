@@ -175,3 +175,30 @@ These are shadow decisions. They never change mandatory sector loads,
 reserve the optional tile or launch workers. They do not establish disk
 throughput, system memory pressure, energy use, visible presentation,
 whole-route CPU cost or a performance qualification.
+
+### Applying the grant to an optional sector
+
+Use `aegis-demo --streamed-sector-route-report --prefetch` instead of
+`--feedback` to exercise one real stream owner. Before each of eight
+outbound trips, keep sectors 0 and 1 required and request sector 2 as
+an optional 512-byte generation. Submit the latest decision once. Pass
+a nonblocking clock using the same timebase to `WorldSectorStream.update`.
+The stream checks the issue time and grant expiry on its actor before
+selection and again before each new optional reservation. Returned targets
+can include deferred selections. Optional requests that could not start
+during this update need a new decision. Completion of a required load
+cannot grant a delayed reservation. Required loads keep scheduling.
+The payload ledger still enforces reservations. The renderer
+ledger supplies a pressure signal only. Never add overlapping usage totals.
+
+The replay waits offscreen for each admitted load. It checks the grant
+before and after the actor hop, validates retained required payloads and
+lease counts, and keeps sector 2 out of the visible set until the normal
+handoff. Denial or expiry leaves the ordinary required load at the next
+seam. An admitted load that fails validation fails this diagnostic.
+Compare all 33 frame digests and the eight additional stderr outcomes
+using `DemoArgumentsTest.test_streamed_sector_prefetch` with `--with-metal`.
+The mix of grants depends on the measured run. Use
+`WorldSectorStreamTests.testMeasuredGrantAtActorAdmissionPreservesRequiredAndReleasesPrefetch`
+for fixed early, expired, pressure, recovery and release controls. This
+does not measure latency savings or change interactive scheduling.

@@ -274,6 +274,11 @@ extension OptionalWorkOrchestrator {
             public let renderOffer: RenderOffer?
             fileprivate let issuedAt: UInt64
 
+            func streamingPressure(at now: UInt64) -> ResourcePressurePolicy.Decision {
+                let pressure = plan.streamingPressureDecision(atMonotonicTimeNanoseconds: now)
+                return now >= issuedAt ? pressure : pressure.deferringAllOptionalWorkForUnavailableTelemetry()
+            }
+
             /// CPU headroom only. The scheduler owns slots and physics owns pool selection.
             public func allowsPhysicsWorkers(atMonotonicTimeNanoseconds now: UInt64) -> Bool {
                 now >= issuedAt && bottleneck == .none && plan.allowsSimulationDetail(atMonotonicTimeNanoseconds: now)

@@ -941,6 +941,31 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(row["workerHeadroom"], admitted)
             self.assertEqual(row["optionalTileBytes"], 512 if admitted else 0)
 
+    @unittest.skipUnless(WITH_METAL, "requires a Metal device")
+    def test_streamed_sector_prefetch(self):
+        command = [str(DEMO), "--streamed-sector-route-report"]
+        rejected = subprocess.run(command + ["--feedback", "--prefetch"], capture_output=True, timeout=10)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"Usage:", rejected.stderr)
+        baseline = subprocess.run(command, check=True, capture_output=True, timeout=10)
+        result = subprocess.run(command + ["--prefetch"], check=True, capture_output=True, timeout=10)
+        report = json.loads(result.stdout)
+        frames = streamed_route_frames(report)
+        self.assertEqual(frames, streamed_route_frames(json.loads(baseline.stdout)))
+        rows = [json.loads(line) for line in result.stderr.splitlines() if line.startswith(b'{')]
+        self.assertEqual(len(rows), 41)
+        for index, (frame, _) in enumerate(frames):
+            row = rows.pop(0)
+            self.assertEqual(row["routeFrameId"], frame)
+            if index % 4 == 0 and index < 32:
+                outcome = rows.pop(0)
+                self.assertEqual(outcome["prefetchAfter"], frame)
+                self.assertEqual(outcome["sector"], 2)
+                self.assertIsInstance(outcome["residentBeforeMovement"], bool)
+                if outcome["residentBeforeMovement"]:
+                    self.assertEqual(row["optionalTileBytes"], 512)
+        self.assertFalse(rows)
+
     @unittest.skipUnless(WITH_METAL or os.environ.get("GITHUB_ACTIONS") == "true", "requires a Metal device")
     def test_streamed_sector_measurement_schema(self):
         def replay():
