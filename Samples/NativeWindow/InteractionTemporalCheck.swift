@@ -45,14 +45,7 @@ func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State],
         let output = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
             pass: pass, frame: frame, scaler: scaler, cameraCutEpoch: tick < 7 ? 0 : 1)
         guard !glass, scaler.lastReset == reset else { throw failure }
-        try frame.withBlitCommandEncoder {
-            $0.copy(from: scaler.motion, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
-                    sourceSize: MTLSize(width: width, height: height, depth: 1), to: buffer,
-                    destinationOffset: 0, destinationBytesPerRow: width*4, destinationBytesPerImage: bytes)
-            $0.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: width, y: height, z: 0),
-                    sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: buffer,
-                    destinationOffset: bytes, destinationBytesPerRow: 256, destinationBytesPerImage: 256)
-        }
+        try copyBoardingDiagnostics(frame: frame, motion: scaler.motion, output: output, buffer: buffer)
         try frame.submit()
         try frame.waitUntilCompleted()
         guard frame.status == .completed else { throw failure }
@@ -87,4 +80,19 @@ func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State],
     try check(8, 4, reset: true)
     try check(9, 5)
     print("Temporal boarding moving pixels", counts)
+}
+
+/// Keep the synchronous Metal copies outside the nested main-actor replay closure.
+private func copyBoardingDiagnostics(frame: SceneSnapshotFrame, motion: any MTLTexture,
+                                     output: any MTLTexture, buffer: any MTLBuffer) throws {
+    let width = motion.width, height = motion.height
+    let bytes = width * height * 4
+    try frame.withBlitCommandEncoder {
+        $0.copy(from: motion, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                sourceSize: MTLSize(width: width, height: height, depth: 1), to: buffer,
+                destinationOffset: 0, destinationBytesPerRow: width*4, destinationBytesPerImage: bytes)
+        $0.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: width, y: height, z: 0),
+                sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: buffer,
+                destinationOffset: bytes, destinationBytesPerRow: 256, destinationBytesPerImage: 256)
+    }
 }
