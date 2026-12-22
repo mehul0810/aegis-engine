@@ -107,6 +107,77 @@ public final class HDRTemporalRevealPass {
                 votes += mask.read(uint2(clamp(int2(p)+int2(x,y),int2(0),limit))).r > 0.5h;
         return votes >= 5;
     }
+    // Integrate the linear reconstruction over a half-texel output pixel.
+    // For offset t from the nearest input center, the right tent contributes
+    // the mean of max(0,x) over [t-1/4,t+1/4]. The left tent is symmetric.
+    float tentRight(float t) {
+        float a = max(0.f,t+0.25f);
+        float b = max(0.f,t-0.25f);
+        return a*a-b*b;
+    }
+    float3 footprintWeights(float t) {
+        float l = tentRight(-t), r = tentRight(t);
+        return float3(l,1.f-l-r,r);
+    }
+    // Only consider the footprint after the existing mask or depth-matched
+    // recovery admits this pixel. Measure how much of the depth range is
+    // actually crossed by the bilinear sample, separately from its box.
+    bool resolveEdge(texture2d<float,access::sample> input, depth2d<float,access::read> depth,
+                     texture2d<half,access::read> motion, float2 uv, float3 current,
+                     float3 temporal, thread float3& result) {
+        int2 limit = int2(input.get_width(),input.get_height()) - 1;
+        int2 base = int2(floor(uv));
+        float2 offset = fract(uv)-0.5f;
+        float3 wx = footprintWeights(offset.x), wy = footprintWeights(offset.y);
+        float2 vmin = float2(65504.f), vmax = -vmin;
+        float3 low = float3(65504.f), high = -low;
+        float3 integral = 0.f;
+        float nearZ = 1.f, farZ = 0.f;
+        float mean = 0.f, square = 0.f;
+        float center = depth.read(uint2(clamp(base,int2(0),limit)));
+        for (int y = 0; y < 3; ++y) {
+            for (int x = 0; x < 3; ++x) {
+                float w = wx[x]*wy[y];
+                if (w <= 0.f) continue;
+                int2 delta = int2(x-1,y-1);
+                uint2 tap = uint2(clamp(base+delta,int2(0),limit));
+                float z = depth.read(tap);
+                float2 velocity = float2(motion.read(tap).xy);
+                if (!isfinite(z) || z < 0.f || z > 1.f || !all(isfinite(velocity))) return false;
+                nearZ = min(nearZ,z);
+                farZ = max(farZ,z);
+                vmin = min(vmin,velocity);
+                vmax = max(vmax,velocity);
+                float3 color = input.read(tap).rgb;
+                integral += color*w;
+                low = min(low,color);
+                high = max(high,color);
+                // Center the moments to avoid cancellation near the far plane.
+                float2 weights = max(0.f,1.f-abs(float2(delta)-offset));
+                float point = weights.x*weights.y;
+                mean += point*(z-center);
+                square += point*(z-center)*(z-center);
+            }
+        }
+        float span = farZ-nearZ;
+        if (span <= (1.f-nearZ)/64.f) return false;
+        float confidence = 1.f-smoothstep(3.f,5.f,length(vmax-vmin));
+        if (depthBin(farZ) <= depthBin(nearZ)+1) {
+            // A shallow step can be smaller than a history bin. At most
+            // span²/4 variance is possible for a bounded distribution.
+            float coverage = saturate(4.f*(square-mean*mean)/(span*span));
+            float gain = confidence*(0.5f+0.5f*coverage);
+            result = clamp(mix(current,temporal,gain),low,high);
+        } else {
+            // Project onto the current-frame segment without extrapolation.
+            float3 delta = integral-current;
+            float energy = dot(delta,delta);
+            float agreement = dot(temporal-current,delta);
+            float amount = energy > 1e-10f ? saturate(agreement/energy) : 0.f;
+            result = current+confidence*amount*delta;
+        }
+        return true;
+    }
     kernel void storeReveal(texture2d<half,access::read> mask [[texture(0)]],
         depth2d<float,access::read> depth [[texture(1)]], texture2d<uint,access::write> history [[texture(2)]],
         uint2 p [[thread_position_in_grid]]) {
@@ -125,6 +196,7 @@ public final class HDRTemporalRevealPass {
         float2 center = (float2(p)+0.5f)*0.5f;
         float2 uv = center + shifts.xy;
         uint2 q = uint2(clamp(uv,0.f,size-1.f));
+        constexpr sampler linearPixel(coord::pixel, address::clamp_to_edge, filter::linear);
         bool exposed = supported(mask,q);
         float2 old = center + float2(motion.read(q).xy) + shifts.zw;
         bool recovering = false;
@@ -137,9 +209,12 @@ public final class HDRTemporalRevealPass {
         }
         if (!exposed && !recovering) { output.write(temporal,p); return; }
 
-        constexpr sampler linearPixel(coord::pixel, address::clamp_to_edge, filter::linear);
         float3 current = input.sample(linearPixel,uv).rgb;
         float3 result;
+        if (resolveEdge(input,depth,motion,uv,current,float3(temporal.rgb),result)) {
+            output.write(half4(half3(result),temporal.a),p);
+            return;
+        }
         if (recovering) {
             // Repeated rejections include persistent high-contrast edges.
             // Retain more of the scaler's own reactive reconstruction there.

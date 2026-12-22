@@ -77,9 +77,9 @@ The serial `HDRTemporalRevealPass` reads the current HDR source, temporal
 output, motion, standard Metal depth and reactive mask on the same command.
 Only marked pixels with at least five marked samples in their edge-clamped
 3×3 neighborhood start a correction and populate the recovery history.
-A previously supported pixel can still receive one recovery blend when
-its current mask is clear or sparse. At fresh rejects reconstruct from
-the jitter-aligned source with
+A previously supported pixel can still receive one recovery frame when
+its current mask is clear or sparse. For a single depth layer at fresh
+rejects reconstruct from the jitter-aligned source with
 bilinear filtering and a bounded five-tap sharpening filter. Scale the
 detail term by the larger of 4f(1−f) on the two axes, where f is the
 fractional offset between adjacent input centers after jitter. An exact
@@ -92,6 +92,44 @@ Matching within one bin allows a 50% temporal contribution, or 75% where
 the scaler already treated a persistent edge as reactive. Stable pixels
 and reset frames pass through unchanged. The temporal scaler retains its
 own internal history. After an abandoned command discard the pass.
+
+At a depth boundary, sharpening a bilinear point sample can amplify
+the wrong layer. For an admitted rejection or recovery, inspect the
+positive-weight taps of the output pixel. Keep the original correction
+for invalid taps or depth span at most (1 − nearest depth)/64. No
+neighboring mark alone can start a correction.
+
+For a shallow step within one history bin of the nearest tap, blend
+the bilinear point sample with the scaler and clamp each channel to
+the tap range. Use the depth variance under the bilinear weights to
+distinguish interpolation across layers from an edge merely touching
+the footprint. Divide by the maximum variance (depth span squared
+over four) and clamp to [0,1]. The scaler weight ranges from half
+at zero variance to one at maximum variance.
+
+For a larger depth step, project the scaler's RGB onto the segment
+between the bilinear point sample and its integral over the output
+pixel. Use the point sample if the scaler disagrees with the direction
+of change or the squared segment length is at most 1e−10. This limits
+foreground bleed and keeps unrelated history colors out of the result.
+
+In both cases, fade the correction toward the point sample as motion
+diverges. Measure the diagonal of the taps’ motion bounding box in
+input pixels. Use a smoothstep from three pixels (the footprint's
+maximum support width) to five (one more texel on each side). These
+heuristics were developed on the moving slats. They require separate
+testing with other trajectories, geometry and devices.
+
+For each axis, measure the offset t from the nearest input texel center
+after jitter. The half-texel output footprint gives the next texel weight
+`max(t + 0.25, 0)² − max(t − 0.25, 0)²`. Reflect t for the previous
+texel and assign the remainder to the center. Multiply axis weights
+for at most nine clamped taps. At a center the weights are 1/16,
+14/16 and 1/16. Halfway between centers each side contributes 1/2.
+Keep the scaler's alpha. This estimates coverage from existing samples.
+It cannot recover geometry missed by all input samples, and steep slopes
+can trigger the depth heuristic. Run both moving edge layouts below
+and the boarding comparison alongside the original two fixtures.
 
 The history texture and separate RGBA16Float result add 33 logical bytes
 per input pixel. The comparison also charges the additional output readback
@@ -157,3 +195,11 @@ same convergence limit. This costs another 1,024 offscreen renders per
 measured tick. It does not enlarge the candidate tolerance. The two
 layouts share rasterization, textures and lighting. Agreement alone cannot
 detect a common rendering error. Report the two commands separately.
+
+For a phase check, append `--phase 0`, `--phase 1`, `--phase 2` or
+`--phase 3` after `--stratified`. These select top left, top right,
+bottom left and bottom right respectively. The default remains phase 3.
+Each command uses one fixed phase for all ticks and reports its own
+mask fingerprint, reference convergence, error and exit status. Compare
+all four before making a claim about the full block. A passing phase
+cannot compensate for a failure or withheld reference in another.

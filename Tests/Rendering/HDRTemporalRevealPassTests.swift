@@ -56,7 +56,8 @@ final class HDRTemporalRevealPassTests: XCTestCase {
         let buffer = try XCTUnwrap(device.makeBuffer(length: 256, options: .storageModeShared))
         var lastOutput: (any MTLTexture)?
         func draw(_ column: Int?, shift: Float = 0, shiftY: Float = 0, velocity: Float = 0,
-                  cut: Bool = false, z: Double = 0.25, thin: Bool = false) throws -> [SIMD4<Float16>] {
+                  cut: Bool = false, z: Double = 0.25, thin: Bool = false,
+                  splitDepth: Bool = false, rightDepth: Float = 0.875, rightMotion: Float? = nil) throws -> [SIMD4<Float16>] {
             var flags = [UInt8](repeating: 0, count: 32)
             if let column {
                 for i in flags.indices where i % 8 == column || (!thin && i % 8 == column - 1) {
@@ -64,7 +65,9 @@ final class HDRTemporalRevealPassTests: XCTestCase {
                 }
             }
             fill(mask, flags)
-            fill(motion, Array(repeating: SIMD2<Float16>(Float16(velocity), 0), count: 32))
+            fill(motion, (0..<32).map { i in
+                SIMD2<Float16>(Float16(i % 8 < 3 ? velocity : (rightMotion ?? velocity)), 0)
+            })
             let command = try XCTUnwrap(queue.makeCommandBuffer())
             let clear = MTLRenderPassDescriptor()
             clear.depthAttachment.texture = depth
@@ -72,6 +75,18 @@ final class HDRTemporalRevealPassTests: XCTestCase {
             clear.depthAttachment.storeAction = .store
             clear.depthAttachment.clearDepth = z
             try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: clear)).endEncoding()
+            if splitDepth {
+                let staging = try XCTUnwrap(device.makeBuffer(length: 4 * 256, options: .storageModeShared))
+                let values = staging.contents().bindMemory(to: Float.self, capacity: 256)
+                for y in 0..<4 {
+                    for x in 0..<8 { values[y * 64 + x] = x < 3 ? 0.25 : rightDepth }
+                }
+                let upload = try XCTUnwrap(command.makeBlitCommandEncoder())
+                upload.copy(from: staging, sourceOffset: 0, sourceBytesPerRow: 256, sourceBytesPerImage: 1024,
+                            sourceSize: MTLSize(width: 8, height: 4, depth: 1), to: depth,
+                            destinationSlice: 0, destinationLevel: 0, destinationOrigin: .init())
+                upload.endEncoding()
+            }
             let result = try XCTUnwrap(pass.encode(source: input, reconstructed: raw, motion: motion,
                 reactive: mask, depth: depth, jitter: [shift, shiftY], reset: cut, command: command))
             lastOutput = result
@@ -128,5 +143,51 @@ final class HDRTemporalRevealPassTests: XCTestCase {
         XCTAssertEqual(try draw(nil, cut: true), unchanged)
         // Quarter-texel offset gives 2.25 plus 75% of a 1/32 correction.
         XCTAssertEqual(try draw(2, shiftY: 0.25)[5].x, 2.2734375)
+
+        // At the same aligned sample, a depth boundary between columns 2 and 3
+        // calls for the box integral of the piecewise linear row. Its two
+        // half intervals have means 1.75 and 2.125, giving 1.9375.
+        XCTAssertEqual(try draw(2, cut: true, splitDepth: true), unchanged)
+        XCTAssertEqual(try draw(nil, splitDepth: true), unchanged)
+        XCTAssertEqual(try draw(2, thin: true, splitDepth: true), unchanged)
+        let edge = try draw(2, shift: -0.25, shiftY: 0.25, splitDepth: true)
+        // The scaler predicts more red, opposing the integral. Preserve
+        // the point sample instead of pulling it toward a darker layer.
+        XCTAssertEqual(edge[5], [2, 2, 1, 0.5])
+        XCTAssertEqual(edge[6], rawColor)
+        XCTAssertEqual(edge[7], rawColor)
+        XCTAssertEqual(try draw(nil, cut: true), unchanged)
+        XCTAssertEqual(try draw(2, splitDepth: true)[6], rawColor)
+        XCTAssertEqual(try draw(3, shift: 0.25, splitDepth: true)[5], [2.5, 2, 1, 0.5])
+        // When the scaler agrees, clamp to the integral or retain its
+        // fractional projection. Other channels cannot leak into the result.
+        for (red, expected): (Float16, Float16) in [(1, 1.9375), (1.96875, 1.96875)] {
+            fill(raw, Array(repeating: SIMD4<Float16>(red, 12, 14, 0.5), count: 128))
+            let supported = try draw(2, shift: -0.25, shiftY: 0.25, splitDepth: true)
+            XCTAssertEqual(supported[5], [expected, 2, 1, 0.5])
+        }
+
+        // A shallow step is inside one depth bin. Only the box touches
+        // the step at the center. Halfway across it, point variance is
+        // maximal and the scaler contribution clamps to the tap range.
+        fill(raw, Array(repeating: SIMD4<Float16>(1.5, 12, 14, 0.5), count: 128))
+        let shallow = try draw(3, shift: -0.25, splitDepth: true, rightDepth: 0.27)
+        XCTAssertEqual(shallow[5], [1.75, 2, 1, 0.5])
+        XCTAssertEqual(shallow[6], [2, 2, 1, 0.5])
+        let separating = try draw(3, shift: -0.25, splitDepth: true, rightDepth: 0.27, rightMotion: 5)
+        XCTAssertEqual(separating[5], [2, 2, 1, 0.5])
+        XCTAssertEqual(separating[6], [2.5, 2, 1, 0.5])
+        let fastEdge = try draw(3, shift: -0.25, splitDepth: true, rightMotion: 5)
+        XCTAssertEqual(fastEdge[5], [2, 2, 1, 0.5])
+
+        // Unclamped samples distinguish variance weighting from a fixed
+        // mix. At 3.5 px of motion spread, smoothstep retains 27/32.
+        fill(raw, Array(repeating: SIMD4<Float16>(2.25, 12, 14, 0.5), count: 128))
+        let half = try draw(3, shift: -0.25, splitDepth: true, rightDepth: 0.27)
+        XCTAssertEqual(half[6].x, 2.25)
+        let partial = try draw(3, shift: -0.25, splitDepth: true, rightDepth: 0.27, rightMotion: 3.5)
+        XCTAssertEqual(partial[6].x, 2.2890625)
+        let quarter = try draw(3, splitDepth: true, rightDepth: 0.27)
+        XCTAssertEqual(quarter[6].x, 2.3125)
     }
 }

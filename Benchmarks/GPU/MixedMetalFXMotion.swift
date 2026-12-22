@@ -23,7 +23,7 @@ private func movingSlats(_ handle: SceneMeshResourceTable.Handle) throws -> Scen
 }
 
 @available(macOS 14.4, *)
-private func movingReveals(_ frame: MixedFXCapture, previous: [SIMD4<Float16>]) throws -> [Int] {
+private func movingReveals(_ frame: MixedFXCapture, previous: [SIMD4<Float16>], phase: Int) throws -> [Int] {
     let width = MixedFXHarness.width, height = MixedFXHarness.height
     var pixels = [Int]()
     for i in frame.engineMotion.indices {
@@ -42,13 +42,15 @@ private func movingReveals(_ frame: MixedFXCapture, previous: [SIMD4<Float16>]) 
         guard frame.reactive[i / width * MixedFXHarness.reactiveStride + i % width] == 255 else {
             throw RenderError.badCommand("Missing moving reveal rejection at input pixel \(i)")
         }
-        pixels.append((i / width * 2 + 1) * width * 2 + i % width * 2 + 1)
+        pixels.append((i / width * 2 + phase / 2) * width * 2 + i % width * 2 + phase % 2)
     }
     guard pixels.count > 100 else { throw RenderError.badCommand("Insufficient moving reveals") }
     return pixels
 }
 
-func runMixedFXMotion(stratified: Bool) throws {
+func runMixedFXMotion(stratified: Bool, phase: Int = 3) throws {
+    guard (0...3).contains(phase) else { throw BenchmarkError.invalidArguments }
+    print("Output phase", phase, "of 2×2 in row-major order")
     let pattern: MixedFXPattern = stratified ? .interleaved : .cartesian
     if stratified {
         for grid in [4, 8, 16, 32] {
@@ -88,7 +90,7 @@ func runMixedFXMotion(stratified: Bool) throws {
         defer { previous = frame.color }
         guard tick >= 3 else { continue }
         guard paired > 100 else { throw RenderError.badCommand("Insufficient valid motion pairs") }
-        let pixels = try movingReveals(frame, previous: previous)
+        let pixels = try movingReveals(frame, previous: previous, phase: phase)
         let path = try measureReferencePathFootprint(device: device, layout: layout, material: material,
                                                      table: table, snapshot: scene, revealed: pixels)
         let oracle = try MixedFXImageReference(renderer: harness.renderer, width: width * 2, height: height * 2,
