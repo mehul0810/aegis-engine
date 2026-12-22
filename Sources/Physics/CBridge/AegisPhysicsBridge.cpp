@@ -1,6 +1,6 @@
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
-#include <Jolt/Core/JobSystemThreadPool.h>
+#include "PhysicsJobPool.h"
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyLock.h>
@@ -30,7 +30,6 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
-#include <thread>
 #include <sys/mman.h>
 #include <unordered_map>
 #include <vector>
@@ -247,12 +246,17 @@ static void reserveJobPage(JobSystem &jobs) {
 // Each pool belongs to exactly one serialized world. Bound all pools together.
 static std::atomic<uint32_t> reserved_workers{0};
 static constexpr uint32_t maximum_workers = 4;
+// Allow 20 initial job sites (19 in the pinned Update) and one CCD
+// batch. Each fits a JobHandleArray. Each extra collision job consumes
+// at least one newly processed active body. No soft bodies or side jobs.
+static_assert(collision_steps == 1 &&
+              21 * PhysicsUpdateContext::cMaxConcurrency + maximum_bodies < cMaxPhysicsJobs);
 static_assert(aegis::JoltUpdateReserve::capacity >= 2 * (maximum_active_worlds + maximum_workers));
 static_assert(aegis::JoltUpdateReserve::bytes >= maximum_bodies * sizeof(Vec3));
 struct PhysicsWorkers {
     aegis::JoltTreePage &treePage;
     explicit PhysicsWorkers(aegis::JoltTreePage &page) : treePage(page) {}
-    std::unique_ptr<JobSystemThreadPool> pool;
+    std::unique_ptr<aegis::PhysicsJobPool> pool;
     uint32_t count = 0;
 
     uint32_t waiting = 0;
@@ -297,36 +301,16 @@ struct PhysicsWorkers {
         }
         try {
             aegis::JoltAdmissionScope admission;
-            pool = std::make_unique<JobSystemThreadPool>();
-            pool->SetThreadInitFunction([this](int index) {
-                aegis::JoltTreePage::bind(&treePage);
-                aegis::JoltUpdateReserve::setWorker(index);
-            });
-            pool->SetThreadExitFunction([](int index) {
-                aegis::JoltUpdateReserve::clearWorker(index);
-                aegis::JoltTreePage::bind(nullptr);
-            });
-            // The pinned debug destructor assumes initialized barriers. Fund
-            // the private array (including its cookie) before Init sets its
-            // count. Both arm64 layouts are checked against ADR 0090.
-            static_assert(cMaxPhysicsBarriers == 8 && JPH_CACHE_LINE_SIZE == 64);
-            constexpr size_t barrierArrayBytes = 133184;
-            aegis::JoltPrepaidStorage startup;
-            startup.reserve(barrierArrayBytes, JPH_CACHE_LINE_SIZE);
-            startup.reserve(sizeof(void *)); // one job page table entry
-            // StopThreads skips freeing the queue heads if no thread started.
-            // Prepay both arrays before allowing Jolt to take either one.
-            startup.reserve(count * sizeof(std::atomic<uint>));
-            startup.reserve(count * sizeof(std::thread));
-            aegis::JoltPrepaidStorage::Scope scope(startup);
-            pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, 0);
-            reserveJobPage(*pool);
-            pool->SetNumThreads(int(count));
-            if (!startup.consumed()) throw std::bad_alloc();
+            auto candidate = std::make_unique<aegis::PhysicsJobPool>(treePage, count);
+            reserveJobPage(*candidate);
+            if (!candidate->start()) {
+                candidate.reset(); // Join the successful prefix before returning slots.
+                release();
+                return;
+            }
+            pool = std::move(candidate);
         } catch (...) {
-            pool.reset();
-            reserved_workers.fetch_sub(count, std::memory_order_relaxed);
-            count = 0;
+            release();
         }
     }
 };

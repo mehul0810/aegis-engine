@@ -2,6 +2,9 @@
 // without introducing a production hook or issuing billions of handles.
 #include <sys/mman.h>
 #include <atomic>
+#include <pthread.h>
+#include <cerrno>
+#include <thread>
 // Supply a refusing allocator beneath the bridge in this executable only.
 // Never change the installed table while worlds are live.
 #include <Jolt/Jolt.h>
@@ -45,7 +48,43 @@ static void installTestDefaults() {
     };
 }
 }
+// Substitute only the private adapter's POSIX calls. A denied launch never
+// creates an invalid thread object or invokes a fatal Jolt semaphore path.
+static thread_local unsigned denyNative;
+static std::atomic<int> liveSignals{0}, liveThreads{0};
+static bool nativeRefusal() { return denyNative && --denyNative == 0; }
+static int createSignal(pthread_cond_t *c, const pthread_condattr_t *a) {
+    if (nativeRefusal()) return EAGAIN;
+    int result = pthread_cond_init(c, a);
+    if (!result) ++liveSignals;
+    return result;
+}
+static int destroySignal(pthread_cond_t *c) {
+    int result = pthread_cond_destroy(c);
+    if (!result) --liveSignals;
+    return result;
+}
+static int launchWorker(pthread_t *t, const pthread_attr_t *a, void *(*run)(void *), void *arg) {
+    if (nativeRefusal()) return EAGAIN;
+    int result = pthread_create(t, a, run, arg);
+    if (!result) ++liveThreads;
+    return result;
+}
+static int joinWorker(pthread_t t, void **value) {
+    int result = pthread_join(t, value);
+    if (!result) --liveThreads;
+    return result;
+}
 #define RegisterDefaultAllocator installTestDefaults
+#define pthread_cond_init createSignal
+#define pthread_cond_destroy destroySignal
+#define pthread_create launchWorker
+#define pthread_join joinWorker
+#include "../Sources/Physics/CBridge/PhysicsJobPool.h"
+#undef pthread_cond_init
+#undef pthread_cond_destroy
+#undef pthread_create
+#undef pthread_join
 static bool denyMapping = false, denyAccess = false;
 #define mmap(...) (denyMapping ? MAP_FAILED : ::mmap(__VA_ARGS__))
 #define mprotect(...) (denyAccess ? -1 : ::mprotect(__VA_ARGS__))
@@ -252,7 +291,7 @@ static bool poolRequests() {
     return true;
 }
 
-static bool adaptiveRefusal(unsigned request) {
+static bool adaptiveRefusal(unsigned request, unsigned native = 0, unsigned workers = 2) {
     jobPages = 0;
     AegisPhysicsWorldOwner world(aegis_physics_create(4, {0, -10, 0}, nullptr));
     AegisPhysicsWorldOwner reference(aegis_physics_create(4, {0, -10, 0}, nullptr));
@@ -266,15 +305,17 @@ static bool adaptiveRefusal(unsigned request) {
     for (unsigned tick = 1; tick <= 121; ++tick) {
         // The first promotion is denied. The second must recover normally.
         trackingPool = tick == 60;
+        denyNative = trackingPool ? native : 0;
         denyJobPage = trackingPool && request == 6;
         denyRequest = trackingPool && !denyJobPage ? request : 0;
         uint32_t used = UINT32_MAX;
-        const auto result = aegis_physics_step_adaptive(world.get(), 1.0f / 60, 2, 1, &used);
+        const auto result = aegis_physics_step_adaptive(world.get(), 1.0f / 60, workers, 1, &used);
         trackingPool = false;
-        const unsigned expectedPages = 2 + (request == 6 && tick >= 60) + (tick >= 120);
-        if (result || denyRequest || denyJobPage || poolBalance
+        const unsigned expectedPages = 2 + ((request == 6 || native > 2) && tick >= 60) + (tick >= 120);
+        if (result || denyRequest || denyJobPage || denyNative || poolBalance
+            || liveThreads != int(used) || liveSignals != (used ? 2 : 0)
             || aegis_physics_step(reference.get(), 1.0f / 60)
-            || used != (tick < 120 ? 0u : 2u) || reserved_workers.load() != used
+            || used != (tick < 120 ? 0u : workers) || reserved_workers.load() != used
             || jobPages != expectedPages || aegis::JoltAdmissionScope::checking()) return false;
         AegisPhysicsTransform a{}, b{};
         if (!aegis_physics_transform(world.get(), id, &a)
@@ -284,13 +325,52 @@ static bool adaptiveRefusal(unsigned request) {
     }
     world.reset();
     reference.reset();
-    return !reserved_workers.load() && !active_worlds.load();
+    return !reserved_workers.load() && !active_worlds.load() && !liveThreads && !liveSignals;
 }
 
 static bool workerAdmission() {
     for (unsigned request = 1; request <= 6; ++request)
         if (!adaptiveRefusal(request)) return false;
     return true;
+}
+
+static bool nativeAdmission() {
+    for (unsigned count = 1; count <= maximum_workers; ++count)
+        for (unsigned stage = 1; stage <= count + 2; ++stage)
+            if (!adaptiveRefusal(0, stage, count)) return false;
+    return true;
+}
+
+static bool jobDrain() {
+    aegis::JoltTreePage page(0);
+    PhysicsWorkers workers(page);
+    workers.configure(4);
+    if (!workers.pool) return false;
+    auto &pool = *workers.pool;
+    auto *barrier = pool.CreateBarrier();
+    std::atomic<unsigned> executed{0};
+    // Saturate one page with dependent handles, release them as a batch,
+    // and reuse the same barrier after every job has dropped its queue ref.
+    for (unsigned round = 1; round <= 3; ++round) {
+        std::vector<JobHandle> handles;
+        for (unsigned i = 0; i < cMaxPhysicsJobs; ++i)
+            handles.push_back(pool.CreateJob("batch", Color::sBlue, [&] { ++executed; }, 1));
+        if (pool.CreateJob("excess", Color::sBlue, [] {}, 1).IsValid()) return false;
+        barrier->AddJobs(handles.data(), cMaxPhysicsJobs);
+        JobHandle::sRemoveDependencies(handles.data(), cMaxPhysicsJobs);
+        pool.WaitForJobs(barrier);
+        if (executed != round * cMaxPhysicsJobs) return false;
+    }
+    auto parent = pool.CreateJob("parent", Color::sBlue, [&] {
+        auto child = pool.CreateJob("child", Color::sBlue, [&] { ++executed; }, 1);
+        barrier->AddJob(child);
+        child.RemoveDependency();
+    }, 1);
+    barrier->AddJob(parent);
+    parent.RemoveDependency();
+    pool.WaitForJobs(barrier);
+    pool.DestroyBarrier(barrier);
+    return executed == 3 * cMaxPhysicsJobs + 1;
 }
 
 static bool startupAdmission() {
@@ -677,6 +757,8 @@ static bool compoundAdmission() {
 int main() {
     if (!nullAdmission()) return 18;
     std::puts("Seven null allocation refusals recovered with the original world");
+    if (!nativeAdmission() || !jobDrain() || liveSignals || liveThreads || reserved_workers.load()) return 25;
+    std::puts("18 native startup refusals, 2178 serial positions matched, 6145 batch and child jobs drained");
     if (!startupAdmission()) return 20;
     std::puts("82 world and 82 clone startup refusals recovered across four capacities");
     if (!workerPageTransfer() || !incrementalPages()) return 23;
@@ -732,4 +814,5 @@ int main() {
     world.reset();
     if (active_worlds.load()) return 7;
     std::puts("Late clone refusal preserved output and source, all slots released");
+    return 0;
 }

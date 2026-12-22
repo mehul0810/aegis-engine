@@ -184,39 +184,41 @@ unpublished system. A serial failure refuses world or clone admission.
 
 ### Worker pool admission
 
-Keep the serial job system until pool startup succeeds. Under checked
-allocation on the caller, construct the pool and prepay four blocks using
-the same exact-size handoff as the collision tree. In the pinned arm64
-debug and release builds, the eight private barriers including the array
-cookie take 133,184 bytes aligned to 64. The job free list needs one
-pointer. The queue heads need one atomic unsigned per worker and the
-thread array needs one thread object per worker. Verify the barrier layout
-and allocation order whenever changing the Jolt pin, ABI or build flags.
+On macOS 14+ arm64, use the public Jolt JobSystem interface with a
+private pool for each serialized rigid world. Jolt revision
+`31563d34c249147beadee0eb61994dc3b65b57bf` aborts on dispatch semaphore
+creation failure in both its pool and barriers. Its thread array counts
+a new element before construction succeeds. Prepaying storage cannot
+make these failure paths recoverable.
 
-Initialize with zero threads. Reserve the job page before starting any
-threads. Then start the requested workers using the prepaid heads and
-thread array. This ordering matters because the debug barrier destructor
-assumes initialized entries and the pinned pool skips freeing its heads
-when its thread array is empty. A refused backing allocation leaves no
-worker to join. Release the pool and worker slots and run the same tick
-on the existing serial system.
+Keep serial execution available. Reserve at most four workers across
+the process. Check both POSIX condition initializations (ready work and
+barrier progress), allocate thread handles before launch and reserve
+the job page before starting threads. Publish only a complete pool.
+On launch refusal signal shutdown, join only the successful prefix,
+then return slots. Workers enter the same tree and update allocation
+scopes as the caller. No pool survives a failed startup.
 
-The isolated control checks six backing requests and zero net blocks
-after release for each pool size from one through four. Refuse each
-request separately, require empty slots and retry. Also refuse each
-request on tick 60 of a two-worker workload. Require serial fallback,
-a successful retry on tick 120 and equal falling heights to a serial
-reference through tick 121 in all six runs.
+One serialized Update owns one reusable barrier. Workers and the caller
+drain the same FIFO. Wait for registered jobs, queued jobs and executors
+including reference release. For the pinned one-step rigid graph, bound
+20 initial job sites (19 in the pin) and one CCD batch by 32 handles
+each, plus at most
+one extra collision job per processed active body (256). This gives
+928 jobs below the 2,048-slot page. Direct excess submissions return an
+invalid handle. The solver depends on staying within the bound. Recheck
+the graph before changing dependency, body budget, collision steps or
+adding soft bodies, concurrent updates or external submitters.
 
-This covers Jolt allocator refusals only. On macOS the pinned
-`Jolt/Core/Semaphore.cpp` calls `std::abort()` if
-`dispatch_semaphore_create` returns null. Both the pool and its barriers
-construct semaphores. Prepaying storage cannot prevent that termination.
-The pinned thread array increments
-its element count before constructing each thread. If the OS or standard
-library fails during thread construction, unwinding a partially constructed
-array is outside the supported recovery path. Do not inject that failure
-in-process. General solver allocation and actual OS exhaustion remain open.
+The isolated clone control refuses each of six backing allocations
+(pool, barrier, queue, thread handles, free-list table and page) for
+one through four workers. It injects denial of either condition or
+any thread launch for each size, checks joins, releases and slot balance,
+and compares falling height with serial execution through tick 121
+including refusal at 60 and retry at 120. It exercises a full job page,
+one excess request, reuse and dependent work. These are controlled
+failures. System-wide exhaustion, failures of valid POSIX teardown
+operations and general solver recovery remain outside this contract.
 
 ### Incremental collision-tree updates
 

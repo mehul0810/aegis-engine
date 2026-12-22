@@ -50,8 +50,6 @@ public:
     JoltUpdateReserve(const JoltUpdateReserve &) = delete;
     JoltUpdateReserve &operator=(const JoltUpdateReserve &) = delete;
 
-    static void setWorker(int) noexcept { enabled = true; }
-    static void clearWorker(int) noexcept { enabled = false; }
     static bool eligible() noexcept { return enabled && !JoltAdmissionScope::checking(); }
 
     static void *borrow(size_t n) noexcept {
@@ -134,10 +132,6 @@ public:
         Scope &operator=(const Scope &) = delete;
     };
 
-    bool consumed() const noexcept {
-        for (const auto &block : blocks) if (block.pointer) return false;
-        return true;
-    }
     static bool serving() noexcept { return current != nullptr; }
     static void *take(size_t bytes, size_t alignment) noexcept {
         if (!serving()) return nullptr;
