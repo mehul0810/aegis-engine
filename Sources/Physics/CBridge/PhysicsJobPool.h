@@ -65,15 +65,19 @@ class PhysicsJobPool final : public JPH::JobSystem {
         // Each live job can become runnable once. There are at most as
         // many queue entries as slots in the same fixed-size job page.
         JPH_ASSERT(queued + count <= queue.size());
-        const auto available = sleeping > queued ? sleeping - queued : 0;
         const bool notifyCaller = waiting && !queued && count;
+        // The update caller also drains work. Avoid waking the whole pool
+        // for short dependency chains whose executor will loop back here.
+        // A submission to an idle pool must always make progress.
+        const bool wakeWorker = sleeping && count && queued + count > 2 * running
+            && !(notifyCaller && count == 1);
         for (JPH::uint i = 0; i < count; ++i) {
             batch[i]->AddRef();
             queue[(head + queued++) % queue.size()] = batch[i];
         }
         lock.unlock();
-        if (available && count) {
-            if (count > 1 && available > 1) ready.wakeAll();
+        if (wakeWorker) {
+            if (count > 2 * threads.size()) ready.wakeAll();
             else ready.wake();
         }
         if (notifyCaller) barrier->progress.wake();

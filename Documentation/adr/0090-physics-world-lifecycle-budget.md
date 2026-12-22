@@ -220,6 +220,50 @@ one excess request, reuse and dependent work. These are controlled
 failures. System-wide exhaustion, failures of valid POSIX teardown
 operations and general solver recovery remain outside this contract.
 
+### Worker wake policy
+
+In the pinned rigid graph, executors return to the queue after each job.
+Leave short chains to those executors when there are at most two queued
+jobs per running job. Otherwise signal one sleeper, or broadcast for a
+batch larger than twice the worker count. A lone job for a waiting update
+caller only needs the caller signal. Idle pools still wake for direct
+submissions. This heuristic changes neither job dependencies nor worker
+admission. Revisit it before adding blocking tasks to this private pool.
+
+For the #203 diagnostic, run `swift build -c release -j 2` and use the
+same release Jolt object and benchmark source for both builds. From the
+candidate root with a combined SwiftPM object, run the following in Bash.
+
+```bash
+set -eu
+work=$(mktemp -d)
+git archive 53808ebd6defdb417c95decb189eb0dee9cd701c Sources/Physics/CBridge | tar -x -C "$work"
+for variant in baseline candidate; do
+    bridge=Sources/Physics/CBridge
+    if [ "$variant" = baseline ]; then bridge="$work/$bridge"; fi
+    xcrun --sdk macosx clang++ -std=c++17 -O3 -DNDEBUG \
+        -I .build/checkouts/JoltPhysics -I "$bridge/include" \
+        "$bridge/AegisPhysicsBridge.cpp" Scripts/benchmark-jolt-workers.cpp \
+        .build/release/JoltPhysics.o -o "$work/$variant"
+done
+for group in 1 2 3; do
+    for variant in baseline candidate; do
+        "$work/$variant" > "$work/$variant-$group.csv"
+    done
+done
+echo "$work"
+```
+
+Use 128 falling boxes and 16 stacks of eight. Each pool size first checks
+all 220 ticks against serial transforms within 0.0001 per component.
+Each timed run warms up for 50 ticks, measures 170 at 1/240 s and checks
+the last poses and scratch bound. Pool sizes describe admission, not
+actual participation. Compare the median of 15 per-run means per cell.
+Require at least 10% lower four-worker grid cost with no cell rising
+more than 10%. Retain the distributions and peak scratch. Exclude
+instrumentation and concurrent builds from timings. These local controls
+cannot predict frame rate or select a worker count for a game.
+
 ### Incremental collision-tree updates
 
 On the pinned single collision step, Jolt selects at most one dirty layer.
