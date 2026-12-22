@@ -181,16 +181,42 @@ to 1.5 MiB on this build, separate from scratch and thread stacks.
 
 A failed page request may advance the free-list cursor. Discard the entire
 unpublished system. A serial failure refuses world or clone admission.
-A worker failure joins the new pool, releases its worker slots and keeps
-the same update on the existing serial system. The admission scope covers
-the job request on the caller only. Other pool construction allocations,
-thread startup and arbitrary solver allocations remain outside this proof.
 
-The isolated control checks both serial pages before stepping two worlds.
-It refuses the optional job page on tick 60, requires serial fallback and
-a successful two-worker retry on tick 120, and compares a falling body's
-height to the serial reference on every tick through 121. Require exactly
-the two initial pages and two promotion attempts, then no live reservations.
+### Worker pool admission
+
+Keep the serial job system until pool startup succeeds. Under checked
+allocation on the caller, construct the pool and prepay four blocks using
+the same exact-size handoff as the collision tree. In the pinned arm64
+debug and release builds, the eight private barriers including the array
+cookie take 133,184 bytes aligned to 64. The job free list needs one
+pointer. The queue heads need one atomic unsigned per worker and the
+thread array needs one thread object per worker. Verify the barrier layout
+and allocation order whenever changing the Jolt pin, ABI or build flags.
+
+Initialize with zero threads. Reserve the job page before starting any
+threads. Then start the requested workers using the prepaid heads and
+thread array. This ordering matters because the debug barrier destructor
+assumes initialized entries and the pinned pool skips freeing its heads
+when its thread array is empty. A refused backing allocation leaves no
+worker to join. Release the pool and worker slots and run the same tick
+on the existing serial system.
+
+The isolated control checks six backing requests and zero net blocks
+after release for each pool size from one through four. Refuse each
+request separately, require empty slots and retry. Also refuse each
+request on tick 60 of a two-worker workload. Require serial fallback,
+a successful retry on tick 120 and equal falling heights to a serial
+reference through tick 121 in all six runs.
+
+This covers Jolt allocator refusals only. On macOS the pinned
+`Jolt/Core/Semaphore.cpp` calls `std::abort()` if
+`dispatch_semaphore_create` returns null. Both the pool and its barriers
+construct semaphores. Prepaying storage cannot prevent that termination.
+The pinned thread array increments
+its element count before constructing each thread. If the OS or standard
+library fails during thread construction, unwinding a partially constructed
+array is outside the supported recovery path. Do not inject that failure
+in-process. General solver allocation and actual OS exhaustion remain open.
 
 ### Incremental collision-tree updates
 

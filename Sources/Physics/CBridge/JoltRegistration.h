@@ -99,17 +99,18 @@ public:
     }
 };
 
-// Synchronous storage for the initial root page or a rebuild's array pairs.
-class JoltTreeStorage {
+// Pay for a bounded group of ordinary Jolt blocks before an operation
+// that cannot safely unwind halfway through. Transfer each block once.
+class JoltPrepaidStorage {
     struct Block { void *pointer; size_t bytes, alignment; };
     Block blocks[4]{};
     size_t count = 0;
-    inline static thread_local JoltTreeStorage *current = nullptr;
+    inline static thread_local JoltPrepaidStorage *current = nullptr;
 public:
-    JoltTreeStorage() = default;
-    JoltTreeStorage(const JoltTreeStorage &) = delete;
-    JoltTreeStorage &operator=(const JoltTreeStorage &) = delete;
-    ~JoltTreeStorage() {
+    JoltPrepaidStorage() = default;
+    JoltPrepaidStorage(const JoltPrepaidStorage &) = delete;
+    JoltPrepaidStorage &operator=(const JoltPrepaidStorage &) = delete;
+    ~JoltPrepaidStorage() {
         for (auto &block : blocks) {
             if (!block.pointer) continue;
             if (block.alignment) JPH::AlignedFree(block.pointer);
@@ -125,14 +126,18 @@ public:
     }
 
     class Scope {
-        JoltTreeStorage *previous = current;
+        JoltPrepaidStorage *previous = current;
     public:
-        explicit Scope(JoltTreeStorage &storage) noexcept { current = &storage; }
+        explicit Scope(JoltPrepaidStorage &storage) noexcept { current = &storage; }
         ~Scope() { current = previous; }
         Scope(const Scope &) = delete;
         Scope &operator=(const Scope &) = delete;
     };
 
+    bool consumed() const noexcept {
+        for (const auto &block : blocks) if (block.pointer) return false;
+        return true;
+    }
     static bool serving() noexcept { return current != nullptr; }
     static void *take(size_t bytes, size_t alignment) noexcept {
         if (!serving()) return nullptr;
@@ -195,7 +200,7 @@ inline bool registerJolt() noexcept {
             static const auto freeBlock = JPH::Free;
             if (!allocate || !aligned || !reallocate || !JPH::Free || !JPH::AlignedFree) return {};
             JPH::Allocate = [](size_t n) {
-                if (auto *p = JoltTreeStorage::take(n, 0)) return p;
+                if (auto *p = JoltPrepaidStorage::take(n, 0)) return p;
                 if (auto *p = allocate(n)) return p;
                 return JoltAdmissionScope::checked(JoltUpdateReserve::borrow(n), n);
             };
@@ -205,7 +210,7 @@ inline bool registerJolt() noexcept {
                 else JoltUpdateReserve::release(i);
             };
             JPH::AlignedAllocate = [](size_t n, size_t alignment) {
-                if (auto *p = JoltTreeStorage::take(n, alignment)) return p;
+                if (auto *p = JoltPrepaidStorage::take(n, alignment)) return p;
                 if (auto *p = JoltTreePage::take(n, alignment)) return p;
                 return JoltAdmissionScope::checked(aligned(n, alignment), n);
             };

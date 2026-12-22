@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <thread>
 #include <sys/mman.h>
 #include <unordered_map>
 #include <vector>
@@ -295,6 +296,7 @@ struct PhysicsWorkers {
             }
         }
         try {
+            aegis::JoltAdmissionScope admission;
             pool = std::make_unique<JobSystemThreadPool>();
             pool->SetThreadInitFunction([this](int index) {
                 aegis::JoltTreePage::bind(&treePage);
@@ -304,8 +306,23 @@ struct PhysicsWorkers {
                 aegis::JoltUpdateReserve::clearWorker(index);
                 aegis::JoltTreePage::bind(nullptr);
             });
-            pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, int(count));
+            // The pinned debug destructor assumes initialized barriers. Fund
+            // the private array (including its cookie) before Init sets its
+            // count. Both arm64 layouts are checked against ADR 0090.
+            static_assert(cMaxPhysicsBarriers == 8 && JPH_CACHE_LINE_SIZE == 64);
+            constexpr size_t barrierArrayBytes = 133184;
+            aegis::JoltPrepaidStorage startup;
+            startup.reserve(barrierArrayBytes, JPH_CACHE_LINE_SIZE);
+            startup.reserve(sizeof(void *)); // one job page table entry
+            // StopThreads skips freeing the queue heads if no thread started.
+            // Prepay both arrays before allowing Jolt to take either one.
+            startup.reserve(count * sizeof(std::atomic<uint>));
+            startup.reserve(count * sizeof(std::thread));
+            aegis::JoltPrepaidStorage::Scope scope(startup);
+            pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, 0);
             reserveJobPage(*pool);
+            pool->SetNumThreads(int(count));
+            if (!startup.consumed()) throw std::bad_alloc();
         } catch (...) {
             pool.reset();
             reserved_workers.fetch_sub(count, std::memory_order_relaxed);
@@ -427,7 +444,7 @@ struct AegisPhysicsWorld {
     uint32_t insertions = 0;
     static constexpr uint32_t rebuildInterval = 32;
     // Called with the new record present but its body still unpublished.
-    void prepareRebuild(aegis::JoltTreeStorage &storage) const {
+    void prepareRebuild(aegis::JoltPrepaidStorage &storage) const {
         if (insertions + 1 != rebuildInterval) return;
         size_t counts[2]{};
         for (const auto &entry : bodies) ++counts[entry.second.motion != 0];
@@ -439,7 +456,7 @@ struct AegisPhysicsWorld {
     // Both callers have an assigned, unpublished ID and hold the world
     // exclusively. Layer preparation must be the last fallible operation.
     BodyInterface::AddState prepareBody(uint64_t token, BodyID &id, int motion, float mass,
-                                        uint32_t leaves, aegis::JoltTreeStorage &storage) {
+                                        uint32_t leaves, aegis::JoltPrepaidStorage &storage) {
         auto &interface = system.GetBodyInterface();
         try {
             bodies.emplace(token, Record{id, motion, mass, leaves});
@@ -452,11 +469,11 @@ struct AegisPhysicsWorld {
         }
     }
     void publishBody(BodyID &id, BodyInterface::AddState prepared, EActivation activation,
-                     aegis::JoltTreeStorage &storage) {
+                     aegis::JoltPrepaidStorage &storage) {
         aegis::JoltTreePage::Scope pageScope(treePage);
         system.GetBodyInterface().AddBodiesFinalize(&id, 1, prepared, activation);
         if (++insertions == rebuildInterval) {
-            aegis::JoltTreeStorage::Scope scope(storage);
+            aegis::JoltPrepaidStorage::Scope scope(storage);
             system.OptimizeBroadPhase();
             insertions = 0;
         }
@@ -473,9 +490,9 @@ struct AegisPhysicsWorld {
         // QuadTree destruction assumes both layers already have valid roots.
         // Prepay their shared first page before Init constructs either layer.
         {
-            aegis::JoltTreeStorage roots;
+            aegis::JoltPrepaidStorage roots;
             roots.reserve(treePageBytes, JPH_CACHE_LINE_SIZE);
-            aegis::JoltTreeStorage::Scope scope(roots);
+            aegis::JoltPrepaidStorage::Scope scope(roots);
             system.Init(limit, 0, 4096, maximum_contacts, layers, filter, pairs);
         }
         auto settings = system.GetPhysicsSettings();
@@ -623,7 +640,7 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     if (token == UINT64_MAX) return capacityFailure();
     auto &interface = world->system.GetBodyInterface();
     BodyID id;
-    aegis::JoltTreeStorage rebuild;
+    aegis::JoltPrepaidStorage rebuild;
     BodyInterface::AddState prepared;
     try {
         aegis::JoltAdmissionScope admission;
@@ -1334,7 +1351,7 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
                    !next_body.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
             if (token == UINT64_MAX) return nullptr;
             settings.mUserData = token;
-            aegis::JoltTreeStorage rebuild;
+            aegis::JoltPrepaidStorage rebuild;
             BodyID id;
             BodyInterface::AddState prepared;
             {

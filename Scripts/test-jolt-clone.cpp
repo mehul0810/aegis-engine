@@ -6,6 +6,9 @@
 // Never change the installed table while worlds are live.
 #include <Jolt/Jolt.h>
 static thread_local unsigned denyRequest, backedRequests;
+// Only count the synchronous configure/release pair on its owner thread.
+static thread_local bool trackingPool;
+static thread_local int poolBalance;
 static bool denied();
 static bool denyUpdate(size_t n);
 static bool refuseAligned(size_t bytes, size_t alignment);
@@ -13,14 +16,30 @@ namespace JPH {
 static AllocateFunction baseAllocate;
 static AlignedAllocateFunction baseAligned;
 static ReallocateFunction baseReallocate;
-static void *testAllocate(size_t n) { return denyUpdate(n) || denied() ? nullptr : baseAllocate(n); }
+static void *recordBlock(void *block) {
+    if (trackingPool && block) ++poolBalance;
+    return block;
+}
+static void *testAllocate(size_t n) {
+    return denyUpdate(n) || denied() ? nullptr : recordBlock(baseAllocate(n));
+}
 static void installTestDefaults() {
     RegisterDefaultAllocator();
     baseAllocate = Allocate;
     baseAligned = AlignedAllocate;
     baseReallocate = Reallocate;
+    static const auto baseFree = Free;
+    static const auto baseAlignedFree = AlignedFree;
+    Free = [](void *p) {
+        if (trackingPool && p) --poolBalance;
+        baseFree(p);
+    };
+    AlignedFree = [](void *p) {
+        if (trackingPool && p) --poolBalance;
+        baseAlignedFree(p);
+    };
     Allocate = testAllocate;
-    AlignedAllocate = [](size_t n, size_t a) { return refuseAligned(n, a) ? nullptr : baseAligned(n, a); };
+    AlignedAllocate = [](size_t n, size_t a) { return refuseAligned(n, a) ? nullptr : recordBlock(baseAligned(n, a)); };
     Reallocate = [](void *p, size_t old, size_t n) {
         return denied() ? nullptr : baseReallocate(p, old, n);
     };
@@ -44,7 +63,8 @@ static thread_local unsigned rebuildFallbacks;
 static thread_local uint64_t cloneRefusalToken;
 static bool denied() {
     ++backedRequests;
-    if (aegis::JoltTreeStorage::serving() && !aegis::JoltAdmissionScope::checking()) {
+    if (trackingPool && !aegis::JoltAdmissionScope::checking()) return false;
+    if (aegis::JoltPrepaidStorage::serving() && !aegis::JoltAdmissionScope::checking()) {
         ++rebuildFallbacks;
         return false;
     }
@@ -206,7 +226,33 @@ static bool updateAdmission() {
     return !active_worlds.load() && !reserved_workers.load();
 }
 
-static bool workerAdmission() {
+static bool poolRequests() {
+    constexpr unsigned requests = 6;
+    AegisPhysicsWorldOwner owner(aegis_physics_create(4, {}, nullptr));
+    if (!owner) return false;
+    auto *w = owner.get();
+    for (unsigned slots = 1; slots <= maximum_workers; ++slots) {
+        // Verify the current allocation count before refusing any request.
+        // Repeat success after the last failure to catch leaked capacity.
+        for (unsigned attempt = 0; attempt <= requests + 1; ++attempt) {
+            const bool success = attempt == 0 || attempt > requests;
+            backedRequests = 0;
+            denyRequest = success ? 0 : attempt;
+            trackingPool = true;
+            const unsigned admitted = aegis_physics_configure_workers(w, slots);
+            if (denyRequest || backedRequests != (success ? requests : attempt)
+                || admitted != (success ? slots : 0u) || reserved_workers.load() != admitted
+                || bool(w->workers.pool) != success || poolBalance != (success ? int(requests) : 0)
+                || aegis::JoltAdmissionScope::checking() || aegis::JoltPrepaidStorage::serving()) return false;
+            w->workers.release();
+            trackingPool = false;
+            if (poolBalance || reserved_workers.load()) return false;
+        }
+    }
+    return true;
+}
+
+static bool adaptiveRefusal(unsigned request) {
     jobPages = 0;
     AegisPhysicsWorldOwner world(aegis_physics_create(4, {0, -10, 0}, nullptr));
     AegisPhysicsWorldOwner reference(aegis_physics_create(4, {0, -10, 0}, nullptr));
@@ -219,12 +265,17 @@ static bool workerAdmission() {
     float previous = 10;
     for (unsigned tick = 1; tick <= 121; ++tick) {
         // The first promotion is denied. The second must recover normally.
-        denyJobPage = tick == 60;
+        trackingPool = tick == 60;
+        denyJobPage = trackingPool && request == 6;
+        denyRequest = trackingPool && !denyJobPage ? request : 0;
         uint32_t used = UINT32_MAX;
-        if (aegis_physics_step_adaptive(world.get(), 1.0f / 60, 2, 1, &used)
-            || aegis_physics_step(reference.get(), 1.0f / 60) || denyJobPage
+        const auto result = aegis_physics_step_adaptive(world.get(), 1.0f / 60, 2, 1, &used);
+        trackingPool = false;
+        const unsigned expectedPages = 2 + (request == 6 && tick >= 60) + (tick >= 120);
+        if (result || denyRequest || denyJobPage || poolBalance
+            || aegis_physics_step(reference.get(), 1.0f / 60)
             || used != (tick < 120 ? 0u : 2u) || reserved_workers.load() != used
-            || jobPages != 2 + tick / 60 || aegis::JoltAdmissionScope::checking()) return false;
+            || jobPages != expectedPages || aegis::JoltAdmissionScope::checking()) return false;
         AegisPhysicsTransform a{}, b{};
         if (!aegis_physics_transform(world.get(), id, &a)
             || !aegis_physics_transform(reference.get(), control, &b)
@@ -234,6 +285,12 @@ static bool workerAdmission() {
     world.reset();
     reference.reset();
     return !reserved_workers.load() && !active_worlds.load();
+}
+
+static bool workerAdmission() {
+    for (unsigned request = 1; request <= 6; ++request)
+        if (!adaptiveRefusal(request)) return false;
+    return true;
 }
 
 static bool startupAdmission() {
@@ -258,7 +315,7 @@ static bool startupAdmission() {
                     : aegis_physics_create(limit, {}, &result));
                 if (refused || denyRequest || result != AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED
                     || active_worlds.load() != 1 || mapped != UINT64_MAX
-                    || aegis::JoltAdmissionScope::checking() || aegis::JoltTreeStorage::serving()) return false;
+                    || aegis::JoltAdmissionScope::checking() || aegis::JoltPrepaidStorage::serving()) return false;
             }
         }
         AegisPhysicsWorldOwner copy(aegis_physics_clone(source.get(), &id, &mapped, 1, nullptr));
@@ -300,12 +357,12 @@ static bool isolatedReservation() {
     unsigned char *page = nullptr;
     bool isolated = false;
     {
-        aegis::JoltTreeStorage storage;
+        aegis::JoltPrepaidStorage storage;
         storage.reserve(128);
         storage.reserve(bytes, JPH_CACHE_LINE_SIZE);
-        aegis::JoltTreeStorage::Scope scope(storage);
+        aegis::JoltPrepaidStorage::Scope scope(storage);
         std::thread other([&] {
-            isolated = !aegis::JoltTreeStorage::serving();
+            isolated = !aegis::JoltPrepaidStorage::serving();
             JPH::Free(JPH::Allocate(128));
         });
         other.join();
@@ -361,7 +418,7 @@ static bool rebuildAdmission() {
         for (auto token : mapped) if (token) return false;
     }
     AegisPhysicsWorldOwner copy(aegis_physics_clone(world, ids, mapped, 256, nullptr));
-    if (!copy || copy->insertions || rebuildFallbacks || aegis::JoltTreeStorage::serving()) return false;
+    if (!copy || copy->insertions || rebuildFallbacks || aegis::JoltPrepaidStorage::serving()) return false;
     if (aegis_physics_step(world, 1.0f / 60) || aegis_physics_step(copy.get(), 1.0f / 60)) return false;
     for (unsigned i = 0; i < 256; ++i) {
         AegisPhysicsTransform a{}, b{};
@@ -371,8 +428,8 @@ static bool rebuildAdmission() {
     // Positive control: the same two layers with an empty reservation
     // must reach the backing allocator for both pairs of arrays.
     {
-        aegis::JoltTreeStorage empty;
-        aegis::JoltTreeStorage::Scope scope(empty);
+        aegis::JoltPrepaidStorage empty;
+        aegis::JoltPrepaidStorage::Scope scope(empty);
         world->system.OptimizeBroadPhase();
     }
     if (rebuildFallbacks != 4) return false;
@@ -625,8 +682,10 @@ int main() {
     if (!workerPageTransfer() || !incrementalPages()) return 23;
     std::puts("Serial and pooled incremental trees consumed the second page without heap fallback");
     if (!updateAdmission()) return 22;
+    if (!poolRequests()) return 24;
+    std::puts("All six pool requests refused for 1-4 workers, zero retained blocks or slots, retry passed");
     if (!workerAdmission()) return 21;
-    std::puts("Job page refused at tick 60, two workers recovered at 120, 121 serial positions matched");
+    std::puts("Six tick-60 pool refusals recovered at tick 120, all 726 serial positions matched");
     if (!isolatedReservation() || !rebuildAdmission()) return 19;
     std::puts("Ten rebuild and six clone refusals recovered, 256 bodies stepped, heap fallback 0 vs 4");
     if (!characterScratch()) return 14;
