@@ -1,11 +1,13 @@
 // Isolated process only. Compile the bridge here to reach token exhaustion
 // without introducing a production hook or issuing billions of handles.
 #include <sys/mman.h>
+#include <atomic>
 // Supply a refusing allocator beneath the bridge in this executable only.
 // Never change the installed table while worlds are live.
 #include <Jolt/Jolt.h>
 static thread_local unsigned denyRequest, backedRequests;
 static bool denied();
+static bool refuseJobPage(size_t bytes, size_t alignment);
 namespace JPH {
 static AllocateFunction baseAllocate;
 static AlignedAllocateFunction baseAligned;
@@ -17,7 +19,7 @@ static void installTestDefaults() {
     baseAligned = AlignedAllocate;
     baseReallocate = Reallocate;
     Allocate = testAllocate;
-    AlignedAllocate = [](size_t n, size_t a) { return denied() ? nullptr : baseAligned(n, a); };
+    AlignedAllocate = [](size_t n, size_t a) { return refuseJobPage(n, a) || denied() ? nullptr : baseAligned(n, a); };
     Reallocate = [](void *p, size_t old, size_t n) {
         return denied() ? nullptr : baseReallocate(p, old, n);
     };
@@ -48,10 +50,52 @@ static bool denied() {
     return denyRequest && --denyRequest == 0;
 }
 
+// Pin the measured release layout. Count requests from any solver thread,
+// but never inject a null into a live job or unchecked worker allocation.
+static std::atomic<unsigned> jobPages{0};
+static thread_local bool denyJobPage;
+static bool refuseJobPage(size_t bytes, size_t alignment) {
+    if (bytes != 131072 || alignment != JPH_CACHE_LINE_SIZE) return false;
+    ++jobPages;
+    if (!denyJobPage || !aegis::JoltAdmissionScope::checking()) return false;
+    denyJobPage = false;
+    return true;
+}
+
+static bool workerAdmission() {
+    jobPages = 0;
+    AegisPhysicsWorldOwner world(aegis_physics_create(4, {0, -10, 0}, nullptr));
+    AegisPhysicsWorldOwner reference(aegis_physics_create(4, {0, -10, 0}, nullptr));
+    if (!world || !reference || jobPages != 2) return false;
+    auto add = [](AegisPhysicsWorld *w) {
+        return aegis_physics_add_sphere(w, {0, 10, 0}, 0.5f, 1, 1, 0.2f, 0);
+    };
+    auto id = add(world.get()), control = add(reference.get());
+    if (!id || !control) return false;
+    float previous = 10;
+    for (unsigned tick = 1; tick <= 121; ++tick) {
+        // The first promotion is denied. The second must recover normally.
+        denyJobPage = tick == 60;
+        uint32_t used = UINT32_MAX;
+        if (aegis_physics_step_adaptive(world.get(), 1.0f / 60, 2, 1, &used)
+            || aegis_physics_step(reference.get(), 1.0f / 60) || denyJobPage
+            || used != (tick < 120 ? 0u : 2u) || reserved_workers.load() != used
+            || jobPages != 2 + tick / 60 || aegis::JoltAdmissionScope::checking()) return false;
+        AegisPhysicsTransform a{}, b{};
+        if (!aegis_physics_transform(world.get(), id, &a)
+            || !aegis_physics_transform(reference.get(), control, &b)
+            || !(a.position.y < previous) || a.position.y != b.position.y) return false;
+        previous = a.position.y;
+    }
+    world.reset();
+    reference.reset();
+    return !reserved_workers.load() && !active_worlds.load();
+}
+
 static bool startupAdmission() {
     // Pin the number of backed requests so adding a new initialization
     // allocation requires reviewing its rollback path before fault injection.
-    constexpr unsigned requests = 19;
+    constexpr unsigned requests = 20;
     for (unsigned limit : {1u, 192u, 193u, 256u}) {
         backedRequests = 0;
         AegisPhysicsWorldOwner source(aegis_physics_create(limit, {}, nullptr));
@@ -407,7 +451,9 @@ int main() {
     if (!nullAdmission()) return 18;
     std::puts("Seven null allocation refusals recovered with the original world");
     if (!startupAdmission()) return 20;
-    std::puts("76 world and 76 clone startup refusals recovered across four capacities");
+    std::puts("80 world and 80 clone startup refusals recovered across four capacities");
+    if (!workerAdmission()) return 21;
+    std::puts("Job page refused at tick 60, two workers recovered at 120, 121 serial positions matched");
     if (!isolatedReservation() || !rebuildAdmission()) return 19;
     std::puts("Ten rebuild and seven clone refusals recovered, 256 bodies stepped, heap fallback 0 vs 4");
     if (!characterScratch()) return 14;

@@ -26,8 +26,9 @@ of simultaneous worlds, and cloning creates another independent Jolt system.
   operations are serialized per instance, and each `step` call synchronously
   performs one update of at most 50 ms. Callers choose the execution thread and
   fixed-step schedule and must order the movement inputs and step for a whole
-  tick; the bridge creates no simulation worker. Raw C callers must synchronize
-  destruction with every use of a world pointer.
+  tick. The bridge can use a world-owned worker pool during the synchronous
+  update, with a process-wide limit of four workers and serial fallback.
+  Raw C callers must synchronize destruction with every use of a world pointer.
 - Treat the 128 MiB figure as scratch capacity only. It excludes Jolt system,
   shape, body, controller, clone snapshot and caller allocations. A single
   update can still exceed its 16 MiB scratch buffer and abort, so this change
@@ -145,14 +146,37 @@ that page. This moves the allocation earlier without keeping a spare page.
 Other startup failures unwind the unpublished world and return the slot
 with a capacity error. Clone mappings still publish only after restore.
 
-The isolated control counts 19 backing requests for a default-character
+The isolated control counts 20 backing requests for a default-character
 world before injecting refusals. At body capacities 1, 192, 193 and 256
 (including the page-table transition), refuse each in both creation and
 cloning. Require the source, mapping sentinel and slot count to survive,
 then retry the clone and step both worlds. Recheck construction and
 destruction order, page geometry and allocation counts on Jolt upgrades.
-This does not cover process registration, lazy worker or solver allocations,
-incremental tree updates or actual operating-system memory pressure.
+This does not cover process registration, incremental tree updates or
+actual operating-system memory pressure.
+
+### Solver job storage
+
+The pinned serial and thread-pool job systems each initialize a free list
+with one page of 2,048 jobs. Its first use requests 131,072 aligned bytes
+on the tested arm64 release build. Create one job with a dependency before
+accepting either system. It never queues. Releasing the sole handle frees
+the slot and keeps the page for subsequent ticks. An unused system now
+pays this cost too. Eight worlds and at most four pools bound these pages
+to 1.5 MiB on this build, separate from scratch and thread stacks.
+
+A failed page request may advance the free-list cursor. Discard the entire
+unpublished system. A serial failure refuses world or clone admission.
+A worker failure joins the new pool, releases its worker slots and keeps
+the same update on the existing serial system. The admission scope covers
+the job request on the caller only. Other pool construction allocations,
+thread startup and arbitrary solver allocations remain outside this proof.
+
+The isolated control checks both serial pages before stepping two worlds.
+It refuses the optional job page on tick 60, requires serial fallback and
+a successful two-worker retry on tick 120, and compares a falling body's
+height to the serial reference on every tick through 121. Require exactly
+the two initial pages and two promotion attempts, then no live reservations.
 
 Input staging, primitive preparation, body creation, layer preparation
 and capsule admission use the same conversion. Deep hull, mesh and compound

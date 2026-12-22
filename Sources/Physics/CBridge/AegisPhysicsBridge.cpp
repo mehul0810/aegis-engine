@@ -233,6 +233,16 @@ public:
     }
 };
 
+// Both pinned job systems use a single lazily allocated cMaxPhysicsJobs
+// page. Hold one dependency so the job never queues. Dropping the sole
+// handle returns its slot while keeping the page for the first real tick.
+// A failed allocation advances the freelist cursor, so discard that entire
+// system on failure. Only call before publishing the world or pool.
+static void reserveJobPage(JobSystem &jobs) {
+    aegis::JoltAdmissionScope admission;
+    jobs.CreateJob("Reserve solver jobs", Color::sBlue, [] {}, 1);
+}
+
 // Each pool belongs to exactly one serialized world. Bound all pools together.
 static std::atomic<uint32_t> reserved_workers{0};
 static constexpr uint32_t maximum_workers = 4;
@@ -283,6 +293,7 @@ struct PhysicsWorkers {
         try {
             pool = std::make_unique<JobSystemThreadPool>();
             pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, int(count));
+            reserveJobPage(*pool);
         } catch (...) {
             pool.reset();
             reserved_workers.fetch_sub(count, std::memory_order_relaxed);
@@ -440,6 +451,7 @@ struct AegisPhysicsWorld {
 
     AegisPhysicsWorld(uint32_t limit, uint32_t characterLimit, AegisPhysicsVector g)
         : maximum(limit), maximumCharacters(characterLimit), gravity(g) {
+        reserveJobPage(jobs);
         // QuadTree destruction assumes both layers already have valid roots.
         // Prepay their shared first page before Init constructs either layer.
         {
