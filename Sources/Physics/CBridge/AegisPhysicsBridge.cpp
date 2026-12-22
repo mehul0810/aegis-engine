@@ -246,6 +246,8 @@ static void reserveJobPage(JobSystem &jobs) {
 // Each pool belongs to exactly one serialized world. Bound all pools together.
 static std::atomic<uint32_t> reserved_workers{0};
 static constexpr uint32_t maximum_workers = 4;
+static_assert(aegis::JoltUpdateReserve::capacity >= 2 * (maximum_active_worlds + maximum_workers));
+static_assert(aegis::JoltUpdateReserve::bytes >= maximum_bodies * sizeof(Vec3));
 struct PhysicsWorkers {
     std::unique_ptr<JobSystemThreadPool> pool;
     uint32_t count = 0;
@@ -292,6 +294,8 @@ struct PhysicsWorkers {
         }
         try {
             pool = std::make_unique<JobSystemThreadPool>();
+            pool->SetThreadInitFunction(aegis::JoltUpdateReserve::setWorker);
+            pool->SetThreadExitFunction(aegis::JoltUpdateReserve::clearWorker);
             pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, int(count));
             reserveJobPage(*pool);
         } catch (...) {
@@ -1016,7 +1020,11 @@ uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
         *workers_used = world->workers.count;
     }
     if (world->contacts) ++world->contacts->step;
-    auto result = uint32_t(world->system.Update(seconds, collision_steps, &world->temporary, jobs));
+    uint32_t result;
+    {
+        aegis::JoltUpdateReserve reserve;
+        result = uint32_t(world->system.Update(seconds, collision_steps, &world->temporary, jobs));
+    }
     if (world->contacts) {
         auto &buffer = *world->contacts;
         for (const auto &entry : world->bodies) {

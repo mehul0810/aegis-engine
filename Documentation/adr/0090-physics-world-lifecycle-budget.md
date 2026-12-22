@@ -118,17 +118,17 @@ the original allocator and no simulation runs during substitution.
 The pinned macOS defaults return the results of `malloc`, `realloc` and
 `posix_memalign`. A nonzero request can return null without throwing.
 Before registering types the sole Jolt owner wraps those three functions
-once and keeps the matching deallocators. The ownership check includes
-the installed wrappers. No hook changes when a world starts or stops.
+once and pairs each block with its matching deallocator. The ownership
+check includes the installed wrappers. No hook changes when a world starts or stops.
 
 On the calling thread, rigid body preparation and capsule construction
 convert a null result for a nonzero request into `std::bad_alloc` inside
 their rollback handlers. A failed resize leaves the old block with its
 caller. The scope ends before broad-phase finalization or publishing the
 capsule collision pointer. Nested scopes restore the previous policy.
-Outside admission, including other threads and solver jobs, the wrappers
-forward the original result. This requires Jolt custom allocator support
-as enabled by the pinned build.
+Outside admission the wrappers do not introduce exceptions. The update
+reserve below handles small ordinary allocation refusals during simulation.
+This requires Jolt custom allocator support as enabled by the pinned build.
 
 The [isolated control](../../Scripts/test-jolt-clone.cpp) substitutes
 refusing defaults before registration in its own translation unit. It
@@ -177,6 +177,38 @@ It refuses the optional job page on tick 60, requires serial fallback and
 a successful two-worker retry on tick 120, and compares a falling body's
 height to the serial reference on every tick through 121. Require exactly
 the two initial pages and two promotion attempts, then no live reservations.
+
+### Incremental collision-tree updates
+
+On the pinned single collision step, Jolt selects at most one dirty layer.
+Its node IDs occupy up to 256 × 4 bytes and its centers up to 256 × 16 bytes.
+Both arrays use ordinary allocation and are freed during preparation.
+The calling thread can prepare an inactive world directly. Active worlds
+can run the preparation job on that thread or a dedicated worker.
+
+Try the installed allocator first. On a nonzero ordinary allocation refusal
+up to 4,096 bytes, allow the update caller and dedicated workers to borrow
+from 24 process-lifetime blocks (96 KiB plus bookkeeping). This budgets
+two simultaneous arrays per possible caller or worker, shared across eight
+worlds and four workers. Scan at most 24 atomic flags. Free recognizes
+block addresses on any thread. Resize within capacity keeps the block.
+Growth copies to normal storage only after successful allocation. Checked
+admission and aligned page requests cannot draw from this pool.
+
+The isolated control first saturates and drains the reserve outside a
+solver, including failed growth and cross-thread release. A job queued on
+a dedicated worker must borrow successfully. Then eight worlds advance
+concurrently with two two-worker pools, an inactive layer, a singleton
+and two 255-body layers. Require 28 small allocation refusals across two
+ticks, full block reuse, equal falling heights after a normal third tick,
+an unchanged static height and no remaining world or worker slots.
+
+This bounds a specific recovery path. Other simultaneous small requests
+can consume blocks. Larger, aligned or excess requests retain the original
+allocator behavior. No recovery is established after reserve exhaustion,
+for persistent tree page allocation during updates or under OS pressure.
+
+### Shape admission
 
 Input staging, primitive preparation, body creation, layer preparation
 and capsule admission use the same conversion. Deep hull, mesh and compound

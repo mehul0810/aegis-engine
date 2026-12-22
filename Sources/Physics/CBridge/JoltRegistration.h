@@ -4,6 +4,9 @@
 #include <Jolt/Core/Factory.h>
 #include <Jolt/RegisterTypes.h>
 #include <new>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
 
 namespace aegis {
 
@@ -28,6 +31,44 @@ public:
 };
 
 #ifndef JPH_DISABLE_CUSTOM_ALLOCATOR
+// During Update, the pinned incremental tree builds one layer at a time.
+// Unlike scratch allocations, its two arrays use ordinary Allocate/Free.
+// Keep emergency storage valid across thread and world teardown. Only the
+// borrowing side needs thread-local eligibility. See ADR 0090.
+class JoltUpdateReserve {
+    inline static thread_local bool enabled = false;
+    const bool previous = enabled;
+public:
+    static constexpr size_t capacity = 24;
+    static constexpr size_t bytes = 4096;
+private:
+    alignas(64) inline static unsigned char blocks[capacity][bytes]{};
+    inline static std::atomic<bool> busy[capacity]{};
+public:
+    JoltUpdateReserve() noexcept { enabled = true; }
+    ~JoltUpdateReserve() { enabled = previous; }
+    JoltUpdateReserve(const JoltUpdateReserve &) = delete;
+    JoltUpdateReserve &operator=(const JoltUpdateReserve &) = delete;
+
+    static void setWorker(int) noexcept { enabled = true; }
+    static void clearWorker(int) noexcept { enabled = false; }
+    static bool eligible() noexcept { return enabled && !JoltAdmissionScope::checking(); }
+
+    static void *borrow(size_t n) noexcept {
+        if (!eligible() || !n || n > bytes) return nullptr;
+        for (size_t i = 0; i < capacity; ++i) {
+            if (!busy[i].exchange(true, std::memory_order_acquire)) return blocks[i];
+        }
+        return nullptr;
+    }
+
+    static size_t index(void *p) noexcept {
+        const auto offset = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(blocks);
+        return offset < sizeof(blocks) && offset % bytes == 0 ? offset / bytes : capacity;
+    }
+    static void release(size_t i) noexcept { busy[i].store(false, std::memory_order_release); }
+};
+
 // Prepay the pinned tree's two pairs of temporary arrays and possible
 // second node page. Hand off ordinary Jolt allocations, never arena memory:
 // the page can outlive the rebuild and be released on another thread.
@@ -119,21 +160,43 @@ inline bool registerJolt() noexcept {
             JPH::RegisterDefaultAllocator();
 #ifndef JPH_DISABLE_CUSTOM_ALLOCATOR
             // Capture once, before registration publishes any worlds. Keep
-            // the matching deallocators and never swap hooks around a call.
+            // matching free functions paired and never swap hooks around a call.
             static const auto allocate = JPH::Allocate;
             static const auto aligned = JPH::AlignedAllocate;
             static const auto reallocate = JPH::Reallocate;
+            static const auto freeBlock = JPH::Free;
             if (!allocate || !aligned || !reallocate || !JPH::Free || !JPH::AlignedFree) return {};
             JPH::Allocate = [](size_t n) {
                 if (auto *p = JoltTreeStorage::take(n, 0)) return p;
-                return JoltAdmissionScope::checked(allocate(n), n);
+                if (auto *p = allocate(n)) return p;
+                return JoltAdmissionScope::checked(JoltUpdateReserve::borrow(n), n);
+            };
+            JPH::Free = [](void *p) {
+                const auto i = JoltUpdateReserve::index(p);
+                if (i == JoltUpdateReserve::capacity) freeBlock(p);
+                else JoltUpdateReserve::release(i);
             };
             JPH::AlignedAllocate = [](size_t n, size_t alignment) {
                 if (auto *p = JoltTreeStorage::take(n, alignment)) return p;
                 return JoltAdmissionScope::checked(aligned(n, alignment), n);
             };
             JPH::Reallocate = [](void *block, size_t oldSize, size_t n) {
-                return JoltAdmissionScope::checked(reallocate(block, oldSize, n), n);
+                const auto i = JoltUpdateReserve::index(block);
+                if (i == JoltUpdateReserve::capacity)
+                    return JoltAdmissionScope::checked(reallocate(block, oldSize, n), n);
+                // Never pass reserve memory to the system realloc. Keep the
+                // original loan intact if a larger allocation is refused.
+                if (oldSize > JoltUpdateReserve::bytes)
+                    return JoltAdmissionScope::checked(nullptr, n);
+                if (n && n <= JoltUpdateReserve::bytes) return block;
+                void *replacement = nullptr;
+                if (n) {
+                    replacement = JoltAdmissionScope::checked(allocate(n), n);
+                    if (!replacement) return replacement;
+                    std::memcpy(replacement, block, oldSize);
+                }
+                JoltUpdateReserve::release(i);
+                return replacement;
             };
 #endif
             // The factory outlives every world. Avoid Jolt's unchecked heap

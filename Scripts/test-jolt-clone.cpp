@@ -7,12 +7,13 @@
 #include <Jolt/Jolt.h>
 static thread_local unsigned denyRequest, backedRequests;
 static bool denied();
+static bool denyUpdate(size_t n);
 static bool refuseJobPage(size_t bytes, size_t alignment);
 namespace JPH {
 static AllocateFunction baseAllocate;
 static AlignedAllocateFunction baseAligned;
 static ReallocateFunction baseReallocate;
-static void *testAllocate(size_t n) { return denied() ? nullptr : baseAllocate(n); }
+static void *testAllocate(size_t n) { return denyUpdate(n) || denied() ? nullptr : baseAllocate(n); }
 static void installTestDefaults() {
     RegisterDefaultAllocator();
     baseAllocate = Allocate;
@@ -35,6 +36,7 @@ static bool denyMapping = false, denyAccess = false;
 #undef mmap
 #include <cstdio>
 #include <thread>
+#include <chrono>
 
 // A locked rebuild cannot unwind. Startup also serves tree storage but
 // can still refuse the other allocations before publishing the world.
@@ -60,6 +62,111 @@ static bool refuseJobPage(size_t bytes, size_t alignment) {
     if (!denyJobPage || !aegis::JoltAdmissionScope::checking()) return false;
     denyJobPage = false;
     return true;
+}
+
+using Reserve = aegis::JoltUpdateReserve;
+static std::atomic<bool> refuseUpdates{false};
+static std::atomic<unsigned> refusedArrays{0};
+static bool denyUpdate(size_t n) {
+    if (!refuseUpdates || !Reserve::eligible() || !n || n > Reserve::bytes) return false;
+    ++refusedArrays;
+    return true;
+}
+
+// Fill every block outside the solver. Never force exhaustion inside Jolt.
+static bool reserveBoundary() {
+    void *slots[Reserve::capacity]{};
+    {
+        Reserve scope;
+        if (Reserve::borrow(0) || Reserve::borrow(Reserve::bytes + 1)) return false;
+        {
+            aegis::JoltAdmissionScope admission;
+            denyRequest = 1;
+            try { JPH::Allocate(16); return false; } catch (const std::bad_alloc &) {}
+            if (denyRequest) return false;
+        }
+        for (auto &slot : slots) {
+            slot = JPH::Allocate(Reserve::bytes);
+            if (Reserve::index(slot) == Reserve::capacity
+                || reinterpret_cast<uintptr_t>(slot) % alignof(Vec3)) return false;
+        }
+        if (JPH::Allocate(1)) return false;
+        auto *p = static_cast<unsigned char *>(slots[0]);
+        p[0] = 17;
+        p[Reserve::bytes - 1] = 42;
+        denyRequest = 1;
+        if (JPH::Reallocate(p, Reserve::bytes, Reserve::bytes + 1) || denyRequest
+            || p[Reserve::bytes - 1] != 42 || JPH::Reallocate(p, Reserve::bytes, 32) != p) return false;
+        slots[0] = JPH::Reallocate(p, 32, Reserve::bytes + 1);
+        if (!slots[0] || static_cast<unsigned char *>(slots[0])[0] != 17) return false;
+    }
+    std::thread teardown([&] { for (auto *p : slots) JPH::Free(p); });
+    teardown.join();
+    return !Reserve::eligible();
+}
+
+static bool updateAdmission() {
+    refuseUpdates = true;
+    if (!reserveBoundary()) return false;
+    AegisPhysicsWorldOwner worlds[maximum_active_worlds];
+    uint64_t ids[maximum_active_worlds]{};
+    for (unsigned i = 0; i < maximum_active_worlds; ++i) {
+        worlds[i].reset(aegis_physics_create(256, {0, -10, 0}, nullptr));
+        auto *w = worlds[i].get();
+        if (!w || (i < 2 && aegis_physics_configure_workers(w, 2) != 2)) return false;
+        // Include an inactive world, a singleton and two nearly full layers.
+        const unsigned count = i == 2 ? 1 : i < 2 ? 255 : 15;
+        for (unsigned j = 0; j < count; ++j) {
+            ids[i] = aegis_physics_add_sphere(w, {float(j * 2), 10, 0}, 0.5f, i != 3, 1, 0.2f, 0);
+            if (!ids[i]) return false;
+        }
+    }
+    // Do not rely on which thread happens to pick the preparation job.
+    // Queue directly without letting the caller help execute the work.
+    static std::atomic<bool> workerBorrowed{false};
+    workerBorrowed = false;
+    {
+        auto handle = worlds[0]->workers.pool->CreateJob("Test update reserve", Color::sBlue, [] {
+            auto *block = JPH::Allocate(Reserve::bytes);
+            const bool borrowed = Reserve::index(block) != Reserve::capacity;
+            JPH::Free(block);
+            workerBorrowed.store(borrowed, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((!handle.IsDone() || !workerBorrowed.load(std::memory_order_acquire))
+               && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        if (!handle.IsDone() || !workerBorrowed) return false;
+    }
+    refusedArrays = 0;
+    std::atomic<bool> valid{true};
+    std::thread callers[maximum_active_worlds];
+    for (unsigned i = 0; i < maximum_active_worlds; ++i) {
+        callers[i] = std::thread([&, i] {
+            auto *w = worlds[i].get();
+            uint32_t used = 0;
+            for (int tick = 0; tick < 2; ++tick) {
+                if (aegis_physics_step_adaptive(w, 1.0f / 60, i < 2 ? 2 : 0, 1, &used)
+                    || used != (i < 2 ? 2u : 0u) || Reserve::eligible()) valid = false;
+            }
+        });
+    }
+    for (auto &caller : callers) caller.join();
+    const unsigned refused = refusedArrays.load();
+    if (!valid || refused != 28 || !reserveBoundary()) return false;
+    refuseUpdates = false;
+    float referenceHeight = 0;
+    for (unsigned i = 0; i < maximum_active_worlds; ++i) {
+        auto *w = worlds[i].get();
+        AegisPhysicsTransform pose{};
+        if (aegis_physics_step(w, 1.0f / 60) || !aegis_physics_transform(w, ids[i], &pose)
+            || (i == 3 ? pose.position.y != 10 : !(pose.position.y < 10))) return false;
+        if (i == 0) referenceHeight = pose.position.y;
+        if (i != 3 && pose.position.y != referenceHeight) return false;
+        worlds[i].reset();
+    }
+    std::printf("Concurrent updates recovered %u array refusals, all reserve slots reused\n", refused);
+    return !active_worlds.load() && !reserved_workers.load();
 }
 
 static bool workerAdmission() {
@@ -452,6 +559,7 @@ int main() {
     std::puts("Seven null allocation refusals recovered with the original world");
     if (!startupAdmission()) return 20;
     std::puts("80 world and 80 clone startup refusals recovered across four capacities");
+    if (!updateAdmission()) return 22;
     if (!workerAdmission()) return 21;
     std::puts("Job page refused at tick 60, two workers recovered at 120, 121 serial positions matched");
     if (!isolatedReservation() || !rebuildAdmission()) return 19;
