@@ -9,6 +9,7 @@ public struct ScenePrefabV1: Equatable, Sendable {
         case budget, invalidReference, invalidTransform, cycle, invalidIdentity
     }
 
+    fileprivate static let maximumNodes = 64
     private let nodes: [SceneRenderInstance]
     private let parents: [UInt64: UInt64]
     private let meshes: Set<UInt64>
@@ -17,7 +18,7 @@ public struct ScenePrefabV1: Equatable, Sendable {
     /// Parents maps child instance IDs to parent instance IDs. Missing entries are roots.
     public init(document: SceneDocument, parents: [UInt64: UInt64], meshes: Set<UInt64>) throws {
         let source = document.instances
-        guard (1...64).contains(source.count), parents.count <= source.count,
+        guard (1...Self.maximumNodes).contains(source.count), parents.count <= source.count,
               (1...256).contains(meshes.count) else { throw Failure.budget }
         let ids = Set(source.map { $0.identifier.rawValue })
         guard !meshes.contains(0), parents.allSatisfy({ ids.contains($0.key) && ids.contains($0.value) }),
@@ -93,12 +94,27 @@ public struct SeededSceneV1: Sendable {
         public let copy: UInt32
         public let root: SceneRenderPose
         public let jitterCentimeters: UInt16
+        public private(set) var meshOverrides: [UInt64: UInt64] = [:]
+        public private(set) var poseOverrides: [UInt64: SceneRenderPose] = [:]
 
         /// Deterministic integer offsets in X and Z within the caller's radius per axis.
         public init(copy: UInt32, root: SceneRenderPose, jitterCentimeters: UInt16) {
             self.copy = copy
             self.root = root
             self.jitterCentimeters = jitterCentimeters
+        }
+
+        /// Keys are source node IDs. The prefab validates references and local
+        /// transforms during generation, before any new result is published.
+        public init(copy: UInt32, root: SceneRenderPose, jitterCentimeters: UInt16,
+                    meshOverrides: [UInt64: UInt64], poseOverrides: [UInt64: SceneRenderPose]) throws {
+            guard meshOverrides.count <= ScenePrefabV1.maximumNodes,
+                  poseOverrides.count <= ScenePrefabV1.maximumNodes else { throw ScenePrefabV1.Failure.budget }
+            self.init(copy: copy, root: root, jitterCentimeters: jitterCentimeters)
+            // A placement survives in the reuse table. Avoid retaining a caller's
+            // oversized backing storage for a small number of authored entries.
+            self.meshOverrides = Dictionary(uniqueKeysWithValues: meshOverrides.map { ($0.key, $0.value) })
+            self.poseOverrides = Dictionary(uniqueKeysWithValues: poseOverrides.map { ($0.key, $0.value) })
         }
     }
 
@@ -144,7 +160,8 @@ public struct SeededSceneV1: Sendable {
                 guard let position = root.position.offset(by: [sample(), 0, sample()]),
                       let shifted = SceneRenderPose(position: position, orientation: root.orientation, scale: root.scale)
                 else { throw ScenePrefabV1.Failure.invalidTransform }
-                instances += try prefab.instantiate(copy: placement.copy, root: shifted)
+                instances += try prefab.instantiate(copy: placement.copy, root: shifted,
+                    meshOverrides: placement.meshOverrides, poseOverrides: placement.poseOverrides)
                 rebuilt += 1
             }
             ranges[placement.copy] = (placement, start..<instances.count)

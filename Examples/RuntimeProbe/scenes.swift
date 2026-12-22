@@ -31,4 +31,25 @@ func checkScenes() throws {
                                               instances: result.instances, budget: budget),
           snapshot.instances.count == 128 else { throw SceneCheckError.mismatch }
     print("Scene instances=\(snapshot.instances.count) logicalBytes=\(result.logicalInstanceBytes) sha256=\(digest)")
+
+    // Update one copy through the public recipe and submit the resulting instances.
+    guard let local = WorldPosition(meters: [0,1,-4]),
+          let parent = SceneRenderPose(position: local, orientation: .identity) else { throw SceneCheckError.mismatch }
+    var edited = copies
+    edited[0] = try .init(copy: 1, root: root, jitterCentimeters: 100,
+                          meshOverrides: [2:9], poseOverrides: [1:parent])
+    let change = try SeededSceneV1(prefab: prefab, sourceRevision: 1, seed: 42, placements: edited,
+                                   maximumInstances: 128, previous: result)
+    let restored = try SeededSceneV1(prefab: prefab, sourceRevision: 1, seed: 42, placements: copies,
+                                     maximumInstances: 128, previous: change)
+    guard change.rebuiltCopies == 1, change.sha256 != result.sha256,
+          change.instances.dropFirst(2) == result.instances.dropFirst(2),
+          let next = RenderSceneSnapshot(frameIdentifier: 2, interpolationAlpha: 0, views: doc.views,
+                                          instances: change.instances, budget: budget),
+          next.instances[1].meshIdentifier.rawValue == 9,
+          next.instances[1].currentPose.position.meters.y == 1,
+          next.instances[1].entityIdentifier == snapshot.instances[1].entityIdentifier,
+          restored.rebuiltCopies == 1, restored.sha256 == result.sha256, restored.instances == result.instances
+    else { throw SceneCheckError.mismatch }
+    print("Scene override rebuilt=\(change.rebuiltCopies) restored=\(restored.rebuiltCopies) baseline recovered")
 }
