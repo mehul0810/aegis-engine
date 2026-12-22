@@ -119,6 +119,30 @@ public final class HDRTemporalRevealPass {
         float l = tentRight(-t), r = tentRight(t);
         return float3(l,1.f-l-r,r);
     }
+    struct TapBounds {
+        float nearZ = 1.f, farZ = 0.f;
+        float2 vmin = float2(65504.f), vmax = float2(-65504.f);
+        float3 low = float3(65504.f), high = float3(-65504.f);
+
+        void include(float z, float2 velocity, float3 color) {
+            nearZ = min(nearZ,z);
+            farZ = max(farZ,z);
+            vmin = min(vmin,velocity);
+            vmax = max(vmax,velocity);
+            low = min(low,color);
+            high = max(high,color);
+        }
+        bool hasStep() const { return farZ-nearZ > (1.f-nearZ)/64.f; }
+        bool shallow() const { return depthBin(farZ) <= depthBin(nearZ)+1; }
+    };
+
+    // Exact texel centers need no interpolation. At a half step, a
+    // half-texel of motion can replace the entire output pixel.
+    float movingBlend(float2 uv, float2 velocity) {
+        float2 f = fract(uv-0.5f);
+        float2 variance = f*(1.f-f);
+        return 4.f*max(variance.x,variance.y)*smoothstep(0.f,0.5f,length(velocity));
+    }
     // Only consider the footprint after the existing mask or depth-matched
     // recovery admits this pixel. Measure how much of the depth range is
     // actually crossed by the bilinear sample, separately from its box.
@@ -129,10 +153,8 @@ public final class HDRTemporalRevealPass {
         int2 base = int2(floor(uv));
         float2 offset = fract(uv)-0.5f;
         float3 wx = footprintWeights(offset.x), wy = footprintWeights(offset.y);
-        float2 vmin = float2(65504.f), vmax = -vmin;
-        float3 low = float3(65504.f), high = -low;
+        TapBounds box, point;
         float3 integral = 0.f;
-        float nearZ = 1.f, farZ = 0.f;
         float mean = 0.f, square = 0.f;
         float center = depth.read(uint2(clamp(base,int2(0),limit)));
         for (int y = 0; y < 3; ++y) {
@@ -144,37 +166,44 @@ public final class HDRTemporalRevealPass {
                 float z = depth.read(tap);
                 float2 velocity = float2(motion.read(tap).xy);
                 if (!isfinite(z) || z < 0.f || z > 1.f || !all(isfinite(velocity))) return false;
-                nearZ = min(nearZ,z);
-                farZ = max(farZ,z);
-                vmin = min(vmin,velocity);
-                vmax = max(vmax,velocity);
                 float3 color = input.read(tap).rgb;
+                box.include(z,velocity,color);
                 integral += color*w;
-                low = min(low,color);
-                high = max(high,color);
                 // Center the moments to avoid cancellation near the far plane.
                 float2 weights = max(0.f,1.f-abs(float2(delta)-offset));
-                float point = weights.x*weights.y;
-                mean += point*(z-center);
-                square += point*(z-center)*(z-center);
+                float weight = weights.x*weights.y;
+                if (weight > 0.f) point.include(z,velocity,color);
+                mean += weight*(z-center);
+                square += weight*(z-center)*(z-center);
             }
         }
-        float span = farZ-nearZ;
-        if (span <= (1.f-nearZ)/64.f) return false;
-        float confidence = 1.f-smoothstep(3.f,5.f,length(vmax-vmin));
-        if (depthBin(farZ) <= depthBin(nearZ)+1) {
+        if (!box.hasStep()) return false;
+        // A third layer can touch the box without contributing to the
+        // point sample. Keep it out of the shallow step's color bounds.
+        TapBounds taps = point.hasStep() && point.shallow() ? point : box;
+        float span = taps.farZ-taps.nearZ;
+        float spread = length(taps.vmax-taps.vmin);
+        float confidence = 1.f-smoothstep(3.f,5.f,spread);
+        if (taps.shallow()) {
             // A shallow step can be smaller than a history bin. At most
             // span²/4 variance is possible for a bounded distribution.
             float coverage = saturate(4.f*(square-mean*mean)/(span*span));
             float gain = confidence*(0.5f+0.5f*coverage);
-            result = clamp(mix(current,temporal,gain),low,high);
+            // The nearest velocity to zero in the motion bounds gives
+            // a lower bound on common drift. Retain at least 7/8 of gain.
+            float2 drift = max(max(taps.vmin,-taps.vmax),0.f);
+            gain *= 1.f-0.125f*movingBlend(uv,drift);
+            result = clamp(mix(current,temporal,gain),taps.low,taps.high);
         } else {
             // Project onto the current-frame segment without extrapolation.
             float3 delta = integral-current;
             float energy = dot(delta,delta);
             float agreement = dot(temporal-current,delta);
             float amount = energy > 1e-10f ? saturate(agreement/energy) : 0.f;
-            result = current+confidence*amount*delta;
+            // Reduce coverage transfer even before the hard cutoff when
+            // relative travel approaches the diagonal of the 3x3 taps.
+            float attenuation = rsqrt(1.f+spread*spread/8.f);
+            result = current+confidence*attenuation*amount*delta;
         }
         return true;
     }
@@ -216,9 +245,10 @@ public final class HDRTemporalRevealPass {
             return;
         }
         if (recovering) {
-            // Repeated rejections include persistent high-contrast edges.
-            // Retain more of the scaler's own reactive reconstruction there.
-            result = mix(current, float3(temporal.rgb), exposed ? 0.75f : 0.5f);
+            // Consecutive moving rejections can carry stale foreground
+            // into a blend. Preserve stationary and recovery-only weights.
+            float gain = exposed ? 0.75f*(1.f-movingBlend(uv,float2(motion.read(q).xy))) : 0.5f;
+            result = mix(current,float3(temporal.rgb),gain);
         } else {
             // At a texel center bilinear filtering adds no softness.
             // Fade the high-pass term in with the interpolation variance.

@@ -23,7 +23,7 @@ private func movingSlats(_ handle: SceneMeshResourceTable.Handle) throws -> Scen
 }
 
 @available(macOS 14.4, *)
-private func movingReveals(_ frame: MixedFXCapture, previous: [SIMD4<Float16>], phase: Int) throws -> [Int] {
+private func movingReveals(_ frame: MixedFXCapture, previous: [SIMD4<Float16>], phases: Range<Int>) throws -> [Int] {
     let width = MixedFXHarness.width, height = MixedFXHarness.height
     var pixels = [Int]()
     for i in frame.engineMotion.indices {
@@ -38,19 +38,26 @@ private func movingReveals(_ frame: MixedFXCapture, previous: [SIMD4<Float16>], 
         guard abs(Float(frame.scalerMotion[i].x)) > 0.1 else {
             throw RenderError.badCommand("Wall motion missing after jitter removal")
         }
-        guard pixels.count < 32_768 else { throw RenderError.resources }
+        guard pixels.count <= 32_768 - phases.count else { throw RenderError.resources }
         guard frame.reactive[i / width * MixedFXHarness.reactiveStride + i % width] == 255 else {
             throw RenderError.badCommand("Missing moving reveal rejection at input pixel \(i)")
         }
-        pixels.append((i / width * 2 + phase / 2) * width * 2 + i % width * 2 + phase % 2)
+        for phase in phases {
+            pixels.append((i / width * 2 + phase / 2) * width * 2 + i % width * 2 + phase % 2)
+        }
     }
-    guard pixels.count > 100 else { throw RenderError.badCommand("Insufficient moving reveals") }
+    guard pixels.count > 100 * phases.count else { throw RenderError.badCommand("Insufficient moving reveals") }
     return pixels
 }
 
-func runMixedFXMotion(stratified: Bool, phase: Int = 3) throws {
-    guard (0...3).contains(phase) else { throw BenchmarkError.invalidArguments }
-    print("Output phase", phase, "of 2×2 in row-major order")
+func runMixedFXMotion(stratified: Bool, phase: Int = 3, reverse: Bool = false) throws {
+    guard (0...3).contains(phase), !reverse || (stratified && phase == 3) else { throw BenchmarkError.invalidArguments }
+    let phases = reverse ? 0..<4 : phase..<(phase + 1)
+    if reverse {
+        print("Reverse motion, combined 2×2 blocks in row-major order")
+    } else {
+        print("Output phase", phase, "of 2×2 in row-major order")
+    }
     let pattern: MixedFXPattern = stratified ? .interleaved : .cartesian
     if stratified {
         for grid in [4, 8, 16, 32] {
@@ -72,8 +79,8 @@ func runMixedFXMotion(stratified: Bool, phase: Int = 3) throws {
     var passed = 0, assessed = 0
     print("Moving slats, offscreen 640×360 → 1280×720 on", device.name)
     for tick in 0...6 {
-        let pan = Float(tick) * 0.018
-        let z = Float(2 - abs(tick - 4)) * 0.055
+        let pan = Float(tick) * (reverse ? -0.012 : 0.018)
+        let z = Float(2 - abs(tick - 4)) * (reverse ? -0.045 : 0.055)
         guard let actor = BoxSceneSnapshot.MeshPlacement(translation: [6, 2.2, z], resource: handle,
                                                           actorID: .init(rawValue: 1)),
               let scene = BoxSceneSnapshot(eye: [2, 2.2, pan - 1.5], target: [9, 2.2, pan],
@@ -90,7 +97,7 @@ func runMixedFXMotion(stratified: Bool, phase: Int = 3) throws {
         defer { previous = frame.color }
         guard tick >= 3 else { continue }
         guard paired > 100 else { throw RenderError.badCommand("Insufficient valid motion pairs") }
-        let pixels = try movingReveals(frame, previous: previous, phase: phase)
+        let pixels = try movingReveals(frame, previous: previous, phases: phases)
         let path = try measureReferencePathFootprint(device: device, layout: layout, material: material,
                                                      table: table, snapshot: scene, revealed: pixels)
         let oracle = try MixedFXImageReference(renderer: harness.renderer, width: width * 2, height: height * 2,
@@ -108,12 +115,19 @@ func runMixedFXMotion(stratified: Bool, phase: Int = 3) throws {
         }
         var current = MixedFXImageError(), reset = MixedFXImageError()
         var raw = MixedFXImageError(), candidate = MixedFXImageError()
+        var byPhase = Array(repeating: (current: MixedFXImageError(), candidate: MixedFXImageError()), count: phases.count)
         for (i, pixel) in pixels.enumerated() {
             let target = reference[i]
-            current.add(mixedFXBilinear(frame.color, width: width, height: height, outputPixel: pixel, shift: shift) - target)
+            let spatial = mixedFXBilinear(frame.color, width: width, height: height, outputPixel: pixel, shift: shift) - target
+            let correctedError = mixedFXRGB(corrected[pixel]) - target
+            current.add(spatial)
             reset.add(mixedFXRGB(frame.resetControl[pixel]) - target)
             raw.add(mixedFXRGB(frame.reconstructed[pixel]) - target)
-            candidate.add(mixedFXRGB(corrected[pixel]) - target)
+            candidate.add(correctedError)
+            if reverse {
+                byPhase[i % phases.count].current.add(spatial)
+                byPhase[i % phases.count].candidate.add(correctedError)
+            }
         }
         let fine = differences[2]
         let tolerance = max(0.001, current.rms * 0.1)
@@ -131,6 +145,12 @@ func runMixedFXMotion(stratified: Bool, phase: Int = 3) throws {
         guard differences[0].rms > differences[1].rms, differences[1].rms > fine.rms, fine.rms <= tolerance else {
             print("Unconverged reference. Quality withheld.")
             continue
+        }
+        if reverse {
+            for (index, error) in byPhase.enumerated() {
+                print("Phase", index, "current/corrected RMS", error.current.rms, error.candidate.rms,
+                      "peak", error.current.peak, error.candidate.peak)
+            }
         }
         assessed += 1
         let ok = candidate.rms <= current.rms && candidate.rms <= reset.rms + fine.rms

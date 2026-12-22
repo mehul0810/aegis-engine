@@ -57,7 +57,8 @@ final class HDRTemporalRevealPassTests: XCTestCase {
         var lastOutput: (any MTLTexture)?
         func draw(_ column: Int?, shift: Float = 0, shiftY: Float = 0, velocity: Float = 0,
                   cut: Bool = false, z: Double = 0.25, thin: Bool = false,
-                  splitDepth: Bool = false, rightDepth: Float = 0.875, rightMotion: Float? = nil) throws -> [SIMD4<Float16>] {
+                  splitDepth: Bool = false, rightDepth: Float = 0.875, rightMotion: Float? = nil,
+                  lowerDepth: Float? = nil) throws -> [SIMD4<Float16>] {
             var flags = [UInt8](repeating: 0, count: 32)
             if let column {
                 for i in flags.indices where i % 8 == column || (!thin && i % 8 == column - 1) {
@@ -79,7 +80,10 @@ final class HDRTemporalRevealPassTests: XCTestCase {
                 let staging = try XCTUnwrap(device.makeBuffer(length: 4 * 256, options: .storageModeShared))
                 let values = staging.contents().bindMemory(to: Float.self, capacity: 256)
                 for y in 0..<4 {
-                    for x in 0..<8 { values[y * 64 + x] = x < 3 ? 0.25 : rightDepth }
+                    for x in 0..<8 {
+                        let rowDepth: Float = x < 3 ? 0.25 : rightDepth
+                        values[y * 64 + x] = y == 0 ? rowDepth : (lowerDepth ?? rowDepth)
+                    }
                 }
                 let upload = try XCTUnwrap(command.makeBlitCommandEncoder())
                 upload.copy(from: staging, sourceOffset: 0, sourceBytesPerRow: 256, sourceBytesPerImage: 1024,
@@ -189,5 +193,27 @@ final class HDRTemporalRevealPassTests: XCTestCase {
         XCTAssertEqual(partial[6].x, 2.2890625)
         let quarter = try draw(3, splitDepth: true, rightDepth: 0.27)
         XCTAssertEqual(quarter[6].x, 2.3125)
+
+        // At the top row center only the box reaches the third layer.
+        // The point still crosses the shallow step, with full variance.
+        let junction = try draw(3, shift: -0.25, shiftY: 0.25, splitDepth: true,
+                                rightDepth: 0.27, lowerDepth: 0.875)
+        XCTAssertEqual(junction[6], [2.25, 2, 1, 0.5])
+        let drifting = try draw(3, shift: -0.25, velocity: -0.5, splitDepth: true, rightDepth: 0.27)
+        XCTAssertEqual(drifting[6].x, 2.28125)
+
+        // Two input pixels of relative travel attenuate a deep edge
+        // before the existing 3...5 pixel fade begins.
+        fill(raw, Array(repeating: SIMD4<Float16>(1.5, 12, 14, 0.5), count: 128))
+        let movingEdge = try draw(3, shift: -0.25, shiftY: 0.25, splitDepth: true, rightMotion: 2)
+        XCTAssertEqual(movingEdge[5].x, Float16(2.0 - 0.0625 / sqrt(1.5)))
+
+        // After two rejections, half-pixel motion at a half step must
+        // remove stale history, while a center retains the original blend.
+        _ = try draw(nil, cut: true)
+        _ = try draw(3, shift: 0.25, shiftY: 0.25, velocity: -0.5)
+        let repeated = try draw(3, shift: 0.25, shiftY: 0.25, velocity: -0.5)
+        XCTAssertEqual(repeated[5], [2.5, 2, 1, 0.5])
+        XCTAssertEqual(repeated[6].x, 1.875)
     }
 }

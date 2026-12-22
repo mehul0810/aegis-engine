@@ -88,8 +88,11 @@ axis applies the full filter to both axes. Clamp to the local channel
 extrema. On the next frame reproject the previous mask with
 unjittered motion and the previous raster shift. Its R8 integer texture
 stores zero for unmarked pixels or a logarithmic depth bin for marked ones.
-Matching within one bin allows a 50% temporal contribution, or 75% where
-the scaler already treated a persistent edge as reactive. Stable pixels
+Matching within one bin allows a 50% temporal contribution on recovery
+alone. On repeated rejection, reduce the 75% contribution by the product
+of the interpolation factor above and a smoothstep from zero to half
+an input pixel of motion. This keeps stationary and centered samples
+unchanged while limiting stale color during interpolation. Stable pixels
 and reset frames pass through unchanged. The temporal scaler retains its
 own internal history. After an abandoned command discard the pass.
 
@@ -99,19 +102,30 @@ positive-weight taps of the output pixel. Keep the original correction
 for invalid taps or depth span at most (1 − nearest depth)/64. No
 neighboring mark alone can start a correction.
 
-For a shallow step within one history bin of the nearest tap, blend
+For a shallow step within one history bin of the nearest tap, prefer
+the bounds of the positive bilinear taps if they themselves cross a
+shallow step. This excludes unrelated layers that only touch the box.
+Otherwise use the footprint bounds. Blend
 the bilinear point sample with the scaler and clamp each channel to
 the tap range. Use the depth variance under the bilinear weights to
 distinguish interpolation across layers from an edge merely touching
 the footprint. Divide by the maximum variance (depth span squared
 over four) and clamp to [0,1]. The scaler weight ranges from half
-at zero variance to one at maximum variance.
+at zero variance to one at maximum variance. Reduce this weight by
+up to one eighth using the same motion and interpolation product.
+Measure common drift by the distance from zero to the velocity bounds.
+Opposing motions therefore retain the original weight along shared
+zero components.
 
 For a larger depth step, project the scaler's RGB onto the segment
 between the bilinear point sample and its integral over the output
 pixel. Use the point sample if the scaler disagrees with the direction
 of change or the squared segment length is at most 1e−10. This limits
 foreground bleed and keeps unrelated history colors out of the result.
+Attenuate the projected change by `1 / sqrt(1 + spread² / 8)`, where
+spread is the motion diagonal below. Eight is the squared diagonal
+of the 3×3 sample centers. This reduces transfer even before the
+three-pixel fade starts.
 
 In both cases, fade the correction toward the point sample as motion
 diverges. Measure the diagonal of the taps’ motion bounding box in
@@ -203,3 +217,23 @@ Each command uses one fixed phase for all ticks and reports its own
 mask fingerprint, reference convergence, error and exit status. Compare
 all four before making a claim about the full block. A passing phase
 cannot compensate for a failure or withheld reference in another.
+
+#### Reverse motion counterexample
+
+Run `aegis-benchmark --mixed-metalfx-motion --stratified --reverse`
+to reproduce the slower opposing trajectory found during #10 development.
+The camera moves −12 mm per tick. The slat offset uses the original
+triangle wave with a factor of −45 mm. Freeze the complete 2×2 output
+block for each input reveal, in row-major order. Require 101–8,192 input
+reveals to stay within the existing 32,768 output sample budget.
+The combined masks for ticks 3 through 6 on the development M1 Max
+were `a5d541ccf3cc60bd`, `d0a939c2f11f5695`, `69139f101a4e260d`
+and `5ceaa203f46fc26d`.
+
+Apply the original convergence, reflected reference, RMS and peak gates
+to each combined mask, as in the initial counterexample. Report the
+four constituent positions separately for diagnosis after convergence.
+Their individual errors can exceed bilinear even when the combined
+mask passes. This mode has no individual phase verdict. Keep all four
+original forward phase checks separate. These two development paths
+cannot establish quality for an unseen trajectory.
