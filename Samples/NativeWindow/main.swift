@@ -118,7 +118,7 @@ do {
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--snapshot-interaction-check", "--worker-costs"] {
-        try InteractionSimulation.verifyWorkerCosts()
+        try await InteractionSimulation.verifyWorkerCosts()
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--snapshot-interaction-check"] {

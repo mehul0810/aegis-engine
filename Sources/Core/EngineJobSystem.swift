@@ -190,6 +190,7 @@ public final class EngineJobSystem: EnginePublicationScheduler, @unchecked Senda
     private var dependents: [UInt64: Set<UInt64>] = [:]
     private var ready = ReadyJobs()
     private var running: [UInt64: Task<Void, Never>] = [:]
+    private var borrowedPhysicsSlots = 0
     private var runningMemory: [UInt64: Int] = [:]
     private var isShutDown = false
     private var shutdownWaitTask: Task<Void, Never>?
@@ -528,9 +529,33 @@ public final class EngineJobSystem: EnginePublicationScheduler, @unchecked Senda
         }
     }
 
+    /// The caller is already a running job. Borrow only idle capacity for
+    /// its synchronous children, so ordinary dispatch and drain share one bound.
+    func withPhysicsSlots<Output>(maximum: Int, step: (Int) throws -> Output) throws -> Output {
+        let grant = synchronized { () -> Int? in
+            guard !isShutDown else { return nil }
+            guard maximum > 0 else { return 0 }
+            let free = configuration.maximumConcurrentJobs - running.count - borrowedPhysicsSlots
+            let count = min(maximum, free)
+            borrowedPhysicsSlots += count
+            return count
+        }
+        guard let count = grant else { throw CancellationError() }
+        defer {
+            if count > 0 {
+                synchronized {
+                    borrowedPhysicsSlots -= count
+                    scheduleLocked()
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return try step(count)
+    }
+
     private func scheduleLocked() {
         guard !isShutDown else { return }
-        while running.count < configuration.maximumConcurrentJobs,
+        while running.count + borrowedPhysicsSlots < configuration.maximumConcurrentJobs,
               let identifier = ready.next(prioritized: configuration.prioritizesQoS) {
             // Transfer the reservation to runningMemory without changing the total.
             let job = queue.removeValue(forKey: identifier)!

@@ -487,3 +487,130 @@ final class EngineRuntimeTests: XCTestCase {
     }
 
 }
+
+extension EngineRuntimeTests {
+    private func workerDecision(cpu: Double = 0.2, thermal: Bool = false) throws
+        -> OptionalWorkOrchestrator.Coordinator.Decision {
+        let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
+            maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,
+            maximumInFlightRetirementEstimatedBytes: 100, maximumTotalEstimatedBytes: 100,
+            maximumTotalLogicalBytes: 100, maximumLiveLeaseCount: 8))
+        let config = try XCTUnwrap(ResourcePressurePolicy.Configuration(budgetLimits: limits,
+            engineEstimateThresholds: XCTUnwrap(.init(lowWaterBytes: 20, warningBytes: 60, criticalBytes: 80)),
+            maximumOptionalAdmissionEstimatedBytes: 25, maximumResidencyReductionEstimatedBytes: 20,
+            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 0, observesSystemPressure: false))
+        var pressurePolicy = ResourcePressurePolicy(configuration: config)
+        let normal = pressurePolicy.evaluate(.init(residency: ResourceResidencyBudget(limits: limits).snapshot,
+            systemPressure: nil, monotonicTimeNanoseconds: 1))
+        let policy = try XCTUnwrap(OptionalWorkOrchestrator(maximumPhysicsBodies: 4,
+            maximumPhysicsChanges: 2, cpuWarningRatio: 0.8, cpuCriticalRatio: 1))
+        var coordinator = OptionalWorkOrchestrator.Coordinator(policy: policy)
+        return try XCTUnwrap(coordinator.evaluateDetailed(pressure: normal, cpuRatio: cpu,
+            gpuRatio: 0.2, storageRatio: 0.2, thermalLimited: thermal, sampledAt: 2, now: 3,
+            maximumAge: 4, activePhysics: 0, physicsBytes: 10, streamingBytes: 10,
+            currentRank: 1, minimumRank: 0, preferredRank: 1, overlapBytes: 1, transitionCooldown: 2))
+    }
+
+    func testPhysicsSpareSlotsGateDispatchAndReturnAfterFailure() async throws {
+        let decision = try workerDecision()
+        XCTAssertFalse(decision.allowsPhysicsWorkers(atMonotonicTimeNanoseconds: 2))
+        XCTAssertTrue(decision.allowsPhysicsWorkers(atMonotonicTimeNanoseconds: 5))
+        XCTAssertFalse(decision.allowsPhysicsWorkers(atMonotonicTimeNanoseconds: 6))
+        let jobs = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 3,
+            maximumQueuedJobs: 3, maximumOutstandingMemoryBytes: 8, activeProcessorCount: 3))
+        let runtime = try EngineRuntime(configuration: configuration(), subsystems: [], jobSystemConfiguration: jobs)
+        try runtime.start()
+        let first = try runtime.submitPhysicsStep(decision: decision, maximumWorkers: Int.max,
+                                                  estimatedMemoryBytes: 5, now: { 3 }) { slots in
+            XCTAssertEqual(slots, 2)
+            let load = try runtime.submitJob(estimatedMemoryBytes: 3) { 42 }
+            XCTAssertEqual(runtime.jobMetrics?.runningJobCount, 1)
+            XCTAssertEqual(runtime.jobMetrics?.queuedJobCount, 1)
+            XCTAssertEqual(runtime.jobMetrics?.reservedMemoryBytes, 8)
+            return load
+        }
+        let load = try await first.value()
+        let payload = try await load.value()
+        XCTAssertEqual(payload, 42)
+        let failed: EngineJobHandle<Int> = try runtime.submitPhysicsStep(decision: decision,
+            maximumWorkers: 1, estimatedMemoryBytes: 1, now: { 3 }) { slots in
+            XCTAssertEqual(slots, 1)
+            throw PhysicsFixtureError.denied
+        }
+        do {
+            _ = try await failed.value()
+            XCTFail("Expected refusal")
+        } catch PhysicsFixtureError.denied {}
+        for (sample, time, expected) in [(decision, UInt64(6), 0), (try workerDecision(cpu: 1), 3, 0),
+                                         (try workerDecision(thermal: true), 3, 0), (decision, 3, 2)] {
+            let tick = try runtime.submitPhysicsStep(decision: sample, maximumWorkers: 2,
+                estimatedMemoryBytes: 1, now: { time }) { $0 }
+            let grant = try await tick.value()
+            XCTAssertEqual(grant, expected)
+        }
+        let drained = await runtime.shutdownAndDrain(timeout: 3)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertTrue(runtime.shutdown().completed)
+    }
+
+    private enum PhysicsFixtureError: Error { case denied }
+
+    func testPhysicsClockReadAfterQueueDelay() async throws {
+        let jobs = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 2,
+            maximumQueuedJobs: 2, activeProcessorCount: 2))
+        let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: jobs)
+        try runtime.start()
+        let gates = [CompletionGate(), CompletionGate()]
+        let loaders = try gates.map { gate in try runtime.submitJob { await gate.pause() } }
+        let expired = LockedFlag()
+        let checked = LockedFlag()
+        let tick = try runtime.submitPhysicsStep(decision: workerDecision(), maximumWorkers: 1,
+            estimatedMemoryBytes: 1, now: {
+                checked.set()
+                return expired.value ? 6 : 3
+            }) { $0 }
+        XCTAssertEqual(runtime.jobMetrics?.queuedJobCount, 1)
+        XCTAssertFalse(checked.value)
+        expired.set()
+        for gate in gates { await gate.release() }
+        for loader in loaders { try await loader.value() }
+        let grant = try await tick.value()
+        XCTAssertTrue(checked.value)
+        XCTAssertEqual(grant, 0)
+        let drained = await runtime.shutdownAndDrain(timeout: 3)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertTrue(runtime.shutdown().completed)
+    }
+
+    func testPhysicsClosedSchedulerCannotStartSerialTick() throws {
+        let jobs = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 2,
+            maximumQueuedJobs: 1, activeProcessorCount: 2))
+        let closed = EngineJobSystem(configuration: jobs)
+        closed.stopAdmission()
+        // Simulate admission after stop won the lock but before task cancellation.
+        for maximum in [0, 1] {
+            XCTAssertThrowsError(try closed.withPhysicsSlots(maximum: maximum) { _ in
+                XCTFail("A closed scheduler executed a tick")
+            }) { XCTAssertTrue($0 is CancellationError) }
+        }
+    }
+
+    func testPhysicsCommitSurvivesStopAdmissionAndDrains() async throws {
+        let jobs = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 2,
+            maximumQueuedJobs: 1, activeProcessorCount: 2))
+        let runtime = try EngineRuntime(configuration: configuration(), subsystems: [], jobSystemConfiguration: jobs)
+        try runtime.start()
+        let tick = try runtime.submitPhysicsStep(decision: workerDecision(), maximumWorkers: 1,
+            estimatedMemoryBytes: 1, now: { 3 }) { grant in
+            runtime.stopAdmission()
+            XCTAssertFalse(runtime.shutdown().completed)
+            return grant
+        }
+        let committed = try await tick.value()
+        XCTAssertEqual(committed, 1)
+        let drained = await runtime.shutdownAndDrain(timeout: 3)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertTrue(runtime.shutdown().completed)
+        XCTAssertEqual(runtime.jobMetrics?.reservedMemoryBytes, 0)
+    }
+}

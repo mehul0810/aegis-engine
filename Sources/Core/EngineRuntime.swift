@@ -206,6 +206,25 @@ public final class EngineRuntime: @unchecked Sendable {
                       onCompletion: { _ in })
     }
 
+    /// Submit one authoritative tick. The synchronous operation must pass the
+    /// granted ceiling to the solver and join any helper work before returning.
+    /// A zero grant still runs the tick serially. Supply the coordinator's clock.
+    /// Wait for the committed result before submitting another tick for this world.
+    public func submitPhysicsStep<Output: Sendable>(
+        decision: OptionalWorkOrchestrator.Coordinator.Decision,
+        maximumWorkers: Int, estimatedMemoryBytes: Int,
+        now: @escaping @Sendable () -> UInt64,
+        step: @escaping @Sendable (Int) throws -> Output
+    ) throws -> EngineJobHandle<Output> {
+        guard let scheduler = ownedJobSystem else { throw EngineRuntimeError.jobSystemUnavailable }
+        return try submitJob(qos: .userInitiated, estimatedMemoryBytes: estimatedMemoryBytes,
+                             publishes: true, operation: {
+            // Measure freshness at execution, never while queued or under the scheduler lock.
+            let allowed = decision.allowsPhysicsWorkers(atMonotonicTimeNanoseconds: now())
+            return try scheduler.withPhysicsSlots(maximum: allowed ? maximumWorkers : 0, step: step)
+        }, onCompletion: { _ in })
+    }
+
     /// Use the runtime admission and retirement gates for atomic publication.
     package func submitPublication(estimatedMemoryBytes: Int,
         operation: @escaping @Sendable () throws -> Void) throws -> EngineJobHandle<Void> {

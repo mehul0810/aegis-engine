@@ -272,6 +272,12 @@ extension OptionalWorkOrchestrator {
             public let plan: Plan
             public let bottleneck: Bottleneck
             public let renderOffer: RenderOffer?
+            fileprivate let issuedAt: UInt64
+
+            /// CPU headroom only. The scheduler owns slots and physics owns pool selection.
+            public func allowsPhysicsWorkers(atMonotonicTimeNanoseconds now: UInt64) -> Bool {
+                now >= issuedAt && bottleneck == .none && plan.allowsSimulationDetail(atMonotonicTimeNanoseconds: now)
+            }
         }
 
         public init(policy: OptionalWorkOrchestrator) { self.policy = policy }
@@ -327,7 +333,7 @@ extension OptionalWorkOrchestrator {
             latestRenderOffer = nil
             let cooled = lastRenderTransitionAt.map { now >= $0 && now - $0 >= transitionCooldown } ?? true
             guard fresh, cooled, pendingRenderOffer == nil else {
-                return Decision(plan: plan, bottleneck: bottleneck, renderOffer: nil)
+                return Decision(plan: plan, bottleneck: bottleneck, renderOffer: nil, issuedAt: now)
             }
             let target: Int
             let reason: RenderReason
@@ -341,13 +347,13 @@ extension OptionalWorkOrchestrator {
                 target = currentRank + 1
                 reason = .recovery
             } else {
-                return Decision(plan: plan, bottleneck: bottleneck, renderOffer: nil)
+                return Decision(plan: plan, bottleneck: bottleneck, renderOffer: nil, issuedAt: now)
             }
             let offer = RenderOffer(fromRank: currentRank, toRank: target, overlapBytes: overlapBytes,
                 reason: reason, issuedAt: now, generation: renderGeneration,
                 sampledAt: min(sampledAt, pressure.sampledAtMonotonicNanoseconds), maximumAge: maximumAge)
             latestRenderOffer = offer
-            return Decision(plan: plan, bottleneck: bottleneck, renderOffer: offer)
+            return Decision(plan: plan, bottleneck: bottleneck, renderOffer: offer, issuedAt: now)
         }
 
         /// Call only after the renderer has acquired its own overlap reservation. A stale,

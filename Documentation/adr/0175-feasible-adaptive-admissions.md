@@ -83,3 +83,56 @@ Use `swift test --filter OptionalWorkOrchestratorTests` for transition replay an
 `.build/release/aegis-demo --snapshot-interaction-check` for a shared simulation,
 sector and Metal target allocation exercise. The latter skips allocation on hosts
 without Metal.
+
+## Sharing runtime dispatch capacity with physics (#127)
+
+Use a runtime-owned job system for both the sector stream and the authoritative
+step. A queue snapshot alone cannot reserve capacity against a later submission.
+The running step already occupies one job slot. Under the same scheduler lock
+that dispatches load jobs, borrow at most the unoccupied slots for synchronous
+physics workers. Return them on success, cancellation or error and immediately
+reconsider queued work. Existing job retirement covers the step and its joined
+helpers. Sleeping pool threads do not reserve scheduler slots between ticks.
+
+```swift
+let tick = try runtime.submitPhysicsStep(
+    decision: decision, maximumWorkers: 4,
+    estimatedMemoryBytes: PhysicsWorld.rigidStepScratchBoundBytes,
+    now: { DispatchTime.now().uptimeNanoseconds }
+) { limit in
+    try world.step(seconds: 1 / 60, sharedWorkerLimit: limit)
+}
+let admitted = try await tick.value()
+```
+
+Use the same monotonic clock for `Coordinator.evaluateDetailed` and dispatch.
+Serialize decisions and ticks per world. Submit the latest decision. The runtime
+checks its issue time, telemetry age, bottleneck and held pressure at execution.
+It cannot detect a superseding decision still within the age limit. Missing or
+expired telemetry, pressure or no spare slots gives a zero ceiling. This still
+executes the tick on the caller. A closed scheduler cancels before admission.
+After synchronous work starts, return its committed outcome even if cancellation
+races with completion. If a waiter cancels, inspect the original handle before
+retrying. A rejected submission has not executed.
+
+The operation must obey the grant, join all helper work before returning and
+never wait for another job on this scheduler. Declare the full estimated job
+working set. Existing physics reservations, local power limits, active-body
+gates, measured selection and process limits remain authoritative. A grant
+can exceed the number of workers admitted. Running jobs, granted helper slots
+and actual CPU participation are separate quantities. This policy bounds
+shared dispatch for cooperating owners, not physical cores, unrelated
+executors or GPU work.
+
+Run `swift test --filter EngineRuntimeTests.testPhysics` and the release
+`aegis-demo --snapshot-interaction-check --worker-costs` check from
+[ADR 0169](0169-physics-admission-scheduling-and-streaming.md). The latter
+keeps its calibration CSV on stdout. After calibration it compares every
+stacked body with a serial world for 220 ticks. Four synthetic sector loads
+hold four of five dispatch slots during ticks 61–120. The exact worker
+pool must retire and recover after the existing 60-step windows. Injected
+expiry at tick 181 and CPU pressure at 182 require serial fallback through
+183. Check 224 successful jobs and zero job bytes and residency leases
+after drain. The stderr summary reports the measured profile choice, which
+can be zero. Suspended loads demonstrate slot contention only. They do not
+measure storage throughput, sustained CPU utilization or frame delivery.

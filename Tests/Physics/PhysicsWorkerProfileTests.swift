@@ -24,6 +24,17 @@ final class PhysicsWorkerProfileTests: XCTestCase {
         XCTAssertEqual(rounded.recommendedWorkers(ceiling: 1), 0)
     }
 
+    func testSharedCeilingRefusesInvalidInputBeforeStepping() throws {
+        let world = try PhysicsWorld(maxBodies: 1, scheduling: .adaptive(maxWorkers: 1, minimumActiveBodies: 1))
+        let body = try world.createSphere(position: [0, 10, 0], radius: 1, motion: .dynamic)
+        let before = try world.transform(of: body)
+        XCTAssertThrowsError(try world.step(seconds: 1 / 60, sharedWorkerLimit: -1))
+        XCTAssertEqual(try world.transform(of: body), before)
+        XCTAssertEqual(try world.step(seconds: 1 / 60, sharedWorkerLimit: 0), 0)
+        XCTAssertLessThan(try world.transform(of: body).position.y, before.position.y)
+        XCTAssertLessThanOrEqual(try world.step(seconds: 1 / 60, sharedWorkerLimit: .max), 1)
+    }
+
     func testTransitionsAndFallbackMatchSerial() throws {
         let policy = PhysicsScheduling.adaptive(maxWorkers: 2, minimumActiveBodies: 1)
         let light = try Profile(runsByWorkerCount: [samples(100), samples(94), samples(99)])

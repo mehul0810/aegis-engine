@@ -927,12 +927,21 @@ public final class PhysicsWorld: @unchecked Sendable {
         try step(seconds: seconds, workerLimit: scheduling.currentLimit, impulse: (body, impulse))
     }
 
+    /// The shared scheduler may narrow, never raise, the local CPU and power ceiling.
+    /// The return value reports admitted helpers, not measured CPU participation.
+    @discardableResult
+    public func step(seconds: Float, sharedWorkerLimit: Int) throws -> Int {
+        guard sharedWorkerLimit >= 0 else { throw PhysicsError.invalidInput }
+        return try step(seconds: seconds, workerLimit: min(sharedWorkerLimit, scheduling.currentLimit), impulse: nil)
+    }
+
     func step(seconds: Float, workerLimit: Int) throws {
         try step(seconds: seconds, workerLimit: workerLimit, impulse: nil)
     }
 
+    @discardableResult
     private func step(seconds: Float, workerLimit: Int, impulse: (PhysicsBody, SIMD3<Float>)?,
-                      scratchBudgetBytes: Int = PhysicsWorld.rigidStepScratchBoundBytes) throws {
+                      scratchBudgetBytes: Int = PhysicsWorld.rigidStepScratchBoundBytes) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
@@ -945,6 +954,7 @@ public final class PhysicsWorld: @unchecked Sendable {
             try applyImpulseLocked(value, to: body)
         }
         try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
+        return selectedWorkers
     }
 
     private func advanceRigidLocked(seconds: Float, workerLimit: Int) throws {
