@@ -7,6 +7,7 @@ struct SectorFeedback {
     enum Mode: String {
         case shadow = "--feedback"
         case prefetch = "--prefetch"
+        case asynchronous = "--async-prefetch"
     }
 
     typealias Coordinator = OptionalWorkOrchestrator.Coordinator
@@ -54,7 +55,7 @@ struct SectorFeedback {
         peakUpdate = max(peakUpdate, elapsed)
     }
 
-    mutating func complete(step: UInt64, gpuMS: Double, residency: ResourceResidencyBudgetSnapshot) throws {
+    mutating func complete(step: UInt64?, gpuMS: Double, residency: ResourceResidencyBudgetSnapshot) throws {
         guard let start else { throw RenderError.resources }
         self.start = nil
         let thermal = ProcessInfo.processInfo.thermalState
@@ -74,6 +75,7 @@ struct SectorFeedback {
             minimumRank: 0, preferredRank: 0, overlapBytes: tileBytes, transitionCooldown: 0)
         else { throw RenderError.resources }
         latest = decision
+        guard let step else { return }
         let row: [String: Any] = [
             "routeFrameId": "route-\(step)", "windowNS": now - start, "peakUpdateNS": peakUpdate,
             "settlementNS": settlement, "gpuNS": gpu ?? 0, "thermalRaw": thermal.rawValue,

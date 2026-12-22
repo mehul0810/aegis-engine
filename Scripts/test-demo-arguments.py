@@ -966,6 +966,22 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertEqual(row["optionalTileBytes"], 512)
         self.assertFalse(rows)
 
+    @unittest.skipUnless(WITH_METAL, "requires a Metal device")
+    def test_streamed_sector_async_prefetch(self):
+        command = [str(DEMO), "--streamed-sector-route-report"]
+        baseline = subprocess.run(command, check=True, capture_output=True, timeout=10)
+        result = subprocess.run(command + ["--async-prefetch"], check=True, capture_output=True, timeout=10)
+        frames = streamed_route_frames(json.loads(result.stdout))
+        self.assertEqual(frames, streamed_route_frames(json.loads(baseline.stdout)))
+        rows = [json.loads(line) for line in result.stderr.splitlines() if line.startswith(b'{')]
+        self.assertEqual([row["prefetchAfter"] for row in rows], [key for key, _ in frames[:-1:2]])
+        self.assertEqual([row["sector"] for row in rows], [2, 0] * 8)
+        for row in rows:
+            self.assertIn(row["grantBytes"], (0, 512))
+            self.assertIsInstance(row["admitted"], bool)
+            if row["admitted"]:
+                self.assertEqual(row["grantBytes"], 512)
+
     @unittest.skipUnless(WITH_METAL or os.environ.get("GITHUB_ACTIONS") == "true", "requires a Metal device")
     def test_streamed_sector_measurement_schema(self):
         def replay():
@@ -2015,6 +2031,9 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--hardware-report", "--window-smoke"], ["--rig-pack-check"], ["--rig-pack-check", "--window-smoke"], ["--sector-route-check", "--window-smoke"],
                  ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
                  ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
+                 ["--streamed-sector-route", "--prefetch", "--window-smoke"],
+                 ["--async-sector-route", "--prefetch"], ["--sector-route", "--prefetch"],
+                 ["--streamed-sector-route-report", "--async-prefetch", "--feedback"],
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
                  ["--streamed-sector-route-report", "--goal-pack"],
                  ["--streamed-sector-replay-check"], ["--streamed-sector-replay-check", "HEAD", "swift"],

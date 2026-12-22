@@ -65,6 +65,23 @@ private actor SectorReloadGate {
 }
 
 final class NativeStreetMeshStreamTests: XCTestCase {
+    func testFrameCostsConsumeLatestOnceAndIgnoreLateCompletions() {
+        let costs = NativeStreetMeshStream.FrameCosts()
+        XCTAssertNil(costs.take())
+        costs.record(.init(startedAt: 10, updateNS: 1, gpuMS: 0.5))
+        costs.record(.init(startedAt: 12, updateNS: 3, gpuMS: 1.5))
+        costs.record(.init(startedAt: 11, updateNS: 2, gpuMS: 1))
+        let latest = costs.take()
+        XCTAssertEqual(latest?.startedAt, 12)
+        XCTAssertEqual(latest?.updateNS, 3)
+        XCTAssertEqual(latest?.gpuMS, 1.5)
+        costs.record(.init(startedAt: 12, updateNS: 5, gpuMS: 2))
+        XCTAssertNil(costs.take())
+        costs.record(.init(startedAt: 13, updateNS: 4, gpuMS: 0))
+        XCTAssertEqual(costs.take()?.gpuMS, 0)
+        XCTAssertNil(costs.take())
+    }
+
     func testNativeSectorActivationWaitsForAdmissionAndRetiresPreviousFrame() async throws {
         try await Self.checkSectorActivation()
     }

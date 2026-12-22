@@ -36,6 +36,18 @@ final class AsyncSectorRouteLoads {
     private var desired: [Stream.Request] = []
     private var applied: [Stream.Request]?
     private var settled = false
+    private var requestedAt: UInt64?
+    private var settledAt: UInt64?
+    private var speculative: Stream.Request?
+    private(set) var lastAdmission: Bool?
+    var measuresSettlement = false
+
+    func takeSettlement(before update: UInt64) -> (start: UInt64, elapsed: UInt64)? {
+        guard settled, work == nil, let requestedAt, let settledAt,
+              settledAt <= update, ready.count == desired.count else { return nil }
+        self.requestedAt = nil
+        return (requestedAt, settledAt - requestedAt)
+    }
     private var work: Task<Void, Never>?
     private(set) var ready: [Int: SectorRouteMesh] = [:]
     private(set) var revision = 0
@@ -71,6 +83,11 @@ final class AsyncSectorRouteLoads {
     func poll(_ requests: [Stream.Request]? = nil) {
         if let requests, desired != requests {
             desired = requests
+            if measuresSettlement {
+                requestedAt = DispatchTime.now().uptimeNanoseconds
+                settledAt = nil
+                lastAdmission = nil
+            }
             settled = false
             let ids = Set(requests.map(\.id))
             updateReady(ready.filter { ids.contains($0.key) })
@@ -81,17 +98,70 @@ final class AsyncSectorRouteLoads {
 
     /// Lets the headless check settle its scripted loads outside the frame callback.
     func drain(_ requests: [Stream.Request]) async throws {
+        // Finish any admission in progress, then join the required window
+        // and at most one retry of a failed speculative generation.
+        await work?.value
         poll(requests)
         await work?.value
-        await stream.waitForLoads()
-        poll(requests)
-        await work?.value
+        for _ in 0..<2 {
+            await stream.waitForLoads()
+            poll(requests)
+            await work?.value
+            if settled { break }
+        }
         let usage = await stream.usage
         let snapshot = budget.snapshot
         guard usage.loadingCount == 0, usage.deferredCount == 0, usage.residentCount == requests.count,
               snapshot.staging.estimatedByteCount == 0, snapshot.liveLeaseCount == usage.residentCount,
               snapshot.resident.estimatedByteCount == usage.residentBytes else {
             throw RenderError.badCommand("Sector reservations did not settle to the requested window")
+        }
+    }
+
+    /// One admission task shares the ordinary polling slot. No payload is
+    /// published until the required window requests this exact generation.
+    func schedulePrefetch(_ next: Stream.Request, decision: OptionalWorkOrchestrator.Coordinator.Decision) {
+        guard settled, work == nil, applied == desired, ready[next.id] == nil else { return }
+        let required = desired
+        work = Task { [weak self, stream] in
+            defer { self?.work = nil }
+            guard self?.desired == required else { return }
+            do {
+                let target = try await stream.update(required: required, optional: [next], decision: decision,
+                                                     now: { DispatchTime.now().uptimeNanoseconds })
+                let usage = await stream.usage
+                let admitted = target.contains(next) && usage.deferredCount == 0
+                self?.applied = target
+                self?.speculative = admitted ? next : nil
+                if self?.desired == required { self?.lastAdmission = admitted }
+            } catch {
+                // The next required update remains authoritative on denial.
+                self?.applied = nil
+                self?.settled = false
+            }
+        }
+    }
+
+    /// Headless negative control. The fixture rejects this one speculative load.
+    func verifyFailedPrefetch(_ next: Stream.Request) async throws {
+        let (policy, configuration) = try InteractionSimulation.optionalBudget()
+        var coordinator = OptionalWorkOrchestrator.Coordinator(policy: policy)
+        var memory = ResourcePressurePolicy(configuration: configuration)
+        let now = DispatchTime.now().uptimeNanoseconds
+        let pressure = memory.evaluate(.init(residency: ResourceResidencyBudget(limits: configuration.budgetLimits).snapshot,
+                                             systemPressure: nil, monotonicTimeNanoseconds: now))
+        guard let decision = coordinator.evaluateDetailed(pressure: pressure, cpuRatio: 0.1, gpuRatio: 0.1,
+            storageRatio: 0.1, thermalLimited: false, sampledAt: now, now: now, maximumAge: 1_000_000_000,
+            activePhysics: 0, physicsBytes: 0, streamingBytes: UInt64(next.residentBytes),
+            currentRank: 0, minimumRank: 0, preferredRank: 0, overlapBytes: 1, transitionCooldown: 0)
+        else { throw RenderError.resources }
+        let previous = ready
+        schedulePrefetch(next, decision: decision)
+        await finishPoll()
+        await stream.waitForLoads()
+        guard lastAdmission == true, await stream.loadError(for: next) != nil, ready == previous,
+              budget.snapshot.liveLeaseCount == previous.count else {
+            throw RenderError.badCommand("Failed prefetch disturbed required residency")
         }
     }
 
@@ -145,6 +215,23 @@ final class AsyncSectorRouteLoads {
         // Read usage first. If there is still work, refresh again on a later tick,
         // even when the payload arrives during the per-sector reads below.
         let usage = await stream.usage
+        if let speculative, usage.loadingCount == 0 {
+            // A reset can change the required window across either actor hop.
+            // Do not lose its retry eligibility to a superseded refresh.
+            guard desired == requests else { return }
+            let failed = await stream.loadError(for: speculative) != nil
+            guard desired == requests else { return }
+            if failed, requests.contains(speculative) {
+                do {
+                    try await stream.update(requests, retryFailedLoads: true)
+                    self.speculative = nil
+                } catch {
+                    applied = nil
+                }
+                return
+            }
+            self.speculative = nil
+        }
         var available = ready
         for request in requests {
             if let payload = await stream.payload(for: request) {
@@ -154,6 +241,7 @@ final class AsyncSectorRouteLoads {
         guard desired == requests else { return }
         updateReady(available)
         settled = usage.loadingCount == 0 && usage.deferredCount == 0
+        if settled, requestedAt != nil { settledAt = DispatchTime.now().uptimeNanoseconds }
     }
 
     private func updateReady(_ available: [Int: SectorRouteMesh]) {

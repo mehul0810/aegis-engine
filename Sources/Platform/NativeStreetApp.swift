@@ -317,7 +317,7 @@ private final class Driver: NSObject, MTKViewDelegate {
             return
         }
         do {
-            try meshStream?.trackSubmission(command, retaining: submittedSector)
+            try meshStream?.trackSubmission(command, retaining: submittedSector, encodedScene: outcome == .scene)
         } catch {
             submissions.complete(ticket)
             probe?.record(.encodingFailed)
@@ -1109,9 +1109,15 @@ extension NativeStreetApp {
                                    cameraStatusChanged: cameraStatusChanged)
         let appState = NativeApplicationStateScope(application: app, delegate: delegate,
                                                     activationPolicy: .accessory)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            probe.finish(.failure(NativeStreetWindowProbeError.presentationTimedOut))
+        // The caller may already occupy the main dispatch queue while running
+        // AppKit's nested event loop. Deliver the deadline through that loop.
+        let deadline = Timer(timeInterval: 5, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                probe.finish(.failure(NativeStreetWindowProbeError.presentationTimedOut))
+            }
         }
+        RunLoop.main.add(deadline, forMode: .common)
+        defer { deadline.invalidate() }
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         if probe.result == nil { withExtendedLifetime(delegate) { app.run() } }
         let result = probe.result ?? .failure(NativeStreetWindowProbeError.presentationTimedOut)

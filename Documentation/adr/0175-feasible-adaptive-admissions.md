@@ -202,3 +202,43 @@ The mix of grants depends on the measured run. Use
 `WorldSectorStreamTests.testMeasuredGrantAtActorAdmissionPreservesRequiredAndReleasesPrefetch`
 for fixed early, expired, pressure, recovery and release controls. This
 does not measure latency savings or change interactive scheduling.
+
+### Nonblocking sector admission (#127)
+
+Run `aegis-demo --streamed-sector-route --prefetch` to opt into the same
+stream actor on the keyboard route. The default route is unchanged.
+`--streamed-sector-route --window-smoke --prefetch` uses the existing
+short replay behind other windows. Start from the boot tile without
+suspending the CLI before entering AppKit. A main-run-loop timer bounds
+the probe even when the calling task occupies the main dispatch queue.
+An occluded window with zero timestamps still fails. Require three positive presentations
+with distinct replay identities and one admission decision. This short
+probe does not exercise a crossing or establish a frame rate.
+
+The opt-in native mesh stream pairs one update duration with its next
+submitted scene command. Its single-slot completion record contains only
+timings. A late completion cannot overwrite a newer sample, even after
+consumption. The next update checks for a settled required window and
+consumes at most one decision for that window. The same budgets apply,
+with one update instead of a peak, and settlement from the required
+request to observed readiness. This interval includes polling delay.
+Missing or invalid observations cannot start new optional work.
+
+At either endpoint, offer the one missing tile to the existing polling
+task. The frame callback never waits for the stream actor, loader or GPU.
+Keep the visible mirror limited to required generations. If a speculative
+load fails, retry once when the generation becomes required. A superseded
+refresh must preserve the retry across reset. The headless
+`--async-sector-route-check` rejects the starting tile on the speculative
+attempt and holds the required retry during reverse traversal and reset.
+
+Run `aegis-demo --streamed-sector-route-report --async-prefetch` for
+the offscreen eight-trip comparison. The replay joins the scheduling task
+outside the frame callback and retains the existing seam drains.
+`DemoArgumentsTest.test_streamed_sector_async_prefetch` requires 16 ordered
+endpoint decisions alternating sectors 2 and 0, no admission on zero
+grant, and identical frame identities and digests at all 33 checkpoints.
+An admission records selection without deferral. It does not prove that
+a load finished before movement or saved time. Physical display, input
+latency, actual storage throughput and sustained hardware profiles need
+separate evidence.

@@ -280,7 +280,24 @@ final class SectorRoute {
 
     private var meshBudgetBytes: Int { 4 * sectorBytes }
 
-    func scene() throws -> NativeStreetScene {
+    private var adaptive: SectorFeedback?
+    private var lastGrant: UInt64?
+
+    private func offerPrefetch(_ sample: NativeStreetMeshStream.FrameCosts.Sample,
+                               ledger: ResourceResidencyBudget) {
+        guard let asyncLoads, let load = asyncLoads.takeSettlement(before: sample.startedAt) else { return }
+        adaptive?.begin(settlingSince: load.start, elapsed: load.elapsed)
+        adaptive?.recordUpdate(sample.updateNS)
+        do {
+            try adaptive?.complete(step: nil, gpuMS: sample.gpuMS, residency: ledger.snapshot)
+        } catch { return }
+        guard let decision = adaptive?.takeDecision(), sector != 1,
+              let next = try? requests(around: 1).first(where: { $0.id == 2 - sector }) else { return }
+        lastGrant = decision.plan.streamingAdmissionBytes
+        asyncLoads.schedulePrefetch(next, decision: decision)
+    }
+
+    func scene(adaptivePrefetch: Bool = false) throws -> NativeStreetScene {
         if let asyncLoads, asyncLoads.ready[sector] == nil { throw RenderError.resources }
         let initial = try snapshot(distance: distance, complete: complete)
         lastReadyRevision = asyncLoads?.revision
@@ -304,10 +321,16 @@ final class SectorRoute {
                 maximumTotalEstimatedBytes: meshBudgetBytes + stagingBytes, maximumTotalLogicalBytes: meshBudgetBytes,
                 maximumLiveLeaseCount: 2 * SceneMeshResourceTable.maximumEntries + 1) else { throw RenderError.resources }
             let budget = ResourceResidencyBudget(limits: limits)
+            let costs = adaptivePrefetch ? NativeStreetMeshStream.FrameCosts() : nil
+            if adaptivePrefetch {
+                adaptive = try SectorFeedback(ledger: budget, tileBytes: UInt64(sectorBytes))
+                asyncLoads?.measuresSettlement = true
+            }
             let streaming = NativeStreetScene.MeshStreaming(
-                budgetBytes: meshBudgetBytes, residencyBudget: budget
+                budgetBytes: meshBudgetBytes, residencyBudget: budget, frameCosts: costs
             ) { [self] installed, snapshot in
-                nextMeshChange(installed: installed, snapshot: snapshot)
+                if let sample = costs?.take() { offerPrefetch(sample, ledger: budget) }
+                return nextMeshChange(installed: installed, snapshot: snapshot)
             }
             scene = NativeStreetScene(meshTable: table.withUploadBudget(budget), snapshot: initial, sectorStreaming: streaming) { [self] input in
                 guard let step = propose(input), let staged = try? prepareSector(at: step.distance) else { return nil }
@@ -331,10 +354,21 @@ final class SectorRoute {
         return scene
     }
 
-    func streamedWindowProbeScene(capture: NativeFrameDiagnosticCaptureSession? = nil) async throws -> NativeStreetScene {
-        try await prepareAsync()
+    func reportProbeAdmission() async throws {
+        guard let asyncLoads else { throw RenderError.resources }
+        await asyncLoads.finishPoll()
+        guard let grant = lastGrant, let admitted = asyncLoads.lastAdmission else {
+            throw RenderError.badCommand("The window probe ended before a prefetch decision")
+        }
+        try SectorFeedback.write(["grantBytes": grant, "admitted": admitted])
+    }
+
+    func streamedWindowProbeScene(capture: NativeFrameDiagnosticCaptureSession? = nil,
+                                  adaptivePrefetch: Bool = false) throws -> NativeStreetScene {
+        // Start from the same boot tile as interactive play. Suspending before
+        // NSApplication.run can starve main-queue callbacks in the nested loop.
         let step = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
-        return try scene().replayingForWindowProbe(Array(repeating: step, count: 32), capture: capture)
+        return try scene(adaptivePrefetch: adaptivePrefetch).replayingForWindowProbe(Array(repeating: step, count: 32), capture: capture)
     }
 
     static func captureStreamedReplay(
@@ -591,13 +625,13 @@ final class SectorRoute {
         }
         let route = try asyncRoute(streamedGeometry: true, mappedGoalPack: mappedGoalPack,
                                    twoCellStorefront: twoCellStorefront)
-        let scene = try route.scene()
+        let scene = try route.scene(adaptivePrefetch: feedback == .asynchronous)
         guard let loads = route.asyncLoads, let streaming = scene.meshStreaming,
               let meshBudget = streaming.residencyBudget,
               let device = MTLCreateSystemDefaultDevice(),
               let plan = OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 1024 * 1024) else { throw RenderError.resources }
-        var observer = feedback != nil ? try SectorFeedback(ledger: meshBudget, tileBytes: UInt64(route.sectorBytes)) : nil
+        var observer = feedback != nil && feedback != .asynchronous ? try SectorFeedback(ledger: meshBudget, tileBytes: UInt64(route.sectorBytes)) : nil
         var measurements = measure ? StreamedSectorMeasurements() : nil
         measurements?.recordPhase("beforeRenderer", memory: .init(device: device), logicalMeshBytes: 0, installedHandles: [])
         let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
@@ -843,6 +877,22 @@ final class SectorRoute {
                 count + (a[pixel..<(pixel + 4)].elementsEqual(b[pixel..<(pixel + 4)]) ? 0 : 1)
             }
         }
+        func leaveEndpoint(_ input: NativeStreetSceneInput, steps: Int) async throws {
+            let checkpoint = replayStep
+            advance(input)
+            if feedback == .asynchronous {
+                // Observe scheduling only outside advance. The ordinary seam drain
+                // remains responsible for joining loaders and validating leases.
+                await loads.finishPoll()
+                guard let admitted = loads.lastAdmission, let grant = route.lastGrant,
+                      !admitted || grant >= UInt64(route.sectorBytes), loads.ready.count == 2 else {
+                    throw RenderError.badCommand("Missing or inconsistent measured prefetch decision")
+                }
+                try SectorFeedback.write(["prefetchAfter": "route-\(checkpoint)", "sector": 2 - route.sector,
+                                          "grantBytes": grant, "admitted": admitted])
+            }
+            for _ in 1..<steps { advance(input) }
+        }
         for _ in 0..<cycles {
             if feedback == .prefetch {
                 guard let decision = observer?.takeDecision(),
@@ -853,7 +903,7 @@ final class SectorRoute {
                 try SectorFeedback.write(["prefetchAfter": "route-\(replayStep)", "sector": next.id,
                                           "residentBeforeMovement": admitted])
             }
-            for _ in 0..<SectorRouteReplayTrace.stepsToMiddle { advance(right) }
+            try await leaveEndpoint(right, steps: SectorRouteReplayTrace.stepsToMiddle)
             try await settle(around: 1)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
                 throw RenderError.badCommand("The streamed route did not reach its three-mesh window")
@@ -971,7 +1021,7 @@ final class SectorRoute {
                     goalCellIsolatedSHA = isolatedSHA
                 }
             }
-            for _ in 0..<SectorRouteReplayTrace.stepsFromGoalToMiddle { advance(left) }
+            try await leaveEndpoint(left, steps: SectorRouteReplayTrace.stepsFromGoalToMiddle)
             try await settle(around: 1)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
                 throw RenderError.badCommand("The streamed route did not repopulate the window on return")
@@ -1035,7 +1085,7 @@ final class SectorRoute {
         await gate.hold(2)
         let tile = Self.tile
         let route = try SectorRoute { request in
-            await gate.wait(for: request.id)
+            try await gate.wait(for: request.id)
             return SectorRouteMesh(handle: tile)
         }
         return try await route.verifyAsync(gate)
@@ -1069,6 +1119,11 @@ final class SectorRoute {
             throw RenderError.badCommand("Async route did not cross and complete its objective")
         }
         try await asyncLoads.drain(requests(around: sector))
+        // Inject a failed optional tile before the reverse crossing. The
+        // required retry must still obey the existing reset and seam gates.
+        await gate.rejectNext(0)
+        guard let next = try requests(around: 0).first else { throw RenderError.resources }
+        try await asyncLoads.verifyFailedPrefetch(next)
         await gate.hold(0)
         let reverse = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: -1)
         for _ in 0..<110 { session.advance(reverse) }
@@ -1132,11 +1187,18 @@ final class SectorRoute {
 
 private actor SectorRouteCheckGate {
     private var held: Set<Int> = []
+    private var rejected: Int?
+
+    func rejectNext(_ sector: Int) { rejected = sector }
     private var waiters: [Int: CheckedContinuation<Void, Never>] = [:]
 
     func hold(_ sector: Int) { held.insert(sector) }
 
-    func wait(for sector: Int) async {
+    func wait(for sector: Int) async throws {
+        if rejected == sector {
+            rejected = nil
+            throw RenderError.resources
+        }
         if held.contains(sector) { await withCheckedContinuation { waiters[sector] = $0 } }
     }
 

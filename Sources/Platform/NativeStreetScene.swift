@@ -87,13 +87,16 @@ public struct NativeStreetScene: Sendable {
         }
 
         let budgetBytes: Int
+        let frameCosts: NativeStreetMeshStream.FrameCosts?
         package let residencyBudget: ResourceResidencyBudget?
         let nextChange: @MainActor @Sendable (Set<SceneMeshResourceTable.Handle>, BoxSceneSnapshot) -> Change?
 
         package init(budgetBytes: Int, residencyBudget: ResourceResidencyBudget? = nil,
+                     frameCosts: NativeStreetMeshStream.FrameCosts? = nil,
                      nextChange: @escaping @MainActor @Sendable (Set<SceneMeshResourceTable.Handle>, BoxSceneSnapshot) -> Change?) {
             self.budgetBytes = budgetBytes
             self.residencyBudget = residencyBudget
+            self.frameCosts = frameCosts
             self.nextChange = nextChange
         }
     }

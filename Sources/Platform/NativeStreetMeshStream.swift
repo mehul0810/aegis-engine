@@ -2,11 +2,41 @@ import AegisCore
 import AegisMetal
 import Foundation
 import Metal
+import os
 
 /// Mutable mesh resources for the opt-in native scene. Draws and updates share the
 /// main actor and the renderer's command queue.
 @MainActor
 package final class NativeStreetMeshStream {
+    /// Latest completed scene update and GPU command. No drawable or scene ownership.
+    package final class FrameCosts: Sendable {
+        package struct Sample: Sendable {
+            package let startedAt: UInt64
+            package let updateNS: UInt64
+            package let gpuMS: Double
+        }
+
+        private let latest = OSAllocatedUnfairLock(initialState: (stamp: UInt64(0), sample: Sample?.none))
+
+        package init() {}
+
+        package func take() -> Sample? {
+            latest.withLock { state in
+                defer { state.sample = nil }
+                return state.sample
+            }
+        }
+
+        func record(_ sample: Sample) {
+            latest.withLock { state in
+                guard sample.startedAt > state.stamp else { return }
+                state = (sample.startedAt, sample)
+            }
+        }
+    }
+
+    private var updateTiming: (start: UInt64, elapsed: UInt64)?
+
     package enum ManualPreviewResult: Equatable {
         case disabled
         case waitingForRetirement
@@ -45,6 +75,10 @@ package final class NativeStreetMeshStream {
     }
 
     package func advance(_ scene: NativeStreetSceneSession, input: NativeStreetSceneInput) -> NativeStreetSceneSession.AdvanceResult {
+        let start = streaming?.frameCosts == nil ? nil : DispatchTime.now().uptimeNanoseconds
+        defer {
+            if let start { updateTiming = (start, DispatchTime.now().uptimeNanoseconds - start) }
+        }
         let change = streaming?.nextChange(residency.installedHandles, scene.snapshot)
         lastChange = apply(change, holding: scene.snapshot)
         let failed: Bool
@@ -123,8 +157,18 @@ package final class NativeStreetMeshStream {
     }
 
     package func trackSubmission(_ command: any MTLCommandBuffer,
-                                 retaining sector: NativeStreetScene.SectorBinding? = nil) throws {
+                                 retaining sector: NativeStreetScene.SectorBinding? = nil,
+                                 encodedScene: Bool = true) throws {
+        let timing = updateTiming
+        updateTiming = nil
         try residency.trackSubmission(command)
+        if encodedScene, let timing, let costs = streaming?.frameCosts {
+            command.addCompletedHandler { completed in
+                let gpuMS = completed.status == .completed
+                    ? (completed.gpuEndTime - completed.gpuStartTime) * 1000 : 0
+                costs.record(.init(startedAt: timing.start, updateNS: timing.elapsed, gpuMS: gpuMS))
+            }
+        }
         if let sector {
             command.addCompletedHandler { _ in withExtendedLifetime(sector.owner) {} }
         }
