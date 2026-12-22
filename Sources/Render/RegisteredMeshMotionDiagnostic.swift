@@ -126,14 +126,14 @@ package final class RegisteredMeshMotionDiagnostic {
         let compare = MTLDepthStencilDescriptor()
         compare.depthCompareFunction = .equal
         compare.isDepthWriteEnabled = false
-        guard let url = try MetalShaderResources.require().url(forResource: "StreetMotion", withExtension: "metal", subdirectory: "Geometry"),
-              let geometryURL = try MetalShaderResources.require().url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry"),
-              let texture = device.makeTexture(descriptor: descriptor),
+        let motion = try MetalShaderResources.Source.streetMotion.load()
+        let geometry = try MetalShaderResources.Source.street.load()
+        guard let texture = device.makeTexture(descriptor: descriptor),
               let coverage = device.makeTexture(descriptor: coverageDescriptor),
               let sampled0 = device.makeTexture(descriptor: sampledDescriptor),
               let sampled1 = device.makeTexture(descriptor: sampledDescriptor),
               let state = device.makeDepthStencilState(descriptor: compare) else { throw RenderError.resources }
-        let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+        let library = try device.makeLibrary(source: motion, options: nil)
         let pipelineDescriptor = MTLRenderPipelineDescriptor()
         pipelineDescriptor.vertexFunction = library.makeFunction(name: "street_registered_motion_vertex")
         let constants = MTLFunctionConstantValues()
@@ -165,7 +165,7 @@ package final class RegisteredMeshMotionDiagnostic {
         } else {
             staticPipeline = nil
         }
-        let geometryLibrary = try device.makeLibrary(source: String(contentsOf: geometryURL, encoding: .utf8), options: nil)
+        let geometryLibrary = try device.makeLibrary(source: geometry, options: nil)
         let coveragePipelineDescriptor = MTLRenderPipelineDescriptor()
         coveragePipelineDescriptor.vertexFunction = geometryLibrary.makeFunction(name: "street_vertex")
         coveragePipelineDescriptor.fragmentFunction = library.makeFunction(name: "registered_mesh_coverage")

@@ -604,6 +604,19 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(waiterFinished.wait(timeout: .now() + 2), .success)
     }
 
+    func testRequiredArtifactDoesNotReportMissingSourceOrCompileFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let mesh = SceneRenderMesh(identifier: identifier(70), mesh: makeQuad(color: [1, 0, 0]))
+        // The engine source bundle has valid source but no packaged artifact.
+        let bundle = try MetalShaderResources.require()
+        XCTAssertThrowsError(try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb, meshes: [mesh], requiredShaderLibraryBundle: bundle
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .resourceAllocation)
+        }
+        _ = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [mesh])
+    }
+
     func testFrameAbandonmentAndSubmittedMultiViewRetirement() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for generic frame lifetime validation.")

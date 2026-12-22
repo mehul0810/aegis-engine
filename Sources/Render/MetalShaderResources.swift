@@ -1,4 +1,6 @@
 import AegisCore
+import CryptoKit
+import Darwin
 import Foundation
 
 /// SwiftPM's generated accessor traps when the entire bundle is missing.
@@ -17,5 +19,121 @@ enum MetalShaderResources {
     static func require() throws -> Bundle {
         guard let bundle = locate() else { throw Unavailable() }
         return bundle
+    }
+
+    struct InvalidSource: LocalizedError, CustomStringConvertible {
+        var description: String { "Missing or invalid Metal shader source. Restore the matching Metal resources." }
+        var errorDescription: String? { description }
+    }
+
+    enum Source: String, CaseIterable {
+        case boxVolume = "BoxVolume"
+        case cutout = "Cutout"
+        case reliefProfile = "ReliefProfile"
+        case skinDeformation = "SkinDeformation"
+        case street = "Street"
+        case streetMotion = "StreetMotion"
+        case contactOcclusion = "ContactOcclusion"
+        case proceduralSky = "ProceduralSky"
+        case sceneTrace = "SceneTrace"
+        case sceneTraceResolve = "SceneTraceResolve"
+        case toneMap = "ToneMap"
+
+        static let maximumBytes = 256 * 1024
+
+        var directory: String {
+            switch self {
+            case .boxVolume, .cutout, .reliefProfile, .skinDeformation, .street, .streetMotion: "Geometry"
+            case .contactOcclusion, .proceduralSky, .sceneTrace, .sceneTraceResolve, .toneMap: "PostProcessing"
+            }
+        }
+
+        // Bind source to the executable, never a manifest from the resource directory.
+        private var expectedDigest: String {
+            switch self {
+            case .boxVolume: "d8dbfa195a305bfad754fcf54becef7dfddc514ee5122de67be0308349ec48a8"
+            case .cutout: "ed9980ba9394430c838f2ebd73d27f5b1ee24914cacfa3d56e9f51e97d32fcaa"
+            case .reliefProfile: "dcc441842c208162243bc2b47159fad218972e209641708eb67a6562af6adf4d"
+            case .skinDeformation: "e3188759fa4813a9b294f62952fde621de48e42361821653abb71d104a610198"
+            case .street: SceneSnapshotShaderLibraryLoader.sourceSHA256
+            case .streetMotion: "06241d428231dc36ac74d5409e74d0eb0d944b73de13d4d1a8c4f36471d6223f"
+            case .contactOcclusion: "834b740a6bf53f65730f84f1bb6b778ac3df788d1e064eb457d85db0c8f9000e"
+            case .proceduralSky: "27ecab8e2d9aeba6706517347b99387cae57c92dcfcbed5ac9656f6b36830f7f"
+            case .sceneTrace: "773272699e4fe40116231325593f541c18be121c5b59bf34880b306c73254b54"
+            case .sceneTraceResolve: "83342fb026b6f0096519111ca540a9c0b0de19cae750b92d83d666ef54685eeb"
+            case .toneMap: "f08c770b64a6ae8f465e37dadf84f4b725a2dbaff99bf70681a9d02301457355"
+            }
+        }
+
+        func load() throws -> String {
+            let bundle = try MetalShaderResources.require()
+            guard let url = bundle.url(forResource: rawValue, withExtension: "metal", subdirectory: directory)
+            else { throw InvalidSource() }
+            return try read(url)
+        }
+
+        func read(_ url: URL) throws -> String {
+            guard let bytes = try? MetalShaderResources.readOwnedRegularFile(
+                url, maximumBytes: Self.maximumBytes, missingReason: .invalidArtifact
+            ), MetalShaderResources.sha256(bytes) == expectedDigest,
+               let source = String(data: bytes, encoding: .utf8) else { throw InvalidSource() }
+            return source
+        }
+    }
+
+    static func sha256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func readOwnedRegularFile(_ url: URL,
+                                     maximumBytes: Int,
+                                     missingReason: SceneSnapshotShaderLibraryFallbackReason) throws -> Data {
+        guard url.isFileURL, maximumBytes > 0, maximumBytes < Int.max else {
+            throw SceneSnapshotShaderLibraryFallbackReason.invalidArtifact
+        }
+        let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        }
+        guard descriptor >= 0 else {
+            if errno == ENOENT || errno == ENOTDIR {
+                throw missingReason
+            }
+            throw SceneSnapshotShaderLibraryFallbackReason.invalidArtifact
+        }
+        defer { Darwin.close(descriptor) }
+
+        var fileInfo = stat()
+        guard Darwin.fstat(descriptor, &fileInfo) == 0,
+              fileInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              fileInfo.st_size > 0,
+              fileInfo.st_size <= maximumBytes else {
+            throw SceneSnapshotShaderLibraryFallbackReason.invalidArtifact
+        }
+
+        let size = Int(fileInfo.st_size)
+        var ownedBytes = Data()
+        ownedBytes.reserveCapacity(size)
+        var buffer = [UInt8](repeating: 0, count: min(64 * 1024, size + 1))
+        while ownedBytes.count <= size {
+            let requestedCount = min(buffer.count, size + 1 - ownedBytes.count)
+            let readCount = buffer.withUnsafeMutableBufferPointer { bytes in
+                Darwin.read(descriptor, bytes.baseAddress, requestedCount)
+            }
+            if readCount == 0 {
+                break
+            }
+            if readCount < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                throw SceneSnapshotShaderLibraryFallbackReason.invalidArtifact
+            }
+            ownedBytes.append(contentsOf: buffer.prefix(readCount))
+        }
+        guard ownedBytes.count == size else {
+            throw SceneSnapshotShaderLibraryFallbackReason.invalidArtifact
+        }
+        return ownedBytes
     }
 }

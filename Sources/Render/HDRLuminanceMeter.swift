@@ -25,9 +25,8 @@ package final class HDRLuminanceMeter {
         let device = queue.device
         let options = MTLCompileOptions()
         options.fastMathEnabled = false
-        guard let shader = try MetalShaderResources.require().url(forResource: "ToneMap", withExtension: "metal",
-                                             subdirectory: "PostProcessing") else { throw RenderError.resources }
-        let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
+
+        let library = try device.makeLibrary(source: MetalShaderResources.Source.toneMap.load(), options: options)
         let byteCount = sampling.gridLimit * sampling.gridLimit * MemoryLayout<Float>.stride
         guard let function = library.makeFunction(name: "hdr_luminance_samples"),
               let samples = device.makeBuffer(length: byteCount, options: .storageModeShared) else {

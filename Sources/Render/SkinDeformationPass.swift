@@ -77,13 +77,11 @@ package final class SkinDeformationPass {
         let staging = try charge(immutableBytes, .staging)
         defer { withExtendedLifetime(staging) {} }
 
-        guard let shader = try MetalShaderResources.require().url(forResource: "SkinDeformation", withExtension: "metal",
-                                              subdirectory: "Geometry") else { throw RenderError.resources }
         let options = MTLCompileOptions()
         // The shader explicitly detects overflow in the blended position and basis.
         if #available(macOS 15, *) { options.mathMode = .safe }
         else { options.fastMathEnabled = false }
-        let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
+        let library = try device.makeLibrary(source: MetalShaderResources.Source.skinDeformation.load(), options: options)
         let kernel = deformation == .linear ? "deform_skin" : "deform_rigid_skin"
         guard let function = library.makeFunction(name: kernel) else { throw RenderError.resources }
         pipeline = try device.makeComputePipelineState(function: function)

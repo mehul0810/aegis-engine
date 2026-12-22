@@ -85,18 +85,6 @@ struct ProbeFrame {
     let cpuMS: Double
     let waitMS: Double
 }
-private func probeShaderSource() throws -> String {
-    // The executable and the AegisMetal resource bundle are siblings in a
-    // SwiftPM build. Use the bundled source, not a second baseline equation.
-    guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath() else {
-        throw ProbeError.failure("benchmark executable path unavailable")
-    }
-    let bundle = executable.deletingLastPathComponent().appendingPathComponent("AegisEngine_AegisMetal.bundle")
-    guard let url = Bundle(url: bundle)?.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry") else {
-        throw ProbeError.failure("AegisMetal shader bundle unavailable beside benchmark")
-    }
-    return try String(contentsOf: url, encoding: .utf8)
-}
 func makeProbe(device: any MTLDevice, fixture: ProbeFixture) throws -> any MTLTexture {
     let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: probeWidth, height: probeHeight, mipmapped: false)
     desc.storageMode = .shared; desc.usage = .shaderRead
@@ -130,7 +118,7 @@ final class ProbeHarness {
         let bytes = UInt64(width * height * 8 * (readback ? 2 : 1) + 3 * probeBytes)
         guard bytes <= 128 * 1024 * 1024, UInt64(width * height * 8) <= device.maxBufferLength,
               device.recommendedMaxWorkingSetSize == 0 || bytes <= device.recommendedMaxWorkingSetSize / 4 else { throw ProbeError.failure("bounded allocation budget") }
-        let source = try probeShaderSource() + """
+        let source = try SurfaceShaderLibrary.streetSource() + """
 
         struct IBLProbeUniform { float4 mean; float4 base; float4 diffuse; };
         struct IBLOut { float4 position [[position]]; float2 uv; };

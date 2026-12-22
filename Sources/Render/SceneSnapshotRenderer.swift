@@ -283,6 +283,8 @@ public final class SceneSnapshotRenderer {
                 shaderLibrarySelection = loadedLibrary.selection
             } catch let missing as MetalShaderResources.Unavailable {
                 throw missing
+            } catch SceneSnapshotShaderLibraryError.sourceUnavailable where !requireArtifact {
+                throw MetalShaderResources.InvalidSource()
             } catch {
                 throw SceneSnapshotRendererError.resourceAllocation
             }

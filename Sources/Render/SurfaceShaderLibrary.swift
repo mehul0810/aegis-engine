@@ -7,12 +7,16 @@ import Metal
 public enum SurfaceShaderLibrary {
     public enum Failure: Error { case invalidSource }
 
+    /// Keep the package's reference probe on the same verified shader source.
+    package static func streetSource() throws -> String {
+        try MetalShaderResources.Source.street.load()
+    }
+
     public static func makeLibrary(device: any MTLDevice, source: String) throws -> any MTLLibrary {
         guard !source.isEmpty, source.utf8.prefix(262_145).count <= 262_144,
               !source.utf8.contains(0) else { throw Failure.invalidSource }
-        guard let url = try MetalShaderResources.require().url(forResource: "Street", withExtension: "metal",
-                                           subdirectory: "Geometry") else { throw RenderError.resources }
-        let shared = try String(contentsOf: url, encoding: .utf8)
+
+        let shared = try streetSource()
         let prefix = "#define AEGIS_SURFACE_LIBRARY 1\n" + shared
         let options = MTLCompileOptions()
         options.fastMathEnabled = false

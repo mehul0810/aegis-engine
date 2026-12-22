@@ -5,6 +5,39 @@ import Metal
 import XCTest
 
 final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
+    func testShippedSourcesMatchTheExecutableAndRejectSubstitution() throws {
+        let sources = MetalShaderResources.Source.allCases
+        let bundle = try MetalShaderResources.require()
+        for source in sources {
+            let text = try source.load()
+            XCTAssertFalse(text.isEmpty)
+            XCTAssertLessThanOrEqual(text.utf8.count, MetalShaderResources.Source.maximumBytes)
+        }
+        for directory in ["Geometry", "PostProcessing"] {
+            let urls = try XCTUnwrap(bundle.urls(forResourcesWithExtension: "metal", subdirectory: directory))
+            let expected = sources.filter { $0.directory == directory }.map { $0.rawValue + ".metal" }
+            XCTAssertEqual(Set(urls.map { ($0 as URL).lastPathComponent }), Set(expected))
+        }
+        let fixture = try makeArtifactFixture()
+        let url = fixture.directory.appendingPathComponent("Street.metal")
+        let source = MetalShaderResources.Source.street
+        let original = try source.load()
+        let replacement = try MetalShaderResources.Source.streetMotion.load()
+        for damaged in [Data(), Data([0xff]), Data(repeating: 0x20, count: 262_145),
+                        Data(replacement.utf8), Data((original + "\n// stale revision").utf8)] {
+            try damaged.write(to: url)
+            XCTAssertThrowsError(try source.read(url)) { error in
+                XCTAssertTrue(error is MetalShaderResources.InvalidSource)
+                XCTAssertFalse(error.localizedDescription.contains(url.path))
+            }
+        }
+        try Data(original.utf8).write(to: url)
+        XCTAssertEqual(try source.read(url), original)
+        let link = fixture.directory.appendingPathComponent("alias.metal")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+        XCTAssertThrowsError(try source.read(link))
+    }
+
     func testValidManifestReturnsTheOwnedBytesWhoseDigestWasChecked() throws {
         let fixture = try makeArtifactFixture()
         let expectedDigest = digest(fixture.library)
@@ -159,14 +192,14 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
 
     func testOwnedReaderAcceptsRegularBytesAndRejectsOverflow() throws {
         let fixture = try makeArtifactFixture()
-        let ownedBytes = try SceneSnapshotShaderLibraryLoader.readOwnedRegularFile(
+        let ownedBytes = try MetalShaderResources.readOwnedRegularFile(
             fixture.libraryURL,
             maximumBytes: fixture.library.count,
             missingReason: .libraryMissing
         )
         XCTAssertEqual(ownedBytes, fixture.library)
 
-        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.readOwnedRegularFile(
+        XCTAssertThrowsError(try MetalShaderResources.readOwnedRegularFile(
             fixture.libraryURL,
             maximumBytes: fixture.library.count - 1,
             missingReason: .libraryMissing
@@ -177,7 +210,7 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
 
     func testOwnedReaderRejectsDirectoriesAndSymbolicLinks() throws {
         let fixture = try makeArtifactFixture()
-        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.readOwnedRegularFile(
+        XCTAssertThrowsError(try MetalShaderResources.readOwnedRegularFile(
             fixture.directory,
             maximumBytes: 4096,
             missingReason: .libraryMissing
@@ -187,7 +220,7 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
 
         let symbolicLink = fixture.directory.appendingPathComponent("linked.metallib")
         try FileManager.default.createSymbolicLink(at: symbolicLink, withDestinationURL: fixture.libraryURL)
-        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.readOwnedRegularFile(
+        XCTAssertThrowsError(try MetalShaderResources.readOwnedRegularFile(
             symbolicLink,
             maximumBytes: 4096,
             missingReason: .libraryMissing

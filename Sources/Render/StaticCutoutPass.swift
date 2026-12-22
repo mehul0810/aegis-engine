@@ -18,10 +18,8 @@ public final class StaticCutoutPass {
         guard device.hasUnifiedMemory, mesh.materials.count == 1, let base = mesh.baseColor,
               mesh.normalMap == nil, mesh.metallicRoughnessMap == nil,
               let levels = MaterialMipChain.makeCutout(width: base.width, height: base.height,
-                  rgba: base.rgba, cutoff: cutoff, factor: factor),
-              let url = try MetalShaderResources.require().url(forResource: "Cutout", withExtension: "metal",
-                                          subdirectory: "Geometry") else { throw RenderError.resources }
-        let shader = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+                  rgba: base.rgba, cutoff: cutoff, factor: factor) else { throw RenderError.resources }
+        let shader = try device.makeLibrary(source: MetalShaderResources.Source.cutout.load(), options: nil)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = shader.makeFunction(name: "cutout_vertex")
         descriptor.fragmentFunction = shader.makeFunction(name: "cutout_color")

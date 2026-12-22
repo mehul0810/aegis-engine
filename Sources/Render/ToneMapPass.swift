@@ -67,8 +67,7 @@ public final class ToneMapPass {
 
     private init(device: any MTLDevice, style: Style, display: DisplayTarget?) throws {
         self.display = display
-        guard let shader = try MetalShaderResources.require().url(forResource: "ToneMap", withExtension: "metal",
-                                             subdirectory: "PostProcessing") else { throw RenderError.resources }
+
         let fragment: String
         let options: MTLCompileOptions?
         switch style {
@@ -83,7 +82,7 @@ public final class ToneMapPass {
             strictMath.fastMathEnabled = false
             options = strictMath
         }
-        let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
+        let library = try device.makeLibrary(source: MetalShaderResources.Source.toneMap.load(), options: options)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = "HDR display resolve"
         descriptor.vertexFunction = library.makeFunction(name: "tone_map_vertex")

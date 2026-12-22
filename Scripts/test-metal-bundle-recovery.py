@@ -31,6 +31,52 @@ def recovered(option, output, marker):
     return marker in output
 
 
+def verify_sources(executable, bundle, working, env, metalfx):
+    # Only edit disposable, ordinary copies. Keep the matching bytes beside
+    # each test file for restoration and the valid-target symlink control.
+    cases = [("PostProcessing/ToneMap.metal", "--exposure-meter-check", '"meterAndResolveMedianMS"'),
+             ("Geometry/Street.metal", "--scene-snapshot-check", "Timing is synthetic and serial"),
+             ("Geometry/Street.metal", "--ibl-probe-check", "HDR probe reference passed")]
+    if metalfx:
+        cases.append(("Geometry/StreetMotion.metal", "--mixed-metalfx-reference",
+                      "Mixed MetalFX input and reset controls passed."))
+    for relative, option, marker in cases:
+        path = bundle / "Contents/Resources" / relative
+        if path.resolve(strict=True) != bundle.parent.resolve() / path.relative_to(bundle.parent) or not path.is_file():
+            raise RuntimeError("Expected a regular, unlinked resource copy")
+        original = path.with_suffix(".original")
+        path.rename(original)
+        try:
+            for fault in ("changed", "same-size", "link", "fifo", "oversize"):
+                if fault == "changed":
+                    path.write_bytes(original.read_bytes() + b"\n// stale revision")
+                elif fault == "same-size":
+                    data = original.read_bytes()
+                    if b" " not in data:
+                        raise RuntimeError("Expected a space for the equal-length edit")
+                    path.write_bytes(data.replace(b" ", b"\t", 1))
+                elif fault == "link":
+                    path.symlink_to(original)
+                elif fault == "fifo":
+                    os.mkfifo(path)
+                else:
+                    path.write_bytes(b" " * 262_145)
+                result = subprocess.run([executable, option], cwd=working, env=env, timeout=60,
+                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                message = "Missing or invalid Metal shader source. Restore the matching Metal resources."
+                if (result.returncode != 1 or marker in result.stdout or str(working.parent) in result.stdout
+                        or result.stdout.splitlines()[-1:] != [f"AEGIS benchmark failed: {message}"]):
+                    raise RuntimeError(f"{relative} {fault} failed rejection check (exit {result.returncode})")
+                path.unlink()
+        finally:
+            original.replace(path)
+        result = subprocess.run([executable, option], cwd=working, env=env, timeout=60,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode != 0 or marker not in result.stdout:
+            raise RuntimeError(f"{relative} did not recover")
+        print(option, relative, "rejected changed, same-size, linked, FIFO and oversized copies, then recovered")
+
+
 def verify(binary, root, metalfx, demo):
     install = root / "install"
     working = root / "working"
@@ -118,6 +164,7 @@ def verify(binary, root, metalfx, demo):
     if metalfx:
         metal.append((binary, "--mixed-metalfx-reference", "Mixed MetalFX input and reset controls passed."))
     probe("Metal", metal)
+    verify_sources(install / binary.name, install / "AegisEngine_AegisMetal.bundle", working, env, metalfx)
     if demo:
         probe("Assets", [(binary, "--pbr-neutral-check", '"neutralMedianMS"'),
                          (demo, "--rig-clip-check", None)])

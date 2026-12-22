@@ -13,7 +13,7 @@ public final class ReliefProfile {
         guard heights.count == 9, heights.allSatisfy({ (0...0.5).contains($0) }) else {
             throw RenderError.resources
         }
-        pass = try SurfaceGridKernel(queue, width, height, "ReliefProfile")
+        pass = try SurfaceGridKernel(queue, width, height, .reliefProfile)
         self.heights = heights
     }
 

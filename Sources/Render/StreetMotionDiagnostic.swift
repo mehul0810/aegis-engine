@@ -98,9 +98,8 @@ public final class StreetMotionDiagnostic {
         self.owner = owner; self.device = device; self.queue = queue
         self.validateStaticHistory = validateStaticHistory
         self.historySampling = historySampling
-        guard let url = try MetalShaderResources.require().url(forResource: "StreetMotion", withExtension: "metal", subdirectory: "Geometry")
-        else { throw StreetMotionDiagnosticError.resources }
-        let source = try String(contentsOf: url, encoding: .utf8)
+
+        let source = try MetalShaderResources.Source.streetMotion.load()
         let library = try device.makeLibrary(source: source, options: nil)
         let subpixel = validateStaticHistory && historySampling == .conservativeSubpixel
         let vertexName = validateStaticHistory ? (subpixel ? "street_history_subpixel_vertex" : "street_history_vertex") : "street_motion_vertex"

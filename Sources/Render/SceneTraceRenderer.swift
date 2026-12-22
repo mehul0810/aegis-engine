@@ -87,16 +87,14 @@ public final class SceneTraceRenderer {
         outputWidth = width * reconstructionScale
         outputHeight = height * reconstructionScale
         self.meshes = meshes
-        func pipeline(_ resource: String, _ name: String) throws -> any MTLComputePipelineState {
-            guard let url = try MetalShaderResources.require().url(forResource: resource, withExtension: "metal",
-                                               subdirectory: "PostProcessing") else { throw RenderError.resources }
-            let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+        func pipeline(_ resource: MetalShaderResources.Source, _ name: String) throws -> any MTLComputePipelineState {
+            let library = try device.makeLibrary(source: resource.load(), options: nil)
             guard let function = library.makeFunction(name: name) else { throw RenderError.resources }
             return try device.makeComputePipelineState(function: function)
         }
-        trace = try pipeline("SceneTrace", "scene_trace")
-        filter = try pipeline("SceneTrace", "scene_trace_filter")
-        resolve = try pipeline("SceneTraceResolve", "scene_trace_resolve")
+        trace = try pipeline(.sceneTrace, "scene_trace")
+        filter = try pipeline(.sceneTrace, "scene_trace_filter")
+        resolve = try pipeline(.sceneTraceResolve, "scene_trace_resolve")
         func texture(_ format: MTLPixelFormat, scale: Int = 1) throws -> any MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width * scale, height: height * scale, mipmapped: false)
             d.usage = [.shaderRead, .shaderWrite]

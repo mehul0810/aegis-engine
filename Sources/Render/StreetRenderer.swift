@@ -291,9 +291,8 @@ public final class StreetRenderer {
                                                sharedBudget: $0.residencyBudget)
             return ($0.handle, pass)
         }
-        guard let url = try MetalShaderResources.require().url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
-        else { throw RenderError.resources }
-        let source = try String(contentsOf: url, encoding: .utf8)
+
+        let source = try MetalShaderResources.Source.street.load()
         let library = try device.makeLibrary(source: source, options: nil)
         shaderLibrary = library
         let d = MTLRenderPipelineDescriptor()
