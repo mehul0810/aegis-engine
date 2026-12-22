@@ -27,7 +27,7 @@ final class VisibilityHarness {
          layout: StreetLayout, culling: Bool, shadow: StreetDirectionalShadow? = nil,
          width: Int = 256, height: Int = 256, hdr: Bool = false,
          palette: StreetInstancedMaterials? = nil, environment: StreetEnvironment? = nil,
-         readbackEnabled: Bool = true, motionDiagnostics: Bool = false) throws {
+         readbackEnabled: Bool = true, motionDiagnostics: Bool = false, filterStreetGrain: Bool = false) throws {
         guard (1...(readbackEnabled ? 1280 : 3840)).contains(width),
               (1...(readbackEnabled ? 720 : 2160)).contains(height),
               let device
@@ -42,7 +42,7 @@ final class VisibilityHarness {
         renderer = try StreetRenderer(device: device, color: hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb,
                                       layout: layout, instancedMaterials: palette, directionalShadow: shadow,
                                       environment: environment, staticFrustumCulling: culling,
-                                      enableMotionDiagnostics: motionDiagnostics)
+                                      filterStreetGrain: filterStreetGrain, enableMotionDiagnostics: motionDiagnostics)
         allocatedAfterRenderer = device.currentAllocatedSize
         stride = width * colorBytes
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb,

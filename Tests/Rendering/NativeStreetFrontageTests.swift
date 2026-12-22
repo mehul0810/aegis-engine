@@ -96,6 +96,16 @@ final class NativeStreetFrontageTests: XCTestCase {
                 count + (defaultPixels[i..<(i + 4)] == mappedPixels[i..<(i + 4)] ? 0 : 1)
             }
             XCTAssertGreaterThan(changed, 1000, "The selected frontage must affect real offscreen pixels")
+            let hostFiltered = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                               decoration: nil, pointLight: nil, frontageMaterial: option,
+                                               filterStreetGrain: true).makeRenderer(device: device)
+            let directFiltered = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                    layout: .testStreet, frontageMaterial: option,
+                                                    filterStreetGrain: true)
+            let filteredPixels = try render(hostFiltered, scene: scene)
+            XCTAssertEqual(filteredPixels, try render(directFiltered, scene: scene))
+            XCTAssertNotEqual(filteredPixels, mappedPixels)
+            XCTAssertEqual(mappedPixels, try render(hostMapped, scene: scene))
             let probePixels = (0..<512).map { index in
                 index / 32 < 8 ? SIMD3<Float>(3.0, 1.2, 0.4) : SIMD3<Float>(0.08, 0.12, 0.22)
             }

@@ -2020,6 +2020,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--diffuse-linear-srgb-hdr", "--window-smoke"],
                  ["--environment-lab", "--diffuse-linear-srgb-hdr", "probe.hdr"],
                  ["--frustum-culling", "--frustum-culling"],
+                ["--filter-street-grain", "--filter-street-grain"],
+                ["--snapshot-lab", "--filter-street-grain"],
                  ["--material-lab", "--mapped-material-lab"], ["--mapped-material-lab", "--material-lab"],
                  ["--instanced-materials", "--instanced-materials"],
                  ["--frontage-lab", "--frontage-lab"], ["--hdr-resolve", "--hdr-resolve"],

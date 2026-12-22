@@ -494,6 +494,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let environment: StreetEnvironment?
     private let diffuseProbe: StreetDiffuseEnvironmentProbe?
     private let staticFrustumCulling: Bool
+    private let filterStreetGrain: Bool
     private let cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)?
     private let cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
     private let startupDevice: (any MTLDevice)?
@@ -515,7 +516,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
          directionalShadow: StreetDirectionalShadow? = nil,
          environment: StreetEnvironment? = nil,
          diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
-         staticFrustumCulling: Bool = false,
+         staticFrustumCulling: Bool = false, filterStreetGrain: Bool = false,
          colorPath: NativeStreetColorPath = .directSDR,
          explicitScene: NativeStreetScene? = nil,
          cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
@@ -533,6 +534,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.environment = environment
         self.diffuseProbe = diffuseProbe
         self.staticFrustumCulling = staticFrustumCulling
+        self.filterStreetGrain = filterStreetGrain
         self.cameraDiagnosticCaptured = cameraDiagnosticCaptured
         self.cameraStatusChanged = cameraStatusChanged
         self.startupDevice = startupDevice
@@ -561,7 +563,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                            cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                            frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
                            environment: environment, diffuseProbe: diffuseProbe,
-                           staticFrustumCulling: staticFrustumCulling, meshTable: meshTable,
+                           staticFrustumCulling: staticFrustumCulling, filterStreetGrain: filterStreetGrain, meshTable: meshTable,
                            skin: explicitScene?.skin ?? presentation?.pedestrianSkin)
     }
 
@@ -941,13 +943,44 @@ public enum NativeStreetApp {
         cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil,
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()
     ) -> NativeHostStartupFailure? {
+        runReportingStartupFailure(
+            layout: layout, title: title, presentation: presentation, decoration: decoration,
+            pointLight: pointLight, intervalsURL: intervalsURL, cadence: cadence,
+            cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
+            instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
+            directionalShadow: directionalShadow, environment: environment, diffuseProbe: diffuseProbe,
+            staticFrustumCulling: staticFrustumCulling, filterStreetGrain: false, colorPath: colorPath,
+            explicitScene: explicitScene, cameraDiagnosticCaptured: cameraDiagnosticCaptured,
+            cameraStatusChanged: cameraStatusChanged, device: device)
+    }
+
+    /// Set filterStreetGrain to fade undersampled procedural grain toward its mean.
+    @discardableResult
+    public static func runReportingStartupFailure(
+        layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
+        decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
+        intervalsURL: URL? = nil, cadence: NativeFrameCadence,
+        cameraOccluders: CameraOccluders = .empty,
+        cameraContinuity: StreetCameraContinuityOptions? = nil,
+        instancedMaterials: StreetInstancedMaterials? = nil,
+        frontageMaterial: StreetFrontageMaterial? = nil,
+        directionalShadow: StreetDirectionalShadow? = nil,
+        environment: StreetEnvironment? = nil,
+        diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
+        staticFrustumCulling: Bool = false, filterStreetGrain: Bool,
+        colorPath: NativeStreetColorPath = .directSDR,
+        explicitScene: NativeStreetScene? = nil,
+        cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
+        cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil,
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()
+    ) -> NativeHostStartupFailure? {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
                                    pointLight: pointLight, intervalsURL: intervalsURL, frameRate: cadence.initialRequest,
                                    cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
                                    instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
                                    directionalShadow: directionalShadow, environment: environment,
-                                   diffuseProbe: diffuseProbe, staticFrustumCulling: staticFrustumCulling,
+                                   diffuseProbe: diffuseProbe, staticFrustumCulling: staticFrustumCulling, filterStreetGrain: filterStreetGrain,
                                    colorPath: colorPath, explicitScene: explicitScene,
                                    cameraDiagnosticCaptured: cameraDiagnosticCaptured,
                                    cameraStatusChanged: cameraStatusChanged, startupDevice: device)
@@ -1091,6 +1124,33 @@ extension NativeStreetApp {
                                    explicitScene: NativeStreetScene? = nil,
                                    cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
                                    cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
+        try probeWindow(
+            layout: layout, title: title, decoration: decoration, pointLight: pointLight,
+            intervalsURL: intervalsURL, frameRate: frameRate,
+            cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
+            instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
+            directionalShadow: directionalShadow, environment: environment, diffuseProbe: diffuseProbe,
+            staticFrustumCulling: staticFrustumCulling, filterStreetGrain: false, colorPath: colorPath,
+            explicitScene: explicitScene, cameraDiagnosticCaptured: cameraDiagnosticCaptured,
+            cameraStatusChanged: cameraStatusChanged)
+    }
+
+    /// Set filterStreetGrain to fade undersampled procedural grain toward its mean.
+    public static func probeWindow(layout: StreetLayout, title: String, decoration: SceneMesh? = nil,
+                                   pointLight: ScenePointLight? = nil, intervalsURL: URL? = nil,
+                                   frameRate: NativeStreetFrameRate = .thirty,
+                                   cameraOccluders: CameraOccluders = .empty,
+                                   cameraContinuity: StreetCameraContinuityOptions? = nil,
+                                   instancedMaterials: StreetInstancedMaterials? = nil,
+                                   frontageMaterial: StreetFrontageMaterial? = nil,
+                                   directionalShadow: StreetDirectionalShadow? = nil,
+                                   environment: StreetEnvironment? = nil,
+                                   diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
+                                   staticFrustumCulling: Bool = false, filterStreetGrain: Bool,
+                                   colorPath: NativeStreetColorPath = .directSDR,
+                                   explicitScene: NativeStreetScene? = nil,
+                                   cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
+                                   cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
         guard explicitScene?.diagnosticCapture == nil else {
             throw RenderError.badCommand("The short window smoke cannot run a full replay capture")
         }
@@ -1103,7 +1163,7 @@ extension NativeStreetApp {
                                    cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                                    frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
                                    environment: environment, diffuseProbe: diffuseProbe,
-                                   staticFrustumCulling: staticFrustumCulling,
+                                   staticFrustumCulling: staticFrustumCulling, filterStreetGrain: filterStreetGrain,
                                    colorPath: colorPath, explicitScene: explicitScene,
                                    cameraDiagnosticCaptured: cameraDiagnosticCaptured,
                                    cameraStatusChanged: cameraStatusChanged)

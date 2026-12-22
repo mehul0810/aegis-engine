@@ -102,6 +102,9 @@ jobs:
       - name: Check off-axis HDR material response against CPU integration
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --ibl-probe-check
+      - name: Compare moving street grain with a supersampled reference
+        run: >-
+          "$(swift build -c release --show-bin-path)/aegis-benchmark" --street-grain-check
       - name: Validate synthetic MetalFX motion history and reset controls
         run: |
           benchmark="$(swift build -c release --show-bin-path)/aegis-benchmark"

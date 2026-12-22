@@ -392,7 +392,9 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
     float grain = in.material < 1.5 ? mix(0.87, 1.10, noise) : 1.0;
     // A mip-filtered color map can still shimmer when the synthetic grain
     // beneath it is subpixel. Converge to the mean of its uniform distribution.
-    if (filterGrain && in.material < 1.5f) {
+    // Street cameras opt in through the spare Z lane. Snapshot cameras
+    // leave it zero and keep their existing environment policy.
+    if ((filterGrain || camera.textureFootprintScale.z > 0.5f) && in.material < 1.5f) {
         float2 footprint = fwidth(in.grainXZ * 120.f);
         grain = mix(grain, 0.985f, smoothstep(0.5f, 1.f, max(footprint.x, footprint.y)));
     }

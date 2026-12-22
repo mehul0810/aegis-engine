@@ -103,6 +103,7 @@ public final class StreetRenderer {
     private let mesh: any MTLBuffer
     private let street: any MTLBuffer
     private let instanceCount: Int
+    private let filterStreetGrain: Bool
     private let staticBounds: [StreetVisibilityBounds]?
     private let shadowStaticBounds: [StreetVisibilityBounds]?
     private static let shadowRunLimit = 8
@@ -202,7 +203,7 @@ public final class StreetRenderer {
 
     /// The optional normal distribution path samples up to four authored normals
     /// on one mapped decoration. Requires a normal map and direct lighting.
-    public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
+    public convenience init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
                 decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
                 cameraOccluders: CameraOccluders = .empty,
                 cameraContinuity: StreetCameraContinuityOptions? = nil,
@@ -212,6 +213,29 @@ public final class StreetRenderer {
                 environment: StreetEnvironment? = nil,
                 diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
                 staticFrustumCulling: Bool = false,
+                enableMotionDiagnostics: Bool = false,
+                normalDistributionFiltering: Bool = false,
+                meshTable: SceneMeshResourceTable? = nil, skin: StreetMeshSkin? = nil) throws {
+        try self.init(device: device, color: color, layout: layout, decoration: meshData, pointLight: pointLight,
+                      cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
+                      instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
+                      directionalShadow: directionalShadow, environment: environment, diffuseProbe: diffuseProbe,
+                      staticFrustumCulling: staticFrustumCulling, filterStreetGrain: false,
+                      enableMotionDiagnostics: enableMotionDiagnostics,
+                      normalDistributionFiltering: normalDistributionFiltering, meshTable: meshTable, skin: skin)
+    }
+
+    /// Set filterStreetGrain to fade undersampled procedural grain toward its mean.
+    public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
+                decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
+                cameraOccluders: CameraOccluders = .empty,
+                cameraContinuity: StreetCameraContinuityOptions? = nil,
+                instancedMaterials: StreetInstancedMaterials? = nil,
+                frontageMaterial: StreetFrontageMaterial? = nil,
+                directionalShadow: StreetDirectionalShadow? = nil,
+                environment: StreetEnvironment? = nil,
+                diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
+                staticFrustumCulling: Bool = false, filterStreetGrain: Bool,
                 enableMotionDiagnostics: Bool = false,
                 normalDistributionFiltering: Bool = false,
                 meshTable: SceneMeshResourceTable? = nil, skin: StreetMeshSkin? = nil) throws {
@@ -270,6 +294,7 @@ public final class StreetRenderer {
         }
         renderGraphPlans = try StreetRenderGraph.makePlans(shadowMapCount: directionalShadow?.mapCount ?? 0)
         colorPixelFormat = color
+        self.filterStreetGrain = filterStreetGrain
         motionDiagnosticsEnabled = enableMotionDiagnostics
         supportsMeshMotionCoverage = StreetGeometryBudget.supports(layout)
         sceneColorFormat = color
@@ -1325,7 +1350,7 @@ public final class StreetRenderer {
                                                lightRegion?.upper.x ?? 0, lightRegion?.upper.y ?? 0),
                             directionalLightDirection: .zero,
                             directionalLightColorIntensity: .zero)
-        camera.textureFootprintScale = [textureFootprintScale.x, textureFootprintScale.y, 0, 0]
+        camera.textureFootprintScale = [textureFootprintScale.x, textureFootprintScale.y, filterStreetGrain ? 1 : 0, 0]
         var submission = ColorSubmission()
         var boundPipeline: ObjectIdentifier?
         func bind(_ state: any MTLRenderPipelineState) {

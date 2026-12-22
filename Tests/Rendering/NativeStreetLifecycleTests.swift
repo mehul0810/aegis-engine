@@ -86,6 +86,18 @@ final class NativeStreetLifecycleTests: XCTestCase {
     func testLegacyFunctionValueSignatureRemainsSourceCompatible() {
         let legacyEntryPoint: LegacyNativeStreetRun = NativeStreetApp.run
         _ = legacyEntryPoint
+        _ = NativeStreetApp.runReportingStartupFailure(
+            layout:title:presentation:decoration:pointLight:intervalsURL:cadence:cameraOccluders:cameraContinuity:
+            instancedMaterials:frontageMaterial:directionalShadow:environment:diffuseProbe:staticFrustumCulling:
+            colorPath:explicitScene:cameraDiagnosticCaptured:cameraStatusChanged:device:)
+        _ = NativeStreetApp.probeWindow(
+            layout:title:decoration:pointLight:intervalsURL:frameRate:cameraOccluders:cameraContinuity:
+            instancedMaterials:frontageMaterial:directionalShadow:environment:diffuseProbe:staticFrustumCulling:
+            colorPath:explicitScene:cameraDiagnosticCaptured:cameraStatusChanged:)
+        _ = StreetRenderer.init(
+            device:color:layout:decoration:pointLight:cameraOccluders:cameraContinuity:instancedMaterials:
+            frontageMaterial:directionalShadow:environment:diffuseProbe:staticFrustumCulling:
+            enableMotionDiagnostics:normalDistributionFiltering:meshTable:skin:)
     }
 
     @MainActor
