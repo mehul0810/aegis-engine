@@ -50,7 +50,7 @@ final class HomeScene {
                 house.box(.oak, [6.8,h-0.1,3-(Float(i)+0.5)*6/17], [1.6,0.2,6/17])
             }
         }
-        guard let url = Bundle.module.url(forResource: "planter", withExtension: "mesh.json",
+        guard let url = try demoResources.require().url(forResource: "planter", withExtension: "mesh.json",
                                           subdirectory: "HouseFixtures") else { throw HomeCheckError.failed("missing planter") }
         let asset = try StaticMeshPack.read(from: url)
         guard asset.materials.count == 7, asset.submeshes.count == 7,
@@ -72,7 +72,7 @@ final class HomeScene {
         shell = try house.append(to: &meshes,sheltered: true) + garden.append(to: &meshes)
         // The draw planner sorts by mesh ID. Register the foreground
         // leaf clusters ahead of the car and drive for repeatable cut input.
-        guard let file = Bundle.module.url(forResource:"succulent",withExtension:"mesh.json",subdirectory:"HouseFixtures")
+        guard let file = try demoResources.require().url(forResource:"succulent",withExtension:"mesh.json",subdirectory:"HouseFixtures")
         else { throw HomeCheckError.failed("missing succulent") }
         let plant = try StaticMeshPack.read(from:file)
         guard plant.vertices.count == 1933, plant.indices.count == 7698, plant.materials.count == 1,
@@ -80,7 +80,7 @@ final class HomeScene {
         else { throw HomeCheckError.failed("succulent envelope") }
         succulent = ID(rawValue: UInt64(meshes.count+10))!
         meshes.append(.init(identifier:succulent,mesh:plant))
-        guard let scanURL = Bundle.module.url(forResource:"haworthia",withExtension:"mesh.json",subdirectory:"HouseFixtures")
+        guard let scanURL = try demoResources.require().url(forResource:"haworthia",withExtension:"mesh.json",subdirectory:"HouseFixtures")
         else { throw HomeCheckError.failed("missing haworthia") }
         let scan = try StaticMeshPack.read(from:scanURL)
         guard scan.vertices.count == 3171, scan.indices.count == 4029*3, scan.materials.count == 1,
@@ -125,7 +125,7 @@ final class HomeScene {
         planter = ID(rawValue: UInt64(meshes.count+10))!
         meshes.append(.init(identifier: planter, mesh: asset))
         func palm(_ name: String, triangles: Int) throws -> SceneMesh {
-            guard let url = Bundle.module.url(forResource: name, withExtension: "mesh.json",
+            guard let url = try demoResources.require().url(forResource: name, withExtension: "mesh.json",
                                               subdirectory: "HouseFixtures") else { throw HomeCheckError.failed(name) }
             let mesh = try StaticMeshPack.read(from: url)
             guard mesh.materials.count == 5, mesh.submeshes.count == 5, mesh.indices.count == triangles * 3,
@@ -185,7 +185,7 @@ final class HomeScene {
         // Millimetres, using the convex-patch approximation only on skin.
         guard let diffusion = SkinDiffuseProfile(material:.init(rawValue:0), radius:22, lengths:[2.45,1.05,0.56])
         else { throw HomeCheckError.failed("diffusion profile") }
-        guard let url = Bundle.module.url(forResource:name,withExtension:"mesh.json",subdirectory:"HouseFixtures")
+        guard let url = try demoResources.require().url(forResource:name,withExtension:"mesh.json",subdirectory:"HouseFixtures")
         else { throw HomeCheckError.failed("missing portrait") }
         let mesh = try StaticMeshPack.read(from:url)
         guard mesh.materials.count == 4, mesh.submeshes.count == 4,

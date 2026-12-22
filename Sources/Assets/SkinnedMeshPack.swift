@@ -34,7 +34,7 @@ public enum SkinnedMeshPack {
     }
 
     public static func bundledLab() throws -> Asset {
-        guard let url = Bundle.module.url(forResource: "rig-lab-v1", withExtension: "json", subdirectory: "Scenes")
+        guard let url = try assetResources.require().url(forResource: "rig-lab-v1", withExtension: "json", subdirectory: "Scenes")
         else { throw Rejection.invalidFile }
         return try read(from: url)
     }

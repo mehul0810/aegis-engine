@@ -1,7 +1,8 @@
-"""Exercise missing and restored SwiftPM Metal resources in fresh release processes."""
+"""Exercise missing and restored SwiftPM resources in fresh release processes."""
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -9,52 +10,132 @@ import subprocess
 import tempfile
 
 
-BUNDLE = "AegisEngine_AegisMetal.bundle"
-FAILURE = f"AEGIS benchmark failed: Missing or invalid {BUNDLE}. Restore the matching Metal resources."
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1 << 20), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
 
 
-def verify(binary, root, metalfx):
-    # The good copy starts in the working directory. A release binary must
-    # ignore both this decoy and SwiftPM's debug-only bundle overrides.
+def recovered(option, output, marker):
+    if option == "--rig-clip-check":
+        angles = json.loads(output)
+        return len(angles) == 4 and all(abs(a - b) < 0.001 for a, b in zip(angles, (0, 0.65, -0.975, 0)))
+    if option == "--streamed-sector-route-check":
+        route = json.loads(output)
+        return (len(route) == 2 and all(
+            point["sector"] == sector and point["complete"] is complete and point["residentSectors"] == 2
+            and abs(point["distanceMeters"] - distance) < 0.001
+            for point, (sector, complete, distance) in zip(route, [(2, True, 18), (0, False, 1)])))
+    return marker in output
+
+
+def verify(binary, root, metalfx, demo):
     install = root / "install"
     working = root / "working"
     install.mkdir()
     working.mkdir()
-    executable = install / "aegis-benchmark"
-    shutil.copy2(binary, executable)
-    digest = hashlib.sha256(executable.read_bytes()).digest()
-    shutil.copytree(binary.parent / BUNDLE, working / BUNDLE, symlinks=True)
-    env = dict(os.environ, PACKAGE_RESOURCE_BUNDLE_PATH=str(working),
-               PACKAGE_RESOURCE_BUNDLE_URL=str(working), AEGIS_BUILD_REVISION="resource-check")
-    probes = {"--scene-snapshot-check": "Timing is synthetic and serial",
-              "--exposure-meter-check": '"meterAndResolveMedianMS"'}
-    if metalfx:
-        probes["--mixed-metalfx-reference"] = "Mixed MetalFX input and reset controls passed."
+    if demo and demo.parent != binary.parent:
+        raise ValueError("Use executables from the same release directory")
+    executables = [binary, demo] if demo else [binary]
+    copies = {}
+    remaining = 128 << 20
 
-    for restored in (False, True):
-        if restored:
-            (working / BUNDLE).rename(install / BUNDLE)
-        for option, marker in probes.items():
-            result = subprocess.run([executable, option], cwd=working, env=env, timeout=60,
-                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            if restored:
-                passed = result.returncode == 0 and marker in result.stdout and FAILURE not in result.stdout
-            else:
-                passed = (result.returncode == 1 and result.stdout.splitlines()[-1:] == [FAILURE]
-                          and marker not in result.stdout and str(root) not in result.stdout
-                          and "Fatal error" not in result.stdout)
-            if not passed:
+    def copy(source, target):
+        nonlocal remaining
+        remaining -= Path(source).stat().st_size
+        if remaining < 0:
+            raise ValueError("Release fixture exceeds 128 MiB")
+        return shutil.copy2(source, target)
+
+    for source in executables:
+        target = install / source.name
+        copy(source, target)
+        copies[target] = digest(target)
+
+    env = dict(os.environ, PACKAGE_RESOURCE_BUNDLE_PATH=str(working),
+               PACKAGE_RESOURCE_BUNDLE_URL=str(working), AEGIS_BUILD_REVISION="resource-check",
+               AEGIS_WEATHER_EVIDENCE_DIR=str(working))
+
+    def replay(restored, mode, checkpoints, *flags):
+        destination = working / f"{mode}.json"
+
+        def run(option, code):
+            result = subprocess.run([install / demo.name, option, destination, *flags], cwd=working, env=env,
+                                    timeout=30, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if result.returncode != code or str(root) in result.stdout:
                 raise RuntimeError(f"{option} restored={restored} unexpected result (exit {result.returncode})")
-            print(option, "restored" if restored else "missing", "exit", result.returncode)
-    if hashlib.sha256(executable.read_bytes()).digest() != digest:
-        raise RuntimeError("The relocated benchmark changed during verification")
-    print("Verified executable SHA-256", digest.hex())
+            report = json.loads(result.stdout)
+            if restored and (report["mode"] != mode or report["presentedFrames"] != 0):
+                raise RuntimeError(f"Expected {mode} replay without presentation")
+            return report
+
+        if not restored:
+            failure = run("--replay-record", 1)
+            if failure != {"schemaVersion": 1, "status": "error", "reason": "missingResources"} or destination.exists():
+                raise RuntimeError("Missing replay fixtures must fail before publication")
+        else:
+            if run("--replay-record", 0)["status"] != "recorded":
+                raise RuntimeError("Could not record after restoring replay fixtures")
+            result = run("--replay-check", 0)
+            if (result["status"] != "matched" or result["comparison"]["actualCount"] != checkpoints
+                    or result["comparison"]["expectedCount"] != checkpoints):
+                raise RuntimeError("Restored replay checkpoints did not match")
+        print(mode, f"{checkpoints} checkpoints matched" if restored else "missing fixtures rejected without output")
+
+    def probe(owner, cases):
+        # A good copy in the working directory must not mask a broken install,
+        # even with both debug overrides pointing at that directory.
+        name = f"AegisEngine_Aegis{owner}.bundle"
+        shutil.copytree(binary.parent / name, working / name, symlinks=True, copy_function=copy)
+        recovery = "Metal resources" if owner == "Metal" else "resources"
+        error = f"Missing or invalid {name}. Restore the matching {recovery}."
+        for restored in (False, True):
+            if restored:
+                (working / name).rename(install / name)
+            for source, option, marker in cases:
+                executable = install / source.name
+                result = subprocess.run([executable, option], cwd=working, env=env, timeout=90,
+                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                if restored:
+                    passed = result.returncode == 0 and error not in result.stdout and recovered(option, result.stdout, marker)
+                else:
+                    label = "demo" if source == demo else "benchmark"
+                    failure = f"AEGIS {label} failed: {error}"
+                    passed = (result.returncode == 1 and result.stdout.splitlines()[-1:] == [failure]
+                              and (marker is None or marker not in result.stdout) and str(root) not in result.stdout
+                              and "Fatal error" not in result.stdout)
+                if not passed:
+                    raise RuntimeError(f"{option} restored={restored} unexpected result (exit {result.returncode})")
+                print(option, "restored" if restored else "missing", "exit", result.returncode)
+            if owner == "Demo":
+                replay(restored, "headless", 6)
+                replay(restored, "offscreen", 26, "--offscreen")
+
+    metal = [(binary, "--scene-snapshot-check", "Timing is synthetic and serial"),
+             (binary, "--exposure-meter-check", '"meterAndResolveMedianMS"')]
+    if metalfx:
+        metal.append((binary, "--mixed-metalfx-reference", "Mixed MetalFX input and reset controls passed."))
+    probe("Metal", metal)
+    if demo:
+        probe("Assets", [(binary, "--pbr-neutral-check", '"neutralMedianMS"'),
+                         (demo, "--rig-clip-check", None)])
+        probe("Demo", [(demo, "--streamed-sector-route-check", None),
+                       (demo, "--residential-check", "Home route passed")])
+
+    for executable, expected in copies.items():
+        if digest(executable) != expected:
+            raise RuntimeError("The relocated executable changed during verification")
+        print("Verified", executable.name, "SHA-256", expected)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmark", type=Path)
     parser.add_argument("--metalfx", action="store_true", help="also require temporal MetalFX on macOS 14.4+")
+    parser.add_argument("--demo", type=Path, help="also exercise the asset and native demo bundles")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aegis-resources-") as directory:
-        verify(options.benchmark.resolve(strict=True), Path(directory), options.metalfx)
+        verify(options.benchmark.resolve(strict=True), Path(directory), options.metalfx,
+               options.demo.resolve(strict=True) if options.demo else None)

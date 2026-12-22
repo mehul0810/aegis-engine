@@ -37,7 +37,7 @@ enum HomeSurface: String, CaseIterable {
     }
 
     func load() throws -> Data {
-        guard let url = Bundle.module.url(forResource: rawValue, withExtension:"surface", subdirectory:"HouseFixtures")
+        guard let url = try demoResources.require().url(forResource: rawValue, withExtension:"surface", subdirectory:"HouseFixtures")
         else { throw HomeCheckError.failed("missing " + rawValue) }
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }

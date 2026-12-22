@@ -34,7 +34,7 @@ enum ReplaySessionCLI {
         let build = SHA256.hash(data: try read(executable, limit: 128 << 20))
         var assets = SHA256()
         for index in 0...1 {
-            guard let url = Bundle.module.url(forResource: "sector-\(index)", withExtension: "mesh.json",
+            guard let url = try demoResources.require().url(forResource: "sector-\(index)", withExtension: "mesh.json",
                                                subdirectory: "SectorFixtures") else { throw Failure.invalidRecording }
             assets.update(data: SHA256.hash(data: try read(url, limit: 4096)).withUnsafeBytes { Data($0) })
         }
@@ -121,6 +121,7 @@ enum ReplaySessionCLI {
         } catch {
             let reason: String
             switch error {
+            case is PackageResourceBundle.Unavailable: reason = "missingResources"
             case Failure.arguments: reason = "arguments"
             case Failure.drain: reason = "drain"
             case Failure.capture: reason = "capture"

@@ -13,7 +13,7 @@ public enum StreetPack {
     private static let maximumInteriors = 8
 
     public static func bundledLab() throws -> StreetLayout {
-        guard let url = Bundle.module.url(forResource: "street-v1", withExtension: "json", subdirectory: "Scenes")
+        guard let url = try assetResources.require().url(forResource: "street-v1", withExtension: "json", subdirectory: "Scenes")
         else { throw ScenePackError.resourceMissing }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }

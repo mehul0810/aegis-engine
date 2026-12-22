@@ -32,7 +32,7 @@ final class RouteResidency {
 
     private static func url(_ index: Int) throws -> URL {
         guard (0...2).contains(index),
-              let url = Bundle.module.url(forResource: "sector-\(index)", withExtension: "mesh.json",
+              let url = try demoResources.require().url(forResource: "sector-\(index)", withExtension: "mesh.json",
                                           subdirectory: "SectorFixtures") else { throw Failure.missing }
         return url
     }

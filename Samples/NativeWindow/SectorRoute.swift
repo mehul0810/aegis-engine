@@ -112,8 +112,8 @@ final class SectorRoute {
         return mesh
     }
 
-    private static func packURL(for sector: Int) -> URL? {
-        Bundle.module.url(forResource: "sector-\(sector)", withExtension: "mesh.json", subdirectory: "SectorFixtures")
+    private static func packURL(for sector: Int) throws -> URL? {
+        try demoResources.require().url(forResource: "sector-\(sector)", withExtension: "mesh.json", subdirectory: "SectorFixtures")
     }
 
     static func asyncRoute(streamedGeometry: Bool = false, mappedGoalPack: URL? = nil,
@@ -133,7 +133,7 @@ final class SectorRoute {
         } else {
             decodeBudget = nil
         }
-        var sectorFiles = streamedGeometry ? (0...2).map { packURL(for: $0) } : []
+        var sectorFiles = streamedGeometry ? try (0...2).map { try packURL(for: $0) } : []
         if let mappedGoalPack {
             guard streamedGeometry else { throw RenderError.resources }
             do {
@@ -428,7 +428,7 @@ final class SectorRoute {
         json.outputFormatting = [.sortedKeys]
         let hardware = try json.encode(NativeHardwareReport(device: device, screen: nil))
         let packs = try (0...2).map { sector in
-            guard let url = packURL(for: sector) else { throw RenderError.resources }
+            guard let url = try packURL(for: sector) else { throw RenderError.resources }
             return digest(try Data(contentsOf: url))
         }
         let build = paced ? "streamed-sector-paced-serial-sdr-v1" : "streamed-sector-serial-sdr-v1"
