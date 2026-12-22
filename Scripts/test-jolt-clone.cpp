@@ -8,7 +8,7 @@
 static thread_local unsigned denyRequest, backedRequests;
 static bool denied();
 static bool denyUpdate(size_t n);
-static bool refuseJobPage(size_t bytes, size_t alignment);
+static bool refuseAligned(size_t bytes, size_t alignment);
 namespace JPH {
 static AllocateFunction baseAllocate;
 static AlignedAllocateFunction baseAligned;
@@ -20,7 +20,7 @@ static void installTestDefaults() {
     baseAligned = AlignedAllocate;
     baseReallocate = Reallocate;
     Allocate = testAllocate;
-    AlignedAllocate = [](size_t n, size_t a) { return refuseJobPage(n, a) || denied() ? nullptr : baseAligned(n, a); };
+    AlignedAllocate = [](size_t n, size_t a) { return refuseAligned(n, a) ? nullptr : baseAligned(n, a); };
     Reallocate = [](void *p, size_t old, size_t n) {
         return denied() ? nullptr : baseReallocate(p, old, n);
     };
@@ -61,6 +61,43 @@ static bool refuseJobPage(size_t bytes, size_t alignment) {
     ++jobPages;
     if (!denyJobPage || !aegis::JoltAdmissionScope::checking()) return false;
     denyJobPage = false;
+    return true;
+}
+
+static std::atomic<unsigned> treeRequests{0};
+static bool refuseAligned(size_t bytes, size_t alignment) {
+    if (bytes == treePageBytes && alignment == JPH_CACHE_LINE_SIZE) ++treeRequests;
+    return refuseJobPage(bytes, alignment) || denied();
+}
+
+// Uneven spacing forces a second node page during incremental preparation,
+// after seven periodic rebuilds that fit within the first page.
+static bool incrementalPages() {
+    for (unsigned workers : {0u, 2u}) {
+        treeRequests = 0;
+        AegisPhysicsWorldOwner owner(aegis_physics_create(256, {0, -10, 0}, nullptr));
+        auto *w = owner.get();
+        if (!w || treeRequests != 2 || aegis_physics_configure_workers(w, workers) != workers) return false;
+        uint64_t last = 0;
+        for (unsigned i = 0; i < 255; ++i) {
+            last = aegis_physics_add_box(w, {float(i * i) / 32, 0, 0}, {0.05f, 0.05f, 0.05f},
+                                         {0, 0, 0, 1}, 1, 1);
+            if (!last) return false;
+        }
+        if (!w->treePage.pending() || treeRequests != 2) return false;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t used = 0;
+            if (aegis_physics_step_adaptive(w, 1.0f / 60, workers, 1, &used) || used != workers) return false;
+        }
+        if (w->treePage.pending() || treeRequests != 2) return false;
+        AegisPhysicsTransform pose{};
+        if (!aegis_physics_transform(w, last, &pose) || !(pose.position.y < 0)
+            || !aegis_physics_add_box(w, {2048, 0, 0}, {0.05f, 0.05f, 0.05f}, {0, 0, 0, 1}, 1, 1)
+            || w->insertions || treeRequests != 2) return false;
+        std::thread teardown([&] { owner.reset(); });
+        teardown.join();
+        if (reserved_workers.load() || active_worlds.load()) return false;
+    }
     return true;
 }
 
@@ -202,11 +239,13 @@ static bool workerAdmission() {
 static bool startupAdmission() {
     // Pin the number of backed requests so adding a new initialization
     // allocation requires reviewing its rollback path before fault injection.
-    constexpr unsigned requests = 20;
     for (unsigned limit : {1u, 192u, 193u, 256u}) {
+        const unsigned requests = limit <= 192 ? 20 : 21;
+        treeRequests = 0;
         backedRequests = 0;
         AegisPhysicsWorldOwner source(aegis_physics_create(limit, {}, nullptr));
-        if (!source || backedRequests != requests) return false;
+        if (!source || backedRequests != requests || treeRequests != (limit <= 192 ? 1u : 2u)
+            || source->treePage.pending() != (limit > 192)) return false;
         auto id = aegis_physics_add_sphere(source.get(), {9, 0, 0}, 0.5f, 1, 1, 0.2f, 0);
         if (!id) return false;
         uint64_t mapped = UINT64_MAX;
@@ -230,6 +269,30 @@ static bool startupAdmission() {
             || a.position.x != 9 || b.position.x != 9) return false;
     }
     return !active_worlds.load();
+}
+
+static bool workerPageTransfer() {
+    using Page = aegis::JoltTreePage;
+    Page first(treePageBytes), second(treePageBytes);
+    PhysicsWorkers workers(first);
+    workers.configure(1);
+    if (!workers.pool) return false;
+    Page::Scope caller(second);
+    static std::atomic<bool> released{false};
+    released = false;
+    auto handle = workers.pool->CreateJob("Transfer node page", Color::sBlue, [] {
+        if (Page::take(treePageBytes - 1, JPH_CACHE_LINE_SIZE)
+            || Page::take(treePageBytes, JPH_CACHE_LINE_SIZE / 2)) return;
+        auto *p = Page::take(treePageBytes, JPH_CACHE_LINE_SIZE);
+        if (!p || Page::take(treePageBytes, JPH_CACHE_LINE_SIZE)) return;
+        JPH::AlignedFree(p);
+        released.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!handle.IsDone() || !released.load(std::memory_order_acquire))
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    return handle.IsDone() && released && !first.pending() && second.pending();
 }
 
 static bool isolatedReservation() {
@@ -272,7 +335,7 @@ static bool rebuildAdmission() {
     };
     for (unsigned i = 0; i < 256; ++i) {
         if (i == 31 || i == 255) {
-            // Box and body precede the two pairs of arrays and node page.
+            // Box and body precede the four arrays and layer preparation.
             for (unsigned n = 3; n <= 7; ++n) {
                 denyRequest = n;
                 if (add(i) || denyRequest || world->bodies.size() != i || world->insertions != 31
@@ -286,8 +349,8 @@ static bool rebuildAdmission() {
         if (!ids[i] || world->insertions != (i + 1) % 32) return false;
     }
     // Refuse each request on the last clone body, from native creation
-    // through all five reservations to the final layer preparation.
-    for (unsigned n = 1; n <= 7; ++n) {
+    // through all four reservations to the final layer preparation.
+    for (unsigned n = 1; n <= 6; ++n) {
         cloneRefusalToken = next_body.load() + 256;
         denyRequest = n;
         int32_t result = 0;
@@ -558,12 +621,14 @@ int main() {
     if (!nullAdmission()) return 18;
     std::puts("Seven null allocation refusals recovered with the original world");
     if (!startupAdmission()) return 20;
-    std::puts("80 world and 80 clone startup refusals recovered across four capacities");
+    std::puts("82 world and 82 clone startup refusals recovered across four capacities");
+    if (!workerPageTransfer() || !incrementalPages()) return 23;
+    std::puts("Serial and pooled incremental trees consumed the second page without heap fallback");
     if (!updateAdmission()) return 22;
     if (!workerAdmission()) return 21;
     std::puts("Job page refused at tick 60, two workers recovered at 120, 121 serial positions matched");
     if (!isolatedReservation() || !rebuildAdmission()) return 19;
-    std::puts("Ten rebuild and seven clone refusals recovered, 256 bodies stepped, heap fallback 0 vs 4");
+    std::puts("Ten rebuild and six clone refusals recovered, 256 bodies stepped, heap fallback 0 vs 4");
     if (!characterScratch()) return 14;
     if (!intermediateOverflow()) return 15;
     if (!clonedContactLimit()) return 16;

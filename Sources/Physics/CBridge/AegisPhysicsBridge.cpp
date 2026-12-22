@@ -249,6 +249,8 @@ static constexpr uint32_t maximum_workers = 4;
 static_assert(aegis::JoltUpdateReserve::capacity >= 2 * (maximum_active_worlds + maximum_workers));
 static_assert(aegis::JoltUpdateReserve::bytes >= maximum_bodies * sizeof(Vec3));
 struct PhysicsWorkers {
+    aegis::JoltTreePage &treePage;
+    explicit PhysicsWorkers(aegis::JoltTreePage &page) : treePage(page) {}
     std::unique_ptr<JobSystemThreadPool> pool;
     uint32_t count = 0;
 
@@ -294,8 +296,14 @@ struct PhysicsWorkers {
         }
         try {
             pool = std::make_unique<JobSystemThreadPool>();
-            pool->SetThreadInitFunction(aegis::JoltUpdateReserve::setWorker);
-            pool->SetThreadExitFunction(aegis::JoltUpdateReserve::clearWorker);
+            pool->SetThreadInitFunction([this](int index) {
+                aegis::JoltTreePage::bind(&treePage);
+                aegis::JoltUpdateReserve::setWorker(index);
+            });
+            pool->SetThreadExitFunction([](int index) {
+                aegis::JoltUpdateReserve::clearWorker(index);
+                aegis::JoltTreePage::bind(nullptr);
+            });
             pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, int(count));
             reserveJobPage(*pool);
         } catch (...) {
@@ -382,6 +390,15 @@ public:
     }
 };
 
+// Mirror the pinned BroadPhaseQuadTree::Init and FixedSizeFreeList page rounding.
+static constexpr size_t nodesPerPage = 256;
+static constexpr size_t treePageBytes = nodesPerPage * QuadTree::Allocator::ObjectStorageSize;
+static constexpr size_t treeNodes(size_t bodies) {
+    const size_t leaves = (bodies + 1) / 2;
+    return 2 * (leaves + (leaves + 2) / 3);
+}
+static_assert(treeNodes(maximum_bodies) <= 2 * nodesPerPage);
+
 struct AegisPhysicsWorld {
     Layers layers;
     PairFilter pairs;
@@ -389,8 +406,9 @@ struct AegisPhysicsWorld {
     WorldScratch temporary;
     JobSystemSingleThreaded jobs{cMaxPhysicsJobs};
     std::unique_ptr<ContactBuffer> contacts;
+    aegis::JoltTreePage treePage; // Outlive both the system and its joined workers.
     PhysicsSystem system;
-    PhysicsWorkers workers;
+    PhysicsWorkers workers{treePage};
     std::mutex mutex;
     std::unordered_map<uint64_t, Record> bodies;
     std::unordered_map<uint64_t, JointRecord> joints;
@@ -417,14 +435,6 @@ struct AegisPhysicsWorld {
             if (n) storage.reserve(n * sizeof(BodyID));
             if (n > 1) storage.reserve(n * sizeof(Vec3));
         }
-        // BroadPhaseQuadTree::Init rounds the node pool up to 256-node
-        // pages. The roots already own page one. At most one more can fit.
-        constexpr size_t page = 256;
-        constexpr size_t leaves = (maximum_bodies + 1) / 2;
-        static_assert(2 * (leaves + (leaves + 2) / 3) <= 2 * page);
-        const size_t worldLeaves = (maximum + 1) / 2;
-        if (2 * (worldLeaves + (worldLeaves + 2) / 3) > page)
-            storage.reserve(page * QuadTree::Allocator::ObjectStorageSize, JPH_CACHE_LINE_SIZE);
     }
     // Both callers have an assigned, unpublished ID and hold the world
     // exclusively. Layer preparation must be the last fallible operation.
@@ -441,7 +451,10 @@ struct AegisPhysicsWorld {
             throw;
         }
     }
-    void didInsertBody(aegis::JoltTreeStorage &storage) {
+    void publishBody(BodyID &id, BodyInterface::AddState prepared, EActivation activation,
+                     aegis::JoltTreeStorage &storage) {
+        aegis::JoltTreePage::Scope pageScope(treePage);
+        system.GetBodyInterface().AddBodiesFinalize(&id, 1, prepared, activation);
         if (++insertions == rebuildInterval) {
             aegis::JoltTreeStorage::Scope scope(storage);
             system.OptimizeBroadPhase();
@@ -454,13 +467,14 @@ struct AegisPhysicsWorld {
     bool failed = false;
 
     AegisPhysicsWorld(uint32_t limit, uint32_t characterLimit, AegisPhysicsVector g)
-        : maximum(limit), maximumCharacters(characterLimit), gravity(g) {
+        : treePage(treeNodes(limit) > nodesPerPage ? treePageBytes : 0),
+          maximum(limit), maximumCharacters(characterLimit), gravity(g) {
         reserveJobPage(jobs);
         // QuadTree destruction assumes both layers already have valid roots.
         // Prepay their shared first page before Init constructs either layer.
         {
             aegis::JoltTreeStorage roots;
-            roots.reserve(256 * QuadTree::Allocator::ObjectStorageSize, JPH_CACHE_LINE_SIZE);
+            roots.reserve(treePageBytes, JPH_CACHE_LINE_SIZE);
             aegis::JoltTreeStorage::Scope scope(roots);
             system.Init(limit, 0, 4096, maximum_contacts, layers, filter, pairs);
         }
@@ -642,8 +656,7 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     }
     // From here on the broad phase may observe the body. Never classify a
     // failure after publication as a recoverable admission refusal.
-    interface.AddBodiesFinalize(&id, 1, prepared, dynamic ? EActivation::Activate : EActivation::DontActivate);
-    world->didInsertBody(rebuild);
+    world->publishBody(id, prepared, dynamic ? EActivation::Activate : EActivation::DontActivate, rebuild);
     world->collisionLeaves += leaves;
     if (dynamic == 0) wake_neighbors(interface, id);
     return token;
@@ -1022,6 +1035,7 @@ uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
     if (world->contacts) ++world->contacts->step;
     uint32_t result;
     {
+        aegis::JoltTreePage::Scope pageScope(world->treePage);
         aegis::JoltUpdateReserve reserve;
         result = uint32_t(world->system.Update(seconds, collision_steps, &world->temporary, jobs));
     }
@@ -1330,8 +1344,7 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
                 id = created->GetID();
                 prepared = copy->prepareBody(token, id, record.motion, record.mass, record.leaves, rebuild);
             }
-            destination.AddBodiesFinalize(&id, 1, prepared, EActivation::DontActivate);
-            copy->didInsertBody(rebuild);
+            copy->publishBody(id, prepared, EActivation::DontActivate, rebuild);
             copy->collisionLeaves += record.leaves;
             pending[i] = token;
         }

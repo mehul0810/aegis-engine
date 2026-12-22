@@ -69,12 +69,40 @@ public:
     static void release(size_t i) noexcept { busy[i].store(false, std::memory_order_release); }
 };
 
-// Prepay the pinned tree's two pairs of temporary arrays and possible
-// second node page. Hand off ordinary Jolt allocations, never arena memory:
-// the page can outlive the rebuild and be released on another thread.
+// One possible additional node page per world. Only the owning caller or
+// its dedicated workers can transfer the real aligned allocation to Jolt.
+class JoltTreePage {
+    inline static thread_local JoltTreePage *current = nullptr;
+    const size_t bytes;
+    std::atomic<void *> page;
+public:
+    explicit JoltTreePage(size_t n) : bytes(n),
+        page(n ? JPH::AlignedAllocate(n, JPH_CACHE_LINE_SIZE) : nullptr) {
+        if (n && !page.load()) throw std::bad_alloc();
+    }
+    ~JoltTreePage() {
+        if (auto *unused = page.load()) JPH::AlignedFree(unused);
+    }
+    bool pending() const noexcept { return page.load() != nullptr; }
+    static void bind(JoltTreePage *owner) noexcept { current = owner; }
+    class Scope {
+        JoltTreePage *previous = current;
+    public:
+        explicit Scope(JoltTreePage &owner) noexcept { bind(&owner); }
+        ~Scope() { bind(previous); }
+        Scope(const Scope &) = delete;
+        Scope &operator=(const Scope &) = delete;
+    };
+    static void *take(size_t n, size_t alignment) noexcept {
+        if (!current || !n || n != current->bytes || alignment != JPH_CACHE_LINE_SIZE) return nullptr;
+        return current->page.exchange(nullptr);
+    }
+};
+
+// Synchronous storage for the initial root page or a rebuild's array pairs.
 class JoltTreeStorage {
     struct Block { void *pointer; size_t bytes, alignment; };
-    Block blocks[5]{};
+    Block blocks[4]{};
     size_t count = 0;
     inline static thread_local JoltTreeStorage *current = nullptr;
 public:
@@ -90,7 +118,7 @@ public:
     }
 
     void reserve(size_t bytes, size_t alignment = 0) {
-        if (count == 5) throw std::bad_alloc();
+        if (count == 4) throw std::bad_alloc();
         void *p = alignment ? JPH::AlignedAllocate(bytes, alignment) : JPH::Allocate(bytes);
         if (!p) throw std::bad_alloc();
         blocks[count++] = {p, bytes, alignment};
@@ -178,6 +206,7 @@ inline bool registerJolt() noexcept {
             };
             JPH::AlignedAllocate = [](size_t n, size_t alignment) {
                 if (auto *p = JoltTreeStorage::take(n, alignment)) return p;
+                if (auto *p = JoltTreePage::take(n, alignment)) return p;
                 return JoltAdmissionScope::checked(aligned(n, alignment), n);
             };
             JPH::Reallocate = [](void *block, size_t oldSize, size_t n) {

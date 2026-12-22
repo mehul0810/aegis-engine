@@ -142,18 +142,32 @@ after process registration and slot reservation. The pinned quad tree
 destructor walks initialized roots. Reserve the first 256-node page before
 constructing either layer, then transfer it through the existing aligned
 allocation hook during synchronous system initialization. Both roots fit
-that page. This moves the allocation earlier without keeping a spare page.
+that page. At capacities 193 through 256, also reserve one aligned
+32,768-byte page before initialization. The pinned allocator rounds its
+node capacity to 256-node pages and can use at most two. This adds up to
+256 KiB of unused capacity across eight worlds, separate from scratch.
+Transfer the second page once on the matching size and alignment during
+body publication, periodic optimization or an incremental update.
+Only the owning caller and dedicated workers bind that reservation.
+Atomic exchange hands Jolt a real allocation it can free on another thread.
+If unused, release it after joining workers and destroying the system.
+Recheck any new matching aligned request on these paths, since matching
+depends on the pinned allocation layout.
 Other startup failures unwind the unpublished world and return the slot
 with a capacity error. Clone mappings still publish only after restore.
 
-The isolated control counts 20 backing requests for a default-character
-world before injecting refusals. At body capacities 1, 192, 193 and 256
+The isolated control counts 20 backing requests through 192 bodies and 21
+above that threshold for the default character capacity. At 1, 192, 193 and 256
 (including the page-table transition), refuse each in both creation and
 cloning. Require the source, mapping sentinel and slot count to survive,
 then retry the clone and step both worlds. Recheck construction and
 destruction order, page geometry and allocation counts on Jolt upgrades.
-This does not cover process registration, incremental tree updates or
-actual operating-system memory pressure.
+The incremental control places 255 moving boxes at x = i² / 32 metres
+for i from 0 through 254. Require the spare page to survive seven rebuilds,
+transfer during four ticks without a backing request, and require no new
+page at insertion 256. Repeat with serial and two-worker updates, then
+tear down on another thread. A dedicated worker check verifies isolation,
+exact matching and single transfer even if the caller runs preparation.
 
 ### Solver job storage
 
@@ -204,9 +218,9 @@ ticks, full block reuse, equal falling heights after a normal third tick,
 an unchanged static height and no remaining world or worker slots.
 
 This bounds a specific recovery path. Other simultaneous small requests
-can consume blocks. Larger, aligned or excess requests retain the original
-allocator behavior. No recovery is established after reserve exhaustion,
-for persistent tree page allocation during updates or under OS pressure.
+can consume blocks. Other than the separately prepaid tree storage,
+larger, aligned or excess requests retain the original allocator behavior.
+No recovery is established after reserve exhaustion or under OS pressure.
 
 ### Shape admission
 
