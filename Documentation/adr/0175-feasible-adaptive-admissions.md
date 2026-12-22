@@ -242,3 +242,37 @@ An admission records selection without deferral. It does not prove that
 a load finished before movement or saved time. Physical display, input
 latency, actual storage throughput and sustained hardware profiles need
 separate evidence.
+
+### Promoting prefetched generations to required service
+
+The same ordered requests can change from optional to required. Always
+install the required window even when the selected list is unchanged.
+`WorldSectorStream.updateRequired(_:retryingFailureOf:)` observes prior
+state and installs the window in a single actor turn. Its bounded result
+has one entry per input in order. An invalid window throws before retrying
+or changing residency. Only the named retained failure is eligible for
+retry. The full request must match, including origin and byte estimate.
+
+| Prior load | Meaning at required handoff |
+| --- | --- |
+| `absent` | No identical request in the previous selection |
+| `waiting` | Selected, awaiting capacity without a matching active job |
+| `deferred` | Selected, awaiting resubmission or renewed admission |
+| `loading` | The matching job is still outstanding |
+| `resident` | Validation and publication finished before the actor processed the handoff |
+| `failed` | A previous attempt failed for that exact request |
+
+A matching in-flight job remains the owner. If it fails after handoff,
+the sample uses its single retry for that request. Do not retry unrelated
+failures. Both prefetch modes now install the required window. The
+asynchronous report adds `priorLoad`, `generation` and `requiredFrame` to
+each stderr decision after verifying the required manifest, installed
+handle and placement. The frame ID identifies the next measured middle
+checkpoint. Verify it against the completed readbacks in stdout. This
+evidence describes stream residency at actor handoff. It cannot establish
+time saved, visibility of an individual pixel or physical presentation.
+
+Run `swift test --filter WorldSectorStreamTests` and
+`python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal DemoArgumentsTest.test_streamed_sector_async_prefetch DemoArgumentsTest.test_streamed_sector_prefetch DemoArgumentsTest.test_async_sector_route_waits_at_each_seam_and_resets`.
+Require all 16 decisions to match their subsequent frames and the two
+directions to alternate. Keep the original 33 baseline readbacks.

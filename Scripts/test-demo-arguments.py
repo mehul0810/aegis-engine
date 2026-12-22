@@ -976,11 +976,16 @@ class DemoArgumentsTest(unittest.TestCase):
         rows = [json.loads(line) for line in result.stderr.splitlines() if line.startswith(b'{')]
         self.assertEqual([row["prefetchAfter"] for row in rows], [key for key, _ in frames[:-1:2]])
         self.assertEqual([row["sector"] for row in rows], [2, 0] * 8)
+        self.assertEqual([row["requiredFrame"] for row in rows], [key for key, _ in frames[1::2]])
         for row in rows:
             self.assertIn(row["grantBytes"], (0, 512))
             self.assertIsInstance(row["admitted"], bool)
+            self.assertEqual(row["generation"], 0)
             if row["admitted"]:
                 self.assertEqual(row["grantBytes"], 512)
+                self.assertIn(row["priorLoad"], ("resident", "loading"))
+            else:
+                self.assertIn(row["priorLoad"], ("absent", "deferred"))
 
     @unittest.skipUnless(WITH_METAL or os.environ.get("GITHUB_ACTIONS") == "true", "requires a Metal device")
     def test_streamed_sector_measurement_schema(self):

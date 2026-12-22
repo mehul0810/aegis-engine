@@ -156,6 +156,82 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
+    func testRequiredHandoffValidatesBeforePublishingOnRuntimeStream() async throws {
+        let shared = try budget(total: 200, resident: 200)
+        let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: try XCTUnwrap(.init(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1)))
+        try runtime.start()
+        let stream = try XCTUnwrap(Stream(maximumSectors: 2, maximumSectorBytes: 100,
+            maximumResidentBytes: 200, maximumConcurrentLoads: 1, runtime: runtime,
+            residencyBudget: shared) { $0.id })
+        let original = try request(1)
+        try await stream.update([original])
+        await stream.waitForLoads()
+        do {
+            _ = try await stream.updateRequired([original, original, original])
+            XCTFail("oversized window was accepted")
+        } catch WorldSectorWindow<Int, Int>.Rejection.tooManySectors {}
+        let changed = Stream.Request(id: original.id, origin: original.origin, residentBytes: 99)
+        do {
+            _ = try await stream.updateRequired([changed])
+            XCTFail("changed resident cost was accepted")
+        } catch WorldSectorWindow<Int, Int>.Rejection.changedResidentSector {}
+        let preserved = try await stream.updateRequired([original])
+        XCTAssertEqual(preserved, [.resident])
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, 100)
+        try await stream.update([])
+        runtime.stopAdmission()
+        do {
+            _ = try await stream.updateRequired([original])
+            XCTFail("closed runtime accepted a required window")
+        } catch WorldSectorStreamError.stopped {}
+        let drained = await runtime.shutdownAndDrain(timeout: 2)
+        XCTAssertEqual(drained, .drained)
+        _ = runtime.shutdown()
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testRequiredHandoffJoinsInFlightAndRetriesOnlyTheExactFailure() async throws {
+        let shared = try budget(total: 300, resident: 300)
+        let loader = Loader()
+        let started = expectation(description: "original generation in flight")
+        let stream = try XCTUnwrap(Stream(maximumSectors: 3, maximumSectorBytes: 100,
+            maximumResidentBytes: 300, maximumConcurrentLoads: 1, residencyBudget: shared) { request in
+                let result = try await loader.load(request.id, start: request.id == 1 ? started : nil)
+                if request.id == 3 { throw FixtureError.unavailable }
+                return result
+            })
+        let first = try request(1), second = try request(2), third = try request(3)
+        let all = [first, second, third]
+        let cold = try await stream.updateRequired(all)
+        XCTAssertEqual(cold, [.absent, .absent, .absent])
+        await fulfillment(of: [started], timeout: 2)
+        let pending = try await stream.updateRequired(all)
+        XCTAssertEqual(pending, [.loading, .waiting, .waiting])
+        await loader.release()
+        await stream.waitForLoads()
+        let moved = Stream.Request(id: second.id, origin: first.origin, residentBytes: second.residentBytes)
+        let failures = try await stream.updateRequired(all, retryingFailureOf: moved)
+        XCTAssertEqual(failures, [.resident, .failed, .failed])
+        do {
+            _ = try await stream.updateRequired([second, second], retryingFailureOf: second)
+            XCTFail("invalid handoff was accepted")
+        } catch WorldSectorWindow<Int, Int>.Rejection.duplicateSector {}
+        let retry = try await stream.updateRequired([second, third, first], retryingFailureOf: second)
+        XCTAssertEqual(retry, [.failed, .failed, .resident])
+        await stream.waitForLoads()
+        let settled = try await stream.updateRequired(all)
+        XCTAssertEqual(settled, [.resident, .resident, .failed])
+        let a = await loader.attempts(1), b = await loader.attempts(2), c = await loader.attempts(3)
+        XCTAssertEqual([a, b, c], [1, 2, 1])
+        let replacement = Stream.Request(id: first.id, origin: first.origin, residentBytes: 100, generationID: 1)
+        let overlap = try await stream.updateRequired([first, replacement])
+        XCTAssertEqual(overlap, [.resident, .absent])
+        await stream.waitForLoads()
+        try await stream.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
     func testMeasuredGrantAtActorAdmissionPreservesRequiredAndReleasesPrefetch() async throws {
         let shared = try budget(total: 400, resident: 400)
         var memory = try pressurePolicy(shared)
@@ -238,6 +314,16 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         try await stream.update([required, optional])
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 2)
         try await stream.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        // A second one-slot window requires the deferred tile directly.
+        try await blocked.update(required: [required], optional: [later], decision: grant(90), now: { 95 })
+        await blocked.waitForLoads()
+        let promoted = try await blocked.updateRequired([required, later])
+        XCTAssertEqual(promoted, [.resident, .deferred])
+        await blocked.waitForLoads()
+        let joined = await blocked.payload(for: later)
+        XCTAssertEqual(joined, 302)
+        try await blocked.update([])
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 

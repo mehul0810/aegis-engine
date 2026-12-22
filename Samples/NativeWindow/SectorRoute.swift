@@ -877,21 +877,42 @@ final class SectorRoute {
                 count + (a[pixel..<(pixel + 4)].elementsEqual(b[pixel..<(pixel + 4)]) ? 0 : 1)
             }
         }
-        func leaveEndpoint(_ input: NativeStreetSceneInput, steps: Int) async throws {
+        func crossToMiddle(_ input: NativeStreetSceneInput, steps: Int) async throws {
             let checkpoint = replayStep
+            let next = 2 - route.sector
             advance(input)
+            // Join only the scheduling task outside the callback. Observe the
+            // actual stream state later, when the tile first becomes required.
             if feedback == .asynchronous {
-                // Observe scheduling only outside advance. The ordinary seam drain
-                // remains responsible for joining loaders and validating leases.
                 await loads.finishPoll()
-                guard let admitted = loads.lastAdmission, let grant = route.lastGrant,
-                      !admitted || grant >= UInt64(route.sectorBytes), loads.ready.count == 2 else {
-                    throw RenderError.badCommand("Missing or inconsistent measured prefetch decision")
+                guard loads.ready.count == 2, loads.ready[next] == nil else {
+                    throw RenderError.badCommand("Speculative sector became visible before handoff")
                 }
-                try SectorFeedback.write(["prefetchAfter": "route-\(checkpoint)", "sector": 2 - route.sector,
-                                          "grantBytes": grant, "admitted": admitted])
             }
+            let admission = loads.lastAdmission
             for _ in 1..<steps { advance(input) }
+            try await settle(around: 1)
+            if feedback == .prefetch, next == 2 {
+                guard let handoff = loads.lastHandoff, handoff.request.id == next,
+                      [.resident, .absent, .deferred].contains(handoff.prior) else {
+                    throw RenderError.badCommand("Invalid settled prefetch handoff")
+                }
+            }
+            guard feedback == .asynchronous else { return }
+            guard let admitted = admission, let grant = route.lastGrant,
+                  !admitted || grant >= UInt64(route.sectorBytes),
+                  let handoff = loads.lastHandoff, handoff.request.id == next,
+                  admitted ? [.resident, .loading].contains(handoff.prior) : [.absent, .deferred].contains(handoff.prior),
+                  let payload = loads.ready[next], let lane = payload.lane,
+                  lane.manifest.matchesRequest(sectorID: UInt64(next), generationID: handoff.request.generationID,
+                                               origin: handoff.request.origin, residentBytes: handoff.request.residentBytes),
+                  stream.installedHandles.contains(payload.handle),
+                  session.snapshot.meshPlacements?.contains(where: { $0.resource == payload.handle }) == true else {
+                throw RenderError.badCommand("Missing or inconsistent measured sector handoff")
+            }
+            try SectorFeedback.write(["prefetchAfter": "route-\(checkpoint)", "sector": next,
+                "grantBytes": grant, "admitted": admitted, "priorLoad": String(describing: handoff.prior),
+                "generation": handoff.request.generationID, "requiredFrame": "route-\(replayStep)"])
         }
         for _ in 0..<cycles {
             if feedback == .prefetch {
@@ -903,8 +924,7 @@ final class SectorRoute {
                 try SectorFeedback.write(["prefetchAfter": "route-\(replayStep)", "sector": next.id,
                                           "residentBeforeMovement": admitted])
             }
-            try await leaveEndpoint(right, steps: SectorRouteReplayTrace.stepsToMiddle)
-            try await settle(around: 1)
+            try await crossToMiddle(right, steps: SectorRouteReplayTrace.stepsToMiddle)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
                 throw RenderError.badCommand("The streamed route did not reach its three-mesh window")
             }
@@ -1021,8 +1041,7 @@ final class SectorRoute {
                     goalCellIsolatedSHA = isolatedSHA
                 }
             }
-            try await leaveEndpoint(left, steps: SectorRouteReplayTrace.stepsFromGoalToMiddle)
-            try await settle(around: 1)
+            try await crossToMiddle(left, steps: SectorRouteReplayTrace.stepsFromGoalToMiddle)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
                 throw RenderError.badCommand("The streamed route did not repopulate the window on return")
             }
@@ -1129,7 +1148,8 @@ final class SectorRoute {
         for _ in 0..<110 { session.advance(reverse) }
         await asyncLoads.finishPoll()
         let returnWait = checkpoint
-        guard returnWait.sector == 1, (8...8.010001).contains(returnWait.distanceMeters) else {
+        guard asyncLoads.lastHandoff?.request == next, asyncLoads.lastHandoff?.prior == .failed,
+              returnWait.sector == 1, (8...8.010001).contains(returnWait.distanceMeters) else {
             throw RenderError.badCommand("Async route did not wait at the reverse seam")
         }
         let previous = session.snapshot

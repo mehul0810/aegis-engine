@@ -38,7 +38,9 @@ final class AsyncSectorRouteLoads {
     private var settled = false
     private var requestedAt: UInt64?
     private var settledAt: UInt64?
-    private var speculative: Stream.Request?
+    private var pendingHandoff: (request: Stream.Request, admitted: Bool)?
+    private var retryCandidate: Stream.Request?
+    private(set) var lastHandoff: (request: Stream.Request, prior: Stream.PriorLoad)?
     private(set) var lastAdmission: Bool?
     var measuresSettlement = false
 
@@ -132,7 +134,8 @@ final class AsyncSectorRouteLoads {
                 let usage = await stream.usage
                 let admitted = target.contains(next) && usage.deferredCount == 0
                 self?.applied = target
-                self?.speculative = admitted ? next : nil
+                self?.pendingHandoff = (next, admitted)
+                self?.lastHandoff = nil
                 if self?.desired == required { self?.lastAdmission = admitted }
             } catch {
                 // The next required update remains authoritative on denial.
@@ -194,6 +197,8 @@ final class AsyncSectorRouteLoads {
             }
         }
         applied = target
+        pendingHandoff = (next, admitted)
+        lastHandoff = nil
         return resident
     }
 
@@ -203,9 +208,19 @@ final class AsyncSectorRouteLoads {
         defer { work = nil }
         let requests = desired
         let previousUsage = await stream.usage
-        if applied != requests || previousUsage.deferredCount > 0 {
+        guard desired == requests else { return }
+        if pendingHandoff != nil || applied != requests || previousUsage.deferredCount > 0 {
             do {
-                try await stream.update(requests)
+                // Equal lists can still change ownership from optional to required.
+                if let pending = pendingHandoff, let index = requests.firstIndex(of: pending.request) {
+                    let prior = try await stream.updateRequired(requests,
+                        retryingFailureOf: pending.admitted ? pending.request : nil)[index]
+                    lastHandoff = (pending.request, prior)
+                    retryCandidate = pending.admitted && prior == .loading ? pending.request : nil
+                } else {
+                    try await stream.update(requests)
+                }
+                pendingHandoff = nil
                 applied = requests
             } catch {
                 if desired == requests { settled = true }
@@ -215,7 +230,7 @@ final class AsyncSectorRouteLoads {
         // Read usage first. If there is still work, refresh again on a later tick,
         // even when the payload arrives during the per-sector reads below.
         let usage = await stream.usage
-        if let speculative, usage.loadingCount == 0 {
+        if let speculative = retryCandidate, usage.loadingCount == 0 {
             // A reset can change the required window across either actor hop.
             // Do not lose its retry eligibility to a superseded refresh.
             guard desired == requests else { return }
@@ -223,14 +238,14 @@ final class AsyncSectorRouteLoads {
             guard desired == requests else { return }
             if failed, requests.contains(speculative) {
                 do {
-                    try await stream.update(requests, retryFailedLoads: true)
-                    self.speculative = nil
+                    _ = try await stream.updateRequired(requests, retryingFailureOf: speculative)
+                    retryCandidate = nil
                 } catch {
                     applied = nil
                 }
                 return
             }
-            self.speculative = nil
+            retryCandidate = nil
         }
         var available = ready
         for request in requests {

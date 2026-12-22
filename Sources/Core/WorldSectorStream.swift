@@ -215,6 +215,32 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         failures[Key(id: request.id, generationID: request.generationID)]?.error
     }
 
+    /// Exact generation state immediately before the actor installs a required window.
+    /// A resident payload has passed validation. An in-flight load can still fail.
+    public enum PriorLoad: Equatable, Sendable {
+        case absent, waiting, deferred, loading, resident, failed
+    }
+
+    /// Promote a window to required service and return prior states in request order.
+    /// No completion can interleave observation and promotion. A retry clears only
+    /// the named failure when its full request is retained in this window.
+    public func updateRequired(_ requests: [Request], retryingFailureOf retry: Request? = nil) throws -> [PriorLoad] {
+        guard !isStopped else { throw WorldSectorStreamError.stopped }
+        guard requests.count <= window.maximumSectors else {
+            throw WorldSectorWindow<ID, Payload>.Rejection.tooManySectors
+        }
+        let previous = requests.map { request -> PriorLoad in
+            let key = Key(id: request.id, generationID: request.generationID)
+            guard requestedByKey[key] == request else { return .absent }
+            if window.contains(request.id, generationID: request.generationID) { return .resident }
+            if let job = jobs[key], !job.obsolete, job.request == request { return .loading }
+            if failures[key]?.request == request { return .failed }
+            return deferred[key] == request ? .deferred : .waiting
+        }
+        try install(requests, automaticCount: requests.count, retryFailedLoads: false, retry: retry) { false }
+        return previous
+    }
+
     /// Validates the whole request before changing the resident set or canceling any jobs.
     /// To replace a visible generation, request both old and new manifests until the new payload
     /// is ready, then update to the new generation alone. The overlap consumes normal window
@@ -225,7 +251,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     }
 
     private func install(_ requested: [Request], automaticCount: Int, retryFailedLoads: Bool,
-                         canStartOptional: () -> Bool) throws {
+                         retry: Request? = nil, canStartOptional: () -> Bool) throws {
         guard !isStopped else { throw WorldSectorStreamError.stopped }
         if let runtimeOwner {
             try applyRuntimeUpdate(requested, retryFailedLoads: retryFailedLoads, runtime: runtimeOwner)
@@ -238,6 +264,11 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         for (key, job) in jobs where !job.obsolete && requestedByKey[key] != job.request {
             jobs[key]?.obsolete = true
             job.cancel(in: residencyBudget)
+        }
+        // Window validation and the runtime gate must succeed before any retry.
+        if let retry {
+            let key = Key(id: retry.id, generationID: retry.generationID)
+            if failures[key]?.request == retry { failures.removeValue(forKey: key) }
         }
         self.automaticCount = automaticCount
         schedule(canStartOptional: canStartOptional)
