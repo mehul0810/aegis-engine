@@ -3,6 +3,7 @@
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+import csv
 import json
 import math
 import os
@@ -450,6 +451,45 @@ class DemoArgumentsTest(unittest.TestCase):
             inspect_small(Path(directory))
             print("Courtyard Metal route passed", len(evidence["pngSHA256"]), "captures,",
                   evidence["rendererBytes"], "logical renderer bytes")
+
+    @unittest.skipUnless(os.environ.get("AEGIS_TEST_WORKER_PAIRS") == "1", "requires four available physics workers")
+    def test_paired_worker_costs(self):
+        result = subprocess.run([DEMO, "--snapshot-interaction-check", "--worker-costs", "--paired"],
+                                check=True, capture_output=True, text=True, timeout=240)
+        rows = list(csv.DictReader(result.stdout.splitlines()))
+        self.assertEqual(len(rows), 366)
+        for scene in ("grid", "stack", "convoy"):
+            data = [r for r in rows if r["scene"] == scene]
+            self.assertEqual(len(data), 122)
+            for row in data:
+                for field in ("mean_ns", "p95_ns", "peak_bytes"):
+                    self.assertGreater(int(row[field]), 0)
+            fixed = data[:75]
+            costs = []
+            for workers in range(5):
+                runs = [r for r in fixed if r["mode"] == "fixed" and int(r["admitted"]) == workers]
+                self.assertEqual([int(r["round"]) for r in runs], list(range(15)))
+                costs.append(tuple(sorted(int(r[k]) for r in runs)[7] for k in ("mean_ns", "p95_ns")))
+            mean, tail = costs[0]
+            proposed = min((m, i) for i, (m, t) in enumerate(costs)
+                           if i == 0 or (10*m <= 9*mean and 10*t <= 11*tail))[1]
+            passes = []
+            for index in range(16):
+                pair = data[75 + 2*index:77 + 2*index]
+                control, candidate = pair if index % 2 == 0 else pair[::-1]
+                self.assertEqual([(r["mode"], int(r["round"]), int(r["admitted"])) for r in (control, candidate)],
+                                 [("control", index, 0), ("candidate" if proposed else "diagnostic", index, proposed or 1)])
+                passes.append(10*int(candidate["mean_ns"]) <= 9*int(control["mean_ns"])
+                              and 10*int(candidate["p95_ns"]) <= 11*int(control["p95_ns"]))
+            confirmed = all(sum(group) >= 7 for group in (passes[:8], passes[8:], passes[::2], passes[1::2]))
+            verdict = "serial" if not proposed else ("confirmed" if confirmed else "inconclusive")
+            score = f"{sum(passes)}/16" if proposed else "n/a"
+            self.assertIn(f"Holdout {scene} proposed={proposed} verdict={verdict} passing={score}", result.stderr)
+            selected = proposed if confirmed else 0
+            self.assertEqual([(r["mode"], int(r["round"]), int(r["admitted"])) for r in data[107:]],
+                             [("selected", i, selected) for i in range(15)])
+            if scene == "stack":
+                self.assertIn(f"ceiling 4/0/4, selected {selected}, zero leases", result.stderr)
 
     def test_snapshot_interaction_vehicle_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1870,6 +1910,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--snapshot-interaction-metal-check", "--capture-door", "--capture"],
                  ["--snapshot-interaction-metal-check", "--drive"], ["--snapshot-interaction-check", "extra"],
                  ["--snapshot-interaction-check", "--worker-costs", "extra"],
+                 ["--snapshot-interaction-check", "--paired"],
+                 ["--snapshot-interaction-check", "--worker-costs", "--paired", "extra"],
                  ["--snapshot-weather-lab", "--snapshot-lab"], ["--snapshot-lab", "--snapshot-weather-lab"],
                  ["--snapshot-weather-lab", "--window-smoke"], ["--snapshot-weather-lab", "--fps", "60"],
                  ["--snapshot-weather-lab", "--record-presentation", "unused"],

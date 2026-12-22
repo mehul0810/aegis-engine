@@ -24,6 +24,55 @@ final class PhysicsWorkerProfileTests: XCTestCase {
         XCTAssertEqual(rounded.recommendedWorkers(ceiling: 1), 0)
     }
 
+    private func pair(_ round: Int, workers: Int = 2, serialFirst: Bool? = nil,
+                      mean: UInt64 = 90, tail: UInt64 = 110) -> Profile.Pair {
+        .init(round: round, workers: workers, serialFirst: serialFirst ?? round.isMultiple(of: 2),
+              serial: .init(meanNanoseconds: 100, p95Nanoseconds: 100),
+              candidate: .init(meanNanoseconds: mean, p95Nanoseconds: tail))
+    }
+
+    func testHoldoutRequiresRepeatabilityInBothBlocksAndOrders() throws {
+        let profile = try Profile(runsByWorkerCount: [samples(100), samples(89), samples(80), samples(80)])
+        let pairs = (0..<16).map { pair($0) }
+        var tolerant = pairs
+        tolerant[0] = pair(0, mean: .max, tail: .max)
+        tolerant[9] = pair(9, tail: 111)
+        let accepted = try profile.validate(holdout: tolerant)
+        XCTAssertEqual(accepted.verdict, .confirmed)
+        XCTAssertEqual(accepted.passingPairs, 14)
+        XCTAssertEqual(accepted.profile.recommendedWorkers(ceiling: 4), 2)
+        XCTAssertEqual(accepted.profile.recommendedWorkers(ceiling: 1), 0)
+        // Same total, but either two misses early or both in serial-first pairs.
+        for second in [1, 8] {
+            var unstable = pairs
+            unstable[0] = pair(0, mean: 91)
+            unstable[second] = pair(second, tail: 111)
+            let result = try profile.validate(holdout: unstable)
+            XCTAssertEqual(result.verdict, .inconclusive)
+            XCTAssertEqual(result.passingPairs, 14)
+            XCTAssertEqual(result.profile.recommendedWorkers(ceiling: 4), 0)
+        }
+        let ties = try profile.validate(holdout: (0..<16).map { pair($0, mean: 100) })
+        XCTAssertEqual(ties.passingPairs, 0)
+        XCTAssertEqual(ties.verdict, .inconclusive)
+    }
+
+    func testHoldoutRejectsMixedIncompleteAndInvalidPairs() throws {
+        let profile = try Profile(runsByWorkerCount: [samples(100), samples(95), samples(75)])
+        let pairs = (0..<16).map { pair($0) }
+        XCTAssertThrowsError(try profile.validate(holdout: Array(pairs.dropLast())))
+        XCTAssertThrowsError(try profile.validate(holdout: pairs + pairs))
+        for invalid in [pair(0), pair(1, workers: 1), pair(1, serialFirst: true),
+                        pair(1, mean: 0), pair(1, tail: 0)] {
+            var mixed = pairs
+            mixed[1] = invalid
+            XCTAssertThrowsError(try profile.validate(holdout: mixed))
+        }
+        let serial = try Profile(runsByWorkerCount: [samples(100), samples(92)])
+        XCTAssertThrowsError(try serial.validate(holdout: pairs))
+        XCTAssertEqual(try serial.validate(holdout: []).verdict, .serial)
+    }
+
     func testSharedCeilingRefusesInvalidInputBeforeStepping() throws {
         let world = try PhysicsWorld(maxBodies: 1, scheduling: .adaptive(maxWorkers: 1, minimumActiveBodies: 1))
         let body = try world.createSphere(position: [0, 10, 0], radius: 1, motion: .dynamic)

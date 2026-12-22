@@ -113,6 +113,54 @@ runs separately. The calibration threshold does not guarantee future
 speedups or qualify production performance. The grid and stack protocol
 in ADR 0090 instead measures the C bridge with 50 warmup ticks.
 
+### Paired verification (#205)
+
+For a borderline calibration, compare fresh observations before using its
+recommendation. Run the release command on an idle host with the same
+build, assets, hardware, power policy and workload throughout.
+
+```sh
+.build/release/aegis-demo --snapshot-interaction-check --worker-costs --paired
+```
+
+The existing command without `--paired` retains its 270 rows. The opt-in
+run writes 366 CSV rows plus a header. Preserve row order, stderr verdicts
+and exit status. Discard partial results after failure. Each scene follows the same sequence.
+
+1. Freeze the recommendation from the existing 75 fixed runs.
+2. Measure 16 **new** pairs in two blocks of eight. Each even round runs
+   a serial control then the candidate. Each odd round reverses them.
+   Use a new world each time with the same warmup, tick inputs, state
+   comparisons and scratch bound. When serial already won, compare one
+   worker as a diagnostic only. It cannot promote the serial choice.
+3. Count a pair only when mean time falls by at least 10% and p95 rises
+   by at most 10% against its own control. Require seven of eight passes
+   in **each block and each order**. This repeatability rule does
+   not estimate a statistical confidence interval. A single slow outlier cannot
+   decide the result. Clustered misses can invalidate even 14/16 passes.
+4. Run the resulting profile 15 more times. These observations do not
+   influence selection. Replay the stack with shared dispatch contention
+   using the same resulting profile (ADR 0175).
+
+For an independent calculation from a fresh CLI run, use
+`AEGIS_TEST_WORKER_PAIRS=1 python3 -B Scripts/test-demo-arguments.py .build/release/aegis-demo DemoArgumentsTest.test_paired_worker_costs`.
+The test checks the decision against the CSV from that invocation.
+A new calibration may choose a different count.
+
+Pass paired measurements in execution order to
+`profile.validate(holdout: pairs)`. For serial calibration supply an
+empty array. Use the returned `profile` for execution.
+Only the exact confirmed count can run in parallel. A ceiling below
+that count, an inconclusive comparison or a serial calibration yields
+serial execution. Invalid input throws before publishing a choice.
+The caller must fall back to serial on error, keep calibration and
+holdout samples disjoint, and retain the workload and build identities.
+The API checks indices, declared order, worker count, positive timings
+and sample bounds. It cannot verify the origin of supplied numbers.
+Do not test another pool on the same holdout data. Remeasure on
+configuration changes. A confirmation applies only to the sampled
+conditions and does not guarantee a future speedup.
+
 ### Streamed collision
 
 The [sector manager](../../Sources/Physics/Swift/PhysicsCollisionSectors.swift)

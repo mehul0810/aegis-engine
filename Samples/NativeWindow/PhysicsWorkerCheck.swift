@@ -63,11 +63,11 @@ extension InteractionSimulation {
         return try bodies.map { try world.transform(of: $0) }
     }
 
-    static func verifyWorkerCosts() async throws {
+    static func verifyWorkerCosts(paired: Bool) async throws {
         func measure<State: Equatable>(_ name: String, play: (WorkerTrial) throws -> State) throws -> PhysicsWorkerProfile {
             var reference: State?
             var rows = Array(repeating: [PhysicsWorkerProfile.Run](), count: 5)
-            func run(_ workers: Int, _ round: Int, profile: PhysicsWorkerProfile? = nil) throws -> PhysicsWorkerProfile.Run {
+            func run(_ workers: Int, _ round: Int, mode: String = "fixed", profile: PhysicsWorkerProfile? = nil) throws -> PhysicsWorkerProfile.Run {
                 let trial = WorkerTrial(workers: workers, profile: profile)
                 let state = try play(trial)
                 if let reference {
@@ -76,7 +76,7 @@ extension InteractionSimulation {
                     reference = state
                 }
                 let cost = try trial.result()
-                print(name, profile == nil ? "fixed" : "selected", workers, round, cost.meanNanoseconds,
+                print(name, mode, workers, round, cost.meanNanoseconds,
                       cost.p95Nanoseconds, trial.scratch, separator: ",")
                 return cost
             }
@@ -86,9 +86,35 @@ extension InteractionSimulation {
                     rows[workers].append(try run(workers, round))
                 }
             }
-            let profile = try PhysicsWorkerProfile(runsByWorkerCount: rows)
+            var profile = try PhysicsWorkerProfile(runsByWorkerCount: rows)
+            if paired {
+                let proposed = profile.recommendedWorkers(ceiling: 4)
+                var pairs = [PhysicsWorkerProfile.Pair]()
+                for round in 0..<16 {
+                    let first = round.isMultiple(of: 2)
+                    func control() throws -> PhysicsWorkerProfile.Run {
+                        try run(0, round, mode: "control")
+                    }
+                    func challenge() throws -> PhysicsWorkerProfile.Run {
+                        // Serial calibration cannot be promoted using holdout data.
+                        if proposed == 0 { return try run(1, round, mode: "diagnostic") }
+                        return try run(proposed, round, mode: "candidate", profile: profile)
+                    }
+                    let a = try first ? control() : challenge()
+                    let b = try first ? challenge() : control()
+                    if proposed > 0 {
+                        pairs.append(.init(round: round, workers: proposed, serialFirst: first,
+                                           serial: first ? a : b, candidate: first ? b : a))
+                    }
+                }
+                let result = try profile.validate(holdout: pairs)
+                profile = result.profile
+                let score = pairs.isEmpty ? "n/a" : "\(result.passingPairs)/16"
+                let report = "Holdout \(name) proposed=\(proposed) verdict=\(result.verdict.rawValue) passing=\(score)\n"
+                FileHandle.standardError.write(Data(report.utf8))
+            }
             let selected = profile.recommendedWorkers(ceiling: 4)
-            for round in 0..<15 { _ = try run(selected, round, profile: profile) }
+            for round in 0..<15 { _ = try run(selected, round, mode: "selected", profile: profile) }
             return profile
         }
         print("scene,mode,admitted,round,mean_ns,p95_ns,peak_bytes")

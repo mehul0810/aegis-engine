@@ -108,6 +108,30 @@ public struct PhysicsWorkerProfile: Sendable {
         }
     }
 
+    /// Two fresh adjacent runs on the same workload. Round zero starts with serial.
+    public struct Pair: Sendable {
+        public let round: Int
+        public let workers: Int
+        public let serialFirst: Bool
+        public let serial: Run
+        public let candidate: Run
+
+        public init(round: Int, workers: Int, serialFirst: Bool, serial: Run, candidate: Run) {
+            self.round = round
+            self.workers = workers
+            self.serialFirst = serialFirst
+            self.serial = serial
+            self.candidate = candidate
+        }
+    }
+
+    public struct Validation: Sendable {
+        public enum Verdict: String, Sendable { case serial, confirmed, inconclusive }
+        public let verdict: Verdict
+        public let profile: PhysicsWorkerProfile
+        public let passingPairs: Int
+    }
+
     /// One precomputed decision per ceiling. No timings enter the simulation.
     private let choices: [Int]
 
@@ -127,11 +151,7 @@ public struct PhysicsWorkerProfile: Sendable {
                 best = mean
                 continue
             }
-            // Require a 10% saving, at most 10% tail growth and prefer
-            // smaller pools on ties. Subtraction avoids overflowing timings.
-            let savesEnough = mean < serialMean && serialMean - mean >= (serialMean - 1) / 10 + 1
-            let tailFits = tail <= serialTail || tail - serialTail <= serialTail / 10
-            if savesEnough && tailFits && mean < best {
+            if mean < best && Self.qualifies(mean, tail, against: serialMean, serialTail) {
                 choices.append(workers)
                 best = mean
             } else {
@@ -139,6 +159,43 @@ public struct PhysicsWorkerProfile: Sendable {
             }
         }
         self.choices = choices
+    }
+
+    private static func qualifies(_ mean: UInt64, _ tail: UInt64,
+                                  against serialMean: UInt64, _ serialTail: UInt64) -> Bool {
+        // Require 10% savings with at most 10% tail growth. Subtract to avoid overflow.
+        let savesEnough = mean < serialMean && serialMean - mean >= (serialMean - 1) / 10 + 1
+        return savesEnough && (tail <= serialTail || tail - serialTail <= serialTail / 10)
+    }
+
+    private init(confirmedWorkers: Int) {
+        choices = (0...confirmedWorkers).map { $0 == confirmedWorkers ? confirmedWorkers : 0 }
+    }
+
+    /// Validate the top calibrated choice without trying another pool on the same data.
+    /// Lower caps fall back to serial unless the exact confirmed size fits.
+    public func validate(holdout pairs: [Pair]) throws -> Validation {
+        let workers = recommendedWorkers(ceiling: 4)
+        if workers == 0 {
+            guard pairs.isEmpty else { throw PhysicsError.invalidInput }
+            return Validation(verdict: .serial, profile: Self(confirmedWorkers: 0), passingPairs: 0)
+        }
+        guard pairs.count == 16 else { throw PhysicsError.invalidInput }
+        var byBlock = [0, 0], byOrder = [0, 0]
+        for (i, pair) in pairs.enumerated() {
+            let a = pair.serial, b = pair.candidate
+            guard pair.round == i, pair.workers == workers, pair.serialFirst == i.isMultiple(of: 2),
+                  a.meanNanoseconds > 0, a.p95Nanoseconds > 0,
+                  b.meanNanoseconds > 0, b.p95Nanoseconds > 0 else { throw PhysicsError.invalidInput }
+            if Self.qualifies(b.meanNanoseconds, b.p95Nanoseconds, against: a.meanNanoseconds, a.p95Nanoseconds) {
+                byBlock[i / 8] += 1
+                byOrder[i % 2] += 1
+            }
+        }
+        let confirmed = byBlock.allSatisfy { $0 >= 7 } && byOrder.allSatisfy { $0 >= 7 }
+        return Validation(verdict: confirmed ? .confirmed : .inconclusive,
+                          profile: Self(confirmedWorkers: confirmed ? workers : 0),
+                          passingPairs: byBlock[0] + byBlock[1])
     }
 
     public func recommendedWorkers(ceiling: Int) -> Int {
