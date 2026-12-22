@@ -629,9 +629,25 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertTrue(20 <= int(row[4]) <= 23040)
         depths = [memoryview(frames.pop("reveal-" + name + ".depth32f")).cast("f")
                   for name in ("before", "after", "empty")]
-        images = [frames.pop("reveal-" + name + ".rgba16f") for name in ("reference", "baseline", "candidate")]
+        images = [frames.pop("reveal-" + name + ".rgba16f") for name in ("reference", "baseline", "candidate", "corrected")]
         self.assertTrue(all(len(depth) == 1280 * 720 for depth in depths))
         self.assertTrue(all(len(image) == 1280 * 720 * 8 for image in images))
+        # This is the first change after reset, at zero jitter. Every pixel
+        # outside the 2x reactive footprint must preserve raw reconstruction.
+        raw = memoryview(images[2]).cast("Q")
+        result = memoryview(images[3]).cast("Q")
+        changed = [i for i, (x, y) in enumerate(zip(raw, result)) if x != y]
+        self.assertTrue(changed)
+        for i in changed:
+            x, y = (i % 1280)//2, i // 2560
+            self.assertEqual(mask[y*640 + x], 255)
+            votes = sum(mask[min(359, max(0, y+dy))*640 + min(639, max(0, x+dx))] == 255
+                        for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+            self.assertGreaterEqual(votes, 5)
+            self.assertEqual(raw[i] >> 48, result[i] >> 48)
+        corrected = [line.split() for line in stdout.splitlines() if line.startswith("Local correction MAE ")]
+        self.assertEqual(len(corrected), 1)
+        corrected_bg, corrected_reveal, corrected_whole = map(float, corrected[0][3:6])
         revealed = [i for i, (a, b) in enumerate(zip(*depths[:2])) if b - a > 0.0002]
         exposed = {i for i in revealed if abs(depths[1][i] - depths[2][i]) <= 2**-24}
         background = [line.split() for line in stdout.splitlines() if line.startswith("Exposed background ")]
@@ -640,8 +656,8 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreaterEqual(len(exposed), 20)
         self.assertGreaterEqual(len(revealed), 20)
         self.assertEqual(len(revealed), int(row[2]))
-        errors = [0.0, 0.0]
-        background_errors = [0.0, 0.0]
+        errors = [0.0] * 3
+        background_errors = [0.0] * 3
 
         def mapped(image, index):
             values = struct.unpack_from("<3e", image, index * 8)
@@ -649,21 +665,25 @@ class DemoArgumentsTest(unittest.TestCase):
             return [max(x, 0) / (1 + max(x, 0)) for x in values]
         for i in revealed:
             reference = mapped(images[0], i)
-            for j in range(2):
+            for j in range(3):
                 delta = sum(abs(a - b) for a, b in zip(reference, mapped(images[j+1], i))) / 3
                 errors[j] += delta
                 if i in exposed:
                     background_errors[j] += delta
         old, new = map(float, background[0][4:6])
-        for error, reported in zip(background_errors, (old, new)):
+        for error, reported in zip(background_errors, (old, new, corrected_bg)):
             self.assertAlmostEqual(error / len(exposed), reported, delta=1e-6)
         baseline, candidate = map(float, row[6:8])
-        for error, reported in zip(errors, (baseline, candidate)):
+        for error, reported in zip(errors, (baseline, candidate, corrected_reveal)):
             self.assertAlmostEqual(error / len(revealed), reported, delta=1e-6)
         whole, masked = map(float, row[9:11])
         self.assertTrue(0 <= whole <= 1 and 0 <= masked <= 1)
         within = new <= old + 0.002 and candidate <= baseline + 0.002 and masked <= whole + 0.002
         self.assertEqual(row[12], "within-budget" if within else "rejected")
+        self.assertTrue(0 <= corrected_whole <= 1)
+        local = (corrected_bg <= new and corrected_bg <= old + 0.002 and corrected_reveal <= baseline + 0.002
+                 and corrected_whole <= whole + 0.002)
+        self.assertEqual(corrected[0][6], "within-budget" if local else "rejected")
 
     @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
     def test_snapshot_interaction_capture_preserves_existing_files(self):

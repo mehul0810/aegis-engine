@@ -25,7 +25,7 @@ func verifyBoardingMotion(_ scene: VehicleTripScene, route: [VehicleTrip.State],
         return result
     }
     let pass = MTLRenderPassDescriptor()
-    pass.colorAttachments[0].texture = try texture(.rgba16Float, scaler.requiredInputUsage)
+    pass.colorAttachments[0].texture = try texture(.rgba16Float, [scaler.requiredInputUsage, .shaderRead])
     pass.colorAttachments[0].loadAction = .clear
     pass.colorAttachments[0].storeAction = .store
     pass.depthAttachment.texture = try texture(.depth32Float, scaler.requiredDepthUsage)

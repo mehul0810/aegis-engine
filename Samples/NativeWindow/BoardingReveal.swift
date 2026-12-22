@@ -10,7 +10,7 @@ import simd
 struct BoardingReveal {
     private static let pixels = 1280 * 720
     private enum Plane: String, CaseIterable {
-        case before, after, empty, reference, baseline, candidate, mask
+        case before, after, empty, reference, baseline, candidate, corrected, mask
         var size: Int {
             switch self {
             case .before, .after, .empty: return pixels * 4
@@ -33,7 +33,7 @@ struct BoardingReveal {
 
     init(device: any MTLDevice) throws {
         scaler = try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
-            outputWidth: 1280, outputHeight: 720, depthReactivity: true, maximumTextureBytes: 10 << 20)
+            outputWidth: 1280, outputHeight: 720, revealMode: .localCorrection2x, maximumTextureBytes: 17 << 20)
         func target(_ format: MTLPixelFormat) throws -> any MTLTexture {
             let info = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 1280, height: 720, mipmapped: false)
             info.storageMode = .private
@@ -91,7 +91,11 @@ struct BoardingReveal {
                                                 frame: frame, scaler: scaler, cameraCutEpoch: 0)
         guard scaler.lastReset == (tick == 1) else { throw failure }
         try copy(mask, to: .mask, on: frame)
-        if tick == 2 { try copy(output, to: .candidate, on: frame) }
+        if tick == 2 {
+            guard let raw = scaler.uncorrectedOutput else { throw failure }
+            try copy(raw, to: .candidate, on: frame)
+            try copy(output, to: .corrected, on: frame)
+        }
         if tick <= 2 {
             _ = try renderer.encode(snapshot: snapshot, viewIdentifier: view, pass: native, frame: frame)
             guard let depth = native.depthAttachment.texture, let color = native.colorAttachments[0].texture
@@ -125,11 +129,11 @@ struct BoardingReveal {
         let before = data.advanced(by: Plane.before.offset).assumingMemoryBound(to: Float.self)
         let after = data.advanced(by: Plane.after.offset).assumingMemoryBound(to: Float.self)
         let empty = data.advanced(by: Plane.empty.offset).assumingMemoryBound(to: Float.self)
-        let images = [Plane.reference, .baseline, .candidate].map {
+        let images = [Plane.reference, .baseline, .candidate, .corrected].map {
             data.advanced(by: $0.offset).assumingMemoryBound(to: SIMD4<Float16>.self)
         }
-        var whole = SIMD2<Double>.zero, reveal = SIMD2<Double>.zero
-        var background = SIMD2<Double>.zero
+        var whole = SIMD3<Double>.zero, reveal = SIMD3<Double>.zero
+        var background = SIMD3<Double>.zero
         var count = 0, exposed = 0
         for i in 0..<Self.pixels {
             guard (0...1).contains(before[i]), (0...1).contains(after[i]), (0...1).contains(empty[i]) else { throw failure }
@@ -140,8 +144,9 @@ struct BoardingReveal {
                 return positive / (1 + positive)
             }
             let reference = try rgb(0)
-            let error = try SIMD2<Double>(Double(simd_reduce_add(abs(rgb(1) - reference))),
-                                          Double(simd_reduce_add(abs(rgb(2) - reference)))) / 3
+            let error = try SIMD3<Double>(Double(simd_reduce_add(abs(rgb(1) - reference))),
+                                          Double(simd_reduce_add(abs(rgb(2) - reference))),
+                                          Double(simd_reduce_add(abs(rgb(3) - reference)))) / 3
             whole += error
             if after[i] - before[i] > 0.0002 {
                 reveal += error
@@ -157,6 +162,9 @@ struct BoardingReveal {
         reveal /= Double(count)
         background /= Double(exposed)
         print("Exposed background", exposed, "MAE", background.x, background.y)
+        let corrected = background.z <= background.y && background.z <= background.x + 0.002 &&
+            reveal.z <= reveal.x + 0.002 && whole.z <= whole.x + 0.002
+        print("Local correction MAE", background.z, reveal.z, whole.z, corrected ? "within-budget" : "rejected")
         let accepted = background.y <= background.x + 0.002 &&
             reveal.y <= reveal.x + 0.002 && whole.y <= whole.x + 0.002
         print("Boarding reveal", count, "marked", marked, "MAE", reveal.x, reveal.y,

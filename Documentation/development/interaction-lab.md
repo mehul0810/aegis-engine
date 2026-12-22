@@ -155,11 +155,12 @@ They do not measure anatomical accuracy or guarantee mesh clearance.
 ### Boarding reveal reference
 
 On macOS 14.4 or later with reactive MetalFX support, the same door command
-also compares two serial HDR scalers. Enable the candidate with
-`HDRTemporalUpscalePass(..., depthReactivity: true, maximumTextureBytes: ...)`.
-Allow five additional logical bytes per input pixel for the previous
-depth and R8 mask. The lab allows 10 MiB for that scaler. The caller
-still owns input targets. On unsupported devices keep the original
+compares two serial HDR scalers. The second uses
+`HDRTemporalUpscalePass(..., revealMode: .localCorrection2x, maximumTextureBytes: ...)`.
+Its 17 MiB texture budget covers 74 bytes per input pixel for motion, depth
+history, mask, recovery state and both 2x HDR outputs. Use the scaler's
+`requiredInputUsage` when allocating the input. For the original mask-only
+path use `depthReactivity: true`. The caller owns the input targets. On unsupported devices keep the original
 initializer or the established native/spatial fallback. An unavailable
 comparison has no quality verdict.
 
@@ -175,6 +176,7 @@ the following little-endian, row-major planes in the existing new-only
 | --- | --- |
 | `before.depth32f`, `after.depth32f`, `empty.depth32f` | 1280×720 native depth before and after the change and with the actor removed |
 | `reference.rgba16f`, `baseline.rgba16f`, `candidate.rgba16f` | 1280×720 native color and the original and masked 640×360 reconstructions on the changed frame |
+| `corrected.rgba16f` | 1280×720 local correction applied to the same masked result |
 | `mask.r8` | 640×360 candidate reactivity on the changed frame, 255 for rejection |
 
 Compare RGB after mapping each nonnegative channel x to x/(1+x), clamping
@@ -182,10 +184,14 @@ negative values to zero first. Report mean absolute error over the full
 image, over native depth increases above 0.0002 and over the subset where
 the final depth matches the empty scene within 2⁻²⁴. This last control
 excludes receding body surfaces. Require at least 20 samples in each
-region. A candidate error more than 0.002 above baseline in any region
-prints `comparison rejected`. Command success means capture and measurement
-succeeded. The separate comparison verdict is diagnostic and grants no
-rollout. This discontinuous pose change cannot establish continuous motion
+region. Each candidate has its own verdict. An error more than 0.002 above
+the original baseline in any region rejects that candidate. Local
+correction must also preserve or improve the masked result on newly
+exposed background. Compare
+`Local correction MAE` in exposed background, depth increase and whole-frame
+order. On this first change, unmarked pixels must match the masked result
+exactly. Command success means capture and measurement succeeded. The
+separate verdicts are diagnostic and grant no rollout. This discontinuous pose change cannot establish continuous motion
 quality, physical frame costs or the mixed MetalFX reveal gates.
 
 

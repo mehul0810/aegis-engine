@@ -11,6 +11,7 @@ struct MixedFXCapture {
     let scalerMotion: [SIMD2<Float16>]
     let reactive: [UInt8]
     let reconstructed: [SIMD4<Float16>]
+    let resolved: [SIMD4<Float16>]?
     let resetControl: [SIMD4<Float16>]
     let gpuMilliseconds: Double
 }
@@ -21,6 +22,7 @@ private final class MixedFXHarness {
     let renderer: StreetRenderer
     private let probe: RegisteredMeshMotionDiagnostic
     private let scaler: any MTLFXTemporalScaler
+    private let reveal: HDRTemporalRevealPass?
     private let fresh: any MTLFXTemporalScaler
     private let bridge: any MTLComputePipelineState
     private let color: any MTLTexture
@@ -34,7 +36,7 @@ private final class MixedFXHarness {
     private var previous: RegisteredMeshMotionDiagnostic.Frame?
     private var previousShift: SIMD2<Float>?
 
-    init(device: any MTLDevice, layout: StreetLayout, material: StreetFrontageMaterial, table: SceneMeshResourceTable) throws {
+    init(device: any MTLDevice, layout: StreetLayout, material: StreetFrontageMaterial, table: SceneMeshResourceTable, localReveal: Bool) throws {
         let width = Self.width, height = Self.height
         // Input textures, both output images, and host readbacks are bounded.
         // Opaque scaler allocation and scene resources are separate.
@@ -42,10 +44,13 @@ private final class MixedFXHarness {
         let diagnosticBytes = pixels * RegisteredMeshMotionDiagnostic.SurfaceEncoding.packed.logicalBytesPerPixel
         let inputsAndReadbacks = pixels * (8 + 4 + 4 + 1 + 8 + 16 + 4)
         let outputAndReadbacks = pixels * (2 * 4 * 8 * 2)
-        let bytes = diagnosticBytes + inputsAndReadbacks + outputAndReadbacks + Self.reactiveStride * height
+        let correctionBytes = localReveal ? pixels * (33 + 32) : 0
+        let bytes = correctionBytes + diagnosticBytes + inputsAndReadbacks + outputAndReadbacks + Self.reactiveStride * height
         guard MTLFXTemporalScalerDescriptor.supportsDevice(device), bytes <= 64 * 1024 * 1024,
               device.recommendedMaxWorkingSetSize == 0 || UInt64(bytes) <= device.recommendedMaxWorkingSetSize / 8
         else { throw RenderError.badCommand("Mixed MetalFX temporal scaler or resource budget unavailable") }
+        reveal = localReveal ? try HDRTemporalRevealPass(device: device, inputWidth: width, inputHeight: height,
+                                                          maximumTextureBytes: pixels * 33) : nil
         renderer = try StreetRenderer(device: device, color: ToneMapPass.sceneFormat, layout: layout,
                                       frontageMaterial: material, meshTable: table)
         probe = try RegisteredMeshMotionDiagnostic(device: device, width: width, height: height, encoding: .packed,
@@ -71,14 +76,16 @@ private final class MixedFXHarness {
             guard let value = device.makeTexture(descriptor: info) else { throw RenderError.resources }
             return value
         }
-        color = try texture(.rgba16Float, [.renderTarget, effect.colorTextureUsage, control.colorTextureUsage])
-        depth = try texture(.depth32Float, [.renderTarget, effect.depthTextureUsage, control.depthTextureUsage])
-        motion = try texture(.rg16Float, [.shaderWrite, effect.motionTextureUsage, control.motionTextureUsage])
-        reactive = try texture(.r8Unorm, [.shaderWrite, effect.reactiveTextureUsage, control.reactiveTextureUsage])
-        output = try texture(.rgba16Float, effect.outputTextureUsage, scale: 2)
+        let read: MTLTextureUsage = localReveal ? .shaderRead : []
+        color = try texture(.rgba16Float, [read, .renderTarget, effect.colorTextureUsage, control.colorTextureUsage])
+        depth = try texture(.depth32Float, [read, .renderTarget, effect.depthTextureUsage, control.depthTextureUsage])
+        motion = try texture(.rg16Float, [read, .shaderWrite, effect.motionTextureUsage, control.motionTextureUsage])
+        reactive = try texture(.r8Unorm, [read, .shaderWrite, effect.reactiveTextureUsage, control.reactiveTextureUsage])
+        output = try texture(.rgba16Float, [read, effect.outputTextureUsage], scale: 2)
         resetOutput = try texture(.rgba16Float, control.outputTextureUsage, scale: 2)
-        let sizes = [width * height * 8, width * height * 16, width * height * 4, Self.reactiveStride * height,
+        var sizes = [width * height * 8, width * height * 16, width * height * 4, Self.reactiveStride * height,
                      width * height * 32, width * height * 32]
+        if localReveal { sizes.append(pixels * 32) }
         readbacks = try sizes.map { bytes in
             guard let value = device.makeBuffer(length: bytes, options: .storageModeShared) else { throw RenderError.resources }
             return value
@@ -139,9 +146,13 @@ private final class MixedFXHarness {
         copyTexture(reactive, to: readbacks[3], stride: Self.reactiveStride, using: inputCopy)
         inputCopy.endEncoding()
         encodeScaler(scaler, to: output, shift: shift, reset: !frame.hasPreviousFrame, command: command)
+        let resolved = reveal?.encode(source: color, reconstructed: output, motion: motion,
+                                      reactive: reactive, depth: depth, jitter: shift, reset: !frame.hasPreviousFrame, command: command)
+        guard reveal == nil || resolved != nil else { throw RenderError.badCommand("Reveal correction rejected input") }
         guard let copy = command.makeBlitCommandEncoder() else { throw RenderError.resources }
         copyTexture(color, to: readbacks[0], stride: width * 8, using: copy)
         copyTexture(output, to: readbacks[4], stride: width * 16, using: copy)
+        if let resolved { copyTexture(resolved, to: readbacks[6], stride: width * 16, using: copy) }
         copy.endEncoding()
         command.commit()
         command.waitUntilCompleted()
@@ -163,7 +174,8 @@ private final class MixedFXHarness {
         }
         return MixedFXCapture(color: read(0, SIMD4<Float16>.self), engineMotion: read(1, SIMD4<Float>.self),
                               scalerMotion: read(2, SIMD2<Float16>.self), reactive: read(3, UInt8.self),
-                              reconstructed: read(4, SIMD4<Float16>.self), resetControl: read(5, SIMD4<Float16>.self),
+                              reconstructed: read(4, SIMD4<Float16>.self),
+                              resolved: resolved == nil ? nil : read(6, SIMD4<Float16>.self), resetControl: read(5, SIMD4<Float16>.self),
                               gpuMilliseconds: (command.gpuEndTime - command.gpuStartTime) * 1000)
     }
 
@@ -469,7 +481,7 @@ private func checkMixedFXMotion(_ frame: MixedFXCapture, delta: SIMD2<Float>) th
     return paired
 }
 
-func runMixedMetalFXReference(compareImageQuality: Bool = false, evidenceDirectory: URL? = nil) throws {
+func runMixedMetalFXReference(compareImageQuality: Bool = false, localReveal: Bool = false, evidenceDirectory: URL? = nil) throws {
     guard #available(macOS 14.4, *), let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
     let build = ProcessInfo.processInfo.environment["AEGIS_BUILD_REVISION"] ?? "not supplied"
     let temporalSupported = MTLFXTemporalScalerDescriptor.supportsDevice(device)
@@ -477,16 +489,25 @@ func runMixedMetalFXReference(compareImageQuality: Bool = false, evidenceDirecto
     print("Build revision: \(build). Metal device: \(device.name). MetalFX temporal: \(temporalSupported ? "available" : "unavailable"); spatial: \(spatialSupported ? "available" : "unavailable").")
     guard temporalSupported else { throw RenderError.badCommand("Current Metal device does not support the temporal scaler required by this benchmark") }
     if compareImageQuality { try verifyDroppedFootprintScaleFailsClosed() }
+    if localReveal {
+        guard compareImageQuality, evidenceDirectory == nil else { throw RenderError.badCommand("Separate raw evidence required") }
+        print("Local HDR reveal correction enabled. Raw MetalFX scored separately.")
+    }
     let evidence = try evidenceDirectory.map(MixedFXEvidence.init)
     let front = try runMixedMetalFXTrial(device: device, oblique: false, compareImageQuality: compareImageQuality,
-                                         evidence: evidence)
+                                         evidence: evidence, localReveal: localReveal)
     if compareImageQuality {
         let oblique = try runMixedMetalFXTrial(device: device, oblique: true, compareImageQuality: true,
-                                              evidence: evidence)
+                                              evidence: evidence, localReveal: localReveal)
         let passed = front && oblique
         try evidence?.finish(buildRevision: build, device: device.name,
                              temporalSupported: temporalSupported, spatialSupported: spatialSupported,
                              qualityAccepted: passed)
+        if localReveal {
+            print(passed ? "Local reveal correction passed both fixtures." : "Local reveal correction rejected.")
+            guard passed else { throw RenderError.badCommand("Local reveal quality gate rejected") }
+            return
+        }
         print(passed ? "Mixed MetalFX passed the reveal quality gates on both fixtures."
                      : "Mixed MetalFX rejected by the reveal quality gate. Runtime defaults remain unchanged.")
         guard passed else { throw RenderError.badCommand("Mixed MetalFX reference verdict or reveal quality gate rejected") }
@@ -499,9 +520,9 @@ func runMixedMetalFXReference(compareImageQuality: Bool = false, evidenceDirecto
 
 @available(macOS 14.4, *)
 private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareImageQuality: Bool,
-                                  evidence: MixedFXEvidence?) throws -> Bool {
+                                  evidence: MixedFXEvidence?, localReveal: Bool) throws -> Bool {
     let (layout, material, table, handle) = try mixedFixture(oblique: oblique)
-    let experiment = try MixedFXHarness(device: device, layout: layout, material: material, table: table)
+    let experiment = try MixedFXHarness(device: device, layout: layout, material: material, table: table, localReveal: localReveal)
     let footprintControl: MixedFXAnalyticFootprintControl?
     if compareImageQuality {
         let control = try MixedFXAnalyticFootprintControl.run(renderer: experiment.renderer)
@@ -551,14 +572,15 @@ private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareI
         func finite(_ color: SIMD4<Float16>) -> Bool {
             color.x.isFinite && color.y.isFinite && color.z.isFinite && color.w.isFinite
         }
-        guard frame.reconstructed.allSatisfy(finite), frame.resetControl.allSatisfy(finite) else {
+        let candidate = frame.resolved ?? frame.reconstructed
+        guard candidate.allSatisfy(finite), frame.reconstructed.allSatisfy(finite), frame.resetControl.allSatisfy(finite) else {
             throw RenderError.badCommand("Mixed MetalFX returned nonfinite HDR color")
         }
         let delta = index == 7 ? .zero : (previousShift ?? shift) - shift
         let paired = try checkMixedFXMotion(frame, delta: delta)
         times.append(frame.gpuMilliseconds)
         if index == 0 || index == 7 {
-            guard paired == 0, frame.reconstructed == frame.resetControl else {
+            guard paired == 0, frame.reconstructed == frame.resetControl, candidate == frame.reconstructed else {
                 throw RenderError.badCommand("Mixed MetalFX reset disagreed with identical-input reset control")
             }
         }
@@ -666,11 +688,12 @@ private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareI
                          index - 3, rms, maxDelta))
         }
         if compareImageQuality, (3...6).contains(index) {
-            var scalerError = MixedFXImageError(), resetError = MixedFXImageError(), bilinearError = MixedFXImageError()
+            var rawError = MixedFXImageError(), scalerError = MixedFXImageError(), resetError = MixedFXImageError(), bilinearError = MixedFXImageError()
             for index in referenceSampleIndices {
                 let target = reference[index]
                 let pixel = revealed[index]
-                scalerError.add(mixedFXRGB(frame.reconstructed[pixel]) - target)
+                rawError.add(mixedFXRGB(frame.reconstructed[pixel]) - target)
+                scalerError.add(mixedFXRGB(candidate[pixel]) - target)
                 resetError.add(mixedFXRGB(frame.resetControl[pixel]) - target)
                 bilinearError.add(mixedFXBilinear(frame.color, width: width, height: height, outputPixel: pixel, shift: shift) - target)
             }
@@ -687,6 +710,10 @@ private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareI
                              index - 3, convergenceTolerance, coarseConvergence.rms,
                              intermediateConvergence.rms, convergence.rms))
             } else {
+                if localReveal {
+                    print(String(format: "Raw MetalFX +%d RMS %.8f peak %.8f; correction RMS %.8f peak %.8f",
+                                 index - 3, rawError.rms, rawError.peak, scalerError.rms, scalerError.peak))
+                }
                 let improves = scalerError.rms <= bilinearError.rms
                 let controlled = scalerError.rms <= resetError.rms + convergence.rms
                     && scalerError.peak <= resetError.peak + convergence.peak

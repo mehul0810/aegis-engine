@@ -9,7 +9,9 @@ import simd
 public final class HDRTemporalUpscalePass {
     public enum Failure: Error, Equatable { case invalidExtent, budget, unsupported, allocation }
     public let inputWidth, inputHeight, outputWidth, outputHeight: Int
-    public var requiredInputUsage: MTLTextureUsage { scaler.colorTextureUsage }
+    public var requiredInputUsage: MTLTextureUsage {
+        correction == nil ? scaler.colorTextureUsage : [scaler.colorTextureUsage, .shaderRead]
+    }
     public var requiredDepthUsage: MTLTextureUsage { [.shaderRead, scaler.depthTextureUsage] }
     public private(set) var lastReset = true
     package let requiredReactiveUsage: MTLTextureUsage?
@@ -106,6 +108,10 @@ public final class HDRTemporalUpscalePass {
         let pipeline: any MTLComputePipelineState
     }
     private let depthHistory: DepthHistory?
+    private let correction: HDRTemporalRevealPass?
+    /// Diagnostic access to the uncorrected result in local correction mode.
+    /// Read only, on the encoding command before reuse.
+    public var uncorrectedOutput: (any MTLTexture)? { correction == nil ? nil : output }
     /// Read-only diagnostic R8 texture. Copy on the encoding command before reuse.
     public var depthReactiveMask: (any MTLTexture)? { depthHistory?.mask }
     private var previous: (command: any MTLCommandBuffer, vp: simd_float4x4, jitter: SIMD2<Float>)?
@@ -134,15 +140,30 @@ public final class HDRTemporalUpscalePass {
                       depthReactivity: depthReactivity, maximumTextureBytes: maximumTextureBytes)
     }
 
+    public enum RevealMode: Sendable { case depthMask, localCorrection2x }
+
+    /// Serial depth reactivity with optional 2x local correction. The corrected
+    /// mode needs 74 logical bytes per input pixel including both HDR outputs.
+    public convenience init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
+                            outputWidth: Int, outputHeight: Int, revealMode: RevealMode,
+                            maximumTextureBytes: Int) throws {
+        try self.init(device: device, inputWidth: inputWidth, inputHeight: inputHeight,
+                      outputWidth: outputWidth, outputHeight: outputHeight, reactive: false,
+                      depthReactivity: true, localCorrection: revealMode == .localCorrection2x,
+                      maximumTextureBytes: maximumTextureBytes)
+    }
+
     /// A reactive pass requires an input-sized R8 mask from the caller on every frame.
     package init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
                 outputWidth: Int, outputHeight: Int, reactive: Bool, depthReactivity: Bool = false,
-                maximumTextureBytes: Int) throws {
+                localCorrection: Bool = false, maximumTextureBytes: Int) throws {
         guard (1...4096).contains(outputWidth), (1...4096).contains(outputHeight),
               inputWidth > 0, inputHeight > 0, inputWidth < outputWidth, inputHeight < outputHeight,
               inputWidth * 2 >= outputWidth, inputWidth * outputHeight == inputHeight * outputWidth
         else { throw Failure.invalidExtent }
-        guard outputWidth * outputHeight * 8 + inputWidth * inputHeight * (depthReactivity ? 9 : 4) <= maximumTextureBytes
+        guard !localCorrection || (depthReactivity && outputWidth == inputWidth * 2) else { throw Failure.invalidExtent }
+        let baseBytes = outputWidth * outputHeight * 8 + inputWidth * inputHeight * (depthReactivity ? 9 : 4)
+        guard baseBytes + (localCorrection ? inputWidth * inputHeight * 33 : 0) <= maximumTextureBytes
         else { throw Failure.budget }
         guard MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw Failure.unsupported }
         let info = MTLFXTemporalScalerDescriptor()
@@ -172,6 +193,8 @@ public final class HDRTemporalUpscalePass {
             guard let result = device.makeTexture(descriptor: descriptor) else { throw Failure.allocation }
             return result
         }
+        correction = localCorrection ? try HDRTemporalRevealPass(device: device, inputWidth: inputWidth,
+            inputHeight: inputHeight, maximumTextureBytes: maximumTextureBytes - baseBytes) : nil
         var motionUsage: MTLTextureUsage = [.shaderWrite, .renderTarget, effect.motionTextureUsage]
         if depthReactivity { motionUsage.insert(.shaderRead) }
         motion = try texture(inputWidth, inputHeight, .rg16Float, motionUsage)
@@ -185,7 +208,7 @@ public final class HDRTemporalUpscalePass {
             guard let compare = library.makeFunction(name: "depthReactivity") else { throw Failure.allocation }
             depthHistory = try DepthHistory(
                 depth: texture(inputWidth, inputHeight, .depth32Float, .shaderRead),
-                mask: texture(inputWidth, inputHeight, .r8Unorm, [.shaderWrite, effect.reactiveTextureUsage]),
+                mask: texture(inputWidth, inputHeight, .r8Unorm, [.shaderRead, .shaderWrite, effect.reactiveTextureUsage]),
                 pipeline: device.makeComputePipelineState(function: compare))
         } else {
             depthHistory = nil
@@ -344,9 +367,18 @@ public final class HDRTemporalUpscalePass {
         let lifetime = Lifetime(scaler: scaler)
         command.addCompletedHandler { _ in withExtendedLifetime(lifetime) {} }
         previous = (command, viewProjection, jitter)
+        let result: any MTLTexture
+        if let correction {
+            guard let mask = depthHistory?.mask,
+                  let corrected = correction.encode(source: source, reconstructed: output, motion: motion,
+                      reactive: mask, depth: depth, jitter: jitter, reset: clear, command: command) else { return nil }
+            result = corrected
+        } else {
+            result = output
+        }
         lastReset = clear
         discontinuity = false
-        return output
+        return result
     }
 
     private static let kernel = """

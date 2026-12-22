@@ -62,3 +62,43 @@ Successive RMS errors decrease, and the 16→32 RMS is within the frozen per-fra
 The separate actual-path footprint control processed 1,718 front and 1,577 oblique mask pixels. It took 3.4 and 3.5 ms respectively and reported 631,872 and 618,336 logical transient bytes; these costs are not included in the 570.3/538.0 ms reference-generation measurements above.
 
 Measured host: Apple M1 Max, 32 GB, macOS 27.0.1, Xcode 27, Swift 6.4, and Metal toolchain 27.1. MetalFX temporal and spatial scaler support were both available. The base M1 8 GB tier was not available to this run; its feature status remains unmeasured. The manifest records the exact benchmark build revision. This offscreen experiment does not establish a displayed game route, production reconstruction, thermal behavior, or 4K frame pacing.
+
+### Local reveal correction at 2x
+
+Run `aegis-benchmark --mixed-metalfx-reveal` to test a separate output
+resolve. The existing `--mixed-metalfx-quality` still evaluates the raw
+scaler. Both commands use the same two fixtures, input bridge, reset and
+jitter controls, reveal sample positions, converged reference and per-frame
+RMS and peak gates. The new command reports raw errors as a control and
+scores the corrected texture on every reveal frame. Raw evidence directory
+exports remain exclusive to the original command.
+
+The serial `HDRTemporalRevealPass` reads the current HDR source, temporal
+output, motion, standard Metal depth and reactive mask on the same command.
+Only marked pixels with at least five marked samples in their edge-clamped
+3×3 neighborhood start a correction and populate the recovery history.
+A previously supported pixel can still receive one recovery blend when
+its current mask is clear or sparse. At fresh rejects reconstruct from
+the jitter-aligned source with
+bilinear filtering and a bounded five-tap sharpening filter. Clamp to the
+local channel extrema. On the next frame reproject the previous mask with
+unjittered motion and the previous raster shift. Its R8 integer texture
+stores zero for unmarked pixels or a logarithmic depth bin for marked ones.
+Matching within one bin allows a 50% temporal contribution, or 75% where
+the scaler already treated a persistent edge as reactive. Stable pixels
+and reset frames pass through unchanged. The temporal scaler retains its
+own internal history. After an abandoned command discard the pass.
+
+The history texture and separate RGBA16Float result add 33 logical bytes
+per input pixel. The comparison also charges the additional output readback
+against the existing 64 MiB texture and readback cap. Oracle allocations,
+host analysis, scene resources and opaque MetalFX internals are separate.
+No extra CPU wait is needed by the pass. The benchmark deliberately reads
+back images and cannot measure presentation cadence.
+
+These heuristics were developed on the two mixed fixtures. A coarse depth
+match can conflate nearby layers or reject correspondence under camera
+motion. Use the [boarding comparison](../development/interaction-lab.md#boarding-reveal-reference)
+to check a second development scene and the existing fallback on
+unsupported devices. No default renderer change or tier qualification
+follows from the benchmark.
