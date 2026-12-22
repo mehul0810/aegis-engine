@@ -136,3 +136,42 @@ expiry at tick 181 and CPU pressure at 182 require serial fallback through
 after drain. The stderr summary reports the measured profile choice, which
 can be zero. Suspended loads demonstrate slot contention only. They do not
 measure storage throughput, sustained CPU utilization or frame delivery.
+
+## Measured checkpoint windows (#127)
+
+Use one coordinator and one frozen `TimingBudgets` per ordered workload.
+`evaluateMeasured` accepts elapsed nanoseconds from work wholly contained
+in a caller-owned monotonic window, from `startedAt` through `now`. Join
+completed GPU work by frame identity. Never subtract device timestamps
+from CPU timestamps. The caller samples thermal state and the residency
+ledger inside this window. The coordinator checks the ledger timestamp
+and duration bounds. It cannot verify the provenance of a duration.
+Results expire from the window start. Begin the next window strictly
+after the previous end, including after an unavailable observation.
+Missing signals, impossible or zero durations, overlap and expiry withhold
+new optional admissions. Ratios saturate at the existing ceiling of ten.
+Storage pressure alone blocks optional streaming and worker headroom
+while leaving the physics body budget independent.
+
+Run `aegis-demo --streamed-sector-route-report --feedback` on a Metal
+device. Compare stdout with the unmodified command using
+`python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal DemoArgumentsTest.test_streamed_sector_feedback`.
+Require all 33 ordered frame identities and SHA-256 readbacks to match
+across eight cycles at 128 × 128. Each stderr JSON line joins the same
+frame to the following observations.
+
+- Allow 4 ms for the slowest update after the load drain through capture.
+  Movement before the drain is outside this peak.
+- Allow 8 ms for the completed GPU command including readback and 20 ms
+  for load settlement including scheduling and any decode or cache hits.
+- Limit window age to 250 ms from the start of the drain. Warn at 80%
+  and treat serious or critical system thermal state as limiting.
+- Use the route mesh ledger with low, warning and critical thresholds at
+  half, three quarters (rounded up) and all of its estimated byte limit.
+  Evaluate a 512-byte optional tile request with no body demand or rank
+  change. Require two healthy CPU/GPU/thermal samples after overload.
+
+These are shadow decisions. They never change mandatory sector loads,
+reserve the optional tile or launch workers. They do not establish disk
+throughput, system memory pressure, energy use, visible presentation,
+whole-route CPU cost or a performance qualification.

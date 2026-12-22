@@ -2,7 +2,7 @@ import AegisCore
 import XCTest
 
 final class OptionalWorkOrchestratorTests: XCTestCase {
-    func testRenderOffersRespectPressureCooldownAndReservation() throws {
+    private func makePolicies() throws -> (OptionalWorkOrchestrator.Coordinator, ResourcePressurePolicy, ResourceResidencyBudgetLimits) {
         let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
             maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,
             maximumInFlightRetirementEstimatedBytes: 100, maximumTotalEstimatedBytes: 100,
@@ -11,12 +11,62 @@ final class OptionalWorkOrchestratorTests: XCTestCase {
             engineEstimateThresholds: XCTUnwrap(.init(lowWaterBytes: 20, warningBytes: 60, criticalBytes: 80)),
             maximumOptionalAdmissionEstimatedBytes: 25, maximumResidencyReductionEstimatedBytes: 20,
             minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 0, observesSystemPressure: false))
-        var pressurePolicy = ResourcePressurePolicy(configuration: config)
-        let normal = pressurePolicy.evaluate(.init(residency: ResourceResidencyBudget(limits: limits).snapshot,
-            systemPressure: nil, monotonicTimeNanoseconds: 1))
         let policy = try XCTUnwrap(OptionalWorkOrchestrator(maximumPhysicsBodies: 4,
             maximumPhysicsChanges: 2, cpuWarningRatio: 0.8, cpuCriticalRatio: 1))
-        var coordinator = OptionalWorkOrchestrator.Coordinator(policy: policy)
+        return (.init(policy: policy), ResourcePressurePolicy(configuration: config), limits)
+    }
+
+    func testMeasuredWindowAdmissionAndRecovery() throws {
+        typealias Coordinator = OptionalWorkOrchestrator.Coordinator
+        var (coordinator, memory, limits) = try makePolicies()
+        let ledger = ResourceResidencyBudget(limits: limits)
+        XCTAssertNil(Coordinator.TimingBudgets(cpu: 1, gpu: 0, storage: 1))
+        let budgets = try XCTUnwrap(Coordinator.TimingBudgets(cpu: 10, gpu: 5, storage: 10))
+        func sample(_ start: UInt64, cpu: UInt64? = 1, gpu: UInt64? = 1, storage: UInt64? = 1,
+                    thermal: Bool? = false, stamp: UInt64? = nil, age: UInt64 = 100,
+                    end: UInt64? = nil) throws -> Coordinator.Decision {
+            let now = end ?? (start + 60)
+            let pressure = memory.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                 monotonicTimeNanoseconds: stamp ?? now))
+            return try XCTUnwrap(coordinator.evaluateMeasured(pressure: pressure, budgets: budgets,
+                cpuNanoseconds: cpu, gpuNanoseconds: gpu, storageNanoseconds: storage,
+                thermalLimited: thermal, startedAt: start, now: now, maximumAge: age,
+                activePhysics: 1, physicsBytes: 10, streamingBytes: 10, currentRank: 1,
+                minimumRank: 0, preferredRank: 2, overlapBytes: 64, transitionCooldown: 0))
+        }
+        let storage = try sample(1, storage: 8)
+        XCTAssertEqual(storage.bottleneck, .storage)
+        XCTAssertEqual(storage.plan.streamingAdmissionBytes, 0)
+        XCTAssertNil(storage.renderOffer)
+        XCTAssertEqual(try sample(101, cpu: 9).bottleneck, .cpu)
+        XCTAssertEqual(try sample(201, gpu: 60, thermal: true).bottleneck, .thermal)
+        let overloaded = try sample(301, cpu: 9, gpu: 60)
+        XCTAssertEqual(overloaded.bottleneck, .gpu)
+        XCTAssertEqual(overloaded.renderOffer?.toRank, 0)
+        XCTAssertNil(try sample(401).renderOffer)
+        let recovered = try sample(501)
+        XCTAssertTrue(recovered.allowsPhysicsWorkers(atMonotonicTimeNanoseconds: 601))
+        XCTAssertFalse(recovered.allowsPhysicsWorkers(atMonotonicTimeNanoseconds: 602))
+        let offer = try XCTUnwrap(recovered.renderOffer)
+        XCTAssertTrue(coordinator.beginRenderTransition(offer, reservedOverlapBytes: 64, at: 561))
+        let overlap = try sample(550, end: 590)
+        XCTAssertFalse(coordinator.isRenderTransitionValid(offer))
+        XCTAssertNil(coordinator.finishRenderTransition(offer, succeeded: true, at: 591))
+        for invalid in [overlap, try sample(701, storage: nil), try sample(801, thermal: nil),
+                        try sample(901, gpu: 61), try sample(1001, cpu: 0), try sample(1101, stamp: 1100),
+                        try sample(1201, age: 59), try sample(1301, end: 1300), try sample(1401, stamp: 1462)] {
+            XCTAssertEqual(invalid.bottleneck, .telemetryUnavailable)
+            XCTAssertNil(invalid.renderOffer)
+            XCTAssertFalse(invalid.plan.physicsAdmissionGranted)
+            XCTAssertEqual(invalid.plan.streamingAdmissionBytes, 0)
+        }
+        XCTAssertEqual(try sample(1501).plan.streamingAdmissionBytes, 10)
+    }
+
+    func testRenderOffersRespectPressureCooldownAndReservation() throws {
+        var (coordinator, pressurePolicy, limits) = try makePolicies()
+        let normal = pressurePolicy.evaluate(.init(residency: ResourceResidencyBudget(limits: limits).snapshot,
+            systemPressure: nil, monotonicTimeNanoseconds: 1))
         func sample(_ time: UInt64, cpu: Double? = 0.2, gpu: Double? = 0.2,
                     preferred: Int = 2, rank: Int = 2, thermal: Bool = false)
             throws -> OptionalWorkOrchestrator.Coordinator.Decision {

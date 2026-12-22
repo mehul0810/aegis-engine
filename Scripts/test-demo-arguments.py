@@ -900,6 +900,47 @@ class DemoArgumentsTest(unittest.TestCase):
         print(f"SectorRoute trace {digest}: {len(warmup)} warm-up and {len(measured)} measured input steps; "
               "edited measurement trace rejected.")
 
+    @unittest.skipUnless(WITH_METAL, "requires a Metal device")
+    def test_streamed_sector_feedback(self):
+        command = [str(DEMO), "--streamed-sector-route-report"]
+        rejected = subprocess.run(command + ["--feedback", "--feedback"], capture_output=True, timeout=10)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"Usage:", rejected.stderr)
+        baseline = subprocess.run(command, check=True, capture_output=True, timeout=10)
+        result = subprocess.run(command + ["--feedback"], check=True, capture_output=True, timeout=10)
+        report = json.loads(result.stdout)
+        frames = streamed_route_frames(report)
+        self.assertEqual(frames, streamed_route_frames(json.loads(baseline.stdout)))
+        rows = [json.loads(line) for line in result.stderr.splitlines() if line.startswith(b'{')]
+        self.assertEqual([row["routeFrameId"] for row in rows], [key for key, _ in frames])
+        recovery = 0
+        for row, phase in zip(rows, report["phases"][1:]):
+            self.assertAlmostEqual(row["gpuNS"], phase["gpuCommandMS"] * 1e6, delta=0.51)
+            for key in ("gpuNS", "settlementNS", "peakUpdateNS"):
+                self.assertGreater(row[key], 0)
+                self.assertLessEqual(row[key], row["windowNS"])
+            self.assertIn(row["optionalTileBytes"], (0, 512))
+            if row["windowNS"] > 250_000_000 or row["thermalRaw"] not in range(4):
+                expected = "telemetryUnavailable"
+            elif row["thermalRaw"] >= 2:
+                expected = "thermal"
+            elif row["gpuNS"] >= 6_400_000:
+                expected = "gpu"
+            elif row["peakUpdateNS"] >= 3_200_000:
+                expected = "cpu"
+            elif row["settlementNS"] >= 16_000_000:
+                expected = "storage"
+            else:
+                expected = "none"
+            self.assertEqual(row["bottleneck"], expected)
+            if expected in ("cpu", "gpu", "thermal") or (recovery and expected == "telemetryUnavailable"):
+                recovery = 2
+            elif expected in ("none", "storage") and recovery:
+                recovery -= 1
+            admitted = expected == "none" and recovery == 0
+            self.assertEqual(row["workerHeadroom"], admitted)
+            self.assertEqual(row["optionalTileBytes"], 512 if admitted else 0)
+
     @unittest.skipUnless(WITH_METAL or os.environ.get("GITHUB_ACTIONS") == "true", "requires a Metal device")
     def test_streamed_sector_measurement_schema(self):
         def replay():

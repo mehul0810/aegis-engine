@@ -282,6 +282,50 @@ extension OptionalWorkOrchestrator {
 
         public init(policy: OptionalWorkOrchestrator) { self.policy = policy }
 
+        /// Freeze one set per workload. All durations and timestamps are in nanoseconds.
+        public struct TimingBudgets: Sendable {
+            public let cpu, gpu, storage: UInt64
+
+            public init?(cpu: UInt64, gpu: UInt64, storage: UInt64) {
+                guard cpu > 0, gpu > 0, storage > 0 else { return nil }
+                self.cpu = cpu
+                self.gpu = gpu
+                self.storage = storage
+            }
+        }
+
+        /// Join observations collected within one monotonic window ending at now.
+        /// Supply elapsed durations, never absolute device timestamps. Missing, zero or
+        /// impossible durations withhold all optional grants. Use one coordinator per
+        /// ordered stream. Leave at least one clock tick between successive windows.
+        public mutating func evaluateMeasured(pressure: ResourcePressurePolicy.Decision,
+            budgets: TimingBudgets, cpuNanoseconds: UInt64?, gpuNanoseconds: UInt64?,
+            storageNanoseconds: UInt64?, thermalLimited: Bool?, startedAt: UInt64,
+            now: UInt64, maximumAge: UInt64, activePhysics: Int, physicsBytes: UInt64,
+            streamingBytes: UInt64, currentRank: Int, minimumRank: Int, preferredRank: Int,
+            overlapBytes: UInt64, transitionCooldown: UInt64) -> Decision? {
+            let span = now >= startedAt ? now - startedAt : 0
+            func ratio(_ elapsed: UInt64?, _ budget: UInt64) -> Double? {
+                guard let elapsed, elapsed > 0, elapsed <= span else { return nil }
+                return min(10, Double(elapsed) / Double(budget))
+            }
+            let cpu = ratio(cpuNanoseconds, budgets.cpu)
+            let gpu = ratio(gpuNanoseconds, budgets.gpu)
+            let storage = ratio(storageNanoseconds, budgets.storage)
+            let complete = pressure.sampledAtMonotonicNanoseconds >= startedAt &&
+                pressure.status != .telemetryUnavailable && cpu != nil && gpu != nil && storage != nil
+            let decision = evaluateDetailed(pressure: pressure, cpuRatio: cpu, gpuRatio: gpu,
+                storageRatio: storage, thermalLimited: complete ? thermalLimited : nil,
+                sampledAt: startedAt, now: now, maximumAge: maximumAge, activePhysics: activePhysics,
+                physicsBytes: physicsBytes, streamingBytes: streamingBytes, currentRank: currentRank,
+                minimumRank: minimumRank, preferredRank: preferredRank, overlapBytes: overlapBytes,
+                transitionCooldown: transitionCooldown)
+            // Grants expire from the oldest observation, but the next window must
+            // start after the newest one even when this window lacked telemetry.
+            if decision != nil { lastSample = max(lastSample ?? now, now) }
+            return decision
+        }
+
         /// Combines existing physics and streaming grants with a renderer recommendation.
         /// The renderer owns its authored profile mapping and memory reservation. Each rank
         /// must correspond to a supported profile, and the provided overlap is a conservative

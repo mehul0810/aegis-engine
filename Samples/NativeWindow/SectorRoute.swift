@@ -566,9 +566,9 @@ final class SectorRoute {
     }
 
     static func verifyStreamed(measure: Bool = false, mappedGoalPack: URL? = nil,
-                               twoCellStorefront: Bool = false) async throws -> Data {
+                               twoCellStorefront: Bool = false, feedback: Bool = false) async throws -> Data {
         let replay = try await replayStreamed(measure: measure, mappedGoalPack: mappedGoalPack,
-                                              twoCellStorefront: twoCellStorefront)
+                                              twoCellStorefront: twoCellStorefront, feedback: feedback)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         switch replay {
@@ -581,7 +581,7 @@ final class SectorRoute {
     }
 
     private static func replayStreamed(measure: Bool, mappedGoalPack: URL?,
-                                       twoCellStorefront: Bool) async throws -> StreamedReplay {
+                                       twoCellStorefront: Bool, feedback: Bool) async throws -> StreamedReplay {
         guard !twoCellStorefront || (measure && mappedGoalPack != nil) else { throw RenderError.resources }
         do {
             _ = try loadPack(sector: 0, url: packURL(for: 0), reservedBytes: 1)
@@ -597,6 +597,7 @@ final class SectorRoute {
               let device = MTLCreateSystemDefaultDevice(),
               let plan = OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 1024 * 1024) else { throw RenderError.resources }
+        var observer = feedback ? try SectorFeedback(ledger: meshBudget, tileBytes: UInt64(route.sectorBytes)) : nil
         var measurements = measure ? StreamedSectorMeasurements() : nil
         measurements?.recordPhase("beforeRenderer", memory: .init(device: device), logicalMeshBytes: 0, installedHandles: [])
         let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
@@ -616,7 +617,9 @@ final class SectorRoute {
             let start = measure ? DispatchTime.now().uptimeNanoseconds : 0
             _ = stream.advance(session, input: input)
             if measure {
-                let elapsed = StreamedSectorMeasurements.milliseconds(since: start)
+                let duration = DispatchTime.now().uptimeNanoseconds - start
+                observer?.recordUpdate(duration)
+                let elapsed = Double(duration) / 1_000_000
                 measurements?.recordUpdate(elapsed, change: stream.lastChange, logicalMeshBytes: stream.logicalMeshBytesInUse())
                 replayStep += 1
             }
@@ -625,7 +628,11 @@ final class SectorRoute {
         func settle(around sector: Int) async throws {
             let start = measure ? DispatchTime.now().uptimeNanoseconds : 0
             try await loads.drain(route.requests(around: sector))
-            measurements?.recordLoadSettlement(StreamedSectorMeasurements.milliseconds(since: start))
+            if measure {
+                let duration = DispatchTime.now().uptimeNanoseconds - start
+                observer?.begin(settlingSince: start, elapsed: duration)
+                measurements?.recordLoadSettlement(Double(duration) / 1_000_000)
+            }
             for _ in 0..<SectorRouteReplayTrace.settleSteps { advance(idle) }
         }
 
@@ -725,6 +732,7 @@ final class SectorRoute {
                 }
                 let gpuMS = (command.gpuEndTime - command.gpuStartTime) * 1000
                 guard gpuMS.isFinite, gpuMS > 0 else { throw RenderError.badCommand("Invalid route GPU timing") }
+                try observer?.complete(step: submittedReplayStep, gpuMS: gpuMS, residency: charges)
                 measurements?.recordPhase(phase, memory: .init(device: device),
                                           logicalMeshBytes: logicalBytes,
                                           installedHandles: stream.installedHandles, gpuCommandMS: gpuMS,

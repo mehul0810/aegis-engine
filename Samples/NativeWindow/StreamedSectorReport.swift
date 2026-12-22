@@ -1,7 +1,6 @@
 import AegisCore
 import AegisMetal
 import AegisPlatform
-import Dispatch
 import Metal
 
 struct StreamedSectorReport: Encodable {
@@ -106,9 +105,5 @@ struct StreamedSectorMeasurements {
               firstCellIsolatedSHA: firstCellIsolatedSHA, goalCellIsolatedSHA: goalCellIsolatedSHA,
               updateCPU: updates.compactMapValues(StreamedSectorReport.Timing.init),
               loadSettlementWall: .init(loadSettlements), phases: phases, resetRestoresPixels: true)
-    }
-
-    static func milliseconds(since start: UInt64) -> Double {
-        Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
     }
 }
