@@ -291,7 +291,7 @@ static bool poolRequests() {
     return true;
 }
 
-static bool adaptiveRefusal(unsigned request, unsigned native = 0, unsigned workers = 2) {
+static bool adaptiveRefusal(unsigned request, unsigned native = 0, unsigned workers = 2, bool measured = false) {
     jobPages = 0;
     AegisPhysicsWorldOwner world(aegis_physics_create(4, {0, -10, 0}, nullptr));
     AegisPhysicsWorldOwner reference(aegis_physics_create(4, {0, -10, 0}, nullptr));
@@ -309,7 +309,8 @@ static bool adaptiveRefusal(unsigned request, unsigned native = 0, unsigned work
         denyJobPage = trackingPool && request == 6;
         denyRequest = trackingPool && !denyJobPage ? request : 0;
         uint32_t used = UINT32_MAX;
-        const auto result = aegis_physics_step_adaptive(world.get(), 1.0f / 60, workers, 1, &used);
+        const auto step = measured ? aegis_physics_step_measured : aegis_physics_step_adaptive;
+        const auto result = step(world.get(), 1.0f / 60, workers, 1, &used);
         trackingPool = false;
         const unsigned expectedPages = 2 + ((request == 6 || native > 2) && tick >= 60) + (tick >= 120);
         if (result || denyRequest || denyJobPage || denyNative || poolBalance
@@ -332,6 +333,21 @@ static bool workerAdmission() {
     for (unsigned request = 1; request <= 6; ++request)
         if (!adaptiveRefusal(request)) return false;
     return true;
+}
+
+static bool mixedAdmission() {
+    AegisPhysicsWorldOwner world(aegis_physics_create(1, {}, nullptr));
+    if (!world || !aegis_physics_add_sphere(world.get(), {0, 10, 0}, 0.5f, 1, 1, 0.2f, 0)) return false;
+    auto step = [&](bool measured, unsigned ticks, unsigned expected) {
+        auto advance = measured ? aegis_physics_step_measured : aegis_physics_step_adaptive;
+        for (unsigned i = 0; i < ticks; ++i) {
+            uint32_t used = UINT32_MAX;
+            if (advance(world.get(), 1.f / 1000, measured ? 2 : 1, 1, &used) || used != expected)
+                return false;
+        }
+        return true;
+    };
+    return step(true, 1, 0) && step(false, 58, 0) && step(true, 59, 0) && step(true, 1, 2);
 }
 
 static bool nativeAdmission() {
@@ -757,6 +773,11 @@ static bool compoundAdmission() {
 int main() {
     if (!nullAdmission()) return 18;
     std::puts("Seven null allocation refusals recovered with the original world");
+    for (unsigned count = 1; count <= maximum_workers; ++count)
+        for (unsigned stage = 1; stage <= count + 2; ++stage)
+            if (!adaptiveRefusal(0, stage, count, true)) return 26;
+    std::puts("18 measured worker startup refusals matched serial through retry");
+    if (!mixedAdmission()) return 27;
     if (!nativeAdmission() || !jobDrain() || liveSignals || liveThreads || reserved_workers.load()) return 25;
     std::puts("18 native startup refusals, 2178 serial positions matched, 6145 batch and child jobs drained");
     if (!startupAdmission()) return 20;

@@ -59,6 +59,60 @@ available to Jolt, not simultaneous CPU utilization. This policy does not
 coordinate with the separate core job system. Select thresholds from
 measurements on the intended workload. The two-worker example is illustrative.
 
+### Measured worker selection (#204)
+
+The same number of active bodies can produce very different contact work.
+An adaptive world may opt into a `PhysicsWorkerProfile` for a caller-defined
+workload. Keep the legacy policy when there is no profile. Do not infer
+costs from a device name or feed wall-clock samples into authoritative ticks.
+
+Collect 15 matched runs per pool size, starting at serial and continuing
+through a contiguous ceiling of one to four. Each run reports positive
+mean and nearest-rank p95 tick nanoseconds. Use the same warmed ticks,
+scene, hardware, engine and build settings. The caller owns workload
+identity, measurement provenance and invalidation when any of these change.
+The engine checks shape and values, and cannot authenticate sample origin.
+
+```swift
+let profile = try PhysicsWorkerProfile(runsByWorkerCount: measuredRuns)
+let world = try PhysicsWorld(maxBodies: 256,
+    scheduling: .adaptive(maxWorkers: 4, minimumActiveBodies: 64),
+    workerProfile: profile)
+world.applyWorkerProfile(nextRegionProfile)
+```
+
+The profile precomputes at most five choices. For each ceiling select
+the lowest median run mean saving at least 10% against serial and with
+median run p95 no more than 110% of serial. Prefer fewer workers on ties.
+Use serial if none qualify. There is no per-tick sampling, sorting or
+profile allocation. The active-body gate, caller maximum, CPU, power and
+thermal ceilings still apply. Explicit serial worlds remain serial.
+
+A profiled world starts serial, including on clone. An existing pool of
+the exact size is usable immediately. Run on the caller alone while the
+target differs. After 60 consecutive unused steps retire the old pool.
+Only attempt an exact grant after 60 consecutive eligible steps at the
+same new target. A refusal (including a partial process grant) resumes
+the same tick serially and retries after another 60 eligible steps.
+This preserves the four-worker process bound. Only update profiles between
+steps. Record workload changes in replay when reproducing scheduling.
+These are physics-local ceilings. Cross-subsystem arbitration remains #127.
+
+Run `swift test --filter PhysicsWorkerProfileTests` and the release
+admission controls. Then on a host admitting all four workers run
+`.build/release/aegis-demo --snapshot-interaction-check --worker-costs`.
+The headless check compares the 128-box grid, 16 stacks of eight and
+the three-vehicle crossing convoy. Each has 15 rotated rounds at fixed
+ceilings 0–4 followed by 15 selected runs. Exclude 60 warmup ticks, then
+measure individual steps (including vehicle control in the convoy).
+Check final box transforms and every convoy frame against serial.
+Reject missing capacity, a mismatched admitted count, excess scratch
+or divergent state. Discard partial CSV on failure. The admitted column
+counts available workers, not simultaneous execution. Report selected
+runs separately. The calibration threshold does not guarantee future
+speedups or qualify production performance. The grid and stack protocol
+in ADR 0090 instead measures the C bridge with 50 warmup ticks.
+
 ### Streamed collision
 
 The [sector manager](../../Sources/Physics/Swift/PhysicsCollisionSectors.swift)

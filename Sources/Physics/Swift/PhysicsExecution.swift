@@ -93,3 +93,55 @@ public enum PhysicsScheduling: Sendable, Equatable {
                            lowPower: process.isLowPowerModeEnabled, thermal: process.thermalState)
     }
 }
+
+/// A caller-owned calibration for one workload, build and device configuration.
+/// Pass 15 matched runs per size, indexed by workers (serial first). Measure
+/// the same ticks, excluding warmup. Rebuild when the workload or pin changes.
+public struct PhysicsWorkerProfile: Sendable {
+    public struct Run: Sendable {
+        public let meanNanoseconds: UInt64
+        public let p95Nanoseconds: UInt64
+
+        public init(meanNanoseconds: UInt64, p95Nanoseconds: UInt64) {
+            self.meanNanoseconds = meanNanoseconds
+            self.p95Nanoseconds = p95Nanoseconds
+        }
+    }
+
+    /// One precomputed decision per ceiling. No timings enter the simulation.
+    private let choices: [Int]
+
+    public init(runsByWorkerCount runs: [[Run]]) throws {
+        guard (2...5).contains(runs.count) else { throw PhysicsError.invalidInput }
+        var choices = [0]
+        var serialMean: UInt64 = 0, serialTail: UInt64 = 0, best: UInt64 = 0
+        for (workers, samples) in runs.enumerated() {
+            guard samples.count == 15, samples.allSatisfy({
+                $0.meanNanoseconds > 0 && $0.p95Nanoseconds > 0
+            }) else { throw PhysicsError.invalidInput }
+            let mean = samples.map(\.meanNanoseconds).sorted()[7]
+            let tail = samples.map(\.p95Nanoseconds).sorted()[7]
+            if workers == 0 {
+                serialMean = mean
+                serialTail = tail
+                best = mean
+                continue
+            }
+            // Require a 10% saving, at most 10% tail growth and prefer
+            // smaller pools on ties. Subtraction avoids overflowing timings.
+            let savesEnough = mean < serialMean && serialMean - mean >= (serialMean - 1) / 10 + 1
+            let tailFits = tail <= serialTail || tail - serialTail <= serialTail / 10
+            if savesEnough && tailFits && mean < best {
+                choices.append(workers)
+                best = mean
+            } else {
+                choices.append(choices[workers - 1])
+            }
+        }
+        self.choices = choices
+    }
+
+    public func recommendedWorkers(ceiling: Int) -> Int {
+        choices[min(max(ceiling, 0), choices.count - 1)]
+    }
+}

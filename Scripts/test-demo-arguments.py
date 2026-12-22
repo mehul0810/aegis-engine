@@ -1869,6 +1869,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--snapshot-interaction-lab", "--doors"],
                  ["--snapshot-interaction-metal-check", "--capture-door", "--capture"],
                  ["--snapshot-interaction-metal-check", "--drive"], ["--snapshot-interaction-check", "extra"],
+                 ["--snapshot-interaction-check", "--worker-costs", "extra"],
                  ["--snapshot-weather-lab", "--snapshot-lab"], ["--snapshot-lab", "--snapshot-weather-lab"],
                  ["--snapshot-weather-lab", "--window-smoke"], ["--snapshot-weather-lab", "--fps", "60"],
                  ["--snapshot-weather-lab", "--record-presentation", "unused"],

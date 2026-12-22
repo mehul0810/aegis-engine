@@ -83,7 +83,7 @@ extension InteractionSimulation {
         return vehicle
     }
 
-    private struct ConvoyFrame: Equatable {
+    struct ConvoyFrame: Equatable {
         let owner: UInt64?
         let transfer: UInt64?
         let driving: [UInt64]
@@ -93,9 +93,9 @@ extension InteractionSimulation {
     }
 
     /// Same bodies and initial ordering in Jolt. Reverse only the submitted batch.
-    private static func convoy(count: Int, batched: Bool) throws -> [ConvoyFrame] {
+    static func convoy(count: Int, batched: Bool, trial: WorkerTrial? = nil) throws -> [ConvoyFrame] {
         typealias Gate = IntersectionControl
-        let world = try PhysicsWorld(maxBodies: count + 1)
+        let world = try trial?.world(capacity: count + 1) ?? PhysicsWorld(maxBodies: count + 1)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [10, 0.5, 50], motion: .stationary)
         let template = try crossingVehicle()
         var cars = try (0..<count).map { index in
@@ -170,6 +170,7 @@ extension InteractionSimulation {
                 }
                 try world.step(seconds: 1.0 / 60)
                 elapsed.append(DispatchTime.now().uptimeNanoseconds - start)
+                try trial?.record(world, tick: elapsed.count, elapsed: elapsed[elapsed.count - 1])
                 guard hits == cars.count * 4 else { throw Failure.verificationFailed }
                 contacts += hits
             }
@@ -197,8 +198,10 @@ extension InteractionSimulation {
         guard simultaneous >= 10, departures == order, frames.compactMap(\.transfer) == order, !elapsed.isEmpty,
               frames.last?.owner == nil else { throw Failure.verificationFailed }
         let p95 = elapsed.sorted()[(elapsed.count * 95 - 1) / 100]
-        print("Convoy", count, batched ? "batch" : "serial", "drain", frames.count, "contacts", contacts, "moving", simultaneous,
-              "p95_ns", p95, "peak_scratch_bytes", world.peakScratchBytes)
+        if trial == nil {
+            print("Convoy", count, batched ? "batch" : "serial", "drain", frames.count, "contacts", contacts,
+                  "moving", simultaneous, "p95_ns", p95, "peak_scratch_bytes", world.peakScratchBytes)
+        }
         guard p95 < 10_000_000 else { throw Failure.verificationFailed }
         return frames
     }

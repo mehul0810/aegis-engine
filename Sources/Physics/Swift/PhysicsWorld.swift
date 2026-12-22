@@ -137,6 +137,16 @@ public final class PhysicsWorld: @unchecked Sendable {
         return Int(aegis_physics_reserved_workers(native))
     }
     private var selectedWorkers = 0
+    private var workerProfile: PhysicsWorkerProfile?
+
+    /// Opt into matched worker selection or change workload at a tick boundary.
+    /// The caller selects the profile. Serial worlds always stay serial.
+    public func applyWorkerProfile(_ profile: PhysicsWorkerProfile) {
+        lock.lock()
+        defer { lock.unlock() }
+        workerProfile = profile
+    }
+
     private var spillReservation: PhysicsScratchBudget.Reservation?
     private var hasSpillArena = false
     private var scratchWorkingBytes = PhysicsWorld.scratchAllocatorCapacityBytesPerWorld
@@ -153,14 +163,22 @@ public final class PhysicsWorld: @unchecked Sendable {
         try self.init(maxBodies: maxBodies, gravity: gravity, scheduling: .serial)
     }
 
-    public init(maxBodies: Int, gravity: SIMD3<Float> = [0, -9.81, 0],
+    public convenience init(maxBodies: Int, gravity: SIMD3<Float> = [0, -9.81, 0],
                 scheduling: PhysicsScheduling, scratchBudget: PhysicsScratchBudget? = nil) throws {
+        try self.init(maxBodies: maxBodies, gravity: gravity, scheduling: scheduling,
+                      workerProfile: nil, scratchBudget: scratchBudget)
+    }
+
+    public init(maxBodies: Int, gravity: SIMD3<Float> = [0, -9.81, 0],
+                scheduling: PhysicsScheduling, workerProfile: PhysicsWorkerProfile?,
+                scratchBudget: PhysicsScratchBudget? = nil) throws {
         guard (1...256).contains(maxBodies), Self.valid(gravity, limit: 1000) else {
             throw PhysicsError.invalidInput
         }
         try scheduling.validate()
         reservation = try scratchBudget?.reserve()
         self.scheduling = scheduling
+        self.workerProfile = workerProfile
         var result = Int32(AEGIS_PHYSICS_WORLD_CREATE_FAILED)
         guard let world = aegis_physics_create(UInt32(maxBodies), Self.vector(gravity), &result) else {
             if result == AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED {
@@ -169,7 +187,7 @@ public final class PhysicsWorld: @unchecked Sendable {
             throw PhysicsError.simulationFailed
         }
         native = world
-        if case let .adaptive(_, threshold) = scheduling, maxBodies >= threshold {
+        if workerProfile == nil, case let .adaptive(_, threshold) = scheduling, maxBodies >= threshold {
             aegis_physics_configure_workers(world, UInt32(scheduling.currentLimit))
         }
         maximumBodies = maxBodies
@@ -365,11 +383,13 @@ public final class PhysicsWorld: @unchecked Sendable {
     }
 
     private init(native: OpaquePointer, maximumBodies: Int, gravity: SIMD3<Float>,
-                 scheduling: PhysicsScheduling, reservation: PhysicsScratchBudget.Reservation?) {
+                 scheduling: PhysicsScheduling, workerProfile: PhysicsWorkerProfile?,
+                 reservation: PhysicsScratchBudget.Reservation?) {
         self.native = native
         self.scheduling = scheduling
+        self.workerProfile = workerProfile
         self.reservation = reservation
-        if case let .adaptive(_, threshold) = scheduling, maximumBodies >= threshold {
+        if workerProfile == nil, case let .adaptive(_, threshold) = scheduling, maximumBodies >= threshold {
             aegis_physics_configure_workers(native, UInt32(scheduling.currentLimit))
         }
         self.maximumBodies = maximumBodies
@@ -400,7 +420,7 @@ public final class PhysicsWorld: @unchecked Sendable {
             throw PhysicsError.simulationFailed
         }
         let clone = PhysicsWorld(native: copy, maximumBodies: maximumBodies, gravity: gravity,
-                                 scheduling: scheduling, reservation: cloneReservation)
+                                 scheduling: scheduling, workerProfile: workerProfile, reservation: cloneReservation)
         var mapping: [PhysicsBody: PhysicsBody] = [:]
         for (index, key) in keys.enumerated() {
             clone.records[new[index]] = Record(native: new[index], motion: records[key]!.motion)
@@ -934,8 +954,19 @@ public final class PhysicsWorld: @unchecked Sendable {
         case .adaptive(_, let minimum): threshold = UInt32(minimum)
         }
         var used: UInt32 = 0
-        guard aegis_physics_step_adaptive(native, seconds, UInt32(clamping: workerLimit),
-                                          threshold, &used) == 0 else {
+        let result: UInt32
+        if let workerProfile {
+            let ceiling: Int
+            switch scheduling {
+            case .serial: ceiling = 0
+            case .adaptive(let maximum, _): ceiling = min(maximum, workerLimit)
+            }
+            let target = workerProfile.recommendedWorkers(ceiling: ceiling)
+            result = aegis_physics_step_measured(native, seconds, UInt32(target), threshold, &used)
+        } else {
+            result = aegis_physics_step_adaptive(native, seconds, UInt32(clamping: workerLimit), threshold, &used)
+        }
+        guard result == 0 else {
             failed = true
             throw PhysicsError.simulationFailed
         }

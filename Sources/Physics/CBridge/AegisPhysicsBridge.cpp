@@ -261,6 +261,7 @@ struct PhysicsWorkers {
 
     uint32_t waiting = 0;
     uint32_t idle = 0;
+    uint32_t pendingTarget = UINT32_MAX;
 
     ~PhysicsWorkers() { release(); }
 
@@ -273,6 +274,12 @@ struct PhysicsWorkers {
     // Only resize between completed updates. A single power or workload change
     // immediately falls back to serial without starting or joining threads.
     void reconcile(uint32_t limit, bool busy) {
+        // The C entry points may alternate. Never borrow a measured streak
+        // for legacy admission, or count legacy ticks toward an exact size.
+        if (pendingTarget != UINT32_MAX) {
+            pendingTarget = UINT32_MAX;
+            waiting = 0;
+        }
         if (!busy || limit < count || !limit) {
             waiting = 0;
             if (pool && ++idle >= 60) {
@@ -288,12 +295,35 @@ struct PhysicsWorkers {
         }
     }
 
-    void configure(uint32_t requested) {
+    // A partial grant can be slower than serial. Only use the measured
+    // size, and never churn threads on a single workload or power change.
+    void reconcileMeasured(uint32_t target) {
+        if (target == count) {
+            waiting = idle = 0;
+            return;
+        }
+        if (target != pendingTarget) {
+            pendingTarget = target;
+            waiting = 0;
+        }
+        ++waiting;
+        if (pool && ++idle >= 60) {
+            release();
+            idle = 0;
+        }
+        if (waiting == 60) {
+            configure(target, true);
+            waiting = 0;
+        }
+    }
+
+    void configure(uint32_t requested, bool exact = false) {
         if (pool || !requested || requested > maximum_workers) return;
         uint32_t current = reserved_workers.load(std::memory_order_relaxed);
         for (;;) {
             if (current >= maximum_workers) return;
             const uint32_t slots = std::min(requested, maximum_workers - current);
+            if (exact && slots != requested) return;
             if (reserved_workers.compare_exchange_weak(current, current + slots, std::memory_order_relaxed)) {
                 count = slots;
                 break;
@@ -1020,16 +1050,18 @@ uint32_t aegis_physics_step(AegisPhysicsWorld *world, float seconds) {
     uint32_t used = 0;
     return aegis_physics_step_adaptive(world, seconds, 0, 1, &used);
 }
-uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
-    uint32_t worker_limit, uint32_t threshold, uint32_t *workers_used) {
+static uint32_t stepRigid(AegisPhysicsWorld *world, float seconds, uint32_t worker_limit,
+                          uint32_t threshold, uint32_t *workers_used, bool measured) {
     if (!workers_used || !threshold || !world || !std::isfinite(seconds) || seconds <= 0 || seconds > .05f) return UINT32_MAX;
     std::lock_guard guard(world->mutex);
     if (world->failed || !world->temporary.idle()) return UINT32_MAX;
     JobSystem *jobs = &world->jobs;
     *workers_used = 0;
     const bool busy = world->system.GetNumActiveBodies(EBodyType::RigidBody) >= threshold;
-    world->workers.reconcile(worker_limit, busy);
-    if (busy && world->workers.pool && worker_limit >= world->workers.count) {
+    if (measured) world->workers.reconcileMeasured(busy ? worker_limit : 0);
+    else world->workers.reconcile(worker_limit, busy);
+    if (busy && world->workers.pool && (measured ? worker_limit == world->workers.count
+                                                : worker_limit >= world->workers.count)) {
         jobs = world->workers.pool.get();
         *workers_used = world->workers.count;
     }
@@ -1050,6 +1082,16 @@ uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
     }
     if (result != 0) world->failed = true;
     return result;
+}
+
+uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
+    uint32_t worker_limit, uint32_t threshold, uint32_t *workers_used) {
+    return stepRigid(world, seconds, worker_limit, threshold, workers_used, false);
+}
+uint32_t aegis_physics_step_measured(AegisPhysicsWorld *world, float seconds,
+    uint32_t worker_limit, uint32_t threshold, uint32_t *workers_used) {
+    if (worker_limit > maximum_workers) return UINT32_MAX;
+    return stepRigid(world, seconds, worker_limit, threshold, workers_used, true);
 }
 
 int aegis_physics_move_kinematic(AegisPhysicsWorld *world, uint64_t value, AegisPhysicsVector target, float seconds) {
