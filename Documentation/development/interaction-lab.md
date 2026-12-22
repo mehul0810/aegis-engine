@@ -620,3 +620,27 @@ to deny resize and scaler allocation, retries a resize to 320×180, steps
 the simulation and resets the view. The ledger must return to its starting
 renderer charge. See [ADR 0258](../adr/0258-adaptive-snapshot-resolution.md)
 for usage and exclusions. No window or fresh presentation is measured.
+
+### Paired 4K boarding frames
+
+Run `.build/release/aegis-demo --snapshot-interaction-metal-check --adaptive-resolution --4k-offscreen`
+on a MetalFX spatial device. This opt-in comparison uses the keyboard door
+replay from 12 ticks before the first driving tick through 11 ticks after it.
+It cuts to the cabin at handoff. Each pair uses one immutable snapshot and
+the same HDR renderer and tone map. Rendering order alternates. The GPU
+interval excludes the separate readback command and CPU image comparison.
+
+The test uses a 512 MiB ledger for renderer resources, internal targets,
+output and readback. It requires zero outstanding leases after teardown.
+The forced 0.000001 ms budget exercises a 75% per-axis minimum. Each
+12-frame sequence must start with four byte-exact native pairs and then
+hold 2880×1620 input for eight frames at 3840×2160 output. Reject consecutive
+identical adaptive outputs. For **each** spatial pair require nonzero
+difference, mean absolute RGB error at most 3 in 8-bit output code values
+and at most 2% of pixels with any RGB difference above 32. These are
+regression limits for this route, not a perceptual quality score.
+
+GPU quantiles cover only the 16 paired spatial frames and their native
+references. They include cold transitions. This is a short serial test
+with forced load decisions. It measures neither sustained adaptation nor
+physical presentation. No generic device fallback is scored as a spatial pass.

@@ -31,10 +31,17 @@ public final class AdaptiveSceneResolution {
     private var previous: SceneSnapshotFrame.Observation?
     private var denied = false
 
-    public init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
+    public convenience init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
                 budgetMilliseconds: Double, style: ToneMapPass.Style = .reference) throws {
+        try self.init(renderer: renderer, ledger: ledger, budgetMilliseconds: budgetMilliseconds,
+                      minimumScale: .half, style: style)
+    }
+
+    public init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
+                budgetMilliseconds: Double, minimumScale: AdaptiveResolution.MinimumScale,
+                style: ToneMapPass.Style = .reference) throws {
         guard renderer.colorPixelFormat == ToneMapPass.sceneFormat,
-              let policy = AdaptiveResolution(budgetMilliseconds: budgetMilliseconds)
+              let policy = AdaptiveResolution(budgetMilliseconds: budgetMilliseconds, minimumScale: minimumScale)
         else { throw Failure.invalidConfiguration }
         self.renderer = renderer
         self.ledger = ledger

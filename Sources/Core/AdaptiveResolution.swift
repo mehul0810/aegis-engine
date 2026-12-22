@@ -1,6 +1,10 @@
 /// Opt-in feedback for one serial renderer. Keep output size fixed. A nil input
 /// means render natively. Supply one completed GPU sample per submitted frame.
 public struct AdaptiveResolution: Sendable {
+    /// A lower bound on each axis. If no legal reduced extent meets it, stay native.
+    public enum MinimumScale: Sendable { case half, threeQuarters }
+
+    public let minimumScale: MinimumScale
     public let budgetMilliseconds: Double
     private var output = SIMD2<Int>(repeating: 0)
     private var level = 0
@@ -10,7 +14,12 @@ public struct AdaptiveResolution: Sendable {
     private static let quarters = [4, 3, 2]
 
     public init?(budgetMilliseconds: Double) {
+        self.init(budgetMilliseconds: budgetMilliseconds, minimumScale: .half)
+    }
+
+    public init?(budgetMilliseconds: Double, minimumScale: MinimumScale) {
         guard budgetMilliseconds.isFinite, budgetMilliseconds > 0 else { return nil }
+        self.minimumScale = minimumScale
         self.budgetMilliseconds = budgetMilliseconds
     }
 
@@ -56,7 +65,8 @@ public struct AdaptiveResolution: Sendable {
             fast = allowIncrease && level > 0 && ms < budgetMilliseconds * 0.8 * ratio * ratio
                 ? fast + 1 : 0
             if slow == 4 {
-                level = intermediate ? min(2, level + 1) : 2
+                let lowest = minimumScale == .half ? 2 : 1
+                level = intermediate ? min(lowest, level + 1) : (minimumScale == .half ? 2 : 0)
                 slow = 0
             } else if fast == 30 {
                 level = higher

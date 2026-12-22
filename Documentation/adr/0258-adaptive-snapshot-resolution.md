@@ -16,7 +16,11 @@ The output must be a single-sample BGRA8 sRGB render target, at most
 GPU interval. Keep unrelated GPU work and waits off that command.
 Missing timings break streaks. Four over-budget intervals reduce both
 dimensions to 75% then 50% when divisible by four. Other even extents
-step directly to half. Odd extents stay native. A rise needs 30 qualifying
+step directly to half. Odd extents stay native. Games that need a higher
+floor can supply `minimumScale: .threeQuarters` to the renderer adapter
+or policy. This keeps both axes at least 75% of output, staying native
+when exact three-quarter dimensions are unavailable. Existing initializers
+retain the half-size floor. A rise needs 30 qualifying
 intervals with headroom for the larger area. Pass `allowIncrease: false`
 under pressure and `reset: true` on a cut. A resize restarts at native.
 

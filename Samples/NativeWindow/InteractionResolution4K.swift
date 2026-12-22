@@ -1,0 +1,133 @@
+import AegisCore
+import AegisMetal
+import CryptoKit
+import Foundation
+import Metal
+import MetalFX
+
+/// Compare the same immutable boarding snapshots before and after a camera cut.
+/// Submit readback separately so it cannot drive the resolution policy.
+@MainActor
+func verifyInteractionResolution4K() throws {
+    let failure = InteractionSimulation.Failure.verificationFailed
+    let cap = 512 << 20
+    guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device),
+          let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
+              maximumStagingEstimatedBytes: cap, maximumResidentEstimatedBytes: cap,
+              maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: cap,
+              maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 16)
+    else { throw RenderError.badCommand("4K comparison requires MetalFX spatial support") }
+    let ledger = ResourceResidencyBudget(limits: limits)
+
+    func compare() throws {
+        let route = try SnapshotInteractionLab.driveReplay(controller: false, doors: true)
+        guard let cut = route.firstIndex(where: { $0.driving }), cut >= 12, cut + 12 <= route.count
+        else { throw failure }
+        let scene = try VehicleTripScene(doors: true)
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: scene.meshes,
+            budget: HomeScene.limits().rendererBudget, sharedBudget: ledger)
+        let size = SIMD2(3840, 2160), bytes = size.x * size.y * 4
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.outputFormat,
+            width: size.x, height: size.y, mipmapped: false)
+        desc.storageMode = .private
+        desc.usage = .renderTarget
+        let estimate = max(bytes, device.heapTextureSizeAndAlign(descriptor: desc).size)
+        guard let color = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: estimate),
+              let readback = ResourceResidencyEstimate(logicalByteCount: bytes * 2, estimatedByteCount: bytes * 2)
+        else { throw failure }
+        let targetLease = try ledger.admit(color, to: .resident)
+        let copyLease = try ledger.admit(readback, to: .staging)
+        defer { withExtendedLifetime((targetLease, copyLease)) {} }
+        guard let output = device.makeTexture(descriptor: desc), output.allocatedSize <= estimate,
+              let buffers = device.makeBuffer(length: bytes * 2, options: .storageModeShared),
+              buffers.allocatedSize <= bytes * 2 else { throw failure }
+        let native = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger, budgetMilliseconds: 1000 / 60)
+        let adaptive = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger,
+            budgetMilliseconds: 0.000001, minimumScale: .threeQuarters)
+        var referenceTimes = [Double](), scaledTimes = [Double]()
+        var worstMean = 0.0, worstFraction = 0.0
+        var previous: SHA256.Digest?
+        for offset in -12..<12 {
+            try autoreleasepool {
+                let index = cut + offset
+                let reset = offset == -12 || offset == 0
+                let scale = offset >= -8 && offset < 0 || offset >= 4
+                guard let snapshot = scene.snapshot(route[index], aspect: 16.0 / 9, frame: UInt64(index + 1),
+                                                    cabin: offset >= 0) else { throw failure }
+                @MainActor func draw(_ view: AdaptiveSceneResolution, reference: Bool) throws -> Double {
+                    let frame = try renderer.beginFrame()
+                    defer { frame.abandon() }
+                    let decision = try view.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
+                        output: output, frame: frame, spatialEnabled: !reference, reset: reset)
+                    let reduced = !reference && scale
+                    guard decision.output == size, decision.input == (reduced ? SIMD2(2880, 1620) : size),
+                          decision.mode == (reference ? .unavailable : reduced ? .spatial : .native),
+                          (decision.previousGPUTimeMS == nil) == reset
+                    else { throw RenderError.badCommand("4K resolution mismatch at offset \(offset): \(decision)") }
+                    try frame.submit()
+                    try frame.waitUntilCompleted()
+                    guard frame.status == .completed, frame.gpuStartTime > 0, frame.gpuEndTime > frame.gpuStartTime
+                    else { throw failure }
+                    let copy = try renderer.beginFrame()
+                    try copy.withBlitCommandEncoder { blit in
+                        blit.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+                            sourceSize: .init(width: size.x, height: size.y, depth: 1),
+                            to: buffers, destinationOffset: reference ? 0 : bytes,
+                            destinationBytesPerRow: size.x * 4, destinationBytesPerImage: bytes)
+                    }
+                    try copy.submit()
+                    try copy.waitUntilCompleted()
+                    guard copy.status == .completed else { throw failure }
+                    return (frame.gpuEndTime - frame.gpuStartTime) * 1000
+                }
+                // Alternate ordering to avoid always warming the same path first.
+                let fixed: Double, measured: Double
+                if offset.isMultiple(of: 2) {
+                    fixed = try draw(native, reference: true)
+                    measured = try draw(adaptive, reference: false)
+                } else {
+                    measured = try draw(adaptive, reference: false)
+                    fixed = try draw(native, reference: true)
+                }
+                let a = buffers.contents().assumingMemoryBound(to: UInt8.self)
+                let b = a.advanced(by: bytes)
+                var hash = SHA256()
+                hash.update(bufferPointer: UnsafeRawBufferPointer(start: b, count: bytes))
+                let digest = hash.finalize()
+                guard previous != digest else { throw RenderError.badCommand("Repeated 4K output at \(offset)") }
+                previous = digest
+                if !scale {
+                    guard memcmp(a, b, bytes) == 0 else { throw failure }
+                    return
+                }
+                referenceTimes.append(fixed)
+                scaledTimes.append(measured)
+                var total = 0, large = 0
+                for i in stride(from: 0, to: bytes, by: 4) {
+                    let blue = abs(Int(a[i]) - Int(b[i]))
+                    let green = abs(Int(a[i+1]) - Int(b[i+1]))
+                    let red = abs(Int(a[i+2]) - Int(b[i+2]))
+                    total += blue + green + red
+                    if max(red, green, blue) > 32 { large += 1 }
+                }
+                let mean = Double(total) / Double(size.x * size.y * 3)
+                let fraction = Double(large) / Double(size.x * size.y)
+                print("4K offset", offset, "RGB MAE", mean, "fraction >32", fraction, "GPU ms", fixed, measured)
+                guard total > 0, mean <= 3, fraction <= 0.02 else { throw failure }
+                worstMean = max(worstMean, mean)
+                worstFraction = max(worstFraction, fraction)
+            }
+        }
+        guard scaledTimes.count == 16 else { throw failure }
+        for (name, times) in [("3840x2160", referenceTimes), ("2880x1620 spatial", scaledTimes)] {
+            guard let stats = FrameStatistics(milliseconds: times, budget: 1000 / 60) else { throw failure }
+            print(name, "GPU ms p50/p95/p99", stats.medianMilliseconds, stats.p95Milliseconds,
+                  stats.p99Milliseconds, "over 16.67ms", stats.overBudget)
+        }
+        print("4K offscreen forced transitions, 8 exact native pairs, 16 spatial pairs, presented 0",
+              "worst RGB MAE", worstMean, "worst fraction >32", worstFraction)
+    }
+    try compare()
+    guard ledger.snapshot.liveLeaseCount == 0 else { throw failure }
+    print(device.name, "peak ledger estimate", ledger.snapshot.peakEstimatedByteCount, "outstanding leases 0")
+}
