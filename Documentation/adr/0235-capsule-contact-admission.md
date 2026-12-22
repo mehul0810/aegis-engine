@@ -36,6 +36,33 @@ additional pending siblings per level. This adds periodic work under the
 world lock and can change traversal order. It leaves process-wide diagnostic
 hooks intact. No guarantee covers arbitrary native allocation failure.
 
+## Storage for periodic rebuilds
+
+Every 32nd successful insertion in a world or clone prepares storage before
+broad-phase publication. The triggering body already has a private owner
+record. If a reservation fails, destroy that body, remove its record and
+leave the rebuild due. Failed clones leave the caller's mapping untouched.
+The shared [admission path](0090-physics-world-lifecycle-budget.md) owns
+this rollback. It never tries to unwind a partially rebuilt tree.
+
+For the pinned two-layer quad tree, count static and moving records separately.
+Each nonempty layer needs one body ID per record. A layer with more than one
+body also needs one centre vector per record. Together these require at most
+5,120 bytes for 256 bodies. Jolt rounds its node pool up to 256-node pages.
+The roots already occupy the first page. If the world can use a second,
+reserve one 32,768-byte aligned page even if it might already be resident.
+Total temporary reservations per rebuild cannot exceed 37,888 payload bytes,
+excluding allocator overhead. They are separate from solver scratch.
+
+Only the rebuilding thread can draw matching size and alignment blocks
+during `OptimizeBroadPhase`. Each is an ordinary Jolt allocation transferred
+once. Jolt can retain the page and later free it normally. Unused blocks
+are released on scope exit. Other requests retain the normal allocator.
+This covers the pinned periodic rebuild, excluding incremental tree updates,
+other finalization work and general system exhaustion. Recheck the two layers,
+`BroadPhaseQuadTree::Init`, `QuadTree::UpdatePrepare`, `BuildTree` and the
+fixed-size free list on solver changes.
+
 ## Verification
 
 Run `swift test --filter CharacterTraversalTests`, the release
@@ -45,3 +72,10 @@ peer accounting, independent cloned compound counts, terminal rejection of
 an intermediate overflow even with a clean final flag, and all 120 room
 ticks matching the uninterrupted path. These fixtures do not qualify dense
 production worlds, cross-version determinism or general crash recovery.
+
+The [isolated control](../../Scripts/test-jolt-clone.cpp) refuses each of
+the five reservations at insertions 32 and 256 and seven allocations at the
+last cloned body. Require an unchanged source, no partial mapping, full
+retry and stepping. Count zero fallback requests in these rebuilds and four
+array requests with an empty reservation on the same two-layer world. Check
+thread isolation and a one-body rebuild after repeated removal.

@@ -5,7 +5,7 @@
 // Never change the installed table while worlds are live.
 #include <Jolt/Jolt.h>
 static thread_local unsigned denyRequest;
-static bool denied() { return denyRequest && --denyRequest == 0; }
+static bool denied();
 namespace JPH {
 static AllocateFunction baseAllocate;
 static AlignedAllocateFunction baseAligned;
@@ -32,6 +32,116 @@ static bool denyMapping = false, denyAccess = false;
 #undef mprotect
 #undef mmap
 #include <cstdio>
+#include <thread>
+
+// Count any fall-through during the locked rebuild. Only refuse calls
+// outside it, where the bridge can still roll back an unpublished body.
+static thread_local unsigned rebuildFallbacks;
+static thread_local uint64_t cloneRefusalToken;
+static bool denied() {
+    if (aegis::JoltTreeStorage::serving()) {
+        ++rebuildFallbacks;
+        return false;
+    }
+    if (cloneRefusalToken && next_body.load() != cloneRefusalToken) return false;
+    return denyRequest && --denyRequest == 0;
+}
+
+static bool isolatedReservation() {
+    constexpr size_t bytes = 256 * QuadTree::Allocator::ObjectStorageSize;
+    unsigned char *page = nullptr;
+    bool isolated = false;
+    {
+        aegis::JoltTreeStorage storage;
+        storage.reserve(128);
+        storage.reserve(bytes, JPH_CACHE_LINE_SIZE);
+        aegis::JoltTreeStorage::Scope scope(storage);
+        std::thread other([&] {
+            isolated = !aegis::JoltTreeStorage::serving();
+            JPH::Free(JPH::Allocate(128));
+        });
+        other.join();
+        JPH::Free(JPH::Allocate(128));
+        page = static_cast<unsigned char *>(JPH::AlignedAllocate(bytes, JPH_CACHE_LINE_SIZE));
+        if (!page) return false;
+        page[bytes - 1] = 42;
+    }
+    // Persistent pages can be released by a different teardown thread.
+    bool retained = false;
+    std::thread teardown([&] {
+        retained = page[bytes - 1] == 42;
+        JPH::AlignedFree(page);
+    });
+    teardown.join();
+    return isolated && retained && !rebuildFallbacks;
+}
+
+static bool rebuildAdmission() {
+    AegisPhysicsWorldOwner owner(aegis_physics_create(256, {}, nullptr));
+    if (!owner) return false;
+    auto *world = owner.get();
+    uint64_t ids[256]{}, mapped[256]{};
+    auto add = [&](unsigned i) {
+        return aegis_physics_add_box(world, {float(i * 2), 0, 0}, {0.5f, 0.5f, 0.5f},
+                                     {0, 0, 0, 1}, i % 2, 1);
+    };
+    for (unsigned i = 0; i < 256; ++i) {
+        if (i == 31 || i == 255) {
+            // Box and body precede the two pairs of arrays and node page.
+            for (unsigned n = 3; n <= 7; ++n) {
+                denyRequest = n;
+                if (add(i) || denyRequest || world->bodies.size() != i || world->insertions != 31
+                    || world->collisionLeaves != i || world->system.GetNumBodies() != i) return false;
+                AegisPhysicsTransform pose{};
+                if (!aegis_physics_transform(world, ids[i - 1], &pose)
+                    || pose.position.x != float((i - 1) * 2)) return false;
+            }
+        }
+        ids[i] = add(i);
+        if (!ids[i] || world->insertions != (i + 1) % 32) return false;
+    }
+    // Refuse each request on the last clone body, from native creation
+    // through all five reservations to the final layer preparation.
+    for (unsigned n = 1; n <= 7; ++n) {
+        cloneRefusalToken = next_body.load() + 256;
+        denyRequest = n;
+        int32_t result = 0;
+        AegisPhysicsWorldOwner refused(aegis_physics_clone(world, ids, mapped, 256, &result));
+        if (refused || denyRequest || result != AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED
+            || active_worlds.load() != 1) return false;
+        cloneRefusalToken = 0;
+        for (auto token : mapped) if (token) return false;
+    }
+    AegisPhysicsWorldOwner copy(aegis_physics_clone(world, ids, mapped, 256, nullptr));
+    if (!copy || copy->insertions || rebuildFallbacks || aegis::JoltTreeStorage::serving()) return false;
+    if (aegis_physics_step(world, 1.0f / 60) || aegis_physics_step(copy.get(), 1.0f / 60)) return false;
+    for (unsigned i = 0; i < 256; ++i) {
+        AegisPhysicsTransform a{}, b{};
+        if (!aegis_physics_transform(world, ids[i], &a) || !aegis_physics_transform(copy.get(), mapped[i], &b)
+            || a.position.x != float(2 * i) || a.position.x != b.position.x) return false;
+    }
+    // Positive control: the same two layers with an empty reservation
+    // must reach the backing allocator for both pairs of arrays.
+    {
+        aegis::JoltTreeStorage empty;
+        aegis::JoltTreeStorage::Scope scope(empty);
+        world->system.OptimizeBroadPhase();
+    }
+    if (rebuildFallbacks != 4) return false;
+    rebuildFallbacks = 0;
+    // The cadence counts successful insertions, not the current body
+    // count. Rebuild once with one moving body and a dirty empty layer.
+    for (unsigned i = 0; i < 256; ++i)
+        if (!aegis_physics_remove(world, ids[i])) return false;
+    for (unsigned i = 0; i < 32; ++i) {
+        const auto id = add(i);
+        if (!id || (i != 31 && !aegis_physics_remove(world, id))) return false;
+    }
+    if (world->insertions || rebuildFallbacks || aegis_physics_step(world, 1.0f / 60)) return false;
+    owner.reset();
+    copy.reset();
+    return !active_worlds.load();
+}
 
 static bool nullAdmission() {
     int32_t result = 0;
@@ -262,6 +372,8 @@ static bool compoundAdmission() {
 int main() {
     if (!nullAdmission()) return 18;
     std::puts("Seven null allocation refusals recovered with the original world");
+    if (!isolatedReservation() || !rebuildAdmission()) return 19;
+    std::puts("Ten rebuild and seven clone refusals recovered, 256 bodies stepped, heap fallback 0 vs 4");
     if (!characterScratch()) return 14;
     if (!intermediateOverflow()) return 15;
     if (!clonedContactLimit()) return 16;

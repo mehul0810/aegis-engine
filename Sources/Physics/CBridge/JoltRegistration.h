@@ -26,6 +26,58 @@ public:
     }
 };
 
+#ifndef JPH_DISABLE_CUSTOM_ALLOCATOR
+// Prepay the pinned tree's two pairs of temporary arrays and possible
+// second node page. Hand off ordinary Jolt allocations, never arena memory:
+// the page can outlive the rebuild and be released on another thread.
+class JoltTreeStorage {
+    struct Block { void *pointer; size_t bytes, alignment; };
+    Block blocks[5]{};
+    size_t count = 0;
+    inline static thread_local JoltTreeStorage *current = nullptr;
+public:
+    JoltTreeStorage() = default;
+    JoltTreeStorage(const JoltTreeStorage &) = delete;
+    JoltTreeStorage &operator=(const JoltTreeStorage &) = delete;
+    ~JoltTreeStorage() {
+        for (auto &block : blocks) {
+            if (!block.pointer) continue;
+            if (block.alignment) JPH::AlignedFree(block.pointer);
+            else JPH::Free(block.pointer);
+        }
+    }
+
+    void reserve(size_t bytes, size_t alignment = 0) {
+        if (count == 5) throw std::bad_alloc();
+        void *p = alignment ? JPH::AlignedAllocate(bytes, alignment) : JPH::Allocate(bytes);
+        if (!p) throw std::bad_alloc();
+        blocks[count++] = {p, bytes, alignment};
+    }
+
+    class Scope {
+        JoltTreeStorage *previous = current;
+    public:
+        explicit Scope(JoltTreeStorage &storage) noexcept { current = &storage; }
+        ~Scope() { current = previous; }
+        Scope(const Scope &) = delete;
+        Scope &operator=(const Scope &) = delete;
+    };
+
+    static bool serving() noexcept { return current != nullptr; }
+    static void *take(size_t bytes, size_t alignment) noexcept {
+        if (!serving()) return nullptr;
+        for (auto &block : current->blocks) {
+            if (block.pointer && block.bytes == bytes && block.alignment == alignment) {
+                void *p = block.pointer;
+                block.pointer = nullptr;
+                return p;
+            }
+        }
+        return nullptr;
+    }
+};
+#endif
+
 // Snapshot the dispatch table installed by Jolt. A matching factory alone
 // cannot guarantee that allocations and releases use compatible functions.
 struct JoltOwner {
@@ -72,9 +124,11 @@ inline bool registerJolt() noexcept {
             static const auto reallocate = JPH::Reallocate;
             if (!allocate || !aligned || !reallocate || !JPH::Free || !JPH::AlignedFree) return {};
             JPH::Allocate = [](size_t n) {
+                if (auto *p = JoltTreeStorage::take(n, 0)) return p;
                 return JoltAdmissionScope::checked(allocate(n), n);
             };
             JPH::AlignedAllocate = [](size_t n, size_t alignment) {
+                if (auto *p = JoltTreeStorage::take(n, alignment)) return p;
                 return JoltAdmissionScope::checked(aligned(n, alignment), n);
             };
             JPH::Reallocate = [](void *block, size_t oldSize, size_t n) {

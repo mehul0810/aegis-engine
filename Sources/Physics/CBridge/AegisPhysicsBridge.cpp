@@ -8,6 +8,7 @@
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/BroadPhase/QuadTree.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <tuple>
 #include <Jolt/Physics/Collision/RayCast.h>
@@ -391,8 +392,43 @@ struct AegisPhysicsWorld {
     // Repeated single-body insertion can build a linear tree. Rebalance
     // before dense casts exhaust Jolt's 128-entry local traversal stack.
     uint32_t insertions = 0;
-    void didInsertBody() {
-        if (++insertions == 32) {
+    static constexpr uint32_t rebuildInterval = 32;
+    // Called with the new record present but its body still unpublished.
+    void prepareRebuild(aegis::JoltTreeStorage &storage) const {
+        if (insertions + 1 != rebuildInterval) return;
+        size_t counts[2]{};
+        for (const auto &entry : bodies) ++counts[entry.second.motion != 0];
+        for (size_t n : counts) {
+            if (n) storage.reserve(n * sizeof(BodyID));
+            if (n > 1) storage.reserve(n * sizeof(Vec3));
+        }
+        // BroadPhaseQuadTree::Init rounds the node pool up to 256-node
+        // pages. The roots already own page one. At most one more can fit.
+        constexpr size_t page = 256;
+        constexpr size_t leaves = (maximum_bodies + 1) / 2;
+        static_assert(2 * (leaves + (leaves + 2) / 3) <= 2 * page);
+        const size_t worldLeaves = (maximum + 1) / 2;
+        if (2 * (worldLeaves + (worldLeaves + 2) / 3) > page)
+            storage.reserve(page * QuadTree::Allocator::ObjectStorageSize, JPH_CACHE_LINE_SIZE);
+    }
+    // Both callers have an assigned, unpublished ID and hold the world
+    // exclusively. Layer preparation must be the last fallible operation.
+    BodyInterface::AddState prepareBody(uint64_t token, BodyID &id, int motion, float mass,
+                                        uint32_t leaves, aegis::JoltTreeStorage &storage) {
+        auto &interface = system.GetBodyInterface();
+        try {
+            bodies.emplace(token, Record{id, motion, mass, leaves});
+            prepareRebuild(storage);
+            return interface.AddBodiesPrepare(&id, 1);
+        } catch (...) {
+            bodies.erase(token);
+            interface.DestroyBody(id);
+            throw;
+        }
+    }
+    void didInsertBody(aegis::JoltTreeStorage &storage) {
+        if (++insertions == rebuildInterval) {
+            aegis::JoltTreeStorage::Scope scope(storage);
             system.OptimizeBroadPhase();
             insertions = 0;
         }
@@ -549,6 +585,7 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     if (token == UINT64_MAX) return capacityFailure();
     auto &interface = world->system.GetBodyInterface();
     BodyID id;
+    aegis::JoltTreeStorage rebuild;
     BodyInterface::AddState prepared;
     try {
         aegis::JoltAdmissionScope admission;
@@ -575,21 +612,14 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
         Body *body = interface.CreateBody(settings);
         if (!body) return capacityFailure();
         id = body->GetID();
-        world->bodies.emplace(token, Record{id, dynamic, mass, leaves});
-        // Jolt allocates layer state even for one body. Keep this last so
-        // successful preparation is followed immediately by finalization.
-        prepared = interface.AddBodiesPrepare(&id, 1);
+        prepared = world->prepareBody(token, id, dynamic, mass, leaves, rebuild);
     } catch (const std::bad_alloc &) {
-        if (!id.IsInvalid()) {
-            world->bodies.erase(token);
-            interface.DestroyBody(id);
-        }
         return capacityFailure();
     }
     // From here on the broad phase may observe the body. Never classify a
     // failure after publication as a recoverable admission refusal.
     interface.AddBodiesFinalize(&id, 1, prepared, dynamic ? EActivation::Activate : EActivation::DontActivate);
-    world->didInsertBody();
+    world->didInsertBody(rebuild);
     world->collisionLeaves += leaves;
     if (dynamic == 0) wake_neighbors(interface, id);
     return token;
@@ -1262,18 +1292,19 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
                    !next_body.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
             if (token == UINT64_MAX) return nullptr;
             settings.mUserData = token;
-            Body *created = destination.CreateBodyWithID(record.native, settings);
-            if (!created) return nullptr;
-            try {
-                copy->bodies.emplace(token, Record{created->GetID(), record.motion, record.mass, record.leaves});
-                copy->collisionLeaves += record.leaves;
-            } catch (...) {
-                // The body has an ID but has not yet entered the broad phase.
-                destination.DestroyBody(record.native);
-                throw;
+            aegis::JoltTreeStorage rebuild;
+            BodyID id;
+            BodyInterface::AddState prepared;
+            {
+                aegis::JoltAdmissionScope admission;
+                Body *created = destination.CreateBodyWithID(record.native, settings);
+                if (!created) return nullptr;
+                id = created->GetID();
+                prepared = copy->prepareBody(token, id, record.motion, record.mass, record.leaves, rebuild);
             }
-            destination.AddBody(created->GetID(), EActivation::DontActivate);
-            copy->didInsertBody();
+            destination.AddBodiesFinalize(&id, 1, prepared, EActivation::DontActivate);
+            copy->didInsertBody(rebuild);
+            copy->collisionLeaves += record.leaves;
             pending[i] = token;
         }
         if (!copy->system.RestoreState(recorder) || recorder.IsFailed()) return nullptr;

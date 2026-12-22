@@ -150,9 +150,9 @@ degeneracy decision or make general third-party cooking safe under pressure.
 
 These controls inject null results with memory available for exception
 handling. They cannot establish recovery under actual system exhaustion.
-In particular the periodic tree rebuild in ADR 0235 holds Jolt locks and
-can already be modifying nodes when allocation fails. Catching an exception
-there cannot safely restore the old tree. It remains outside admission.
+The [periodic tree rebuild](0235-capsule-contact-admission.md) reserves
+its known blocks separately before publication. An exception inside an
+already mutating tree cannot safely restore the old tree.
 
 ## Rigid body admission
 
