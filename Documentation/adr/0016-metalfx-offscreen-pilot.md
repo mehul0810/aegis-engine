@@ -80,8 +80,12 @@ Only marked pixels with at least five marked samples in their edge-clamped
 A previously supported pixel can still receive one recovery blend when
 its current mask is clear or sparse. At fresh rejects reconstruct from
 the jitter-aligned source with
-bilinear filtering and a bounded five-tap sharpening filter. Clamp to the
-local channel extrema. On the next frame reproject the previous mask with
+bilinear filtering and a bounded five-tap sharpening filter. Scale the
+detail term by the larger of 4f(1−f) on the two axes, where f is the
+fractional offset between adjacent input centers after jitter. An exact
+center therefore preserves the sampled color. A half-step on either
+axis applies the full filter to both axes. Clamp to the local channel
+extrema. On the next frame reproject the previous mask with
 unjittered motion and the previous raster shift. Its R8 integer texture
 stores zero for unmarked pixels or a logarithmic depth bin for marked ones.
 Matching within one bin allows a 50% temporal contribution, or 75% where
@@ -129,3 +133,27 @@ must beat or tie bilinear. Corrected RMS and peak must each stay within
 the respective reference uncertainty of reset. Any missing or failed
 tick blocks a pass. Keep native rendering available independently of
 these offscreen measurements.
+
+#### Axis sampling control
+
+The original Cartesian grid has only 32 distinct horizontal positions at
+32×32. A vertical silhouette can cross a whole column of samples at once.
+The original command and verdict remain available. Run the same scene with
+`aegis-benchmark --mixed-metalfx-motion --stratified` to isolate this effect.
+
+For an n×n layout subdivide each cell into n bins per axis. In cell
+(x, y), take the center of subcell (y, n−1−x). The reference still uses
+one render per cell. On each axis this visits every one of n² equal bins
+at its midpoint. The worst possible area error for a single axis-aligned
+half-plane is therefore 1/(2n²) before raster quantization. This bound
+does not cover shaded pixels, corners, diagonal edges or GPU precision.
+Check the cell and both axis distributions at all four densities and
+require the regular grid to fail this distribution check.
+
+Keep the same input-derived masks, 2× texture footprint, density sequence
+and quality thresholds. At the finest density repeat the render with both
+within-cell offsets reflected. Require the RMS disagreement to fit the
+same convergence limit. This costs another 1,024 offscreen renders per
+measured tick. It does not enlarge the candidate tolerance. The two
+layouts share rasterization, textures and lighting. Agreement alone cannot
+detect a common rendering error. Report the two commands separately.

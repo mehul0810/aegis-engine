@@ -145,12 +145,17 @@ public final class HDRTemporalRevealPass {
             // Retain more of the scaler's own reactive reconstruction there.
             result = mix(current, float3(temporal.rgb), exposed ? 0.75f : 0.5f);
         } else {
+            // At a texel center bilinear filtering adds no softness.
+            // Fade the high-pass term in with the interpolation variance.
+            float2 fraction = fract(uv - 0.5f);
+            float2 variance = fraction * (1.f - fraction);
+            float weight = 4.f * max(variance.x, variance.y);
             // Compensate for bilinear softening without introducing extrema.
             float3 l = input.sample(linearPixel,uv+float2(-1,0)).rgb;
             float3 r = input.sample(linearPixel,uv+float2(1,0)).rgb;
             float3 u = input.sample(linearPixel,uv+float2(0,-1)).rgb;
             float3 d = input.sample(linearPixel,uv+float2(0,1)).rgb;
-            float3 detail = current - (l+r+u+d)*0.25f;
+            float3 detail = (current - (l+r+u+d)*0.25f) * weight;
             result = clamp(current + detail*0.125f, min(current,min(min(l,r),min(u,d))),
                            max(current,max(max(l,r),max(u,d))));
         }

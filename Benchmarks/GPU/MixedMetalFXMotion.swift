@@ -48,7 +48,17 @@ private func movingReveals(_ frame: MixedFXCapture, previous: [SIMD4<Float16>]) 
     return pixels
 }
 
-func runMixedFXMotion() throws {
+func runMixedFXMotion(stratified: Bool) throws {
+    let pattern: MixedFXPattern = stratified ? .interleaved : .cartesian
+    if stratified {
+        for grid in [4, 8, 16, 32] {
+            guard pattern.coversAxes(grid: grid), MixedFXPattern.reflected.coversAxes(grid: grid),
+                  !MixedFXPattern.cartesian.coversAxes(grid: grid) else {
+                throw RenderError.badCommand("Moving reference sample pattern control failed")
+            }
+        }
+        print("Interleaved reference with reflected 32×32 control. Cartesian axis control rejected.")
+    }
     guard #available(macOS 14.4, *), let device = MTLCreateSystemDefaultDevice(),
           MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw RenderError.unavailable }
     let (layout, material, _, handle) = try mixedFixture(oblique: true)
@@ -57,7 +67,7 @@ func runMixedFXMotion() throws {
     let control = try MixedFXAnalyticFootprintControl.run(renderer: harness.renderer)
     let width = MixedFXHarness.width, height = MixedFXHarness.height
     var previous = [SIMD4<Float16>]()
-    var passed = 0
+    var passed = 0, assessed = 0
     print("Moving slats, offscreen 640×360 → 1280×720 on", device.name)
     for tick in 0...6 {
         let pan = Float(tick) * 0.018
@@ -87,10 +97,10 @@ func runMixedFXMotion() throws {
                                                footprintControl: control, pathControl: path)
         guard scale.usable else { throw RenderError.badCommand("Moving reference footprint control failed") }
         let selected = Array(pixels.indices)
-        var reference = try oracle.mean(scene: scene, grid: 4)
+        var reference = try oracle.mean(scene: scene, grid: 4, pattern: pattern)
         var differences = [MixedFXImageError]()
         for grid in [8, 16, 32] {
-            let next = try oracle.mean(scene: scene, grid: grid)
+            let next = try oracle.mean(scene: scene, grid: grid, pattern: pattern)
             differences.append(oracle.difference(reference, next, selected: selected))
             reference = next
         }
@@ -107,10 +117,20 @@ func runMixedFXMotion() throws {
         let tolerance = max(0.001, current.rms * 0.1)
         print("Tick", tick, "reveals", pixels.count, mixedFXMaskFingerprint(pixels),
               "4→8→16→32 RMS", differences.map(\.rms), "limit", tolerance)
+        if stratified {
+            let reflected = try oracle.mean(scene: scene, grid: 32, pattern: .reflected)
+            let agreement = oracle.difference(reference, reflected, selected: selected)
+            print("Reflected 32×32 RMS", agreement.rms, "peak", agreement.peak)
+            guard agreement.rms <= tolerance else {
+                print("Reference layouts disagree. Quality withheld.")
+                continue
+            }
+        }
         guard differences[0].rms > differences[1].rms, differences[1].rms > fine.rms, fine.rms <= tolerance else {
             print("Unconverged reference. Quality withheld.")
             continue
         }
+        assessed += 1
         let ok = candidate.rms <= current.rms && candidate.rms <= reset.rms + fine.rms
             && candidate.peak <= reset.peak + fine.peak
         if ok { passed += 1 }
@@ -118,6 +138,7 @@ func runMixedFXMotion() throws {
         print("Current/reset/raw/corrected RMS", errors.map(\.rms), "peak", errors.map(\.peak),
               "reference peak", fine.peak, ok ? "pass" : "reject")
     }
+    print("Moving ticks passed", passed, "rejected", assessed - passed, "withheld", 4 - assessed)
     guard passed == 4 else { throw RenderError.badCommand("Moving reveal quality passed \(passed)/4 ticks") }
     print("Moving reveal quality passed 4/4 ticks.")
 }

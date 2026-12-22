@@ -3,6 +3,39 @@ import Foundation
 import Metal
 import simd
 
+/// One midpoint per cell. Interleaving the subcell coordinates gives
+/// grid² distinct positions along each axis for the same raster cost.
+enum MixedFXPattern {
+    case cartesian, interleaved, reflected
+
+    func shift(_ x: Int, _ y: Int, grid: Int) -> SIMD2<Float> {
+        let center = SIMD2<Float>(repeating: 0.5)
+        let cell = SIMD2(Float(x), Float(y))
+        if self == .cartesian { return (cell + center) / Float(grid) - center }
+        let subcell = SIMD2(Float(y), Float(grid - 1 - x))
+        let offset = (subcell + center) / Float(grid)
+        return (cell + (self == .interleaved ? offset : 1 - offset)) / Float(grid) - center
+    }
+
+    // Midpoints in all fine bins bound the coverage error of any
+    // horizontal or vertical half-plane by half a bin, before rasterization.
+    func coversAxes(grid: Int) -> Bool {
+        guard [4, 8, 16, 32].contains(grid) else { return false }
+        let count = grid * grid
+        var columns = Set<Float>(), rows = Set<Float>()
+        for y in 0..<grid {
+            for x in 0..<grid {
+                let p = shift(x, y, grid: grid) + 0.5
+                guard floor(p.x * Float(grid)) == Float(x), floor(p.y * Float(grid)) == Float(y) else { return false }
+                columns.insert(p.x)
+                rows.insert(p.y)
+            }
+        }
+        let expected = Set((0..<count).map { (Float($0) + 0.5) / Float(count) })
+        return columns == expected && rows == expected
+    }
+}
+
 /// Same-camera supersampling of a sparse, fixed set of output pixels. A
 /// rectangular blit limits the readback to the region exposed by the occluder.
 final class MixedFXImageReference {
@@ -68,7 +101,7 @@ final class MixedFXImageReference {
     private var height: Int { color.height }
 
     func mean(scene: BoxSceneSnapshot, grid: Int,
-              textureFootprintScale: SIMD2<Float>? = nil) throws -> [SIMD3<Float>] {
+              pattern: MixedFXPattern = .cartesian, textureFootprintScale: SIMD2<Float>? = nil) throws -> [SIMD3<Float>] {
         guard [1, 2, 4, 8, 16, 32].contains(grid) else { throw RenderError.resources }
         let footprintScale = textureFootprintScale ?? self.textureFootprintScale
         guard footprintScale.x.isFinite, footprintScale.y.isFinite,
@@ -87,7 +120,7 @@ final class MixedFXImageReference {
         var sums = [SIMD3<Float>](repeating: .zero, count: offsets.count)
         for y in 0..<grid {
             for x in 0..<grid {
-                let shift = SIMD2((Float(x) + 0.5) / Float(grid) - 0.5, (Float(y) + 0.5) / Float(grid) - 0.5)
+                let shift = pattern.shift(x, y, grid: grid)
                 guard let command = renderer.queue.makeCommandBuffer(),
                       renderer.encodeBoxRasterReference(snapshot: scene, pass: pass, command: command,
                                                         rasterShiftPixels: shift,

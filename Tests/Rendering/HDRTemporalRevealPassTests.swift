@@ -55,7 +55,7 @@ final class HDRTemporalRevealPassTests: XCTestCase {
         fill(input, (0..<32).map { SIMD4<Float16>(Float16($0 % 8), 2, 1, 1) })
         let buffer = try XCTUnwrap(device.makeBuffer(length: 256, options: .storageModeShared))
         var lastOutput: (any MTLTexture)?
-        func draw(_ column: Int?, shift: Float = 0, velocity: Float = 0,
+        func draw(_ column: Int?, shift: Float = 0, shiftY: Float = 0, velocity: Float = 0,
                   cut: Bool = false, z: Double = 0.25, thin: Bool = false) throws -> [SIMD4<Float16>] {
             var flags = [UInt8](repeating: 0, count: 32)
             if let column {
@@ -73,7 +73,7 @@ final class HDRTemporalRevealPassTests: XCTestCase {
             clear.depthAttachment.clearDepth = z
             try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: clear)).endEncoding()
             let result = try XCTUnwrap(pass.encode(source: input, reconstructed: raw, motion: motion,
-                reactive: mask, depth: depth, jitter: [shift, 0], reset: cut, command: command))
+                reactive: mask, depth: depth, jitter: [shift, shiftY], reset: cut, command: command))
             lastOutput = result
             let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
             blit.copy(from: result, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
@@ -116,5 +116,17 @@ final class HDRTemporalRevealPassTests: XCTestCase {
         XCTAssertNil(pass.encode(source: input, reconstructed: raw, motion: motion, reactive: mask, depth: depth,
                                  jitter: [.nan, 0], reset: false, command: command))
         XCTAssertEqual(try draw(2), unchanged)
+        // A nonlinear row distinguishes filtering compensation from a
+        // blanket high-pass. At the center of column 2 no x blend occurred.
+        let row: [Float16] = [0, 0, 2, 3, 3, 3, 3, 3]
+        fill(input, (0..<32).map { SIMD4<Float16>(row[$0 % 8], 2, 1, 1) })
+        let aligned = try draw(2, shift: -0.25, shiftY: 0.25)
+        XCTAssertEqual(aligned[5], [2, 2, 1, 0.5])
+        // Halfway between columns 1 and 2 the unsharpened value is 1.
+        // Its immediate horizontal samples are 0 and 2.5.
+        XCTAssertEqual(aligned[4].x, 0.984375)
+        XCTAssertEqual(try draw(nil, cut: true), unchanged)
+        // Quarter-texel offset gives 2.25 plus 75% of a 1/32 correction.
+        XCTAssertEqual(try draw(2, shiftY: 0.25)[5].x, 2.2734375)
     }
 }
