@@ -136,8 +136,26 @@ initial mesh and hull storage and the first two capsule requests. Require slot
 reuse, an intact survivor and successful stepping. The registration
 probe also checks zero-size forwarding and concurrent thread isolation.
 
-Only input staging, primitive preparation, body creation, layer preparation
-and capsule admission use this conversion. Deep hull, mesh and compound
+World creation and cloning also check allocations during construction,
+after process registration and slot reservation. The pinned quad tree
+destructor walks initialized roots. Reserve the first 256-node page before
+constructing either layer, then transfer it through the existing aligned
+allocation hook during synchronous system initialization. Both roots fit
+that page. This moves the allocation earlier without keeping a spare page.
+Other startup failures unwind the unpublished world and return the slot
+with a capacity error. Clone mappings still publish only after restore.
+
+The isolated control counts 19 backing requests for a default-character
+world before injecting refusals. At body capacities 1, 192, 193 and 256
+(including the page-table transition), refuse each in both creation and
+cloning. Require the source, mapping sentinel and slot count to survive,
+then retry the clone and step both worlds. Recheck construction and
+destruction order, page geometry and allocation counts on Jolt upgrades.
+This does not cover process registration, lazy worker or solver allocations,
+incremental tree updates or actual operating-system memory pressure.
+
+Input staging, primitive preparation, body creation, layer preparation
+and capsule admission use the same conversion. Deep hull, mesh and compound
 cooks keep Jolt's original policy. In the pinned `ConvexHullBuilder.cpp`
 a planar face can own an incomplete edge ring during construction. Its
 destructor expects a closed ring, so injecting an exception there risks a

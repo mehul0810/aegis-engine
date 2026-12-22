@@ -4,7 +4,7 @@
 // Supply a refusing allocator beneath the bridge in this executable only.
 // Never change the installed table while worlds are live.
 #include <Jolt/Jolt.h>
-static thread_local unsigned denyRequest;
+static thread_local unsigned denyRequest, backedRequests;
 static bool denied();
 namespace JPH {
 static AllocateFunction baseAllocate;
@@ -34,17 +34,51 @@ static bool denyMapping = false, denyAccess = false;
 #include <cstdio>
 #include <thread>
 
-// Count any fall-through during the locked rebuild. Only refuse calls
-// outside it, where the bridge can still roll back an unpublished body.
+// A locked rebuild cannot unwind. Startup also serves tree storage but
+// can still refuse the other allocations before publishing the world.
 static thread_local unsigned rebuildFallbacks;
 static thread_local uint64_t cloneRefusalToken;
 static bool denied() {
-    if (aegis::JoltTreeStorage::serving()) {
+    ++backedRequests;
+    if (aegis::JoltTreeStorage::serving() && !aegis::JoltAdmissionScope::checking()) {
         ++rebuildFallbacks;
         return false;
     }
     if (cloneRefusalToken && next_body.load() != cloneRefusalToken) return false;
     return denyRequest && --denyRequest == 0;
+}
+
+static bool startupAdmission() {
+    // Pin the number of backed requests so adding a new initialization
+    // allocation requires reviewing its rollback path before fault injection.
+    constexpr unsigned requests = 19;
+    for (unsigned limit : {1u, 192u, 193u, 256u}) {
+        backedRequests = 0;
+        AegisPhysicsWorldOwner source(aegis_physics_create(limit, {}, nullptr));
+        if (!source || backedRequests != requests) return false;
+        auto id = aegis_physics_add_sphere(source.get(), {9, 0, 0}, 0.5f, 1, 1, 0.2f, 0);
+        if (!id) return false;
+        uint64_t mapped = UINT64_MAX;
+        for (unsigned n = 1; n <= requests; ++n) {
+            for (bool clone : {false, true}) {
+                int32_t result = 0;
+                denyRequest = n;
+                AegisPhysicsWorldOwner refused(clone
+                    ? aegis_physics_clone(source.get(), &id, &mapped, 1, &result)
+                    : aegis_physics_create(limit, {}, &result));
+                if (refused || denyRequest || result != AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED
+                    || active_worlds.load() != 1 || mapped != UINT64_MAX
+                    || aegis::JoltAdmissionScope::checking() || aegis::JoltTreeStorage::serving()) return false;
+            }
+        }
+        AegisPhysicsWorldOwner copy(aegis_physics_clone(source.get(), &id, &mapped, 1, nullptr));
+        if (!copy || aegis_physics_step(source.get(), 1.0f / 60)
+            || aegis_physics_step(copy.get(), 1.0f / 60)) return false;
+        AegisPhysicsTransform a{}, b{};
+        if (!aegis_physics_transform(source.get(), id, &a) || !aegis_physics_transform(copy.get(), mapped, &b)
+            || a.position.x != 9 || b.position.x != 9) return false;
+    }
+    return !active_worlds.load();
 }
 
 static bool isolatedReservation() {
@@ -372,6 +406,8 @@ static bool compoundAdmission() {
 int main() {
     if (!nullAdmission()) return 18;
     std::puts("Seven null allocation refusals recovered with the original world");
+    if (!startupAdmission()) return 20;
+    std::puts("76 world and 76 clone startup refusals recovered across four capacities");
     if (!isolatedReservation() || !rebuildAdmission()) return 19;
     std::puts("Ten rebuild and seven clone refusals recovered, 256 bodies stepped, heap fallback 0 vs 4");
     if (!characterScratch()) return 14;

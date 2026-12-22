@@ -20,6 +20,7 @@ public:
     JoltAdmissionScope(const JoltAdmissionScope &) = delete;
     JoltAdmissionScope &operator=(const JoltAdmissionScope &) = delete;
 
+    static bool checking() noexcept { return active; }
     static void *checked(void *block, size_t bytes) {
         if (!block && bytes && active) throw std::bad_alloc();
         return block;

@@ -440,7 +440,14 @@ struct AegisPhysicsWorld {
 
     AegisPhysicsWorld(uint32_t limit, uint32_t characterLimit, AegisPhysicsVector g)
         : maximum(limit), maximumCharacters(characterLimit), gravity(g) {
-        system.Init(limit, 0, 4096, maximum_contacts, layers, filter, pairs);
+        // QuadTree destruction assumes both layers already have valid roots.
+        // Prepay their shared first page before Init constructs either layer.
+        {
+            aegis::JoltTreeStorage roots;
+            roots.reserve(256 * QuadTree::Allocator::ObjectStorageSize, JPH_CACHE_LINE_SIZE);
+            aegis::JoltTreeStorage::Scope scope(roots);
+            system.Init(limit, 0, 4096, maximum_contacts, layers, filter, pairs);
+        }
         auto settings = system.GetPhysicsSettings();
         settings.mMaxInFlightBodyPairs = maximum_in_flight_pairs;
         system.SetPhysicsSettings(settings);
@@ -484,6 +491,7 @@ static AegisPhysicsWorldOwner create_world(uint32_t maximum, uint32_t character_
         return nullptr;
     }
     try {
+        aegis::JoltAdmissionScope admission;
         AegisPhysicsWorldOwner world(new AegisPhysicsWorld(maximum, character_limit, gravity));
         if (out_result) *out_result = AEGIS_PHYSICS_WORLD_CREATE_OK;
         return world;
