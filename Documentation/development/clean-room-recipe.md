@@ -463,6 +463,13 @@ For example, try −8, expect `recipe.goalZMeters_must_be_integer_minus22_to_min
 then retry with −12 under the same unused name. The generator stages under the
 trusted parent and requires a filesystem supporting Darwin exclusive rename.
 It trusts the checkout, template directories and selected scene executable.
+The scene edit is limited to 4,096 output bytes while it runs. Packaging
+limits gameplay and render reports to 4,096 bytes and each preview PNG to
+2,000,000 bytes; other captured phase output is limited to 65,536 bytes.
+Overflow stops the phase's process group and leaves the requested generator
+destination unpublished. The selected tools remain trusted: a child that
+deliberately detaches into a different process group is outside this cleanup
+contract. Inherited build logs are not captured by these limits.
 Never take these from the brief. The version 1 runtime reads one local scene and one
 mesh of at most 4 KiB each and exits with `CLEAN_ROOM_GAME_ERROR` on rejection.
 Rerun a known-good package or reproduce it from the original recipe.

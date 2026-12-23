@@ -3,6 +3,7 @@
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -19,9 +20,11 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGING_SCRIPTS = ROOT / "Samples" / "PinnedScene" / "Scripts"
 sys.path.insert(0, str(PACKAGING_SCRIPTS))
+sys.path.insert(0, str(ROOT / "Scripts"))
 
 import phase_runner  # noqa: E402
-from phase_runner import PhaseError, PhaseTimeout, positive_seconds, run_phase  # noqa: E402
+import clean_room_package  # noqa: E402
+from phase_runner import PhaseError, PhaseOutputLimit, PhaseTimeout, positive_seconds, run_phase  # noqa: E402
 
 
 def load_script(name, path):
@@ -38,6 +41,191 @@ RELOCATOR = load_script("pinned_scene_relocator", PACKAGING_SCRIPTS / "check-rel
 
 
 class PinnedScenePackagingTests(unittest.TestCase):
+    def test_captured_and_binary_output_are_bounded_before_storage(self):
+        def command(size):
+            return [sys.executable, "-c", f"import os; os.write(1, b'x' * {size})"]
+        for size in (7, 8):
+            self.assertEqual(run_phase("text", command(size), timeout=2, capture_stdout=True,
+                                       max_stdout_bytes=8, quiet=True), "x" * size)
+            target = io.BytesIO()
+            run_phase("binary", command(size), timeout=2, stdout_target=target, max_stdout_bytes=8, quiet=True)
+            self.assertEqual(target.getvalue(), b"x" * size)
+        for capture in (True, False):
+            target = None if capture else io.BytesIO()
+            with self.assertRaises(PhaseOutputLimit):
+                run_phase("oversize", command(9), timeout=2, capture_stdout=capture,
+                          stdout_target=target, max_stdout_bytes=8, quiet=True)
+            if target is not None:
+                self.assertLessEqual(len(target.getvalue()), 8)
+        with self.assertRaises(PhaseOutputLimit):
+            run_phase("utf8", [sys.executable, "-c", "import os; os.write(1, 'éé'.encode())"],
+                      timeout=2, capture_stdout=True, max_stdout_bytes=3, quiet=True)
+        self.assertEqual(run_phase("retry", command(8), timeout=2, capture_stdout=True,
+                                   max_stdout_bytes=8, quiet=True), "x" * 8)
+
+    def test_output_overflow_stops_the_process_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "child.pid"
+            code = ("import os,signal,sys,time; p=os.fork(); "
+                    "(signal.signal(signal.SIGTERM, signal.SIG_IGN), "
+                    "open(sys.argv[1], 'w').write(str(os.getpid())), time.sleep(30)) if p == 0 "
+                    "else (time.sleep(0.1), os.write(1,b'x'*4097), time.sleep(30))")
+            with self.assertRaises(PhaseOutputLimit):
+                run_phase("oversize", [sys.executable, "-c", code, str(marker)], timeout=3,
+                          capture_stdout=True, max_stdout_bytes=4096, quiet=True)
+            self.assertTrue(marker.exists())
+            pid = int(marker.read_text())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+            else:
+                os.kill(pid, signal.SIGKILL)
+                self.fail("output-producing process group survived overflow")
+
+    def test_exited_leader_with_inherited_pipe_times_out_and_stops_child(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "child.pid"
+            code = ("import os,signal,sys,time; p=os.fork(); "
+                    "(signal.signal(signal.SIGTERM, signal.SIG_IGN), "
+                    "open(sys.argv[1], 'w').write(str(os.getpid())), time.sleep(30)) if p == 0 "
+                    "else (time.sleep(0.15), os._exit(0))")
+            with self.assertRaises(PhaseTimeout):
+                run_phase("held pipe", [sys.executable, "-c", code, str(marker)], timeout=0.5,
+                          capture_stdout=True, max_stdout_bytes=8, quiet=True)
+            self.assertTrue(marker.exists())
+            pid = int(marker.read_text())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+            else:
+                os.kill(pid, signal.SIGKILL)
+                self.fail("child retained the pipe after timeout")
+
+    def test_output_write_and_decode_failure_reap_the_child(self):
+        class FailingTarget:
+            def write(self, _):
+                raise OSError("fixture write failure")
+
+        spawned = []
+        popen = subprocess.Popen
+        def track(*args, **kwargs):
+            spawned.append(popen(*args, **kwargs))
+            return spawned[-1]
+        code = "import os,time; os.write(1,b'hello'); time.sleep(30)"
+        with patch.object(phase_runner.subprocess, "Popen", side_effect=track):
+            with self.assertRaises(OSError):
+                run_phase("write", [sys.executable, "-c", code], timeout=2,
+                          stdout_target=FailingTarget(), max_stdout_bytes=8, quiet=True)
+        self.assertIsNotNone(spawned[0].returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(spawned[0].pid, 0)
+        with self.assertRaises(UnicodeDecodeError):
+            run_phase("decode", [sys.executable, "-c", "import os; os.write(1,b'\\xff')"],
+                      timeout=2, capture_stdout=True, max_stdout_bytes=8, quiet=True)
+
+    def test_generator_rejects_oversized_scene_before_publication_and_recovers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scene = root / "scene-tool"
+            scene.write_text(f"#!{sys.executable}\nimport os\nos.write(1, b'x' * 4097)\n")
+            scene.chmod(0o755)
+            generator = ROOT / "Scripts/create-clean-room-game.py"
+            command = [sys.executable, generator, "Drive", "--scene-cli", scene,
+                       "--recipe", '{"schemaVersion":1,"goalZMeters":-12}']
+            failed = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertEqual(failed.returncode, 1)
+            self.assertEqual(json.loads(failed.stdout), {"status": "failed", "code": "scene.edit_v1_output_too_large"})
+            self.assertEqual(failed.stderr, "")
+            self.assertFalse((root / "Drive").exists())
+            scene.write_text(f"#!{sys.executable}\nimport json,sys\n"
+                             "data=json.load(open(sys.argv[2]))\n"
+                             "data['instances'][0]['positionMeters']=[int(v) for v in sys.argv[-3:]]\n"
+                             "print(json.dumps(data))\n")
+            success = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertEqual(success.returncode, 0, success.stderr or success.stdout)
+            self.assertEqual(json.loads(success.stdout)["status"], "created")
+
+    def test_preview_capture_enforces_limit_while_writing_and_recovers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            executable = root / "render"
+            def write_executable(size):
+                executable.write_text(f"#!{sys.executable}\nimport os,sys\n"
+                                      "if '--play-render-check' in sys.argv: os.write(1,b'{}')\n"
+                                      f"else:\n remaining={size}\n while remaining:\n"
+                                      "  n=os.write(1,b'x'*min(65536,remaining)); remaining-=n\n")
+                executable.chmod(0o755)
+            report = {"pixelsSHA256": {stage: "0" * 64 for stage in clean_room_package.STAGES}}
+            write_executable(2_000_001)
+            with patch.object(clean_room_package, "validate_render_report", return_value=report):
+                with self.assertRaises(PhaseOutputLimit):
+                    clean_room_package.capture_previews(executable, root, root / "failed", {})
+                self.assertLessEqual((root / "failed/approach.png").stat().st_size, 2_000_000)
+                write_executable(16)
+                with patch.object(clean_room_package, "verify_preview_pixels"):
+                    result = clean_room_package.capture_previews(executable, root, root / "retry", {})
+                self.assertTrue(result["restartMatched"])
+                self.assertEqual(len(result["pngSHA256"]), 4)
+
+    def test_generator_package_overflow_does_not_publish_and_retry_succeeds(self):
+        # Keep real generator staging and preview capture; replace the expensive
+        # build/sign stage with a local executable to isolate publication behavior.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scene = root / "scene-tool"
+            scene.write_text(f"#!{sys.executable}\nimport json,sys\n"
+                             "data=json.load(open(sys.argv[2]))\n"
+                             "data['instances'][0]['positionMeters']=[int(v) for v in sys.argv[-3:]]\n"
+                             "print(json.dumps(data))\n")
+            scene.chmod(0o755)
+            renderer = root / "render"
+            def render_size(size):
+                renderer.write_text(f"#!{sys.executable}\nimport os,sys\n"
+                                    "if '--play-render-check' in sys.argv: os.write(1,b'{}')\n"
+                                    f"else:\n remaining={size}\n while remaining:\n"
+                                    "  n=os.write(1,b'x'*min(65536,remaining)); remaining-=n\n")
+                renderer.chmod(0o755)
+            generator = ROOT / "Scripts/create-clean-room-game.py"
+            spec = '{"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4}'
+            base = [sys.executable, generator, "Drive", "--scene-cli", scene, "--recipe", spec]
+            created = subprocess.run(base, cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertEqual(created.returncode, 0, created.stderr or created.stdout)
+            wrapper = root / "package-test.py"
+            wrapper.write_text(
+                "import runpy,sys\n"
+                f"sys.path.insert(0,{str(ROOT / 'Scripts')!r})\n"
+                "import clean_room_package as p\n"
+                "from phase_runner import PhaseError\n"
+                "p.validate_render_report=lambda raw,control: {'pixelsSHA256': {s:'0'*64 for s in p.STAGES}}\n"
+                "p.verify_preview_pixels=lambda directory,hashes: None\n"
+                "def package(project,output,spec,receipt,with_previews=False):\n"
+                " output.mkdir()\n"
+                " try:\n"
+                f"  return p.capture_previews({str(renderer)!r}, project, output/'previews', {{}})\n"
+                " except PhaseError:\n  raise ValueError('package.phase_failed') from None\n"
+                "p.package=package\n"
+                f"sys.argv=[{str(generator)!r},'Drive','--scene-cli',{str(scene)!r},'--recipe',{spec!r},"
+                "'--package','Export','--with-previews']\n"
+                f"runpy.run_path({str(generator)!r},run_name='__main__')\n")
+            render_size(2_000_001)
+            failed = subprocess.run([sys.executable, wrapper], cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(failed.returncode, 1, failed.stderr)
+            self.assertEqual(json.loads(failed.stdout)["code"], "package.phase_failed")
+            self.assertFalse((root / "Export").exists())
+            render_size(16)
+            retry = subprocess.run([sys.executable, wrapper], cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(retry.returncode, 0, retry.stderr or retry.stdout)
+            self.assertEqual(json.loads(retry.stdout)["status"], "packaged")
+            self.assertTrue((root / "Export/receipt.json").is_file())
+
     def test_changed_or_linked_control_inputs_stop_before_build(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

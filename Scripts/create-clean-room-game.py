@@ -13,6 +13,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Samples/PinnedScene/Scripts"))
+from phase_runner import PhaseError, PhaseOutputLimit, PhaseTimeout, run_phase
+
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "Examples"
 CONSUMER = EXAMPLES / "CleanRoomGame"
@@ -152,13 +155,17 @@ def create(name, spec, cli, *, verify=False, package_output=None, with_previews=
         position = [ORIGIN, 0, ORIGIN + spec["goalZMeters"]]
         # edit-v1 validates the catalog and both the source and resulting snapshot.
         with (parent / "edit.json").open("wb") as output:
-            edit = subprocess.run(
-                [cli, "edit-v1", parent / "base.json", "--assets", root / "assets.json",
-                 "--set", "3", "7", "9", *map(str, position)],
-                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, timeout=5,
-            )
-        if edit.returncode:
-            raise ValueError("scene.edit_v1_failed_check_cli_and_fixtures")
+            try:
+                run_phase("scene edit", [cli, "edit-v1", parent / "base.json", "--assets", root / "assets.json",
+                          "--set", "3", "7", "9", *map(str, position)], timeout=5, stdout_target=output,
+                          max_stdout_bytes=4096, stdin_target=subprocess.DEVNULL,
+                          stderr_target=subprocess.DEVNULL, quiet=True)
+            except PhaseOutputLimit:
+                raise ValueError("scene.edit_v1_output_too_large") from None
+            except PhaseTimeout:
+                raise ValueError("scene.edit_v1_timeout") from None
+            except PhaseError:
+                raise ValueError("scene.edit_v1_failed_check_cli_and_fixtures") from None
         edited = read_file(parent / "edit.json", 4096)
         expected = json.loads(base)
         expected["instances"][0]["positionMeters"] = position

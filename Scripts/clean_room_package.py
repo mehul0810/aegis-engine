@@ -60,7 +60,7 @@ def validate_report(raw, spec, status):
 def smoke(executable, spec, cwd):
     def launch(status, *args):
         raw = run_phase("packaged gameplay", [executable, *args], cwd=cwd, env={"PATH": os.defpath},
-                        timeout=5, capture_stdout=True)
+                        timeout=5, capture_stdout=True, max_stdout_bytes=4096)
         return validate_report(raw, spec, status)
 
     full = launch("completed")
@@ -130,7 +130,7 @@ def capture_previews(executable, cwd, directory, control):
     """Run only the relocated, verified app. No foreground window or screen capture."""
     def render():
         raw = run_phase("offscreen route", [executable, "--play-render-check"], cwd=cwd,
-                        env={"PATH": os.defpath}, timeout=30, capture_stdout=True)
+                        env={"PATH": os.defpath}, timeout=30, capture_stdout=True, max_stdout_bytes=4096)
         return validate_render_report(raw, control)
 
     first = render()
@@ -140,7 +140,7 @@ def capture_previews(executable, cwd, directory, control):
         image = directory / (stage + ".png")
         with image.open("xb") as stream:
             run_phase("offscreen " + stage, [executable, "--capture-stage", stage], cwd=cwd,
-                      env={"PATH": os.defpath}, timeout=30, stdout_target=stream)
+                      env={"PATH": os.defpath}, timeout=30, stdout_target=stream, max_stdout_bytes=2_000_000)
         with image.open("rb") as stream:
             encoded = stream.read(2_000_001)
         require(0 < len(encoded) <= 2_000_000, "invalid_preview_size")
