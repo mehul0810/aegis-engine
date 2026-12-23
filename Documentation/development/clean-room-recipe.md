@@ -103,22 +103,26 @@ Run only one command at a time. Use disposable saves for testing.
 For a separate interactive driving checkpoint, keep `Trip` unchanged and run
 `"$game" --play-save Trip Live` in the same trusted working directory. After
 the restored crossing, steer while driving in the destination district. The
-window reports when the one-shot save has completed; wait for **Checkpoint
-saved** before quitting. Reset, delivery or the 3,600-tick window can end the
-opportunity without a save. A reset after publication leaves the earlier
-checkpoint intact. Use a new slot for another attempt. Restore with
+window reports the first successful checkpoint and, if driving continues, a
+second at least ten ticks later. The first is usable as soon as it succeeds;
+the second requires another eligible frame after the first write completes.
+Reset, delivery or the 3,600-tick window can end the opportunity with fewer
+than two saves. A reset after publication leaves the earlier checkpoint intact.
+Use a new slot for another attempt. Restore with
 `"$game" --play-restore Trip Live`. Both slots require exclusive access, and
-the original scripted `Trip` must remain unchanged and available. The live
-slot contains one generation, so corruption of that generation has no live
-fallback; retain the scripted slot. Normal window close or Quit waits for an
+the original scripted `Trip` must remain unchanged and available. If both live
+generations were saved, a truncated or checksum-damaged newest generation can
+fall back to the older one. A checksum-valid record that fails game validation
+is rejected rather than silently replaced by the older record. Normal window close or Quit waits for an
 already admitted write to reach an outcome; quitting does not start a save,
 and a failed write still permits exit. Wait for the success message to confirm
 publication. Forced termination, stalled storage and retirement of the separate
 game scheduler are not covered. This bounded example saves driving only, not
 on-foot gait or general gameplay state.
 
-For disposable headless checks, `--live-save-check Trip Live` writes a new
-slot using a steered simulation, and `--live-inspect Trip Live` validates and
+For disposable headless checks, `--live-save-check Trip Live` writes up to two
+generations using a steered simulation; a short route can finish before the
+second is eligible. `--live-inspect Trip Live` validates and
 inspects it in a fresh process. They exercise the game-owned writer and restore
 state, not an interactive window or physical presentation. The live format
 binds the saved record to the original handoff bytes and verifies the two
@@ -170,8 +174,8 @@ car, tap E to enter and drive across the amber line to the green delivery
 markings. The title displays instructions and completion. Stop before
 pressing E to exit. R resets the trip. Escape closes the window.
 Interactive steering uses the same layout and street simulation as the
-scripted trip. The live session has no disk writes. The checkpoint commands
-above accept the defined fixed-input route only.
+scripted trip. `--play` and `--play-resume` do not write checkpoints. The
+scripted checkpoint commands above accept the defined fixed-input route only.
 
 Use `--play-resume SLOT` to open the native route from a previously validated
 scripted checkpoint. The slot is read without modification. A recovered

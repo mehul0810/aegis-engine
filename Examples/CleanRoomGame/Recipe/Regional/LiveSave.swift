@@ -14,6 +14,9 @@ extension RegionalDrive {
         private let jobs: EngineJobSystem
         private let writer: WorldStateGroup.Writer
         private var ticket: EngineJobHandle<Void>?
+        private var pending: WorldStateGroup?
+        private var committed: WorldStateGroup?
+        private var count = 0
         private(set) var failed = false
         private var ended = false
 
@@ -31,51 +34,72 @@ extension RegionalDrive {
         }
 
         enum SaveState { case waiting, saving, saved, failed, ended }
-        var saveState: SaveState {
-            if failed { return .failed }
-            if let ticket {
-                guard let outcome = ticket.outcome else { return .saving }
-                switch outcome { case .success: return .saved; case .failure: return .failed }
+        private func settle() {
+            guard let ticket, let outcome = ticket.outcome else { return }
+            self.ticket = nil
+            switch outcome {
+            case .success:
+                if let pending { committed = pending; count += 1 } else { failed = true }
+            case .failure: failed = true
             }
+            pending = nil
+        }
+
+        var saveState: SaveState {
+            settle()
+            if failed { return .failed }
+            if ticket != nil { return .saving }
+            if committed != nil { return .saved }
             return ended ? .ended : .waiting
         }
 
         func status(scene: SceneSnapshot, world: LiveWorld?, routeFailed: Bool) -> String {
+            settle()
             if ticket == nil && (routeFailed || world == nil || scene.goalReached ||
                 (world.map { $0.tick > seed.tick && $0.tick - seed.tick > 3600 } ?? false)) { ended = true }
             switch saveState {
             case .waiting: return "Steer within district to save"
             case .saving: return "Saving · wait before quitting"
-            case .saved: return ended ? "Earlier checkpoint saved · use a new slot for another" : "Checkpoint saved · later progress is not saved"
-            case .failed: return "Save failed · relaunch with a new slot"
+            case .saved:
+                if count == 1 && !ended { return "Checkpoint 1 saved · continue driving for a second" }
+                return "\(count) checkpoint(s) saved · later progress is not saved"
+            case .failed: return committed == nil ? "Save failed · relaunch with a new slot" : "Second save failed · verify previous checkpoint"
             case .ended: return "No checkpoint saved · relaunch with a new slot"
             }
         }
 
         var finished: Bool { if case .saved = saveState { return true }; return false }
         var hasFailed: Bool { if case .failed = saveState { return true }; return false }
+        var savedCount: Int { settle(); return count }
         func reject() { failed = true }
         func reset() { ended = true }
 
         func requested(_ scene: SceneSnapshot, world: LiveWorld?, failed: Bool) -> Bool {
-            guard ticket == nil, !self.failed, !ended, !failed, let world, world.tick > seed.tick,
+            settle()
+            guard ticket == nil, count < 2, !self.failed, !ended, !failed, let world, world.tick > seed.tick,
                   world.tick - seed.tick <= 3600 else { return false }
+            if let previous = committed?.pages[1]?.tick {
+                guard world.tick > previous, world.tick - previous >= 10 else { return false }
+            }
             return scene.driving && !scene.goalReached && scene.car.position.y <= Float(seed.border)
                 && abs(scene.car.heading) >= 0.02 && scene.speed > 0
         }
 
         func submit(data: Data, tick: UInt64, snapshot: SceneSnapshot, world: LiveWorld) -> EngineJobHandle<Void>? {
-            guard ticket == nil, !failed, tick == world.tick, snapshot.driving, !snapshot.goalReached else {
+            settle()
+            guard requested(snapshot, world: world, failed: false), tick == world.tick else {
                 failed = true; return nil
             }
             do {
                 let bytes = Self.magic + seed.checkpoint + data
                 let group = try WorldStateGroup([world.depot, world.district], simulation: bytes)
                 let frozen = seed
-                ticket = try writer.submit(group, replacing: nil, validatingSimulation: { bytes, group in
+                let accepted = try writer.submit(group, replacing: committed, validatingSimulation: { bytes, group in
                     _ = try Self.validate(bytes, group: group, source: frozen)
                 })
-                return ticket
+                pending = group
+                ticket = accepted
+                return accepted
             } catch { failed = true; return nil }
         }
 
@@ -112,133 +136,4 @@ extension RegionalDrive {
         }
     }
 
-    @MainActor static func play(resuming name: String? = nil, saving slot: String? = nil,
-                                liveSource: String? = nil, liveSlot: String? = nil) throws {
-        if let slot {
-            guard let name, validSlot(name), validSlot(slot), name != slot else { throw Failure.usage }
-        }
-        let seed: ResumeSeed?
-        if let liveSource, let liveSlot {
-            guard validSlot(liveSource), validSlot(liveSlot), liveSource != liveSlot else { throw Failure.usage }
-            seed = try LiveSave.load(source: resumeSeed(liveSource), slot: liveSlot)
-        } else { seed = try name.map(resumeSeed) }
-        let route: (StreetLayout, Int)
-        if let seed { route = (seed.layout, seed.border) } else { route = try loadRoute() }
-        let (layout, border) = route
-        let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
-        let motion = try CourierMotion(skin.binding.skeleton, start: layout.playerStart)
-        let state = try PlayState(border: border, motion: motion, start: layout.playerStart, seed: seed)
-        var presentation = try feedback(table: table, skin: skin, state: state, seed: seed)
-        let save: LiveSave?
-        if let slot, let seed {
-            let live = try LiveSave(seed: seed, slot: slot)
-            save = live
-            guard let capture = NativeStreetCheckpointCapture.publishing(contentID: seed.contentID,
-                requested: { live.requested($0, world: state.world, failed: state.failed) },
-                publish: { result in
-                    guard case let .success(value) = result, let world = state.world else { live.reject(); return nil }
-                    return live.submit(data: value.data, tick: value.tick, snapshot: value.snapshot, world: world)
-                }) else { throw Failure.checkpoint }
-            presentation = NativeStreetPresentation(actorMeshes: table, pedestrianSkin: skin, onStep: state.step,
-                pose: { _ in state.motion.pose }, update: { scene in
-                    "\(state.update(scene)) · \(live.status(scene: scene, world: state.world, routeFailed: state.failed))"
-                }, reset: { state.reset(); live.reset() })
-                .withInitialCheckpoint(try initialCheckpoint(seed)).withCheckpointCapture(capture)
-        } else { save = nil }
-        guard NativeStreetApp.runReportingStartupFailure(layout: layout, title: "Courier · Esc to close",
-                                                         presentation: presentation,
-                                                         decoration: try streetscape(border: border),
-                                                         directionalShadow: try shadows()) == nil
-        else { throw Failure.nativeStartup }
-        guard !state.failed else { throw Failure.route }
-        if let save, !save.finished { throw Failure.checkpoint }
-    }
-
-    @MainActor private static func initialCheckpoint(_ seed: ResumeSeed) throws -> NativeStreetInitialCheckpoint {
-        guard let value = NativeStreetInitialCheckpoint(data: seed.checkpoint, contentID: seed.contentID, tick: seed.tick)
-        else { throw Failure.mismatch }
-        return value
-    }
-
-    struct LiveReport: Encodable {
-        let status = "verified"
-        let scope = "headless-state-only"
-        let sourceTick: UInt64
-        let tick: UInt64
-        let vehicleX: Float
-        let vehicleZ: Float
-        let heading: Float
-        let owner = 2
-        let deliveries = 0
-    }
-
-    @MainActor static func inspectLive(source: String, slot: String) throws {
-        guard validSlot(source), validSlot(slot), source != slot else { throw Failure.usage }
-        let original = try resumeSeed(source)
-        let restored = try LiveSave.load(source: original, slot: slot)
-        let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
-        let motion = try CourierMotion(skin.binding.skeleton, start: restored.layout.playerStart)
-        let state = try PlayState(border: restored.border, motion: motion, start: restored.layout.playerStart, seed: restored)
-        _ = try feedback(table: table, skin: skin, state: state, seed: restored)
-        guard state.objective.stage == .handoff, let world = state.world,
-              world.tick == restored.tick, world.district.pending.isEmpty,
-              world.district.actorStates[1]?.activity?.step == 1 else { throw Failure.mismatch }
-        var simulation = StreetSimulation(layout: restored.layout)
-        try simulation.restoreCheckpoint(restored.checkpoint, contentID: restored.contentID, tick: restored.tick)
-        simulation.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(), onStep: state.step)
-        guard !state.failed, world.tick == restored.tick + 1, world.district.pending.isEmpty else { throw Failure.mismatch }
-        if simulation.snapshot.goalReached {
-            guard world.delivered, world.district.actorStates[1]?.activity == nil,
-                  world.district.actorStates[1]?.relationships[7] == 1 else { throw Failure.mismatch }
-        } else {
-            guard !world.delivered, world.district.actorStates[1]?.activity?.step == 1,
-                  world.district.actorStates[1]?.relationships[7] == nil else { throw Failure.mismatch }
-        }
-        state.reset()
-        guard state.world == nil, state.objective.stage == .approach else { throw Failure.mismatch }
-        let report = LiveReport(sourceTick: original.tick, tick: restored.tick,
-                                vehicleX: restored.snapshot.car.position.x,
-                                vehicleZ: restored.snapshot.car.position.y,
-                                heading: restored.snapshot.car.heading)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        print(String(decoding: try encoder.encode(report), as: UTF8.self))
-    }
-
-    /// A separate-process diagnostic of the exact game-owned writer and validator.
-    /// The native host's capture callback has separate lifecycle tests.
-    @MainActor static func checkLiveSave(source: String, slot: String, steering: Bool = true, late: Bool = false) throws {
-        guard validSlot(source), validSlot(slot), source != slot else { throw Failure.usage }
-        let seed = try resumeSeed(source)
-        let world = try LiveWorld(seed)
-        let save = try LiveSave(seed: seed, slot: slot)
-        var simulation = StreetSimulation(layout: seed.layout)
-        try simulation.restoreCheckpoint(seed.checkpoint, contentID: seed.contentID, tick: seed.tick)
-        if late {
-            for _ in 0..<417 {
-                if simd_distance(simulation.snapshot.car.position, seed.layout.goal) < 3.4 { break }
-                simulation.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(throttle: 1)) {
-                    do { try world.step($0) } catch { save.reject() }
-                }
-                simulation.advance(elapsed: 0, controls: Controls())
-            }
-            guard !simulation.snapshot.goalReached,
-                  simd_distance(simulation.snapshot.car.position, seed.layout.goal) < 3.4 else { throw Failure.route }
-        }
-        for _ in 0..<12 {
-            simulation.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(throttle: 1, steer: steering ? 1 : 0)) {
-                do { try world.step($0) } catch { save.reject() }
-            }
-            simulation.advance(elapsed: 0, controls: Controls())
-            if save.requested(simulation.snapshot, world: world, failed: false) { break }
-        }
-        guard save.requested(simulation.snapshot, world: world, failed: false) else { throw Failure.route }
-        let data = try simulation.checkpoint(contentID: seed.contentID, tick: world.tick)
-        guard let ticket = save.submit(data: data, tick: world.tick, snapshot: simulation.snapshot, world: world)
-        else { throw Failure.checkpoint }
-        let deadline = Date().addingTimeInterval(3)
-        while !save.finished && !save.hasFailed && Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
-        guard save.finished, case .success? = ticket.outcome else { throw Failure.checkpoint }
-        try inspectLive(source: source, slot: slot)
-    }
 }

@@ -269,6 +269,8 @@ enum RegionalDrive {
             if args.count == 3 && args[0] == "--live-save-check" { try checkLiveSave(source: args[1], slot: args[2]); return }
             if args.count == 3 && args[0] == "--live-no-steer-check" { try checkLiveSave(source: args[1], slot: args[2], steering: false); return }
             if args.count == 3 && args[0] == "--live-late-check" { try checkLiveSave(source: args[1], slot: args[2], late: true); return }
+            if args.count == 3 && args[0] == "--live-single-check" { try checkLiveSave(source: args[1], slot: args[2], single: true); return }
+            if args.count == 3 && args[0] == "--live-fail-second-check" { try checkLiveSave(source: args[1], slot: args[2], failSecond: true); return }
             if args.count == 3 && args[0] == "--live-inspect" { try inspectLive(source: args[1], slot: args[2]); return }
             if args.count == 2 && args[0] == "--play-resume-check" { try verifyPlayResume(args[1]); return }
             if args == ["--play-render-check"] || args.first == "--capture-cycle" || args.first == "--capture-stage" {

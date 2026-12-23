@@ -180,13 +180,21 @@ def exercise(root, cli, spec, require_metal):
         live = regional("--live-save-check", "Trip", "Live")
         live_slot = output / "Live"
         live_before = {path.name: path.read_bytes() for path in live_slot.iterdir()}
+        first = regional("--live-single-check", "Trip", "First")
         check(live.get("scope") == "headless-state-only" and live.get("status") == "verified"
               and type(live.get("tick")) is int and live["tick"] > saved["steps"]
+              and set(live_before) == {"checkpoint-0", "checkpoint-1"} and live["tick"] >= first["tick"] + 10
               and regional("--live-inspect", "Trip", "Live") == live,
               "Relocated live save or fresh-process restore diverged")
         check(live_before == {path.name: path.read_bytes() for path in live_slot.iterdir()}
               and before == {path.name: path.read_bytes() for path in slot.iterdir()},
               "Relocated live inspection modified a checkpoint")
+        (live_slot / "checkpoint-0").write_bytes(live_before["checkpoint-0"][:-1])
+        check(regional("--live-inspect", "Trip", "Live") == first
+              and (live_slot / "checkpoint-0").read_bytes() == live_before["checkpoint-0"][:-1],
+              "Relocated live fallback did not preserve the damaged generation")
+        (live_slot / "checkpoint-0").write_bytes(live_before["checkpoint-0"])
+        check(regional("--live-inspect", "Trip", "Live") == live, "Relocated live repair failed")
         (slot / "checkpoint-0").write_bytes(before["checkpoint-0"][:-1])
         corrupted = {path.name: path.read_bytes() for path in slot.iterdir()}
         fallback = regional("--play-resume-check", "Trip")

@@ -94,7 +94,7 @@ def regional_route(root, cli, generate):
                      "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
             "Unexpected regional pin")
     for leaf in ("Package.swift", "Package.resolved", "Sources/CleanRoomGame/handoff.txt",
-                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/ResumeState.swift", "Sources/CleanRoomGame/LiveSave.swift", "Sources/CleanRoomGame/CourierMotion.swift",
+                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/ResumeState.swift", "Sources/CleanRoomGame/LiveSave.swift", "Sources/CleanRoomGame/LiveTools.swift", "Sources/CleanRoomGame/CourierMotion.swift",
                  "Sources/CleanRoomGame/CourierArms.swift", "Sources/CleanRoomGame/CourierFigure.swift"):
         path = project / leaf
         data = path.read_bytes()
@@ -156,6 +156,7 @@ def regional_route(root, cli, generate):
     launch("--live-save-check", "Trip", "../Escape", error="usage")
     launch("--live-no-steer-check", "Trip", "NoSteer", error="route")
     require(not list((root / "NoSteer").iterdir()), "No-steering control published a checkpoint")
+    first = launch("--live-single-check", "Trip", "First")
     live_save = launch("--live-save-check", "Trip", "Live")
     require(live_save["scope"] == "headless-state-only" and live_save["status"] == "verified"
             and live_save["sourceTick"] == saved["steps"] and live_save["tick"] > saved["steps"]
@@ -163,12 +164,18 @@ def regional_route(root, cli, generate):
             "Live save did not capture the steered district state")
     live_slot = root / "Live"
     live_files = {p: p.read_bytes() for p in live_slot.iterdir()}
-    require(len(live_files) == 1 and launch("--live-inspect", "Trip", "Live") == live_save,
+    require(len(live_files) == 2 and live_save["tick"] >= first["tick"] + 10
+            and (live_slot / "checkpoint-1").read_bytes() == (root / "First/checkpoint-1").read_bytes()
+            and launch("--live-inspect", "Trip", "Live") == live_save,
             "Fresh-process live restore diverged")
     require(live_files == {p: p.read_bytes() for p in live_slot.iterdir()}, "Live restore modified the checkpoint")
     late = launch("--live-late-check", "Trip", "Late")
     require(late["tick"] == full["steps"] - 1 and launch("--live-inspect", "Trip", "Late") == late,
             "Late live checkpoint failed its next-tick delivery check")
+    failed = launch("--live-fail-second-check", "Trip", "Failed")
+    require(failed == first and (root / "Failed/checkpoint.pending").is_dir()
+            and (root / "Failed/checkpoint-1").read_bytes() == (root / "First/checkpoint-1").read_bytes()
+            and not (root / "Failed/checkpoint-0").exists(), "Failed second publication lost the first")
     launch("--live-save-check", "Trip", "Live", error="checkpoint")
     launch("--resume", "Live", error="mismatch")
     launch("--live-inspect", "Live", "Trip", error="mismatch")
@@ -176,7 +183,8 @@ def regional_route(root, cli, generate):
     launch("--live-inspect", "Trip", "OtherScript", error="mismatch")
     (root / "LiveLink").symlink_to(live_slot, target_is_directory=True)
     launch("--live-inspect", "Trip", "LiveLink", error="checkpoint")
-    live_file, live_raw = next(iter(live_files.items()))
+    live_file = live_slot / "checkpoint-0"
+    live_raw = live_files[live_file]
     for change in ("source", "tick", "goal"):
         body = bytearray(live_raw[:-32])
         if change == "source": body[-161] ^= 1
@@ -191,8 +199,14 @@ def regional_route(root, cli, generate):
     live_file.write_bytes(live_raw)
     require(launch("--live-inspect", "Trip", "Live") == live_save, "Valid live save failed after rejection")
     live_file.write_bytes(live_raw[:-1])
-    launch("--live-inspect", "Trip", "Live", error="checkpoint")
+    require(launch("--live-inspect", "Trip", "Live") == first, "Truncated newest did not recover first")
     require(live_file.read_bytes() == live_raw[:-1], "Truncated live save was modified")
+    older = live_slot / "checkpoint-1"
+    older_raw = live_files[older]
+    older.write_bytes(older_raw[:-1])
+    launch("--live-inspect", "Trip", "Live", error="checkpoint")
+    require(older.read_bytes() == older_raw[:-1], "Rejected older save was modified")
+    older.write_bytes(older_raw)
     live_file.write_bytes(live_raw)
     require(launch("--live-inspect", "Trip", "Live") == live_save, "Live save did not recover after repair")
     require(files == {p: p.read_bytes() for p in trip.iterdir()}, "Live workflow modified the source")
@@ -307,6 +321,11 @@ def regional_route(root, cli, generate):
             name = f"Route{distance}_{border}"
             control = launch()
             crossing = launch("--save", name)
+            if distance == 9 and border == 5:
+                short = launch("--live-save-check", name, "ShortLive")
+                require(short["tick"] > crossing["steps"] and len(list((root / "ShortLive").iterdir())) == 1
+                        and launch("--live-inspect", name, "ShortLive") == short,
+                        "Shortest route did not preserve its one eligible checkpoint")
             require(crossing["steps"] == crossings[border - 1] and control["goalZMeters"] == -distance
                     and control["deliveries"] == 1 and abs(control["vehicleZMeters"] + distance) < 3
                     and launch("--finish", name) == control and launch("--inspect-save", name) == control,
