@@ -31,6 +31,8 @@ negative values at zero. Inspect allocation traces for leaks independently.
 Record three ordered `sessions` on the same package, two of at least 30 minutes
 then one of at least two hours. Include startUTC, endUTC, measured values for
 all three limits, passed result and unique captureSHA256 for each session.
+Each capture must also be distinct from the package, qualification evidence,
+and all release controls across the dossier's tiers.
 Reject interruptions, missing frames and failed controls in review. Retain
 failed trials separately. See the synthetic round trip in
 [the validator tests](../../Scripts/test-capabilities.py).
@@ -92,6 +94,13 @@ It cannot authenticate reviewers, inspect private evidence or establish
 continuous playback from timestamps alone. Require independent review of
 raw evidence before merging. Inventory exposes the dossier digest and exact
 pin match. No automatic promotion, signing, deployment or global hardware claim.
+
+Runtime v1 does not bind its individual control and session receipts to a
+candidate digest. Rehashing a dossier after changing its package or limits can
+therefore retain stale receipts. Independently verify their package, pins,
+hardware, frozen limits and raw captures against the reviewed candidate; a
+valid dossier digest alone does not establish this binding. The presented
+trace evaluator does not itself record package or hardware identity.
 
 ## Reviewing a candidate
 

@@ -1042,7 +1042,7 @@ def _validate_release(entry, root, location, errors):
     if type(dossier.get("schemaVersion")) is not int or dossier["schemaVersion"] != (2 if offline else 1):
         errors.append(location + ": unsupported release version for workload")
         return
-    _qualification_digest(dossier.get("packageSHA256"), location + ".package", errors)
+    package = _qualification_digest(dossier.get("packageSHA256"), location + ".package", errors)
     _qualification_string(dossier.get("reviewer"), location + ".reviewer", errors, 128)
     if dossier.get("decision") != "approved":
         errors.append(location + ": release approval required")
@@ -1081,6 +1081,15 @@ def _validate_release(entry, root, location, errors):
             return
         profiles = list(tiers.items())
         hardware = {r["tier"]: r["hardwareReport"]["sha256"] for r in q["tierResults"]}
+        # A sustained capture must be a separate artifact from qualification,
+        # the package and every control, including controls in later tiers.
+        seen.update(item["sha256"] for item in q["evidence"])
+        seen.add(package)
+        for _, profile in profiles:
+            controls = profile.get("controls") if isinstance(profile, dict) else None
+            if isinstance(controls, dict):
+                seen.update(control["sha256"] for control in controls.values()
+                            if isinstance(control, dict) and isinstance(control.get("sha256"), str))
     for name, raw in profiles:
         label = location + "." + name
         tier = _qualification_object(raw, label, errors)

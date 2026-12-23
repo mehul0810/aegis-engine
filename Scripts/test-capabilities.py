@@ -566,15 +566,34 @@ class CapabilityRegistryTests(unittest.TestCase):
             self.assertTrue(errors)
             for target, key, invalid in [
                     (tier, "controls", {}), (release, "decision", "pending"),
+                    (release, "packageSHA256", []),
                     (tier["controls"]["restartReplay"], "result", "skipped"),
                     (release, "qualificationSHA256", "0"*64), (tier, "hardwareSHA256", "0"*64),
                     (tier["limits"], "frozenAtUTC", "2026-12-05T00:00:01Z"),
                     (tier["sessions"][2], "endUTC", "2026-12-05T03:59:59Z"),
                     (tier["sessions"][1], "captureSHA256", canonical_digest(0)),
+                    (tier["sessions"][0], "captureSHA256", q["tierResults"][0]["runEvidenceSha256"]),
+                    (tier["sessions"][0], "captureSHA256", tier["controls"]["restartReplay"]["sha256"]),
+                    (tier["sessions"][0], "captureSHA256", release["packageSHA256"]),
                     (tier["sessions"][0], "growthBytes", 11),
                     (tier["sessions"][0], "p99FrameMS", True)]:
                 with self.subTest(key=key), patch.dict(target, {key:invalid}):
                     self.assertTrue(check())
+
+            # A control in a later tier must not be accepted as an earlier
+            # tier's sustained capture, regardless of dictionary order.
+            other = copy.deepcopy(tier)
+            for i, session in enumerate(other["sessions"]):
+                session["captureSHA256"] = canonical_digest(10 + i)
+            other_result = copy.deepcopy(q["tierResults"][0])
+            other_result["tier"] = "other"
+            q["requiredTiers"].append("other")
+            q["tierResults"].append(other_result)
+            release["qualificationSHA256"] = canonical_digest(q)
+            release["tiers"]["other"] = other
+            self.assertEqual(check(), [])
+            other["controls"]["restartReplay"]["sha256"] = tier["sessions"][0]["captureSHA256"]
+            self.assertTrue(check())
 
     def test_offline_release_requires_a_single_reviewed_sustained_candidate(self):
         doc, q = self._level_three_candidate("offline_tool")
