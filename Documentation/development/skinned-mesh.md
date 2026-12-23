@@ -611,12 +611,30 @@ advances return nil without consumption. Split the interval to retry.
 Forward seeks intentionally discard skipped effects. Backward seeks
 preserve the high-water mark. Use reset for a fresh playback.
 
+Create a cursor with `SkeletalEventCursor(markers:duration:looping:maximumDeliveries:)`;
+each marker is `SkeletalEventCursor.Marker(tick:id:)`. The initializer returns
+nil for an invalid track or delivery limit.
+
 Retain the committed cursor outside rollback snapshots. Never publish effects
 from speculative copies. External delivery, acknowledgement and persistence
 remain caller responsibilities. The lab commits its internal list with
 the accepted motion, discards interpolated previews and has no external
 side effects. A capped stall, pause during recovery and fresh reset must
 preserve the expected 13 markers, including one shoulder contact.
+
+For durable local state, `checkpoint(contentID:lifetimeID:maximumMarkers:)`
+encodes the accepted high-water mark in a bounded 96-byte record.
+`restoreCheckpoint(_:contentID:lifetimeID:committedThrough:maximumMarkers:)`
+checks the supplied content and playback-lifetime IDs,
+the exact ordered track and delivery limit, and the tick committed alongside
+the effects. Restore into a fresh cursor, or a cursor no further ahead; a
+failed restore leaves it unchanged. The game must choose unique lifetime IDs
+and atomically persist its effect state with the cursor. A checksum detects
+accidental corruption; it does not authenticate a record. Recovery to an older
+generation rolls back both pieces of local state and can repeat effects already
+sent externally. External delivery still needs its own idempotency protocol.
+The regression exercises synthetic grouped state and interrupted publication;
+the rig lab does not yet persist and restore its interaction state.
 
 `--reaction` on an extended course pre-rolls 60 fixed steps in a disposable
 two-body Jolt world. A padded slider meets a stationary shoulder proxy.
