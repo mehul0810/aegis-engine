@@ -10,7 +10,8 @@ import AegisPlatform
 /// Submit readback separately so it cannot drive the resolution policy.
 @MainActor
 func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResolution.Tier? = nil,
-                                   pressure: Bool = false, pressureGate: Bool = false, pressureMonitor: Bool = false) throws {
+                                   pressure: Bool = false, pressureGate: Bool = false, pressureMonitor: Bool = false,
+                                   pressureDevice: Bool = false) throws {
     let failure = InteractionSimulation.Failure.verificationFailed
     let cap = 512 << 20
     guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device),
@@ -44,10 +45,11 @@ func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResoluti
         guard let output = device.makeTexture(descriptor: desc), output.allocatedSize <= estimate,
               let buffers = device.makeBuffer(length: bytes * 2, options: .storageModeShared),
               buffers.allocatedSize <= bytes * 2 else { throw failure }
-        if pressureGate || pressureMonitor {
+        if pressureGate || pressureMonitor || pressureDevice {
             guard let snapshot = scene.snapshot(route[cut], aspect: 16.0 / 9,
                 frame: UInt64(cut + 1), cabin: true) else { throw failure }
-            try verifyPressureGate(renderer: renderer, ledger: ledger, snapshot: snapshot, output: output, useMonitor: pressureMonitor)
+            try verifyPressureGate(renderer: renderer, ledger: ledger, snapshot: snapshot, output: output,
+                                   useMonitor: pressureMonitor, useDevicePressure: pressureDevice)
             return []
         }
         if pressure {
@@ -331,7 +333,8 @@ private func readBoardingOutput(_ renderer: SceneSnapshotRenderer, _ output: any
 /// Scripted pressure exercises the public host controls on the same boarding scene.
 @MainActor
 private func verifyPressureGate(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
-                                snapshot: RenderSceneSnapshot, output: any MTLTexture, useMonitor: Bool) throws {
+                                snapshot: RenderSceneSnapshot, output: any MTLTexture, useMonitor: Bool,
+                                useDevicePressure: Bool) throws {
     let failure = InteractionSimulation.Failure.verificationFailed
     let controls = try makePressureGateControls(ledger)
     let resolution = try controls.makeResolution(renderer: renderer)
@@ -366,37 +369,87 @@ private func verifyPressureGate(renderer: SceneSnapshotRenderer, ledger: Resourc
     // empty ledger supplies the synthetic pressure signal. Rendering still uses its own ledger.
     var monitor: NativeResourcePressureMonitor?
     var pressureLease: ResourceResidencyLease?
-    if useMonitor {
+    var pressureBuffer: (any MTLBuffer)?
+    var metalBase: UInt64 = 0
+    var metalHigh: UInt64 = 0
+    var ledgerBase: UInt64 = 0
+    var leaseBase = 0
+    if useMonitor || useDevicePressure {
         // Establish the complete balanced generation before fixing this lab's budgets.
         try draw(.balanced)
         let baseline = UInt64(ledger.snapshot.currentEstimatedByteCount)
+        ledgerBase = baseline
+        leaseBase = ledger.snapshot.liveLeaseCount
         let engine = ResourcePressurePolicy.ByteThresholds(lowWaterBytes: baseline + (8 << 20),
             warningBytes: baseline + (24 << 20), criticalBytes: baseline + (96 << 20))!
-        let metalBase = UInt64(renderer.device.currentAllocatedSize)
-        let metal = ResourcePressurePolicy.ByteThresholds(lowWaterBytes: metalBase + (256 << 20),
-            warningBytes: metalBase + (512 << 20), criticalBytes: metalBase + (1024 << 20))!
+        metalBase = UInt64(renderer.device.currentAllocatedSize)
+        let metal = useDevicePressure
+            ? ResourcePressurePolicy.ByteThresholds(lowWaterBytes: metalBase + (4 << 20),
+                warningBytes: metalBase + (8 << 20), criticalBytes: metalBase + (12 << 20))!
+            : ResourcePressurePolicy.ByteThresholds(lowWaterBytes: metalBase + (256 << 20),
+                warningBytes: metalBase + (512 << 20), criticalBytes: metalBase + (1024 << 20))!
         guard let measured = ResourcePressurePolicy.Configuration(budgetLimits: ledger.limits,
             engineEstimateThresholds: engine, maximumOptionalAdmissionEstimatedBytes: 0,
             maximumResidencyReductionEstimatedBytes: 0, minimumRecoverySamples: 1,
             recoveryCooldownNanoseconds: 0, metalAllocationThresholds: metal, observesSystemPressure: false)
         else { throw failure }
         monitor = NativeResourcePressureMonitor(budget: ledger, configuration: measured, device: renderer.device)
-        let bytes = 48 << 20
-        pressureLease = try ledger.admit(ResourceResidencyEstimate(logicalByteCount: bytes,
-            estimatedByteCount: bytes)!, to: .resident)
-        guard let decision = monitor?.sample(), decision.status == .pressureDetected,
-              decision.priority == .warning, decision.activeSignals == .engineEstimate,
-              decision.missingSignals.isEmpty else { throw failure }
-        controls.setPressureDecision(decision, maximumAgeNanoseconds: 60_000_000_000)
+        if useDevicePressure {
+            guard let initial = monitor?.observe(), initial.decision.status == .withinBudget,
+                  initial.decision.activeSignals.isEmpty, initial.decision.missingSignals.isEmpty,
+                  initial.residency.metalDeviceAllocationBytes.map({ $0 <= metalBase + (4 << 20) }) == true
+            else { throw failure }
+            pressureBuffer = renderer.device.makeBuffer(length: 16 << 20, options: .storageModeShared)
+            guard pressureBuffer != nil, UInt64(ledger.snapshot.currentEstimatedByteCount) == baseline
+            else { throw failure }
+        } else {
+            let bytes = 48 << 20
+            pressureLease = try ledger.admit(ResourceResidencyEstimate(logicalByteCount: bytes,
+                estimatedByteCount: bytes)!, to: .resident)
+        }
+        guard let observation = monitor?.observe(), observation.decision.status == .pressureDetected,
+              !useDevicePressure || (observation.residency.currentEstimatedByteCount == Int(ledgerBase)
+                  && observation.residency.liveLeaseCount == leaseBase),
+              !useDevicePressure || (observation.residency.metalDeviceAllocationBytes.map { $0 >= metalBase + (12 << 20) } ?? false),
+              observation.decision.priority == (useDevicePressure ? .critical : .warning),
+              observation.decision.activeSignals == (useDevicePressure ? .metalAllocation : .engineEstimate),
+              observation.decision.missingSignals.isEmpty else { throw failure }
+        metalHigh = observation.residency.metalDeviceAllocationBytes ?? 0
+        controls.setPressureDecision(observation.decision, maximumAgeNanoseconds: 60_000_000_000)
     } else {
         update(.warning)
     }
     for _ in 0..<31 { try draw(.balanced) }
     Thread.sleep(forTimeInterval: AdaptiveResolution.minimumDwellSeconds)
     try draw(.balanced)
-    if useMonitor {
-        guard let pressureLease, ledger.release(pressureLease), let decision = monitor?.sample(),
-              decision.status == .withinBudget else { throw failure }
+    if useMonitor || useDevicePressure {
+        let decision: ResourcePressurePolicy.Decision
+        if useDevicePressure {
+            guard UInt64(ledger.snapshot.currentEstimatedByteCount) == ledgerBase,
+                  ledger.snapshot.liveLeaseCount == leaseBase else { throw failure }
+            let start = withExtendedLifetime(pressureBuffer) { ContinuousClock.now }
+            let deadline = start + .seconds(2)
+            pressureBuffer = nil
+            while UInt64(renderer.device.currentAllocatedSize) > metalBase + (4 << 20) {
+                guard ContinuousClock.now < deadline else { throw failure }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            guard let observation = monitor?.observe() else { throw failure }
+            let sampledAt = ContinuousClock.now
+            guard sampledAt <= deadline, observation.decision.status == .withinBudget,
+                  observation.residency.currentEstimatedByteCount == Int(ledgerBase),
+                  observation.residency.liveLeaseCount == leaseBase,
+                  observation.residency.metalDeviceAllocationBytes.map({ $0 <= metalBase + (4 << 20) }) == true
+            else { throw failure }
+            print("Metal allocation bytes baseline", metalBase, "pressure", metalHigh,
+                  "recovered", observation.residency.metalDeviceAllocationBytes!,
+                  "recovery", start.duration(to: sampledAt), "ledger bytes", ledgerBase)
+            decision = observation.decision
+        } else {
+            guard let pressureLease, ledger.release(pressureLease), let sample = monitor?.sample(),
+                  sample.status == .withinBudget else { throw failure }
+            decision = sample
+        }
         controls.setPressureDecision(decision, maximumAgeNanoseconds: 60_000_000_000)
         monitor?.stop()
     } else {
@@ -404,7 +457,8 @@ private func verifyPressureGate(renderer: SceneSnapshotRenderer, ledger: Resourc
     }
     for _ in 0..<29 { try draw(.balanced) }
     try draw(.quality)
-    print(useMonitor ? "Native monitor reservation warning and recovery passed, presented 0" :
+    print(useDevicePressure ? "Native monitor Metal allocation critical and recovery passed, presented 0" :
+          useMonitor ? "Native monitor reservation warning and recovery passed, presented 0" :
           "Scripted warning retained balanced tier, fresh normal restored quality, presented 0")
 }
 

@@ -680,6 +680,15 @@ above the lab warning threshold. The check requires that signal alone to
 explain the warning, then releases the reservation and samples recovery.
 Its thresholds are specific to this test and do not simulate OS pressure.
 
+The separate `--pressure-device` option holds the ledger constant and retains
+a 16 MiB shared Metal buffer. Relative to the balanced-tier device allocation
+baseline, its low, warning and critical thresholds are 4, 8 and 12 MiB. The
+check requires the Metal allocation signal alone to reach critical, holds the
+balanced tier through 32 draws, releases the buffer, and allows at most two
+seconds to return to or below low water before recovering to quality. It verifies
+zero outstanding ledger leases after teardown. These are controlled test
+thresholds, not operating-system pressure or physical presentation evidence.
+
 Run the release lab offscreen on a MetalFX spatial device.
 
 ```sh
