@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGING_SCRIPTS = ROOT / "Samples" / "PinnedScene" / "Scripts"
 sys.path.insert(0, str(PACKAGING_SCRIPTS))
 
+import phase_runner  # noqa: E402
 from phase_runner import PhaseError, PhaseTimeout, positive_seconds, run_phase  # noqa: E402
 
 
@@ -181,56 +182,69 @@ class PinnedScenePackagingTests(unittest.TestCase):
 
     def test_deadline_stops_a_real_stalled_child_and_reports_the_phase(self):
         with tempfile.TemporaryDirectory() as temporary:
-            pid_file = Path(temporary) / "child.pid"
-            child = (
-                "import os,pathlib,sys,time; "
-                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
-                "time.sleep(30)"
-            )
+            spawned = []
+            popen = subprocess.Popen
+            def track(*args, **kwargs):
+                self.assertTrue(kwargs.get("start_new_session"))
+                spawned.append(popen(*args, **kwargs))
+                return spawned[-1]
             started = time.monotonic()
-            with self.assertRaises(PhaseTimeout) as raised:
-                run_phase(
-                    "mock release build",
-                    [sys.executable, "-c", child, pid_file],
-                    cwd=temporary,
-                    timeout=0.1,
-                )
-            elapsed = time.monotonic() - started
-
-            child_pid = int(pid_file.read_text(encoding="utf-8"))
-            self.assertLess(elapsed, 2.0)
-            self.assertEqual(raised.exception.phase, "mock release build")
-            self.assertIn("cwd=", str(raised.exception))
-            self.assertIn("command=", str(raised.exception))
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child_pid, 0)
+            try:
+                with patch.object(phase_runner.subprocess, "Popen", side_effect=track):
+                    with self.assertRaises(PhaseTimeout) as raised:
+                        run_phase("mock release build", ["/bin/sleep", "30"], cwd=temporary, timeout=0.1)
+                elapsed = time.monotonic() - started
+                self.assertEqual(len(spawned), 1)
+                self.assertLess(elapsed, 2.0)
+                self.assertEqual(raised.exception.phase, "mock release build")
+                self.assertIn("cwd=", str(raised.exception))
+                self.assertIn("command=", str(raised.exception))
+                self.assertIn(spawned[0].returncode, (-signal.SIGTERM, -signal.SIGKILL))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(spawned[0].pid, 0)
+            finally:
+                for process in spawned:
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
 
     def test_timed_out_build_does_not_create_a_package_destination(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             output = root / "new-app"
-            pid_file = root / "child.pid"
-            child = (
-                "import os,pathlib,sys,time; "
-                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
-                "time.sleep(30)"
-            )
+            spawned = []
+            popen = subprocess.Popen
+            def track(*args, **kwargs):
+                self.assertTrue(kwargs.get("start_new_session"))
+                spawned.append(popen(*args, **kwargs))
+                return spawned[-1]
 
             def stalled_build(phase, command, *, cwd, timeout, **kwargs):
-                return run_phase(
-                    "release build",
-                    [sys.executable, "-c", child, pid_file],
-                    cwd=cwd,
-                    timeout=0.1,
-                )
+                self.assertEqual(phase, "release build")
+                self.assertEqual(timeout, 0.1)
+                return run_phase(phase, ["/bin/sleep", "30"], cwd=cwd, timeout=timeout)
 
-            with patch.object(PACKAGER, "run_phase", side_effect=stalled_build):
-                with self.assertRaises(PhaseTimeout):
-                    PACKAGER.package_app(output, build_timeout=0.1)
-
-            self.assertFalse(output.exists())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(int(pid_file.read_text(encoding="utf-8")), 0)
+            try:
+                with patch.object(PACKAGER, "run_phase", side_effect=stalled_build), \
+                     patch.object(phase_runner.subprocess, "Popen", side_effect=track):
+                    with self.assertRaises(PhaseTimeout):
+                        PACKAGER.package_app(output, build_timeout=0.1)
+                self.assertFalse(output.exists())
+                self.assertEqual(len(spawned), 1)
+                self.assertIn(spawned[0].returncode, (-signal.SIGTERM, -signal.SIGKILL))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(spawned[0].pid, 0)
+            finally:
+                for process in spawned:
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
 
     def test_keyboard_interrupt_stops_a_real_stalled_child(self):
         with tempfile.TemporaryDirectory() as temporary:
