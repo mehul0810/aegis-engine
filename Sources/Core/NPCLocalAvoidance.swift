@@ -64,7 +64,7 @@ public enum NPCLocalAvoidance {
                 let offset = other.position - position
                 let relative = other.velocity - candidate
                 let relativeSquared = simd_length_squared(relative)
-                let time = relativeSquared > 1e-12 ? min(horizon, max(0, -simd_dot(offset, relative) / relativeSquared)) : 0
+                let time = relativeSquared > 0 ? min(horizon, max(0, -simd_dot(offset, relative) / relativeSquared)) : 0
                 let closest = offset + relative * time
                 let clearance = radius + other.radius
                 if simd_length_squared(closest) < clearance * clearance {
