@@ -50,6 +50,25 @@ public final class SceneTraceRenderer {
     private var geometry: Geometry?
     private var history: History?
 
+    /// Package diagnostics only. The guide contains view-local hit position in
+    /// XYZ and an internal hit tag in W. Opaque hits use a one-based primitive
+    /// ordinal; a sheet crossing adds 32,768. Nonpositive W represents a miss
+    /// or mixed coverage. Tags are not stable public identities.
+    /// Call serially after a successful render; a failed render invalidates it.
+    /// Bound the optional readback to at most 8 MiB of element payload before allocating.
+    package func copyLastPrimaryHitGuide(maximumPixels: Int) throws -> [SIMD4<Float>] {
+        let maximumDiagnosticPixels = 524_288
+        guard (1...maximumDiagnosticPixels).contains(maximumPixels),
+              width <= maximumPixels / height else { throw SceneSnapshotRendererError.invalidBudget }
+        guard let history else { throw SceneSnapshotRendererError.invalidView }
+        var output = [SIMD4<Float>](repeating: .zero, count: width * height)
+        output.withUnsafeMutableBytes {
+            hits[history.slot].getBytes($0.baseAddress!, bytesPerRow: width * MemoryLayout<SIMD4<Float>>.stride,
+                                       from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        }
+        return output
+    }
+
     /// Native 4K reserves full-size guides for serial offline comparisons.
     /// Opacity is straight alpha per registered mesh. Recreate to change it.
     public convenience init(device: any MTLDevice, meshes: [SceneRenderMesh], width: Int, height: Int,

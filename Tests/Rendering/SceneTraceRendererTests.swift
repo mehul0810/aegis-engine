@@ -63,6 +63,48 @@ final class SceneTraceRendererTests: XCTestCase {
         }
     }
 
+    func testPrimaryHitGuideIsBoundedAndRejectsStaleFrames() throws {
+        let renderer = try renderer(metallic: 0)
+        XCTAssertThrowsError(try renderer.copyLastPrimaryHitGuide(maximumPixels: side * side)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidView)
+        }
+        _ = try renderer.render(scene(1, emitter: false), viewID: id(1), cameraCutEpoch: 0, seed: 0,
+                                diffuse: false, reflections: false)
+        XCTAssertThrowsError(try renderer.copyLastPrimaryHitGuide(maximumPixels: side * side - 1)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidBudget)
+        }
+        XCTAssertThrowsError(try renderer.copyLastPrimaryHitGuide(maximumPixels: 524_289)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidBudget)
+        }
+        let guide = try renderer.copyLastPrimaryHitGuide(maximumPixels: side * side)
+        XCTAssertEqual(guide.count, side * side)
+        XCTAssertEqual(guide[(side / 2) * side + side / 2].w, 1)
+        XCTAssertEqual(guide[(side / 2) * side + side / 2].z, -2, accuracy: 0.0001)
+        XCTAssertThrowsError(try renderer.render(scene(2, emitter: false), viewID: id(999),
+            cameraCutEpoch: 0, seed: 0, diffuse: false, reflections: false))
+        XCTAssertThrowsError(try renderer.copyLastPrimaryHitGuide(maximumPixels: side * side)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidView)
+        }
+        _ = try renderer.render(scene(3, emitter: false), viewID: id(1), cameraCutEpoch: 1, seed: 0,
+                                diffuse: false, reflections: false)
+        XCTAssertEqual(try renderer.copyLastPrimaryHitGuide(maximumPixels: side * side), guide)
+    }
+
+    func testPrimaryHitGuideTracksOverlapMissAndRecovery() throws {
+        let renderer = try renderer(metallic: 0)
+        _ = try renderer.render(scene(1, revealX: 0), viewID: id(1), cameraCutEpoch: 0, seed: 0,
+                                diffuse: false, reflections: false)
+        let overlap = try renderer.copyLastPrimaryHitGuide(maximumPixels: side * side)
+        XCTAssertEqual(overlap[(side / 2) * side + side / 2].w, 1)
+        XCTAssertEqual(overlap[(side / 2) * side].w, 2)
+        _ = try renderer.render(scene(2, revealX: 40), viewID: id(1), cameraCutEpoch: 1, seed: 0,
+                                diffuse: false, reflections: false)
+        XCTAssertTrue(try renderer.copyLastPrimaryHitGuide(maximumPixels: side * side).allSatisfy { $0.w == 0 })
+        _ = try renderer.render(scene(3, revealX: 0), viewID: id(1), cameraCutEpoch: 2, seed: 0,
+                                diffuse: false, reflections: false)
+        XCTAssertEqual(try renderer.copyLastPrimaryHitGuide(maximumPixels: side * side), overlap)
+    }
+
     func testExtendedTraversalFindsLastLeafAndRecoversAfterExcessTriangle() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         // Only the last primitive of the last full mesh intersects the camera.

@@ -511,6 +511,13 @@ both. A high or low contribution is therefore not a geometric visibility
 verdict. The result is neither an independently authored photographic
 reference nor evidence of visual quality, presentation or release readiness.
 
+The report separately audits a fixed 50-pixel grid with a bounded CPU triangle
+query, trace hit guide and stored raster depth. It excludes ambiguous edges,
+ties, endpoints, skin receivers, out-of-range lights and backfaces, then
+reports open and covered geometric segments. Depth-consistent samples do not
+prove raster primitive identity, and these 50 samples are not the full-image
+signal categories. See [ADR 0263](../adr/0263-bounded-primary-hit-audit.md).
+
 The repeatability and malformed-argument controls can be run explicitly:
 
 ```sh

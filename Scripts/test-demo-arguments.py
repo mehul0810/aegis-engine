@@ -549,6 +549,7 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(report["schemaVersion"], 1)
             self.assertEqual(report["scope"], "reduced-house-contribution-signal-preflight")
             self.assertIn("not a visibility or quality verdict", report["interpretation"])
+            self.assertIn("does not prove raster primitive identity", report["geometryInterpretation"])
             self.assertEqual((report["width"], report["height"]), (320, 180))
             self.assertEqual((report["linearLitThreshold"], report["linearDarkThreshold"],
                               report["proxyLitFraction"], report["proxyDarkFraction"],
@@ -574,6 +575,16 @@ class DemoArgumentsTest(unittest.TestCase):
                 low = counts["referenceLowProxyRetained"] + counts["referenceLowProxySuppressed"]
                 expected = "both" if high and low else "high-only" if high else "low-only" if low else "none"
                 self.assertEqual(view["signalBands"], expected)
+                geometry = view["geometrySamples"]
+                primary = ("primaryMiss", "primaryAmbiguous", "guideUnavailable", "depthOrGuideUnconfirmed", "primaryDepthConsistent")
+                outcomes = ("skinExcluded", "lightOutOfRange", "backface", "endpointAmbiguous",
+                            "shadowAmbiguous", "segmentOpen", "segmentCovered")
+                self.assertEqual(set(geometry), set(primary + outcomes))
+                self.assertTrue(all(isinstance(value, int) and value >= 0 for value in geometry.values()))
+                self.assertEqual(sum(geometry[k] for k in primary), 50)
+                self.assertEqual(sum(geometry[k] for k in outcomes), geometry["primaryDepthConsistent"])
+                expectedCoverage = "open-and-covered" if geometry["segmentOpen"] and geometry["segmentCovered"] else "insufficient"
+                self.assertEqual(view["geometryCoverage"], expectedCoverage)
             ground = report["views"][0]["counts"]
             self.assertGreater(ground["referenceHighProxyRetained"] + ground["referenceHighProxySuppressed"], 0,
                                "same-floor control has no measurable trace contribution")
