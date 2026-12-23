@@ -3,7 +3,7 @@ import Darwin
 import Metal
 import MetalFX
 
-/// One serial, opaque HDR view. The caller can encode native UI after the resolve,
+/// One opaque HDR view encoded on a single thread. The caller can encode native UI after the resolve,
 /// then submit or abandon the frame. Use a dedicated frame for meaningful GPU timing.
 public final class AdaptiveSceneResolution {
     public enum Failure: Error, Equatable {
@@ -26,9 +26,19 @@ public final class AdaptiveSceneResolution {
     private let tone: ToneMapPass
     private let supported: Bool
     private var policy: AdaptiveResolution
-    private var native: Targets?
-    private var scaled: Targets?
-    private var previous: SceneSnapshotFrame.Observation?
+    private enum Feedback { case active, reportOnly, stale }
+
+    private struct Submission {
+        let observation: SceneSnapshotFrame.Observation
+        let output: ObjectIdentifier
+        var feedback: Feedback
+    }
+
+    private let capacity: Int
+    private var nextSlot = 0
+    private var pending: [Submission] = []
+    private var native: [Targets] = []
+    private var scaled: [Targets] = []
     private var denied = false
 
     public convenience init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
@@ -37,12 +47,25 @@ public final class AdaptiveSceneResolution {
                       minimumScale: .half, style: style)
     }
 
-    public init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
+    public convenience init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
                 budgetMilliseconds: Double, minimumScale: AdaptiveResolution.MinimumScale,
                 style: ToneMapPass.Style = .reference) throws {
-        guard renderer.colorPixelFormat == ToneMapPass.sceneFormat,
+        try self.init(renderer: renderer, ledger: ledger, budgetMilliseconds: budgetMilliseconds,
+                      maximumFramesInFlight: 1, minimumScale: minimumScale, style: style)
+    }
+
+    /// Preflight a full set of private attachments per generation. Submit each
+    /// frame before encoding the next and use distinct, nonaliasing destinations.
+    public init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
+                budgetMilliseconds: Double, maximumFramesInFlight: Int,
+                minimumScale: AdaptiveResolution.MinimumScale = .half,
+                style: ToneMapPass.Style = .reference) throws {
+        guard (1...SceneSnapshotRenderer.framesInFlight).contains(maximumFramesInFlight),
+              renderer.colorPixelFormat == ToneMapPass.sceneFormat,
               let policy = AdaptiveResolution(budgetMilliseconds: budgetMilliseconds, minimumScale: minimumScale)
         else { throw Failure.invalidConfiguration }
+        capacity = maximumFramesInFlight
+        pending.reserveCapacity(capacity)
         self.renderer = renderer
         self.ledger = ledger
         self.policy = policy
@@ -62,51 +85,67 @@ public final class AdaptiveSceneResolution {
               output.usage.contains(.renderTarget), output.storageMode != .memoryless,
               (1...4096).contains(size.x), (1...4096).contains(size.y),
               size.x * size.y <= 8_388_608 else { throw Failure.invalidOutput }
-        var elapsed: Double?
-        var restart = reset || native?.size != size
-        if let last = previous {
-            if last.wasAbandoned || last.status == .error {
+        // Consume only a completed prefix, in submission order. Until encoding
+        // succeeds, a failed resize or invalid view must leave feedback untouched.
+        let destination = ObjectIdentifier(output)
+        var retired = 0
+        var restart = reset || native.first?.size != size
+        for entry in pending {
+            let observation = entry.observation
+            let status = observation.status
+            if observation.wasAbandoned || status == .error {
                 restart = true
-                self.scaled = nil
-            } else {
-                guard last.status == .completed else { throw Failure.busy }
-                let start = last.gpuStartTime, end = last.gpuEndTime
-                if !restart, start > 0, end > start, end.isFinite { elapsed = (end - start) * 1000 }
+            } else if status != .completed {
+                break
+            }
+            retired += 1
+        }
+        let active = pending.dropFirst(retired)
+        guard active.count < capacity,
+              active.allSatisfy({ $0.output != destination && $0.observation.status != .notEnqueued })
+        else { throw Failure.busy }
+        try frame.validateEncoding(for: renderer)
+        func generation(_ input: SIMD2<Int>) throws -> [Targets] {
+            try (0..<capacity).map { _ in
+                try Targets(renderer.device, input, output: size, ledger: ledger)
             }
         }
-        try frame.validateEncoding(for: renderer)
-        // Stage the whole decision. A rejected snapshot must not evict a working size.
-        let nextNative: Targets
-        if let native, native.size == size {
-            nextNative = native
-        } else {
-            nextNative = try Targets(renderer.device, size, output: size, ledger: ledger)
-        }
+        let nextNative = native.first?.size == size ? native : try generation(size)
         var policy = self.policy
         var denied = self.denied
-        var scaled = self.scaled
-        if restart {
-            policy.reset()
-            denied = false
-            scaled = nil
-        }
         let available = supported && spatialEnabled
-        if let input = policy.input(width: size.x, height: size.y, spatialAvailable: available,
-                                    previousGPUTimeMS: elapsed, allowIncrease: allowIncrease) {
-            if scaled?.size != input {
-                do {
-                    scaled = try Targets(renderer.device, input, output: size, ledger: ledger)
-                } catch {
-                    policy.rejectScaler()
-                    denied = true
-                    scaled = nil
-                }
-            }
-        } else {
-            scaled = nil
+        var elapsed: Double?
+        var requested = scaled.first?.size
+        if !restart, let last = pending.prefix(retired).last, last.feedback != .stale {
+            elapsed = Self.duration(last.observation)
         }
-        let targets = scaled ?? nextNative
-        let mode: Mode = denied ? .denied : !available ? .unavailable : scaled == nil ? .native : .spatial
+        if restart || !available {
+            if restart {
+                policy.reset()
+                denied = false
+            }
+            requested = policy.input(width: size.x, height: size.y, spatialAvailable: available,
+                                     previousGPUTimeMS: nil)
+        } else {
+            for entry in pending.prefix(retired) where entry.feedback == .active {
+                elapsed = Self.duration(entry.observation)
+                requested = policy.input(width: size.x, height: size.y, spatialAvailable: true,
+                                         previousGPUTimeMS: elapsed, allowIncrease: allowIncrease)
+                // Further samples describe the old workload, even if already complete.
+                if requested != scaled.first?.size { break }
+            }
+        }
+        var nextScaled: [Targets] = []
+        if let requested {
+            do {
+                nextScaled = requested == scaled.first?.size ? scaled : try generation(requested)
+            } catch {
+                policy.rejectScaler()
+                denied = true
+            }
+        }
+        let targets = nextScaled.isEmpty ? nextNative[nextSlot] : nextScaled[nextSlot]
+        let mode: Mode = denied ? .denied : !available ? .unavailable : nextScaled.isEmpty ? .native : .spatial
         try renderer.encode(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: targets.pass, frame: frame)
         do {
             try frame.resolveAdaptiveScene(owner: targets, input: targets.color, scaler: targets.scaler,
@@ -115,19 +154,34 @@ public final class AdaptiveSceneResolution {
             frame.abandon()
             // A scaler referenced by an abandoned command must never be reused.
             if targets.scaler != nil {
-                self.scaled = nil
+                self.scaled = []
                 self.policy.rejectScaler()
                 self.denied = true
-                previous = nil
+                discardTimings()
             }
             throw error
         }
         self.native = nextNative
-        self.scaled = scaled
+        pending.removeFirst(retired)
+        if restart || !available || nextScaled.first?.size != scaled.first?.size {
+            discardTimings()
+        }
+        self.scaled = nextScaled
         self.policy = policy
         self.denied = denied
-        previous = frame.observation
+        pending.append(Submission(observation: frame.observation, output: destination,
+                                  feedback: available && !denied ? .active : .reportOnly))
+        nextSlot = (nextSlot + 1) % capacity
         return Decision(input: targets.size, output: size, mode: mode, previousGPUTimeMS: elapsed)
+    }
+
+    private static func duration(_ observation: SceneSnapshotFrame.Observation) -> Double? {
+        let start = observation.gpuStartTime, end = observation.gpuEndTime
+        return start > 0 && end > start && end.isFinite ? (end - start) * 1000 : nil
+    }
+
+    private func discardTimings() {
+        for index in pending.indices { pending[index].feedback = .stale }
     }
 
     private final class Targets {

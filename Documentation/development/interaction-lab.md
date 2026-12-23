@@ -644,3 +644,20 @@ GPU quantiles cover only the 16 paired spatial frames and their native
 references. They include cold transitions. This is a short serial test
 with forced load decisions. It measures neither sustained adaptation nor
 physical presentation. No generic device fallback is scored as a spatial pass.
+
+### Overlapping 4K submissions
+
+Append `--overlap` to the paired 4K command. After the serial comparison
+drains, the lab replays the same snapshots in 12 pairs. Each pair uses
+two distinct outputs and a shared event that opens only after both frames
+have been submitted. Both must still be pending before release. The lab
+compares all 24 full BGRA image digests against the corresponding serial
+results, including the cut and both resolution transitions.
+
+This second phase has a separate 640 MiB ledger limit and requires zero
+outstanding leases at teardown. It includes the renderer, double-buffered
+native and spatial targets, both outputs and a shared readback buffer.
+Opaque driver and MetalFX costs are outside this estimate. The event wait
+artificially delays work. Only the serial phase reports GPU timings.
+Overlapping submissions do not prove simultaneous GPU execution, a speedup
+or any fresh presentations.

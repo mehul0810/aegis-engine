@@ -1,4 +1,4 @@
-# ADR 0258 — Adapt one serial snapshot view before tone mapping
+# ADR 0258 — Adapt one snapshot view before tone mapping
 
 ## Decision
 
@@ -7,13 +7,13 @@ its HDR `SceneSnapshotRenderer`, shared residency ledger and a positive
 GPU budget in milliseconds. The game owns the sRGB output and the frame.
 Call `encode` with one snapshot and view, encode native overlays, then
 submit. Abandon a failed frame. Use one instance per view on one render
-thread. The adapter refuses overlap without waiting. The existing direct
+thread. Existing initializers allow one frame at a time. The existing direct
 and temporal renderers are unchanged.
 
 The output must be a single-sample BGRA8 sRGB render target, at most
 4096 pixels per axis and 8,388,608 pixels total. The existing
-`AdaptiveResolution` policy uses only the previous completed command's
-GPU interval. Keep unrelated GPU work and waits off that command.
+`AdaptiveResolution` policy uses completed command GPU intervals in
+submission order. Keep unrelated GPU work and waits off that command.
 Missing timings break streaks. Four over-budget intervals reduce both
 dimensions to 75% then 50% when divisible by four. Other even extents
 step directly to half. Odd extents stay native. Games that need a higher
@@ -32,6 +32,29 @@ The frame retains the selected generation through completion or abandonment.
 The adapter observes submission resources without keeping dropped frame
 wrappers alive. The ledger excludes MetalFX private scratch, driver overhead
 and caller-owned output. Track these separately in hardware measurements.
+
+## Optional overlapping submissions
+
+Set `maximumFramesInFlight` to 1, 2 or 3. Match this to the renderer’s
+available transform slots and the caller's memory allowance. Each generation
+allocates a separate color, depth and, for spatial rendering, scaler and
+resolve texture per slot. The whole generation must fit before switching.
+A native allocation error preserves the last usable generation. A spatial
+denial falls back to the already allocated native generation.
+
+Submit each frame before encoding another. Supply distinct, nonaliasing
+output textures for outstanding submissions. The adapter rejects reuse of
+the same texture object, an unsubmitted predecessor or a full queue with
+`busy` without waiting. It cannot detect overlapping backing allocations
+through different texture views. Keep outputs alive through their last use.
+
+No available completion leaves the current scale unchanged. A completed
+command without usable timing breaks the streak. A decision reports the
+last interval considered or nil when none is available. After a scale
+change, resize or camera cut, discard outstanding old timings while the
+submissions retain their resources. Each interval can affect at most one
+successful decision. The adapter does not require the caller to keep a
+submitted frame wrapper alive.
 
 ## Limits
 

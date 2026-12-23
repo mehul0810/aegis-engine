@@ -617,6 +617,100 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         _ = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [mesh])
     }
 
+    func testAdaptiveOverlapBoundsRetirementAndCutFeedback() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let event = device.makeSharedEvent(),
+              MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        else { throw XCTSkip("Metal shared events and spatial scaling required") }
+        defer { if event.signaledValue < 1 { event.signaledValue = 1 } }
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
+            meshes: [SceneRenderMesh(identifier: identifier(3), mesh: makeQuad(color: [1, 0, 0]))])
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: 16 << 20, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: 16 << 20, maximumTotalLogicalBytes: 16 << 20, maximumLiveLeaseCount: 16)))
+        let snapshot = makeSnapshot(views: [makeView(1)], instances: [makeInstance(2, mesh: 3, x: 0, mask: 1)])
+        let outputs = try [256, 256, 128, 128].map { size in
+            try XCTUnwrap(makeTarget(device: device, format: ToneMapPass.outputFormat, size: size))
+        }
+        for capacity in [0, 4, Int.max] {
+            XCTAssertThrowsError(try AdaptiveSceneResolution(renderer: renderer, ledger: ledger,
+                budgetMilliseconds: 1, maximumFramesInFlight: capacity))
+        }
+        let view = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger,
+            budgetMilliseconds: 0.000001, maximumFramesInFlight: 3)
+        func encode(_ frame: SceneSnapshotFrame, _ index: Int) throws -> AdaptiveSceneResolution.Decision {
+            try view.encode(snapshot: snapshot, viewIdentifier: identifier(1), output: outputs[index], frame: frame)
+        }
+        func busy(_ index: Int) throws {
+            let unused = try renderer.beginFrame()
+            XCTAssertThrowsError(try encode(unused, index)) {
+                XCTAssertEqual($0 as? AdaptiveSceneResolution.Failure, .busy)
+            }
+        }
+        let first = try renderer.beginFrame()
+        try first.wait(for: event, value: 1)
+        XCTAssertNil(try encode(first, 0).previousGPUTimeMS)
+        try busy(1) // unsubmitted predecessor
+        try first.submit()
+        try busy(0) // still writing this output
+        let second = try renderer.beginFrame()
+        try second.wait(for: event, value: 1)
+        XCTAssertNil(try encode(second, 1).previousGPUTimeMS)
+        try second.submit()
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 6)
+        // Leave room for only part of a replacement generation.
+        let charge = try XCTUnwrap(ResourceResidencyEstimate(logicalByteCount: 1, estimatedByteCount: 1))
+        let pressure = try (0..<6).map { _ in try ledger.admit(charge, to: .resident) }
+        let third = try renderer.beginFrame()
+        try third.wait(for: event, value: 1)
+        XCTAssertThrowsError(try encode(third, 2)) { XCTAssertTrue($0 is ResourceResidencyBudgetError) }
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 12)
+        for lease in pressure { XCTAssertTrue(ledger.release(lease)) }
+        XCTAssertNil(try encode(third, 2).previousGPUTimeMS)
+        try third.submit()
+        try busy(3) // all slots occupied, including two old-size submissions
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 10)
+        event.signaledValue = 1
+        for frame in [first, second, third] {
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed)
+        }
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 6)
+        // Only the third completion belongs to the current size.
+        for sample in 1...4 {
+            let frame = try renderer.beginFrame()
+            let decision = try encode(frame, 2)
+            XCTAssertNotNil(decision.previousGPUTimeMS)
+            XCTAssertEqual(decision.mode, sample == 4 ? .spatial : .native)
+            try frame.submit()
+            try frame.waitUntilCompleted()
+        }
+
+        // Hold the new camera's first frame until the previous camera completes.
+        defer { event.signaledValue = 3 }
+        let old = try renderer.beginFrame()
+        try old.wait(for: event, value: 2)
+        _ = try encode(old, 2)
+        try old.submit()
+        let cut = try renderer.beginFrame()
+        try cut.wait(for: event, value: 3)
+        _ = try view.encode(snapshot: snapshot, viewIdentifier: identifier(1), output: outputs[3],
+                            frame: cut, reset: true)
+        try cut.submit()
+        event.signaledValue = 2
+        try old.waitUntilCompleted()
+        XCTAssertEqual(old.status, .completed)
+        XCTAssertGreaterThan(old.gpuStartTime, 0)
+        XCTAssertGreaterThan(old.gpuEndTime, old.gpuStartTime)
+        let after = try renderer.beginFrame()
+        XCTAssertNil(try encode(after, 2).previousGPUTimeMS)
+        try after.submit()
+        event.signaledValue = 3
+        try cut.waitUntilCompleted()
+        try after.waitUntilCompleted()
+        XCTAssertEqual(after.status, .completed)
+    }
+
     func testAdaptiveTargetsFollowSubmissionAndDroppedFrame() throws {
         guard let device = MTLCreateSystemDefaultDevice(), let event = device.makeSharedEvent()
         else { throw XCTSkip("Metal shared events unavailable") }

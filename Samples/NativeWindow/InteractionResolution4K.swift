@@ -8,7 +8,7 @@ import MetalFX
 /// Compare the same immutable boarding snapshots before and after a camera cut.
 /// Submit readback separately so it cannot drive the resolution policy.
 @MainActor
-func verifyInteractionResolution4K() throws {
+func verifyInteractionResolution4K(overlap: Bool = false) throws {
     let failure = InteractionSimulation.Failure.verificationFailed
     let cap = 512 << 20
     guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device),
@@ -19,6 +19,7 @@ func verifyInteractionResolution4K() throws {
     else { throw RenderError.badCommand("4K comparison requires MetalFX spatial support") }
     let ledger = ResourceResidencyBudget(limits: limits)
 
+    var digests = [SHA256.Digest]()
     func compare() throws {
         let route = try SnapshotInteractionLab.driveReplay(controller: false, doors: true)
         guard let cut = route.firstIndex(where: { $0.driving }), cut >= 12, cut + 12 <= route.count
@@ -96,6 +97,7 @@ func verifyInteractionResolution4K() throws {
                 let digest = hash.finalize()
                 guard previous != digest else { throw RenderError.badCommand("Repeated 4K output at \(offset)") }
                 previous = digest
+                digests.append(digest)
                 if !scale {
                     guard memcmp(a, b, bytes) == 0 else { throw failure }
                     return
@@ -130,4 +132,100 @@ func verifyInteractionResolution4K() throws {
     try compare()
     guard ledger.snapshot.liveLeaseCount == 0 else { throw failure }
     print(device.name, "peak ledger estimate", ledger.snapshot.peakEstimatedByteCount, "outstanding leases 0")
+    if overlap { try verifyOverlappingBoarding(device, serial: digests) }
+}
+
+/// Two submissions must coexist before either can finish. Gate time is
+/// deliberately unrepresentative, so report only parity and resource bounds.
+@MainActor
+private func verifyOverlappingBoarding(_ device: any MTLDevice, serial: [SHA256.Digest]) throws {
+    let failure = InteractionSimulation.Failure.verificationFailed
+    let cap = 640 << 20
+    guard serial.count == 24, let event = device.makeSharedEvent(),
+          let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
+              maximumStagingEstimatedBytes: cap, maximumResidentEstimatedBytes: cap,
+              maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: cap,
+              maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 16)
+    else { throw failure }
+    let ledger = ResourceResidencyBudget(limits: limits)
+    func replay() throws {
+        let route = try SnapshotInteractionLab.driveReplay(controller: false, doors: true)
+        guard let cut = route.firstIndex(where: { $0.driving }), cut >= 12, cut + 12 <= route.count
+        else { throw failure }
+        let scene = try VehicleTripScene(doors: true)
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: scene.meshes,
+            budget: HomeScene.limits().rendererBudget, sharedBudget: ledger)
+        let adaptive = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger,
+            budgetMilliseconds: 0.000001, maximumFramesInFlight: 2, minimumScale: .threeQuarters)
+        let size = SIMD2(3840, 2160), bytes = size.x * size.y * 4
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.outputFormat,
+            width: size.x, height: size.y, mipmapped: false)
+        desc.storageMode = .private
+        desc.usage = .renderTarget
+        let estimate = max(bytes, device.heapTextureSizeAndAlign(descriptor: desc).size)
+        guard estimate <= cap / 2,
+              let color = ResourceResidencyEstimate(logicalByteCount: bytes * 2, estimatedByteCount: estimate * 2),
+              let readback = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)
+        else { throw failure }
+        let targetLease = try ledger.admit(color, to: .resident)
+        let copyLease = try ledger.admit(readback, to: .staging)
+        defer { withExtendedLifetime((targetLease, copyLease)) {} }
+        let outputs = try (0..<2).map { _ -> any MTLTexture in
+            guard let texture = device.makeTexture(descriptor: desc), texture.allocatedSize <= estimate
+            else { throw failure }
+            return texture
+        }
+        guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared),
+              buffer.allocatedSize <= bytes else { throw failure }
+        for pair in 0..<12 {
+            try autoreleasepool {
+                let value = UInt64(pair + 1)
+                var frames = [SceneSnapshotFrame]()
+                defer {
+                    if event.signaledValue < value { event.signaledValue = value }
+                    for frame in frames { frame.abandon() }
+                }
+                for slot in 0..<2 {
+                    let offset = pair * 2 + slot - 12
+                    let index = cut + offset
+                    guard let snapshot = scene.snapshot(route[index], aspect: 16.0 / 9, frame: UInt64(index + 1),
+                                                        cabin: offset >= 0) else { throw failure }
+                    let frame = try renderer.beginFrame()
+                    frames.append(frame)
+                    try frame.wait(for: event, value: value)
+                    let decision = try adaptive.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
+                        output: outputs[slot], frame: frame, reset: offset == -12 || offset == 0)
+                    let reduced = pair % 6 >= 2
+                    guard decision.input == (reduced ? SIMD2(2880, 1620) : size),
+                          decision.mode == (reduced ? .spatial : .native) else { throw failure }
+                    try frame.submit()
+                }
+                guard frames.allSatisfy({ $0.status != .completed && $0.status != .error }) else { throw failure }
+                event.signaledValue = value
+                for (slot, frame) in frames.enumerated() {
+                    try frame.waitUntilCompleted()
+                    guard frame.status == .completed else { throw failure }
+                    let copy = try renderer.beginFrame()
+                    try copy.withBlitCommandEncoder { blit in
+                        blit.copy(from: outputs[slot], sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+                            sourceSize: .init(width: size.x, height: size.y, depth: 1),
+                            to: buffer, destinationOffset: 0, destinationBytesPerRow: size.x * 4,
+                            destinationBytesPerImage: bytes)
+                    }
+                    try copy.submit()
+                    try copy.waitUntilCompleted()
+                    guard copy.status == .completed else { throw failure }
+                    var hash = SHA256()
+                    hash.update(bufferPointer: UnsafeRawBufferPointer(start: buffer.contents(), count: bytes))
+                    guard hash.finalize() == serial[pair * 2 + slot] else {
+                        throw RenderError.badCommand("Overlapping 4K image mismatch at pair \(pair), slot \(slot)")
+                    }
+                }
+            }
+        }
+    }
+    try replay()
+    guard ledger.snapshot.liveLeaseCount == 0 else { throw failure }
+    print("4K offscreen 12 gated pairs, 24 serial matches, presented 0, peak ledger estimate",
+          ledger.snapshot.peakEstimatedByteCount, "outstanding leases 0")
 }
