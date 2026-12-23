@@ -404,6 +404,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             ?? NativeHostStartupFailure(stage: .hostSetup, underlyingError: error)
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        adaptive?.stopPressureSampling()
         let retiringLifecycle = lifecycle
         retiringLifecycle?.stopAdmission()
         input?.stop()
@@ -473,6 +474,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        adaptive?.stopPressureSampling()
         let retiringDriver = driver
         let retiringLifecycle = lifecycle
         retiringLifecycle?.stopAdmission()

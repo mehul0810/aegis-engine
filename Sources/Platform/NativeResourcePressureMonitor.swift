@@ -8,6 +8,7 @@ import Foundation
 /// Sample on a control path. Until the first event, system pressure is unknown.
 /// Use the device initializer for fresh process and Metal readings on every sample.
 public final class NativeResourcePressureMonitor: @unchecked Sendable {
+    func usesBudget(_ candidate: ResourceResidencyBudget) -> Bool { budget === candidate }
     public struct Observation: Sendable {
         public let residency: ResourceResidencyBudgetSnapshot
         public let decision: ResourcePressurePolicy.Decision

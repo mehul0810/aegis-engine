@@ -166,6 +166,14 @@ does not reserve resources or authorize a generation. The shared ledger
 still enforces allocation limits. Callers must supply decisions from the
 appropriate budget and refresh them on their own control path.
 
+`startPressureSampling` optionally refreshes those decisions off the main
+thread using a monitor for the same budget. It admits one read at a time.
+Stopping closes the gate, cancels future reads and prevents restart until
+an in-flight read returns. Late results are discarded. Manual gate changes
+are ignored while sampling is active and are accepted after cancellation.
+The caller owns the monitor and may stop it independently. Host shutdown
+stops sampling before draining frames.
+
 A display mode alone cannot determine the drawable size of a resizable
 window. For an exact 4K route, construct `NativeReconstructedDisplay`
 with the rendering device and intended screen, pass it to the

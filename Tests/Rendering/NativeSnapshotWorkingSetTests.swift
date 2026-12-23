@@ -10,6 +10,53 @@ import XCTest
 
 @MainActor
 final class NativeSnapshotWorkingSetTests: XCTestCase {
+    nonisolated private static func awaitSignal(_ semaphore: DispatchSemaphore) -> Bool {
+        semaphore.wait(timeout: .now() + 1) == .success
+    }
+    func testPressureSamplerDrainsReadBeforeRestart() async throws {
+        let cap = 1024
+        let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
+            maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: cap,
+            maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: cap,
+            maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 4))
+        let budget = ResourceResidencyBudget(limits: limits)
+        let thresholds = try XCTUnwrap(ResourcePressurePolicy.ByteThresholds(lowWaterBytes: 100,
+            warningBytes: 500, criticalBytes: 900))
+        let config = try XCTUnwrap(ResourcePressurePolicy.Configuration(budgetLimits: limits,
+            engineEstimateThresholds: thresholds, maximumOptionalAdmissionEstimatedBytes: 100,
+            maximumResidencyReductionEstimatedBytes: 0, minimumRecoverySamples: 1,
+            recoveryCooldownNanoseconds: 0, observesSystemPressure: false))
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let monitor = NativeResourcePressureMonitor(budget: budget, policy: .init(configuration: config),
+            source: nil, read: { entered.signal(); release.wait(); return (nil, nil) })
+        let controls = try XCTUnwrap(NativeAdaptiveScene(rendererBudget: .standard, sharedBudget: budget,
+                                                          budgetMilliseconds: 16))
+        defer { release.signal(); controls.stopPressureSampling(); monitor.stop() }
+        XCTAssertTrue(controls.startPressureSampling(monitor, intervalNanoseconds: 100_000_000,
+                                                      maximumAgeNanoseconds: 200_000_000))
+        let didEnter = await Task.detached { Self.awaitSignal(entered) }.value
+        XCTAssertTrue(didEnter)
+        controls.stopPressureSampling()
+        XCTAssertFalse(controls.permitsIncrease(at: DispatchTime.now().uptimeNanoseconds))
+        controls.clearPressureGate()
+        XCTAssertTrue(controls.permitsIncrease(at: DispatchTime.now().uptimeNanoseconds))
+        controls.stopPressureSampling()
+        XCTAssertTrue(controls.permitsIncrease(at: DispatchTime.now().uptimeNanoseconds))
+        XCTAssertFalse(controls.startPressureSampling(monitor, intervalNanoseconds: 100_000_000,
+                                                       maximumAgeNanoseconds: 200_000_000))
+        controls.setPressureDecision(nil, maximumAgeNanoseconds: 200_000_000)
+        release.signal()
+        var restarted = false
+        for _ in 0..<100 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            XCTAssertFalse(controls.permitsIncrease(at: DispatchTime.now().uptimeNanoseconds))
+            if controls.startPressureSampling(monitor, intervalNanoseconds: 100_000_000,
+                                              maximumAgeNanoseconds: 200_000_000) { restarted = true; break }
+        }
+        XCTAssertTrue(restarted)
+        controls.stopPressureSampling()
+        XCTAssertFalse(controls.permitsIncrease(at: DispatchTime.now().uptimeNanoseconds))
+    }
     func testAdaptivePressureGateRejectsStaleAndRecovers() throws {
         let cap = 1024
         let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,

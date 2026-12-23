@@ -11,11 +11,50 @@ public final class NativeAdaptiveScene {
     public var allowIncrease = true
     private var pressureGate: (decision: ResourcePressurePolicy.Decision?, maximumAge: UInt64)?
     private var pressureHighWater: UInt64?
+    private var pressureTask: Task<Void, Never>?
+    private var pressureGeneration: UInt64 = 0
+
+    deinit { pressureTask?.cancel() }
+
+    /// Starts one off-main sampler. The monitor remains owned by the caller.
+    /// Stop it separately if it is not shared with other consumers.
+    @discardableResult
+    public func startPressureSampling(_ monitor: NativeResourcePressureMonitor,
+                                      intervalNanoseconds: UInt64,
+                                      maximumAgeNanoseconds: UInt64) -> Bool {
+        guard pressureTask == nil, monitor.usesBudget(sharedBudget),
+              (100_000_000...60_000_000_000).contains(intervalNanoseconds),
+              maximumAgeNanoseconds >= intervalNanoseconds else { return false }
+        pressureGeneration &+= 1
+        let generation = pressureGeneration
+        setPressureDecision(nil, maximumAgeNanoseconds: maximumAgeNanoseconds,
+                            receivedAt: DispatchTime.now().uptimeNanoseconds)
+        pressureTask = Task { @MainActor [weak self] in
+            defer { self?.pressureTask = nil }
+            while !Task.isCancelled {
+                let decision = await Task.detached { monitor.sample() }.value
+                guard !Task.isCancelled, self?.pressureGeneration == generation else { return }
+                self?.setPressureDecision(decision, maximumAgeNanoseconds: maximumAgeNanoseconds,
+                                          receivedAt: DispatchTime.now().uptimeNanoseconds)
+                try? await Task.sleep(nanoseconds: intervalNanoseconds)
+            }
+        }
+        return true
+    }
+
+    /// Cancel the loop and keep the gate closed until the caller explicitly clears it.
+    public func stopPressureSampling() {
+        guard let pressureTask, !pressureTask.isCancelled else { return }
+        pressureGeneration &+= 1
+        pressureTask.cancel()
+        if let gate = pressureGate { pressureGate = (nil, gate.maximumAge) }
+    }
 
     /// Enable freshness-checked pressure gating. A missing decision blocks increases.
     /// Missing, out-of-order and future-dated decisions close the gate.
     /// This veto does not grant bytes. The shared ledger still admits allocations.
     public func setPressureDecision(_ decision: ResourcePressurePolicy.Decision?, maximumAgeNanoseconds: UInt64) {
+        guard pressureTask?.isCancelled != false else { return }
         setPressureDecision(decision, maximumAgeNanoseconds: maximumAgeNanoseconds,
                             receivedAt: DispatchTime.now().uptimeNanoseconds)
     }
@@ -31,7 +70,11 @@ public final class NativeAdaptiveScene {
         pressureGate = (decision, maximumAgeNanoseconds)
     }
 
-    public func clearPressureGate() { pressureGate = nil; pressureHighWater = nil }
+    public func clearPressureGate() {
+        guard pressureTask?.isCancelled != false else { return }
+        pressureGate = nil
+        pressureHighWater = nil
+    }
 
     func permitsIncrease(at now: UInt64) -> Bool {
         guard allowIncrease else { return false }
