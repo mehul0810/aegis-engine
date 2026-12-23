@@ -585,7 +585,10 @@ enum LivingWorldCheck {
         var west = page
         try west.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.state }
         try west.set(entity: 1, cell: from, value: 5)
-        let task = try west.beginActivity(for: 1, id: 2, goal: Response.resolved, target: target)
+        let protected = ["--record-protected-transfer", "--restore-protected-transfer"].contains(arguments.first ?? "")
+        let task = try protected
+            ? west.beginTransferProtectedActivity(for: 1, id: 2, goal: Response.resolved, target: target)
+            : west.beginActivity(for: 1, id: 2, goal: Response.resolved, target: target)
         let travelling = try west.advanceActivity(task)
         try west.enqueue(id: 5, tick: tick + 1, entity: 1, value: 7)
         var east = WorldStatePage(region: 2, tick: tick)
@@ -597,9 +600,10 @@ enum LivingWorldCheck {
                                        cell: to, observationSpace: page.region)
         guard remap == [5: 2] else { throw Failure.state }
         var report = "1 region transfer"
-        if arguments.first == "--record-transfer" || arguments.first == "--restore-transfer" {
+        if ["--record-transfer", "--restore-transfer", "--record-protected-transfer", "--restore-protected-transfer"]
+            .contains(arguments.first ?? "") {
             let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
-            let recording = arguments[0] == "--record-transfer"
+            let recording = arguments[0] == "--record-transfer" || arguments[0] == "--record-protected-transfer"
             if recording && mkdir(directory.path, 0o700) != 0 { throw Failure.storage }
             let store = try CheckpointStore(directory: directory)
             if recording {
@@ -614,6 +618,28 @@ enum LivingWorldCheck {
             }
             guard saved == after else { throw Failure.storage }
             after = saved
+        }
+        if protected {
+            // On a disposable branch, retain the old callback across a return.
+            // The actual route continues from `after` unchanged.
+            var returned = after
+            try returned.transfer(entity: 1, from: east.region, to: west.region, cell: from, observationSpace: page.region)
+            guard var home = returned.pages[west.region], let current = home.actorStates[1]?.activity,
+                  current.id == travelling.id, current.step == travelling.step, current.transferGeneration == 2
+            else { throw Failure.state }
+            let unchanged = home
+            do {
+                try home.finishActivity(travelling, relationship: 99)
+                throw Failure.state
+            } catch WorldStatePage.Failure.invalid {}
+            guard home == unchanged else { throw Failure.state }
+            try home.finishActivity(current, relationship: 2)
+            do {
+                try home.finishActivity(current, relationship: 2)
+                throw Failure.state
+            } catch WorldStatePage.Failure.invalid {}
+            guard home.actorStates[1]?.relationships[target] == 2 else { throw Failure.state }
+            report += ", protected round trip"
         }
         guard let origin = after.pages[west.region], var arrival = after.pages[east.region],
               origin.deltas[1] == nil, origin.actorStates[1] == nil, origin.knowledge[1] == nil,
@@ -728,7 +754,8 @@ enum LivingWorldCheck {
     }
 
     private static func execute(_ arguments: [String]) async throws {
-        let modes = ["--record", "--record-resolved", "--restore", "--record-transfer", "--restore-transfer"]
+        let modes = ["--record", "--record-resolved", "--restore", "--record-transfer", "--restore-transfer",
+                     "--record-protected-transfer", "--restore-protected-transfer"]
             + ReturnMode.allCases.map(\.rawValue)
         guard arguments.isEmpty || (arguments.count == 2 && modes.contains(arguments[0])
             && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }

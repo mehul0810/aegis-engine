@@ -128,6 +128,29 @@ def streamed_route_census(report, frames):
 
 
 class DemoArgumentsTest(unittest.TestCase):
+    def test_living_world_protected_transfer_fresh_process_and_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            slot = Path(folder) / "protected"
+            def run(mode, expected=0):
+                result = subprocess.run([DEMO, "--living-world-check", mode, slot],
+                                        timeout=15, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 0:
+                    self.assertIn("protected round trip", result.stdout)
+                return result.stdout
+            run("--record-protected-transfer")
+            files = {p.name: p.read_bytes() for p in slot.iterdir()}
+            self.assertEqual(set(files), {"checkpoint-0", "checkpoint-1"})
+            run("--record-protected-transfer", 1)
+            run("--restore-protected-transfer")
+            self.assertEqual({p.name: p.read_bytes() for p in slot.iterdir()}, files)
+            latest = slot / "checkpoint-0"
+            latest.write_bytes(files["checkpoint-0"][:-1])
+            self.assertIn("after fallback", run("--restore-protected-transfer"))
+            self.assertEqual(latest.read_bytes(), files["checkpoint-0"][:-1])
+            latest.write_bytes(files["checkpoint-0"])
+            self.assertNotIn("after fallback", run("--restore-protected-transfer"))
+
     def test_rig_reaction_checkpoint_fresh_process_and_recovery(self):
         with tempfile.TemporaryDirectory() as folder:
             def run(mode, directory, expected=0):

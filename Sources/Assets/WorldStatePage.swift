@@ -46,6 +46,8 @@ public struct WorldStatePage: Equatable, Sendable {
         public let goal: UInt64
         public let target: UInt64
         public let step: UInt64
+        /// Non-nil only for activities that opted into transfer-safe tokens.
+        public let transferGeneration: UInt64?
     }
 
     public struct ActorState: Equatable, Sendable {
@@ -57,17 +59,35 @@ public struct WorldStatePage: Equatable, Sendable {
     public static let maximumActorStates = 14
     public static let maximumRelationshipsPerActor = 7
     public private(set) var actorStates: [UInt64: ActorState] = [:]
+    // Once selected, the page retains V5 even after the protected task ends.
+    // This avoids a capacity increase when publishing a completed group.
+    private var protectedEncoding = false
 
     /// IDs increase per actor. A target may be dormant or outside this page.
     /// Resolve its identity and availability in the game before acting.
     @discardableResult
     public mutating func beginActivity(for actor: UInt64, id: UInt64, goal: UInt64,
                                        target: UInt64) throws -> Activity {
+        try beginActivity(for: actor, id: id, goal: goal, target: target, protected: false)
+    }
+
+    /// Opts this activity into version 5 persistence and invalidates its token
+    /// on each transfer. Older readers cannot load a page containing it.
+    @discardableResult
+    public mutating func beginTransferProtectedActivity(for actor: UInt64, id: UInt64, goal: UInt64,
+                                                        target: UInt64) throws -> Activity {
+        try beginActivity(for: actor, id: id, goal: goal, target: target, protected: true)
+    }
+
+    private mutating func beginActivity(for actor: UInt64, id: UInt64, goal: UInt64,
+                                        target: UInt64, protected: Bool) throws -> Activity {
         let old = actorStates[actor]
         guard deltas[actor] != nil, goal != 0, old?.activity == nil,
               id > (old?.lastActivityID ?? 0) else { throw Failure.invalid }
         guard old != nil || actorStates.count < Self.maximumActorStates else { throw Failure.capacity }
-        let task = Activity(region: region, actor: actor, id: id, goal: goal, target: target, step: 0)
+        let task = Activity(region: region, actor: actor, id: id, goal: goal, target: target, step: 0,
+                            transferGeneration: protected ? 0 : nil)
+        if protected { protectedEncoding = true }
         actorStates[actor] = ActorState(lastActivityID: id, activity: task,
                                        relationships: old?.relationships ?? [:])
         return task
@@ -78,7 +98,8 @@ public struct WorldStatePage: Equatable, Sendable {
         guard actorStates[expected.actor]?.activity == expected, expected.step < UInt64.max
         else { throw Failure.invalid }
         let next = Activity(region: region, actor: expected.actor, id: expected.id, goal: expected.goal,
-                            target: expected.target, step: expected.step + 1)
+                            target: expected.target, step: expected.step + 1,
+                            transferGeneration: expected.transferGeneration)
         actorStates[expected.actor]?.activity = next
         return next
     }
@@ -230,19 +251,25 @@ public struct WorldStatePage: Equatable, Sendable {
     private static let v3 = Data("AEGWLD03".utf8)
 
     private static let v4 = Data("AEGWLD04".utf8)
+    private static let v5 = Data("AEGWLD05".utf8)
 
     func encoded() -> Data {
-        var bytes = actorStates.isEmpty ? (knowledge.isEmpty ? Self.v2 : Self.v3) : Self.v4
+        let protected = protectedEncoding
+        var bytes = protected ? Self.v5 : (actorStates.isEmpty ? (knowledge.isEmpty ? Self.v2 : Self.v3) : Self.v4)
         func write(_ word: UInt64) {
             withUnsafeBytes(of: word.bigEndian) { bytes.append(contentsOf: $0) }
         }
-        write(region)
-        write(tick)
-        write(UInt64(deltas.count))
-        write(lastIssuedID)
-        write(UInt64(pending.count))
-        if !knowledge.isEmpty || !actorStates.isEmpty { write(UInt64(knowledge.count)) }
-        if !actorStates.isEmpty { write(UInt64(actorStates.count)) }
+        if protected {
+            write(region); write(tick); write(lastIssuedID)
+            for count in [deltas.count, pending.count, knowledge.count, actorStates.count] {
+                var value = UInt16(count).bigEndian
+                withUnsafeBytes(of: &value) { bytes.append(contentsOf: $0) }
+            }
+        } else {
+            write(region); write(tick); write(UInt64(deltas.count)); write(lastIssuedID); write(UInt64(pending.count))
+            if !knowledge.isEmpty || !actorStates.isEmpty { write(UInt64(knowledge.count)) }
+            if !actorStates.isEmpty { write(UInt64(actorStates.count)) }
+        }
         for (id, delta) in deltas.sorted(by: { $0.key < $1.key }) {
             write(id)
             write(delta.cell)
@@ -276,7 +303,12 @@ public struct WorldStatePage: Equatable, Sendable {
             write(state.activity?.goal ?? 0)
             write(state.activity?.target ?? 0)
             write(state.activity?.step ?? 0)
-            write(UInt64(state.relationships.count))
+            if protected {
+                write(state.activity?.transferGeneration ?? 0)
+                bytes.append(UInt8(state.relationships.count) | (state.activity?.transferGeneration == nil ? 0 : 0x80))
+            } else {
+                write(UInt64(state.relationships.count))
+            }
             for (target, value) in state.relationships.sorted(by: { $0.key < $1.key }) {
                 write(target)
                 write(UInt64(bitPattern: value))
@@ -287,9 +319,10 @@ public struct WorldStatePage: Equatable, Sendable {
 
     static func decode(_ bytes: Data, region: UInt64) throws -> Self {
         let legacy = bytes.starts(with: v1)
-        let hasActors = bytes.starts(with: v4)
+        let protected = bytes.starts(with: v5)
+        let hasActors = protected || bytes.starts(with: v4)
         let hasKnowledge = hasActors || bytes.starts(with: v3)
-        let header = hasActors ? 64 : (legacy ? 32 : (hasKnowledge ? 56 : 48))
+        let header = protected ? 40 : (hasActors ? 64 : (legacy ? 32 : (hasKnowledge ? 56 : 48)))
         guard (legacy || hasKnowledge || bytes.starts(with: v2)), bytes.count >= header else { throw Failure.invalid }
         var offset = bytes.startIndex + 8
         func read() -> UInt64 {
@@ -298,14 +331,25 @@ public struct WorldStatePage: Equatable, Sendable {
         }
         guard read() == region else { throw Failure.wrongRegion }
         var page = Self(region: region, tick: read())
-        let entities = read()
-        page.lastIssuedID = legacy ? 0 : read()
-        let events = legacy ? 0 : read()
-        let observers = hasKnowledge ? read() : 0
-        let actors = hasActors ? read() : 0
+        page.protectedEncoding = protected
+        let entities: UInt64, events: UInt64, observers: UInt64, actors: UInt64
+        if protected {
+            page.lastIssuedID = read()
+            func readCount() -> UInt64 {
+                defer { offset += 2 }
+                return UInt64(bytes[offset]) << 8 | UInt64(bytes[offset + 1])
+            }
+            entities = readCount(); events = readCount(); observers = readCount(); actors = readCount()
+        } else {
+            entities = read()
+            page.lastIssuedID = legacy ? 0 : read()
+            events = legacy ? 0 : read()
+            observers = hasKnowledge ? read() : 0
+            actors = hasActors ? read() : 0
+        }
         guard entities <= UInt64(maximumDeltas), events <= UInt64(maximumPending),
               observers <= UInt64(maximumObservers), !hasKnowledge || hasActors || observers > 0,
-              !hasActors || (1...UInt64(maximumActorStates)).contains(actors),
+              (!hasActors || protected || actors > 0), actors <= UInt64(maximumActorStates),
               bytes.count >= header + Int(entities) * 24 + Int(events) * 32 else { throw Failure.invalid }
         var previous: UInt64?
         for _ in 0..<entities {
@@ -345,14 +389,27 @@ public struct WorldStatePage: Equatable, Sendable {
         }
         previous = nil
         for _ in 0..<actors {
-            guard bytes.endIndex - offset >= 48 else { throw Failure.invalid }
-            let actor = read(), id = read(), goal = read(), target = read(), step = read(), count = read()
+            guard bytes.endIndex - offset >= (protected ? 49 : 48) else { throw Failure.invalid }
+            let actor = read(), id = read(), goal = read(), target = read(), step = read()
+            let generation = protected ? read() : 0
+            let flags: UInt8
+            let count: UInt64
+            if protected {
+                flags = bytes[offset]; offset += 1
+                count = UInt64(flags & 7)
+            } else {
+                flags = 0; count = read()
+            }
+            let isProtected = flags & 0x80 != 0
             guard page.deltas[actor] != nil, previous.map({ $0 < actor }) ?? true, id > 0,
                   goal != 0 || (target == 0 && step == 0),
+                  flags & 0x78 == 0, (!isProtected || goal != 0),
+                  (isProtected || generation == 0),
                   count <= UInt64(maximumRelationshipsPerActor), bytes.endIndex - offset >= Int(count) * 16
             else { throw Failure.invalid }
             previous = actor
-            let task = goal == 0 ? nil : Activity(region: region, actor: actor, id: id, goal: goal, target: target, step: step)
+            let task = goal == 0 ? nil : Activity(region: region, actor: actor, id: id, goal: goal, target: target,
+                                                   step: step, transferGeneration: isProtected ? generation : nil)
             var state = ActorState(lastActivityID: id, activity: task)
             var priorTarget: UInt64?
             for _ in 0..<count {
@@ -385,8 +442,17 @@ extension WorldStatePage {
         if var state = actorStates[entity] {
             guard destination.actorStates.count < Self.maximumActorStates else { throw Failure.capacity }
             if let task = state.activity {
+                let generation: UInt64?
+                if let previous = task.transferGeneration {
+                    guard previous < UInt64.max else { throw Failure.capacity }
+                    generation = previous + 1
+                    destination.protectedEncoding = true
+                } else {
+                    generation = nil
+                }
                 state.activity = Activity(region: destination.region, actor: entity, id: task.id,
-                                          goal: task.goal, target: task.target, step: task.step)
+                                          goal: task.goal, target: task.target, step: task.step,
+                                          transferGeneration: generation)
             }
             destination.actorStates[entity] = state
         }

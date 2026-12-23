@@ -1,4 +1,4 @@
-import AegisAssets
+@testable import AegisAssets
 import AegisCore
 import Foundation
 import XCTest
@@ -68,6 +68,55 @@ final class WorldStateGroupTests: XCTestCase {
             try next.save(to: store, replacing: original)
             XCTAssertEqual(try WorldStateGroup.load(from: store), next)
         }
+    }
+
+    func testActivityTokenCannotReviveAfterRoundTripAndRestart() throws {
+        try withStore { store, dir in
+            var a = WorldStatePage(region: 1, tick: 5)
+            let b = WorldStatePage(region: 2, tick: 5)
+            try a.set(entity: 9, cell: 1, value: -42)
+            let stale = try a.beginTransferProtectedActivity(for: 9, id: 2, goal: 1, target: 8)
+            let original = try WorldStateGroup([a, b])
+            try original.save(to: store, replacing: nil)
+            var moved = original
+            try moved.transfer(entity: 9, from: 1, to: 2, cell: 4, observationSpace: 7)
+            let emptyRetained = try XCTUnwrap(moved.pages[1])
+            XCTAssertTrue(emptyRetained.actorStates.isEmpty)
+            XCTAssertTrue(emptyRetained.encoded().starts(with: Data("AEGWLD05".utf8)))
+            XCTAssertEqual(try WorldStatePage.decode(emptyRetained.encoded(), region: 1), emptyRetained)
+            try moved.save(to: store, replacing: original)
+            var restored = try XCTUnwrap(WorldStateGroup.load(from: store))
+            try restored.transfer(entity: 9, from: 2, to: 1, cell: 1, observationSpace: 7)
+            try restored.save(to: store, replacing: moved)
+            let reopened = try XCTUnwrap(WorldStateGroup.load(from: store))
+            XCTAssertEqual(reopened, restored)
+            var page = try XCTUnwrap(reopened.pages[1])
+            let current = try XCTUnwrap(page.actorStates[9]?.activity)
+            XCTAssertEqual(current.step, stale.step)
+            XCTAssertEqual(current.transferGeneration, 2)
+            let before = page
+            XCTAssertThrowsError(try page.advanceActivity(stale))
+            XCTAssertThrowsError(try page.finishActivity(stale, relationship: 99))
+            XCTAssertEqual(page, before)
+            try page.finishActivity(current, relationship: 7)
+            XCTAssertEqual(page.actorStates[9]?.relationships[8], 7)
+            XCTAssertThrowsError(try page.finishActivity(current, relationship: 8))
+            try Data([1]).write(to: dir.appendingPathComponent("checkpoint-1"))
+            XCTAssertEqual(try WorldStateGroup.load(from: store), moved)
+            try restored.save(to: store, replacing: moved)
+            XCTAssertEqual(try WorldStateGroup.load(from: store), restored)
+        }
+    }
+
+    func testLegacyActivityStillRequiresCallbackCancellation() throws {
+        var a = WorldStatePage(region: 1, tick: 0)
+        try a.set(entity: 1, cell: 1, value: 0)
+        let old = try a.beginActivity(for: 1, id: 1, goal: 1, target: 2)
+        var group = try WorldStateGroup([a, WorldStatePage(region: 2, tick: 0)])
+        try group.transfer(entity: 1, from: 1, to: 2, cell: 2, observationSpace: 1)
+        try group.transfer(entity: 1, from: 2, to: 1, cell: 1, observationSpace: 1)
+        XCTAssertEqual(group.pages[1]?.actorStates[1]?.activity, old)
+        XCTAssertTrue(try XCTUnwrap(group.pages[1]).encoded().starts(with: Data("AEGWLD04".utf8)))
     }
 
     func testRejectsConflictsAndPartialTicksWithoutMoving() throws {

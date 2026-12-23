@@ -1,4 +1,4 @@
-import AegisAssets
+@testable import AegisAssets
 import AegisCore
 import Foundation
 import XCTest
@@ -241,9 +241,79 @@ final class WorldStatePageTests: XCTestCase {
             try full.save(to: store)
             XCTAssertEqual(try store.load()?.count, 65_440)
             XCTAssertEqual(try WorldStatePage.load(from: store, region: 9), full)
+            var protectedFull = full
+            try protectedFull.beginTransferProtectedActivity(for: 1, id: 9, goal: 1, target: 8)
+            try protectedFull.save(to: store)
+            XCTAssertEqual(try store.load()?.count, 65_430)
+            XCTAssertEqual(try WorldStatePage.load(from: store, region: 9), protectedFull)
             for id in Array(page.knowledge.keys) { try page.setKnowledge(nil, for: id) }
             try page.save(to: store)
             XCTAssertTrue(try XCTUnwrap(store.load()).starts(with: "AEGWLD02".utf8))
+        }
+    }
+
+    func testProtectedActivityFormatBoundsAndLegacyCompatibility() throws {
+        var page = WorldStatePage(region: 1, tick: 0)
+        try page.set(entity: 1, cell: 1, value: 0)
+        try page.set(entity: 2, cell: 2, value: 0)
+        let legacy = try page.beginActivity(for: 2, id: 1, goal: 1, target: 1)
+        let v4 = page.encoded()
+        XCTAssertTrue(v4.starts(with: Data("AEGWLD04".utf8)))
+        XCTAssertEqual(try WorldStatePage.decode(v4, region: 1), page)
+        let protected = try page.beginTransferProtectedActivity(for: 1, id: 1, goal: 1, target: 2)
+        let v5 = page.encoded()
+        XCTAssertTrue(v5.starts(with: Data("AEGWLD05".utf8)))
+        XCTAssertEqual(v5.count, 186)
+        XCTAssertEqual(try WorldStatePage.decode(v5, region: 1), page)
+        XCTAssertNil(legacy.transferGeneration)
+        XCTAssertEqual(protected.transferGeneration, 0)
+        let advanced = try page.advanceActivity(protected)
+        XCTAssertEqual(advanced.transferGeneration, 0)
+        for size in 0..<v5.count {
+            XCTAssertThrowsError(try WorldStatePage.decode(Data(v5.prefix(size)), region: 1), "truncated \(size)")
+        }
+        // Header is 40 bytes, then two 24-byte deltas and two 49-byte actor rows.
+        for (offset, value): (Int, UInt8) in [(136, 0x88), (177, 1), (185, 0x08)] {
+            var invalid = v5
+            invalid[offset] = value
+            XCTAssertThrowsError(try WorldStatePage.decode(invalid, region: 1), "byte \(offset)")
+        }
+        var inactive = v5
+        inactive.replaceSubrange(104..<128, with: Data(repeating: 0, count: 24)) // goal, target, step
+        XCTAssertThrowsError(try WorldStatePage.decode(inactive, region: 1))
+        var exhausted = v5
+        exhausted.replaceSubrange(128..<136, with: Data(repeating: 0xff, count: 8))
+        let exhaustedPage = try WorldStatePage.decode(exhausted, region: 1)
+        var group = try WorldStateGroup([exhaustedPage, WorldStatePage(region: 2, tick: 0)])
+        let before = group
+        XCTAssertThrowsError(try group.transfer(entity: 1, from: 1, to: 2, cell: 3, observationSpace: 1))
+        XCTAssertEqual(group, before)
+        try page.finishActivity(advanced)
+        XCTAssertTrue(page.encoded().starts(with: Data("AEGWLD05".utf8)))
+        XCTAssertEqual(try WorldStatePage.decode(page.encoded(), region: 1), page)
+    }
+
+    func testProtectedCompletionRemainsPublishableAtGroupCapacity() throws {
+        try withStore { store, _ in
+            var page = WorldStatePage(region: 1, tick: 0)
+            try page.set(entity: 1, cell: 1, value: 0)
+            let prior = try page.beginTransferProtectedActivity(for: 1, id: 1, goal: 1, target: 2)
+            try page.finishActivity(prior, relationship: 1)
+            let active = try page.beginTransferProtectedActivity(for: 1, id: 2, goal: 1, target: 2)
+            let other = WorldStatePage(region: 2, tick: 0)
+            let length = 16 + 16 + page.encoded().count + 16 + other.encoded().count
+            let data = Data(repeating: 7, count: CheckpointStore.maximumPayload - length)
+            let before = try WorldStateGroup([page, other], simulation: data)
+            func validate(_ bytes: Data, _ group: WorldStateGroup) throws {
+                guard bytes == data, group.pages.count == 2 else { throw WorldStateGroup.Failure.invalid }
+            }
+            try before.save(to: store, replacing: nil, validatingSimulation: validate)
+            XCTAssertEqual(try store.load()?.count, CheckpointStore.maximumPayload)
+            try page.finishActivity(active, relationship: 2)
+            let after = try WorldStateGroup([page, other], simulation: data)
+            try after.save(to: store, replacing: before, validatingSimulation: validate)
+            XCTAssertEqual(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate), after)
+            XCTAssertEqual(after.pages[1]?.actorStates[1]?.relationships[2], 2)
         }
     }
 

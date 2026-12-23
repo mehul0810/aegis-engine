@@ -132,6 +132,46 @@ actors retain their slots to reject replay. Partition additional identities
 into separate pages. Maximum payload is 65,440 bytes. Readers predating V4
 cannot consume this opt-in format. See [ADR 0228](../adr/0228-actor-progress.md).
 
+### Opt-in transfer-protected activities
+
+`beginTransferProtectedActivity(for:id:goal:target:)` starts a new activity
+with a transfer generation. Each successful regional transfer increments it,
+so a retained pre-transfer token cannot match after a round trip. Game-owned
+activity ID and progress are unchanged. A generation at `UInt64.max` rejects
+the transfer without changing the group. This is opt-in: existing V4 activities
+remain unprotected after load. End or cancel one and start a newly numbered
+protected activity to adopt it. `beginActivity` keeps its legacy behavior.
+
+The opt-in permanently changes the containing page to V5 (`AEGWLD05`), even
+after its protected activities finish or leave. Older readers cannot read that
+page or its group, and an older fallback generation may still contain V5.
+Do not opt in until all readers of the save support V5. Rollback or restart can
+restore an older matching token: the game must still invalidate in-flight
+callbacks across those boundaries. The store is not an authentication or
+external exactly-once delivery mechanism.
+
+V5 stores region, tick and last event ID as big-endian UInt64, followed by
+four big-endian UInt16 counts for entities, events, observers and actors.
+The entity, event and observer sections match V4. Each actor has six UInt64
+words: actor ID, last activity ID, goal, target, step and transfer generation;
+a following byte holds relationship count in its low three bits and protection
+in bit 7. Bits 3–6 are zero. An inactive or legacy activity has generation zero
+and protection clear. Relationship pairs follow as in V4. A V5 page with
+1–14 actors is at least 10 bytes smaller than its V4 equivalent; group saves
+still enforce their aggregate payload limit. Readers reject malformed records.
+See [ADR 0259](../adr/0259-transfer-protected-activities.md).
+
+The diagnostic living-world route exercises a protected round trip on a
+disposable branch and checks that the old token is rejected:
+
+```sh
+.build/release/aegis-demo --living-world-check --record-protected-transfer NEW_DIR
+.build/release/aegis-demo --living-world-check --restore-protected-transfer NEW_DIR
+```
+
+The second command starts a new process. This is a bounded diagnostic route,
+not an independent game or a physical presentation claim.
+
 ## Regional transfers
 
 Choose [WorldStateGroup](../../Sources/Assets/WorldStateGroup.swift) when
@@ -174,7 +214,7 @@ whole save succeeds. On failure keep the previous group and retry from it.
 
 Group V1 begins with `AEGGRP01`, then a big-endian UInt64 count. Each
 entry in ascending region order has a UInt64 region ID, UInt64 byte length
-and the canonical V2–V4 page. Migrate standalone V1 through the page
+and the canonical V2–V5 page. Migrate standalone V1 through the page
 reader before constructing a group. The 65,536-byte payload cap includes 16
 header bytes and 16 bytes per member plus its page. Checkpoint framing
 adds 40 bytes per generation. Capacity refusal preserves the previous
