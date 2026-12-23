@@ -8,6 +8,7 @@ from pathlib import Path
 import resource
 import runpy
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -89,11 +90,11 @@ def regional_route(root, cli, generate):
     report = generate("Courier", brief)
     require(report == generate("CourierCopy", brief), "Regional source provenance changed")
     pins = report["pins"]
-    require(pins == {"aegis-engine": "c949b507e1927f855dfa355eab35eed64af85697",
+    require(pins == {"aegis-engine": "56c661a574f4a7d16c644106b428b6f360ba1db1",
                      "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
             "Unexpected regional pin")
     for leaf in ("Package.swift", "Package.resolved", "Sources/CleanRoomGame/handoff.txt",
-                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/ResumeState.swift", "Sources/CleanRoomGame/CourierMotion.swift",
+                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/ResumeState.swift", "Sources/CleanRoomGame/LiveSave.swift", "Sources/CleanRoomGame/CourierMotion.swift",
                  "Sources/CleanRoomGame/CourierArms.swift", "Sources/CleanRoomGame/CourierFigure.swift"):
         path = project / leaf
         data = path.read_bytes()
@@ -151,6 +152,50 @@ def regional_route(root, cli, generate):
                      "owner": 2, "deliveries": 1, "fallback": False},
             "Native resume state diverged from the scripted route")
     require(files == {p: p.read_bytes() for p in trip.iterdir()}, "Restore modified a checkpoint")
+    launch("--live-save-check", "Trip", "Trip", error="usage")
+    launch("--live-save-check", "Trip", "../Escape", error="usage")
+    launch("--live-no-steer-check", "Trip", "NoSteer", error="route")
+    require(not list((root / "NoSteer").iterdir()), "No-steering control published a checkpoint")
+    live_save = launch("--live-save-check", "Trip", "Live")
+    require(live_save["scope"] == "headless-state-only" and live_save["status"] == "verified"
+            and live_save["sourceTick"] == saved["steps"] and live_save["tick"] > saved["steps"]
+            and live_save["heading"] >= 0.02 and live_save["owner"] == 2 and live_save["deliveries"] == 0,
+            "Live save did not capture the steered district state")
+    live_slot = root / "Live"
+    live_files = {p: p.read_bytes() for p in live_slot.iterdir()}
+    require(len(live_files) == 1 and launch("--live-inspect", "Trip", "Live") == live_save,
+            "Fresh-process live restore diverged")
+    require(live_files == {p: p.read_bytes() for p in live_slot.iterdir()}, "Live restore modified the checkpoint")
+    late = launch("--live-late-check", "Trip", "Late")
+    require(late["tick"] == full["steps"] - 1 and launch("--live-inspect", "Trip", "Late") == late,
+            "Late live checkpoint failed its next-tick delivery check")
+    launch("--live-save-check", "Trip", "Live", error="checkpoint")
+    launch("--resume", "Live", error="mismatch")
+    launch("--live-inspect", "Live", "Trip", error="mismatch")
+    launch("--save", "OtherScript")
+    launch("--live-inspect", "Trip", "OtherScript", error="mismatch")
+    (root / "LiveLink").symlink_to(live_slot, target_is_directory=True)
+    launch("--live-inspect", "Trip", "LiveLink", error="checkpoint")
+    live_file, live_raw = next(iter(live_files.items()))
+    for change in ("source", "tick", "goal"):
+        body = bytearray(live_raw[:-32])
+        if change == "source": body[-161] ^= 1
+        elif change == "tick": body[-65] ^= 1
+        else:
+            body[-20:-16] = struct.pack(">f", 0)
+            body[-16:-12] = struct.pack(">f", -20)
+        damaged = body + hashlib.sha256(body).digest()
+        live_file.write_bytes(damaged)
+        launch("--live-inspect", "Trip", "Live", error="mismatch")
+        require(live_file.read_bytes() == damaged, "Rejected live save was modified")
+    live_file.write_bytes(live_raw)
+    require(launch("--live-inspect", "Trip", "Live") == live_save, "Valid live save failed after rejection")
+    live_file.write_bytes(live_raw[:-1])
+    launch("--live-inspect", "Trip", "Live", error="checkpoint")
+    require(live_file.read_bytes() == live_raw[:-1], "Truncated live save was modified")
+    live_file.write_bytes(live_raw)
+    require(launch("--live-inspect", "Trip", "Live") == live_save, "Live save did not recover after repair")
+    require(files == {p: p.read_bytes() for p in trip.iterdir()}, "Live workflow modified the source")
     latest = trip / "checkpoint-0"
     # Recreate the exact page-only generations written by the e0924c0 generator.
     legacy = root / "Legacy"

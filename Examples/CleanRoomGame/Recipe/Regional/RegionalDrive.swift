@@ -21,7 +21,7 @@ enum RegionalDrive {
         let fallback: Bool
     }
 
-    struct ResumeSeed {
+    struct ResumeSeed: Sendable {
         let layout: StreetLayout
         let border: Int
         let checkpoint: Data
@@ -30,6 +30,12 @@ enum RegionalDrive {
         let snapshot: SceneSnapshot
         let group: WorldStateGroup
         let fallback: Bool
+    }
+
+    static func validSlot(_ name: String) -> Bool {
+        (1...48).contains(name.utf8.count) && name.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }
     }
 
     static func boundary() throws -> Int {
@@ -61,9 +67,7 @@ enum RegionalDrive {
         let mode = args.first ?? ""
         guard args.isEmpty || args == ["--inspect"] ||
             (args.count == 2 && ["--save", "--resume", "--finish", "--inspect-save"].contains(mode) &&
-             (1...48).contains(args[1].utf8.count) && args[1].utf8.allSatisfy {
-                 (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
-             }) else { throw Failure.usage }
+             validSlot(args[1])) else { throw Failure.usage }
         let (layout, border) = try loadRoute()
         let goal = layout.goal.y
         var sim = StreetSimulation(layout: layout)
@@ -260,6 +264,12 @@ enum RegionalDrive {
             let args = Array(CommandLine.arguments.dropFirst())
             if args == ["--play"] { try play(); return }
             if args.count == 2 && args[0] == "--play-resume" { try play(resuming: args[1]); return }
+            if args.count == 3 && args[0] == "--play-save" { try play(resuming: args[1], saving: args[2]); return }
+            if args.count == 3 && args[0] == "--play-restore" { try play(liveSource: args[1], liveSlot: args[2]); return }
+            if args.count == 3 && args[0] == "--live-save-check" { try checkLiveSave(source: args[1], slot: args[2]); return }
+            if args.count == 3 && args[0] == "--live-no-steer-check" { try checkLiveSave(source: args[1], slot: args[2], steering: false); return }
+            if args.count == 3 && args[0] == "--live-late-check" { try checkLiveSave(source: args[1], slot: args[2], late: true); return }
+            if args.count == 3 && args[0] == "--live-inspect" { try inspectLive(source: args[1], slot: args[2]); return }
             if args.count == 2 && args[0] == "--play-resume-check" { try verifyPlayResume(args[1]); return }
             if args == ["--play-render-check"] || args.first == "--capture-cycle" || args.first == "--capture-stage" {
                 try renderRoute(args)

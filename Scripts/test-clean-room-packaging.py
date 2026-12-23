@@ -177,6 +177,16 @@ def exercise(root, cli, spec, require_metal):
               "Relocated native-resume state diverged")
         check(before == {path.name: path.read_bytes() for path in slot.iterdir()},
               "Relocated resume modified the save")
+        live = regional("--live-save-check", "Trip", "Live")
+        live_slot = output / "Live"
+        live_before = {path.name: path.read_bytes() for path in live_slot.iterdir()}
+        check(live.get("scope") == "headless-state-only" and live.get("status") == "verified"
+              and type(live.get("tick")) is int and live["tick"] > saved["steps"]
+              and regional("--live-inspect", "Trip", "Live") == live,
+              "Relocated live save or fresh-process restore diverged")
+        check(live_before == {path.name: path.read_bytes() for path in live_slot.iterdir()}
+              and before == {path.name: path.read_bytes() for path in slot.iterdir()},
+              "Relocated live inspection modified a checkpoint")
         (slot / "checkpoint-0").write_bytes(before["checkpoint-0"][:-1])
         corrupted = {path.name: path.read_bytes() for path in slot.iterdir()}
         fallback = regional("--play-resume-check", "Trip")

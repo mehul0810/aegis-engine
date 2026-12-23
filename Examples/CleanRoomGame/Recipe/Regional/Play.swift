@@ -57,23 +57,6 @@ extension RegionalDrive {
         return result
     }
 
-    @MainActor static func play(resuming name: String? = nil) throws {
-        let seed = try name.map(resumeSeed)
-        let route: (StreetLayout, Int)
-        if let seed { route = (seed.layout, seed.border) } else { route = try loadRoute() }
-        let (layout, border) = route
-        let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
-        let motion = try CourierMotion(skin.binding.skeleton, start: layout.playerStart)
-        let state = try PlayState(border: border, motion: motion, start: layout.playerStart, seed: seed)
-        let presentation = try feedback(table: table, skin: skin, state: state, seed: seed)
-        guard NativeStreetApp.runReportingStartupFailure(layout: layout, title: "Courier · Esc to close",
-                                                         presentation: presentation,
-                                                         decoration: try streetscape(border: border),
-                                                         directionalShadow: try shadows()) == nil
-        else { throw Failure.nativeStartup }
-        guard !state.failed else { throw Failure.route }
-    }
-
     struct ResumeCheckReport: Encodable {
         let status = "verified"
         let scope = "offscreen-state-only"

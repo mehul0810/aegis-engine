@@ -55,7 +55,7 @@ have a smaller `arrivalStep`.
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
 same goal range and 512-byte limit. Both versions reject extra or duplicate
-keys. Version 2 pins AEGIS to `c949b507e1927f855dfa355eab35eed64af85697`
+keys. Version 2 pins AEGIS to `56c661a574f4a7d16c644106b428b6f360ba1db1`
 with the same Jolt revision as version 1. From the engine root run
 
 ```sh
@@ -99,6 +99,28 @@ Run only one command at a time. Use disposable saves for testing.
 | `--inspect-save Trip` | Read the selected generation without applying a transfer or finishing the objective. |
 | `--resume Trip` | Continue the saved trip in memory. Leave both generations unchanged. |
 | `--finish Trip` | Continue and atomically publish the completed objective, relationship, consumed event and final vehicle state. A repeated finish returns the completed report without writing again. |
+
+For a separate interactive driving checkpoint, keep `Trip` unchanged and run
+`"$game" --play-save Trip Live` in the same trusted working directory. After
+the restored crossing, steer while driving in the destination district. The
+window reports when the one-shot save has completed; wait for **Checkpoint
+saved** before quitting. Reset, delivery or the 3,600-tick window can end the
+opportunity without a save. A reset after publication leaves the earlier
+checkpoint intact. Use a new slot for another attempt. Restore with
+`"$game" --play-restore Trip Live`. Both slots require exclusive access, and
+the original scripted `Trip` must remain unchanged and available. The live
+slot contains one generation, so corruption of that generation has no live
+fallback; retain the scripted slot. Closing before the success message has no
+write-drain guarantee. This bounded example saves driving only, not on-foot
+gait or general gameplay state.
+
+For disposable headless checks, `--live-save-check Trip Live` writes a new
+slot using a steered simulation, and `--live-inspect Trip Live` validates and
+inspects it in a fresh process. They exercise the game-owned writer and restore
+state, not an interactive window or physical presentation. The live format
+binds the saved record to the original handoff bytes and verifies the two
+regional pages against that handoff. Checksums detect corruption; they do not
+authenticate a save against an adversary.
 
 For new saves, [the simulation record](world-state.md#saving-simulation-state-with-regions)
 restores motion at the recorded tick without driving the approach again.
