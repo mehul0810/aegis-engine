@@ -283,14 +283,31 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
             XCTAssertFalse(report.captureEvidenceComplete)
             XCTAssertEqual(ledger.snapshot.staging.estimatedByteCount, 0)
             XCTAssertEqual(report.visualSamples.count, presented ? 1 : 0)
-            guard presented else { continue }
+            let manager = FileManager.default
+            let parent = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try manager.createDirectory(at: parent, withIntermediateDirectories: false)
+            defer { try? manager.removeItem(at: parent) }
+            let run = parent.appendingPathComponent("run-01")
+            try report.writeCapture(in: parent, runName: "run-01")
+            XCTAssertThrowsError(try report.writeCapture(in: parent, runName: "run-01"))
+            XCTAssertEqual(try manager.contentsOfDirectory(atPath: parent.path), ["run-01"])
+            XCTAssertEqual(try Data(contentsOf: run.appendingPathComponent("capture-events.jsonl")), report.ledgerJSONL)
+            guard presented else {
+                XCTAssertFalse(manager.fileExists(atPath: run.appendingPathComponent("pixels").path))
+                continue
+            }
             let pair = try XCTUnwrap(report.visualSamples.first)
+            let prefix = "pixels/visual-samples/\(pair.id)"
+            let savedInput = try Data(contentsOf: run.appendingPathComponent(prefix + ".internal.png"))
+            let savedOutput = try Data(contentsOf: run.appendingPathComponent(prefix + ".output.png"))
+            XCTAssertEqual(savedInput, pair.internalPNG)
+            XCTAssertEqual(savedOutput, pair.outputPNG)
             let lines = try XCTUnwrap(report.ledgerJSONL).split(separator: 10)
             let rows = try lines.map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let row = try XCTUnwrap(rows.compactMap { $0 }.first { $0["type"] as? String == "visualSample" })
             XCTAssertEqual(row["sampleId"] as? String, pair.id)
-            for (png, size, key) in [(pair.internalPNG, tier.size, "internalPixelSha256"),
-                                     (pair.outputPNG, decision.output, "outputPixelSha256")] {
+            for (png, size, key) in [(savedInput, tier.size, "internalPixelSha256"),
+                                     (savedOutput, decision.output, "outputPixelSha256")] {
                 // Match the physical bundle reporter's noninterlaced RGBA8 IHDR contract.
                 XCTAssertEqual(Array(png.dropFirst(24).prefix(5)), [8, 6, 0, 0, 0])
                 let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))

@@ -924,10 +924,37 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                        [String(repeating: "1", count: 64), String(repeating: "1", count: 64)])
         XCTAssertEqual(events.filter { $0["type"] as? String == "repeat" }.count, 1)
 
-        let produced = try runLedger(report.ledgerJSONL)
+        let manager = FileManager.default
+        let parent = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: parent, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: parent) }
+        let run = parent.appendingPathComponent("run-01")
+        let stream = run.appendingPathComponent("capture-events.jsonl")
+        try report.writeCapture(in: parent, runName: "run-01")
+        XCTAssertEqual(try Data(contentsOf: stream), report.ledgerJSONL)
+        let produced = try runLedger(events: stream, output: run.appendingPathComponent("frame-ledger"))
         XCTAssertEqual(produced.exitCode, 0, produced.stderr)
         XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
         XCTAssertEqual(produced.evidence["performanceTargets"] as? String, "unverified")
+
+        typealias Failure = NativeFrameDiagnosticCaptureSession.Report.ExportFailure
+        for name in ["", ".", "..", "../escape", "a/b", "a\0b", String(repeating: "a", count: 129)] {
+            XCTAssertThrowsError(try report.writeCapture(in: parent, runName: name)) {
+                XCTAssertEqual($0 as? Failure, .invalidDestination)
+            }
+        }
+        let alias = parent.appendingPathComponent("alias")
+        try manager.createSymbolicLink(at: alias, withDestinationURL: run)
+        XCTAssertThrowsError(try report.writeCapture(in: alias, runName: "bad"))
+        for name in ["alias", "run-01"] {
+            XCTAssertThrowsError(try report.writeCapture(in: parent, runName: name)) {
+                XCTAssertEqual($0 as? Failure, .alreadyExists)
+            }
+        }
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: parent.path).sorted(), ["alias", "run-01"])
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: run.path).sorted(), ["capture-events.jsonl", "frame-ledger"])
+        XCTAssertEqual(try Data(contentsOf: stream), report.ledgerJSONL)
+        try report.writeCapture(in: parent, runName: "retry")
     }
 
     func testReplayResourceWindowSamplesOncePerSecondAndFeedsExistingReporter() throws {
@@ -1463,6 +1490,10 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             XCTAssertFalse(report.captureEvidenceComplete)
             XCTAssertFalse(report.serializationFailed)
             XCTAssertNil(report.ledgerJSONL)
+            XCTAssertThrowsError(try report.writeCapture(in: FileManager.default.temporaryDirectory,
+                                                          runName: UUID().uuidString)) {
+                XCTAssertEqual($0 as? NativeFrameDiagnosticCaptureSession.Report.ExportFailure, .missingLedger)
+            }
             XCTAssertEqual(report.renderedFrames, 1)
             XCTAssertEqual(report.presentationRequests, 1)
             XCTAssertEqual(report.callbacksReceived, 1)
@@ -2464,7 +2495,10 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         let events = directory.appendingPathComponent("events.jsonl")
         let output = directory.appendingPathComponent("ledger")
         try data.write(to: events, options: .withoutOverwriting)
+        return try runLedger(events: events, output: output)
+    }
 
+    private func runLedger(events: URL, output: URL) throws -> LedgerProcessResult {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let script = root.appendingPathComponent("Scripts/produce-physical-mac-frame-ledger.py")

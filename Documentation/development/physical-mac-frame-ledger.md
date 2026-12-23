@@ -526,12 +526,42 @@ before each readback and around encoding. An ImageIO call already in
 progress may finish later. Late pairs are discarded. A synchronous
 `finish()` skips image export.
 
-For each entry in `report.visualSamples`, write `internalPNG` and
-`outputPNG` unchanged under `pixels/visual-samples/` as
-`<id>.internal.png` and `<id>.output.png` in the new run directory.
+The capture exporter writes each entry in `report.visualSamples` unchanged
+under `pixels/visual-samples/` as `<id>.internal.png` and `<id>.output.png`.
 The caller owns the returned data and must budget for PNG retention
 and temporary CPU encoding memory separately from GPU staging. The
 ledger carries decoded RGBA8 hashes. The images are SDR tone-map
 resolves of the HDR input and MetalFX output on the same command.
 They exclude overlays and display processing. Verify the actual drawable
 callbacks, bundle and independent visual review separately.
+
+### Export a finalized report
+
+Call `writeCapture` off the frame loop with an existing private directory
+owned exclusively by the caller. Use a trusted path without a final
+symlink. Choose a new run name of 1 to 128 ASCII letters, digits, hyphens
+or underscores. For example, given a finalized report and a private
+`captures` directory URL, run
+
+```swift
+try report.writeCapture(in: captures, runName: "run-01")
+```
+
+From the engine checkout, pass the exported stream to the ledger producer.
+
+```sh
+python3 Scripts/produce-physical-mac-frame-ledger.py \
+  "$CAPTURES/run-01/capture-events.jsonl" "$CAPTURES/run-01/frame-ledger"
+```
+
+Here `CAPTURES` points to the same directory as `captures`. The exporter
+stages the original JSONL and available pairs together and uses an
+exclusive rename. A collision leaves the existing directory untouched.
+Choose another name after inspecting the existing run. No ledger means
+`ExportFailure.missingLedger`. Incomplete ledgers retain their original
+diagnostics. A dropped presentation has no corresponding PNG pair.
+
+This operation creates the source files only. Supply the separate run
+manifest, hardware and resource measurements and review evidence for
+bundle evaluation. An interruption can leave a hidden staging directory.
+No power-loss durability or automatic cleanup on restart is claimed.
