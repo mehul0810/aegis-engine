@@ -19,8 +19,8 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
     else { throw RenderError.badCommand("4K comparison requires MetalFX spatial support") }
     let ledger = ResourceResidencyBudget(limits: limits)
 
-    var digests = [SHA256.Digest]()
-    func compare() throws {
+    func compare() throws -> [SHA256.Digest] {
+        var digests = [SHA256.Digest]()
         let route = try SnapshotInteractionLab.driveReplay(controller: false, doors: true)
         guard let cut = route.firstIndex(where: { $0.driving }), cut >= 12, cut + 12 <= route.count
         else { throw failure }
@@ -47,9 +47,6 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
             budgetMilliseconds: 0.000001, minimumScale: .threeQuarters)
         var referenceTimes = [Double](), scaledTimes = [Double]()
         var worstMean = 0.0, worstFraction = 0.0
-        // Read the actor-isolated identifier once. Keep Metal captures local
-        // to the synchronous comparison, including on older Swift compilers.
-        let viewID = SnapshotLabScene.viewID
         var previous: SHA256.Digest?
         for offset in -12..<12 {
             try autoreleasepool {
@@ -58,10 +55,15 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
                 let scale = offset >= -8 && offset < 0 || offset >= 4
                 guard let snapshot = scene.snapshot(route[index], aspect: 16.0 / 9, frame: UInt64(index + 1),
                                                     cabin: offset >= 0) else { throw failure }
-                func draw(_ view: AdaptiveSceneResolution, reference: Bool) throws -> Double {
+                // Alternate the first draw without capturing Metal resources in
+                // a local function across the autorelease pool boundary.
+                var fixed = 0.0, measured = 0.0
+                for pass in 0..<2 {
+                    let reference = (pass == 0) == offset.isMultiple(of: 2)
+                    let view = reference ? native : adaptive
                     let frame = try renderer.beginFrame()
                     defer { frame.abandon() }
-                    let decision = try view.encode(snapshot: snapshot, viewIdentifier: viewID,
+                    let decision = try view.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
                         output: output, frame: frame, spatialEnabled: !reference, reset: reset)
                     let reduced = !reference && scale
                     guard decision.output == size, decision.input == (reduced ? SIMD2(2880, 1620) : size),
@@ -82,16 +84,8 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
                     try copy.submit()
                     try copy.waitUntilCompleted()
                     guard copy.status == .completed else { throw failure }
-                    return (frame.gpuEndTime - frame.gpuStartTime) * 1000
-                }
-                // Alternate ordering to avoid always warming the same path first.
-                let fixed: Double, measured: Double
-                if offset.isMultiple(of: 2) {
-                    fixed = try draw(native, reference: true)
-                    measured = try draw(adaptive, reference: false)
-                } else {
-                    measured = try draw(adaptive, reference: false)
-                    fixed = try draw(native, reference: true)
+                    let duration = (frame.gpuEndTime - frame.gpuStartTime) * 1000
+                    if reference { fixed = duration } else { measured = duration }
                 }
                 let a = buffers.contents().assumingMemoryBound(to: UInt8.self)
                 let b = a.advanced(by: bytes)
@@ -131,8 +125,9 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
         }
         print("4K offscreen forced transitions, 8 exact native pairs, 16 spatial pairs, presented 0",
               "worst RGB MAE", worstMean, "worst fraction >32", worstFraction)
+        return digests
     }
-    try compare()
+    let digests = try compare()
     guard ledger.snapshot.liveLeaseCount == 0 else { throw failure }
     print(device.name, "peak ledger estimate", ledger.snapshot.peakEstimatedByteCount, "outstanding leases 0")
     if overlap { try verifyOverlappingBoarding(device, serial: digests) }
