@@ -4,12 +4,13 @@ import CryptoKit
 import Foundation
 import Metal
 import MetalFX
+import AegisPlatform
 
 /// Compare the same immutable boarding snapshots before and after a camera cut.
 /// Submit readback separately so it cannot drive the resolution policy.
 @MainActor
 func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResolution.Tier? = nil,
-                                   pressure: Bool = false) throws {
+                                   pressure: Bool = false, pressureGate: Bool = false) throws {
     let failure = InteractionSimulation.Failure.verificationFailed
     let cap = 512 << 20
     guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device),
@@ -43,6 +44,12 @@ func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResoluti
         guard let output = device.makeTexture(descriptor: desc), output.allocatedSize <= estimate,
               let buffers = device.makeBuffer(length: bytes * 2, options: .storageModeShared),
               buffers.allocatedSize <= bytes * 2 else { throw failure }
+        if pressureGate {
+            guard let snapshot = scene.snapshot(route[cut], aspect: 16.0 / 9,
+                frame: UInt64(cut + 1), cabin: true) else { throw failure }
+            try verifyPressureGate(renderer: renderer, ledger: ledger, snapshot: snapshot, output: output)
+            return []
+        }
         if pressure {
             guard let tier, let snapshot = scene.snapshot(route[cut], aspect: 16.0 / 9,
                 frame: UInt64(cut + 1), cabin: true) else { throw failure }
@@ -319,4 +326,58 @@ private func readBoardingOutput(_ renderer: SceneSnapshotRenderer, _ output: any
     try copy.submit()
     try copy.waitUntilCompleted()
     guard copy.status == .completed else { throw InteractionSimulation.Failure.verificationFailed }
+}
+
+/// Scripted pressure exercises the public host controls on the same boarding scene.
+@MainActor
+private func verifyPressureGate(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
+                                snapshot: RenderSceneSnapshot, output: any MTLTexture) throws {
+    let failure = InteractionSimulation.Failure.verificationFailed
+    let controls = try makePressureGateControls(ledger)
+    let resolution = try controls.makeResolution(renderer: renderer)
+    let threshold = ResourcePressurePolicy.ByteThresholds(lowWaterBytes: 100, warningBytes: 200, criticalBytes: 300)!
+    let syntheticLedger = ResourceResidencyBudget(limits: ledger.limits)
+    let config = ResourcePressurePolicy.Configuration(budgetLimits: ledger.limits, engineEstimateThresholds: threshold,
+        maximumOptionalAdmissionEstimatedBytes: 0, maximumResidencyReductionEstimatedBytes: 0,
+        minimumRecoverySamples: 1, recoveryCooldownNanoseconds: 0, observesSystemPressure: true)!
+    var policy = ResourcePressurePolicy(configuration: config)
+    var first = true
+    func draw(_ expected: AdaptiveResolution.Tier) throws {
+        let frame = try renderer.beginFrame()
+        defer { frame.abandon() }
+        let decision = try controls.encode(resolution, snapshot: snapshot, view: SnapshotLabScene.viewID,
+                                           output: output, frame: frame)
+        guard decision.mode == .spatial, decision.input == expected.size, decision.rejectedReplacement == nil,
+              first || (decision.previousGPUTimeMS.map { $0 > 0 && $0 < 450 } ?? false)
+        else { throw failure }
+        first = false
+        try frame.submit()
+        controls.submitted(decision)
+        try frame.waitUntilCompleted()
+        guard frame.status == .completed else { throw failure }
+    }
+    func update(_ state: ResourcePressurePolicy.SystemPressure) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let decision = policy.evaluate(.init(residency: syntheticLedger.snapshot, systemPressure: state,
+                                             monotonicTimeNanoseconds: now))
+        controls.setPressureDecision(decision, maximumAgeNanoseconds: 60_000_000_000)
+    }
+    // The real ledger is above the deliberately tiny engine threshold, so a separate
+    // empty ledger supplies the synthetic pressure signal. Rendering still uses its own ledger.
+    update(.warning)
+    for _ in 0..<31 { try draw(.balanced) }
+    Thread.sleep(forTimeInterval: AdaptiveResolution.minimumDwellSeconds)
+    try draw(.balanced)
+    update(.normal)
+    for _ in 0..<29 { try draw(.balanced) }
+    try draw(.quality)
+    print("Scripted warning retained balanced tier, fresh normal restored quality, presented 0")
+}
+
+@MainActor
+private func makePressureGateControls(_ ledger: ResourceResidencyBudget) throws -> NativeAdaptiveScene {
+    guard let controls = NativeAdaptiveScene(rendererBudget: try HomeScene.limits().rendererBudget,
+        sharedBudget: ledger, budgetMilliseconds: 1000, maximumFramesInFlight: 1,
+        profile: .reconstructed4K(initial: .balanced)) else { throw RenderError.resources }
+    return controls
 }

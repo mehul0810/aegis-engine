@@ -9,6 +9,38 @@ import Dispatch
 public final class NativeAdaptiveScene {
     public var spatialEnabled = true
     public var allowIncrease = true
+    private var pressureGate: (decision: ResourcePressurePolicy.Decision?, maximumAge: UInt64)?
+    private var pressureHighWater: UInt64?
+
+    /// Enable freshness-checked pressure gating. A missing decision blocks increases.
+    /// Missing, out-of-order and future-dated decisions close the gate.
+    /// This veto does not grant bytes. The shared ledger still admits allocations.
+    public func setPressureDecision(_ decision: ResourcePressurePolicy.Decision?, maximumAgeNanoseconds: UInt64) {
+        setPressureDecision(decision, maximumAgeNanoseconds: maximumAgeNanoseconds,
+                            receivedAt: DispatchTime.now().uptimeNanoseconds)
+    }
+
+    func setPressureDecision(_ decision: ResourcePressurePolicy.Decision?, maximumAgeNanoseconds: UInt64,
+                             receivedAt: UInt64) {
+        guard let decision, decision.sampledAtMonotonicNanoseconds <= receivedAt,
+              pressureHighWater.map({ decision.sampledAtMonotonicNanoseconds > $0 }) ?? true else {
+            pressureGate = (nil, maximumAgeNanoseconds)
+            return
+        }
+        pressureHighWater = decision.sampledAtMonotonicNanoseconds
+        pressureGate = (decision, maximumAgeNanoseconds)
+    }
+
+    public func clearPressureGate() { pressureGate = nil; pressureHighWater = nil }
+
+    func permitsIncrease(at now: UInt64) -> Bool {
+        guard allowIncrease else { return false }
+        guard let pressureGate else { return true }
+        guard let decision = pressureGate.decision,
+              decision.isFresh(at: now, maximumAgeNanoseconds: pressureGate.maximumAge),
+              decision.status == .withinBudget, decision.priority == .normal else { return false }
+        return true
+    }
     public private(set) var lastSubmission: AdaptiveSceneResolution.Decision?
     public let maximumFramesInFlight: Int
     public let rendererBudget: SceneSnapshotRendererBudget
@@ -108,21 +140,22 @@ public final class NativeAdaptiveScene {
         cut = true
     }
 
-    func submitted(_ decision: AdaptiveSceneResolution.Decision) {
+    package func submitted(_ decision: AdaptiveSceneResolution.Decision) {
         lastSubmission = decision
         cut = false
     }
 
-    func makeResolution(renderer: SceneSnapshotRenderer) throws -> AdaptiveSceneResolution {
+    package func makeResolution(renderer: SceneSnapshotRenderer) throws -> AdaptiveSceneResolution {
         try AdaptiveSceneResolution(renderer: renderer, ledger: sharedBudget,
             budgetMilliseconds: policy.budgetMilliseconds, maximumFramesInFlight: maximumFramesInFlight,
             profile: policy.profile)
     }
 
-    func encode(_ resolution: AdaptiveSceneResolution, snapshot: RenderSceneSnapshot,
+    package func encode(_ resolution: AdaptiveSceneResolution, snapshot: RenderSceneSnapshot,
                 view: SceneRenderIdentifier, output: any MTLTexture, frame: SceneSnapshotFrame)
         throws -> AdaptiveSceneResolution.Decision {
         try resolution.encode(snapshot: snapshot, viewIdentifier: view, output: output, frame: frame,
-                              spatialEnabled: spatialEnabled, allowIncrease: allowIncrease, reset: cut)
+                              spatialEnabled: spatialEnabled,
+                              allowIncrease: permitsIncrease(at: DispatchTime.now().uptimeNanoseconds), reset: cut)
     }
 }

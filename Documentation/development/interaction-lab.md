@@ -668,6 +668,12 @@ visual samples and joined presentation evidence.
 
 ### Recovering a denied 4K tier change
 
+To exercise the pressure veto and recovery on the boarding scene, run
+`.build/release/aegis-demo --snapshot-interaction-metal-check --adaptive-resolution --4k-offscreen --pressure-gate`.
+This uses a synthetic pressure policy and validates fast GPU samples while
+the balanced tier is held under warning and restored after a normal sample.
+It does not measure operating-system pressure or physical presentation.
+
 Run the release lab offscreen on a MetalFX spatial device.
 
 ```sh

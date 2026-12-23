@@ -158,6 +158,14 @@ for timing, memory and review limits.
 
 ## Exact-screen startup
 
+The host can opt into a resource-pressure veto with `setPressureDecision`.
+The decision must be fresh at each draw and indicate normal, complete
+telemetry. Missing, stale, future and out-of-order updates block quality
+increases. `clearPressureGate` restores the manual control. This decision
+does not reserve resources or authorize a generation. The shared ledger
+still enforces allocation limits. Callers must supply decisions from the
+appropriate budget and refresh them on their own control path.
+
 A display mode alone cannot determine the drawable size of a resizable
 window. For an exact 4K route, construct `NativeReconstructedDisplay`
 with the rendering device and intended screen, pass it to the

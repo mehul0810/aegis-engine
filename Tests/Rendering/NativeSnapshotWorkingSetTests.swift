@@ -10,6 +10,51 @@ import XCTest
 
 @MainActor
 final class NativeSnapshotWorkingSetTests: XCTestCase {
+    func testAdaptivePressureGateRejectsStaleAndRecovers() throws {
+        let cap = 1024
+        let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
+            maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: cap,
+            maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: cap,
+            maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 4))
+        let ledger = ResourceResidencyBudget(limits: limits)
+        let controls = try XCTUnwrap(NativeAdaptiveScene(rendererBudget: .standard, sharedBudget: ledger,
+                                                         budgetMilliseconds: 16))
+        let thresholds = try XCTUnwrap(ResourcePressurePolicy.ByteThresholds(lowWaterBytes: 100,
+            warningBytes: 500, criticalBytes: 900))
+        let config = try XCTUnwrap(ResourcePressurePolicy.Configuration(budgetLimits: limits,
+            engineEstimateThresholds: thresholds, maximumOptionalAdmissionEstimatedBytes: 100,
+            maximumResidencyReductionEstimatedBytes: 0, minimumRecoverySamples: 1,
+            recoveryCooldownNanoseconds: 0, observesSystemPressure: true))
+        var policy = ResourcePressurePolicy(configuration: config)
+        func sample(_ time: UInt64, _ pressure: ResourcePressurePolicy.SystemPressure?) -> ResourcePressurePolicy.Decision {
+            policy.evaluate(.init(residency: ledger.snapshot, systemPressure: pressure,
+                                  monotonicTimeNanoseconds: time))
+        }
+        XCTAssertTrue(controls.permitsIncrease(at: 100))
+        controls.setPressureDecision(nil, maximumAgeNanoseconds: 20, receivedAt: 100)
+        XCTAssertFalse(controls.permitsIncrease(at: 100))
+        let normal = sample(100, .normal)
+        controls.setPressureDecision(normal, maximumAgeNanoseconds: 20, receivedAt: 100)
+        XCTAssertTrue(controls.permitsIncrease(at: 120))
+        XCTAssertFalse(controls.permitsIncrease(at: 121))
+        XCTAssertFalse(controls.permitsIncrease(at: 99))
+        controls.setPressureDecision(sample(130, .warning), maximumAgeNanoseconds: 20, receivedAt: 130)
+        XCTAssertFalse(controls.permitsIncrease(at: 130))
+        controls.setPressureDecision(normal, maximumAgeNanoseconds: 50, receivedAt: 131)
+        XCTAssertFalse(controls.permitsIncrease(at: 131))
+        XCTAssertFalse(controls.permitsIncrease(at: 130))
+        let recovered = sample(140, .normal)
+        controls.setPressureDecision(recovered, maximumAgeNanoseconds: 20, receivedAt: 139)
+        XCTAssertFalse(controls.permitsIncrease(at: 140))
+        controls.setPressureDecision(recovered, maximumAgeNanoseconds: 20, receivedAt: 140)
+        XCTAssertTrue(controls.permitsIncrease(at: 140))
+        controls.allowIncrease = false
+        XCTAssertFalse(controls.permitsIncrease(at: 140))
+        controls.clearPressureGate()
+        XCTAssertFalse(controls.permitsIncrease(at: 140))
+        controls.allowIncrease = true
+        XCTAssertTrue(controls.permitsIncrease(at: 140))
+    }
     func testAdaptiveHostSubmissionCutResizeAndDrain() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
         let limit = 16 << 20
