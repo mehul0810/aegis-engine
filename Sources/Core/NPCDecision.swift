@@ -466,6 +466,8 @@ public struct NPCDecision: Sendable {
             }
             if let index = nextPath.firstIndex(of: observer) { nextPath = Array(nextPath[index...]) }
             else { nextPath = [] }
+            // Movement invalidates unfinished work even when this tick cannot search.
+            if let pending = nextSearch, pending.start != observer { nextSearch = nil }
             if precheckReachability && reachable == nil {
                 // Scoring already checked every candidate against the tile's
                 // connected regions. Never retain a frontier from another start.

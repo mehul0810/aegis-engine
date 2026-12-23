@@ -7,6 +7,39 @@ final class NPCDecisionCheckpointTests: XCTestCase {
     typealias Progress = NPCDecisionBatch.Progress
     typealias Codec = NPCDecisionCheckpoint
 
+    func testMovingWithoutSearchBudgetDiscardsOldFrontierBeforeCheckpoint() throws {
+        let grid = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 4, height: 1,
+            walkable: [true, true, true, true], blockers: []))
+        let initial = try XCTUnwrap(NPCDecision(memoryCapacity: 1, memoryTicks: 20, sightRadius: 6, cosHalfFOV: -1))
+        var actors: [UInt64: NPCDecision] = [1: initial]
+        var batch = NPCDecisionBatch()
+        func step(_ batch: inout NPCDecisionBatch, _ actors: inout [UInt64: NPCDecision],
+                  tick: UInt64, observer: NPCDecision.Cell, searches: Int, expansions: UInt) throws -> NPCDecisionBatch.Report {
+            try batch.advance(tick: tick, actors: &actors, maximumSearches: searches, maximumExpansions: expansions,
+                input: { _ in .init(observer: observer, facing: [1, 0], stimuli: tick == 1
+                    ? [.init(id: 7, cell: [3, 0], visible: true, hearingRadius: 0, strength: 1)] : [], grid: grid) },
+                hasLineOfSight: { _, _, _ in true }, utility: { _, _, _ in 1 })
+        }
+        _ = try step(&batch, &actors, tick: 1, observer: .zero, searches: 1, expansions: 1)
+        XCTAssertEqual(try batch.progress(actors: actors).actors[0].navigation?.pendingExpansions, 1)
+        _ = try step(&batch, &actors, tick: 2, observer: [1, 0], searches: 0, expansions: 0)
+        let progress = try batch.progress(actors: actors)
+        XCTAssertNil(progress.actors[0].navigation)
+        let checkpoint = try Codec.decode(Codec.encode(progress, contentID: 42), contentID: 42, tick: 2)
+        let knowledge = try XCTUnwrap(actors[1]?.knowledge(in: 2))
+        var restoredActors: [UInt64: NPCDecision] = [1: try XCTUnwrap(NPCDecision(resuming: knowledge, in: 2,
+            through: 2, sightRadius: 6, cosHalfFOV: -1))]
+        var restored = try NPCDecisionBatch(resuming: checkpoint, actors: &restoredActors,
+                                             maximumExpansions: 0, grid: { _ in grid })
+        for tick: UInt64 in 3...4 {
+            let actual = try step(&batch, &actors, tick: tick, observer: .zero, searches: 1, expansions: 2)
+            let replay = try step(&restored, &restoredActors, tick: tick, observer: .zero, searches: 1, expansions: 2)
+            XCTAssertEqual(actual, replay)
+            if tick == 3 { XCTAssertEqual(actual.decisions[1]?.route, .deferred) }
+            else { XCTAssertEqual(actual.decisions[1]?.route, .path([[0, 0], [1, 0], [2, 0], [3, 0]])) }
+        }
+    }
+
     func testV1BytesAreStableAcrossEncoderAndDecoderChanges() throws {
         // Deliberately independent of the codec's constants and integer helpers.
         let bytes = Data([
