@@ -28,6 +28,20 @@ contact detection and any foot correction. In-place takes have zero root
 displacement and cannot distinguish travel by trajectory alone. The label
 does not enforce physical foot locking.
 
+The experimental `checkpoint` and `restoreCheckpoint` methods persist the
+owned clip player at a completed tick and bind it to the search horizon,
+ordered feature joints, contact-labelled samples and computed candidate data.
+They use `PoseSearchCheckpointBudget` to limit total record bytes, candidate
+count, feature vectors and the nested player work. Restore validates the
+published and frozen fade poses in the root-relative search frame before
+changing the player. Call these bounded operations outside the frame loop.
+The checksum detects accidental corruption, not malicious alteration.
+
+`PoseSearch` does not retain the last returned selection or contact: a game
+that needs those values must save them with controller, world, IK and event
+state at the same tick. Renderer history is separate. This checkpoint does
+not promise cross-platform bitwise replay or general motion-matching state.
+
 Run `swift test --filter PoseSearchTests`. Two synthetic opposing takes must
 select exact offsets under pose, trajectory and contact constraints, keep
 the previous pose unchanged at an interrupted fade, and reject a mismatched

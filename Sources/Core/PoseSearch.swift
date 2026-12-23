@@ -1,3 +1,5 @@
+import CryptoKit
+import Foundation
 import simd
 
 /// Search authored clip instants against the current blended pose and one
@@ -31,6 +33,7 @@ public struct PoseSearch: Sendable {
     private let skeleton: Skeleton
     private let featureJoints: [Int]
     private let candidates: [Candidate]
+    private let horizonSeconds: Double
 
     /// Build outside the frame loop. Joint zero must be the sole root.
     /// Contact labels are authored at the sample time. No loop is inferred.
@@ -69,6 +72,7 @@ public struct PoseSearch: Sendable {
         self.skeleton = skeleton
         self.featureJoints = featureJoints
         self.candidates = candidates
+        self.horizonSeconds = horizonSeconds
     }
 
     /// Displacement is in the same XZ axes and metres as authored root translation.
@@ -140,5 +144,77 @@ public struct PoseSearch: Sendable {
             let value = matrices[index].columns.3
             return SIMD3<Double>(Double(value.x), Double(value.y), Double(value.z))
         }
+    }
+
+    private func checkpointIdentity(budget: PoseSearchCheckpointBudget) throws -> [UInt8] {
+        guard candidates.count <= budget.maximumCandidates,
+              featureJoints.count <= budget.maximumFeatureVectors / candidates.count else {
+            throw SkeletalPlaybackCheckpointError.bounds
+        }
+        var writer = SkeletalIdentityWriter()
+        writer.word(0x4145475053494431) // AEGPSID1
+        writer.word(horizonSeconds.bitPattern)
+        writer.word(UInt64(featureJoints.count))
+        for joint in featureJoints { writer.word(UInt64(joint)) }
+        writer.word(UInt64(candidates.count))
+        for candidate in candidates {
+            writer.word(UInt64(candidate.sample.clip))
+            writer.word(candidate.sample.timeSeconds.bitPattern)
+            switch candidate.sample.contact {
+            case .airborne: writer.word(0)
+            case .left: writer.word(1)
+            case .right: writer.word(2)
+            case .both: writer.word(3)
+            }
+            writer.word(candidate.displacement.x.bitPattern)
+            writer.word(candidate.displacement.y.bitPattern)
+            for feature in candidate.features {
+                writer.word(feature.x.bitPattern); writer.word(feature.y.bitPattern); writer.word(feature.z.bitPattern)
+            }
+        }
+        return writer.finish()
+    }
+
+    /// Capture search configuration and its player at one completed game tick.
+    /// Queries, last selected contact and controller state remain game-owned.
+    /// Run outside the frame loop; the checksum detects corruption, not tampering.
+    public func checkpoint(contentID: UInt64, tick: UInt64, budget: PoseSearchCheckpointBudget) throws -> Data {
+        let identity = try checkpointIdentity(budget: budget)
+        guard let nested = budget.nestedPlaybackBudget() else { throw SkeletalPlaybackCheckpointError.bounds }
+        let playback = try player.checkpoint(contentID: contentID, tick: tick, budget: nested)
+        guard player.checkpointUsesClamp,
+              player.checkpointPosesSatisfy({ Self.relativeMatrices(skeleton, $0) != nil }) else {
+            throw SkeletalPlaybackCheckpointError.malformed
+        }
+        // Bump the format when search semantics change, even if the inputs do not.
+        var data = Data("AEGPOS01".utf8)
+        data.append(contentsOf: identity)
+        data.append(playback)
+        data.append(contentsOf: SHA256.hash(data: data))
+        guard data.count <= budget.maximumBytes else { throw SkeletalPlaybackCheckpointError.bounds }
+        return data
+    }
+
+    /// Restore only into an equivalent search configuration. A rejected record
+    /// leaves the player and its current pose unchanged.
+    public mutating func restoreCheckpoint(_ data: Data, contentID: UInt64, tick: UInt64,
+                                           budget: PoseSearchCheckpointBudget) throws {
+        guard (194...budget.maximumBytes).contains(data.count) else { throw SkeletalPlaybackCheckpointError.bounds }
+        let bytes = [UInt8](data)
+        guard Array(bytes.prefix(8)) == Array("AEGPOS01".utf8),
+              SHA256.hash(data: Data(bytes.dropLast(32))).elementsEqual(bytes.suffix(32)) else {
+            throw SkeletalPlaybackCheckpointError.malformed
+        }
+        guard Array(bytes[8..<40]) == (try checkpointIdentity(budget: budget)) else {
+            throw SkeletalPlaybackCheckpointError.incompatible
+        }
+        guard let nested = budget.nestedPlaybackBudget() else { throw SkeletalPlaybackCheckpointError.bounds }
+        var restored = player
+        try restored.restoreCheckpoint(Data(bytes[40..<(bytes.count - 32)]), contentID: contentID, tick: tick, budget: nested)
+        guard restored.checkpointUsesClamp,
+              restored.checkpointPosesSatisfy({ Self.relativeMatrices(skeleton, $0) != nil }) else {
+            throw SkeletalPlaybackCheckpointError.malformed
+        }
+        player = restored
     }
 }

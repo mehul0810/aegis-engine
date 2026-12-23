@@ -196,6 +196,15 @@ public struct SkeletalClipPlayer: Sendable {
 }
 
 extension SkeletalClipPlayer {
+    package var checkpointUsesClamp: Bool {
+        if case .clamp = wrap { return true }
+        return false
+    }
+
+    package func checkpointPosesSatisfy(_ validate: (Skeleton.Pose) -> Bool) -> Bool {
+        validate(pose) && (source.map(validate) ?? true)
+    }
+
     /// Encode one player at a completed game tick. The content ID is game-owned;
     /// the record also binds the exact rig and ordered clips. Run this explicit,
     /// bounded operation outside the frame loop. The checksum detects corruption,

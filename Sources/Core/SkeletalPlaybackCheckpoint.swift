@@ -27,7 +27,7 @@ public enum SkeletalPlaybackCheckpointError: Error, Equatable, Sendable {
 }
 
 /// Hash a bounded canonical stream without retaining the clip set a second time.
-private struct SkeletalIdentityWriter {
+struct SkeletalIdentityWriter {
     private var hash = SHA256()
     private var buffer = Data()
 
