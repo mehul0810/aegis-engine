@@ -26,6 +26,12 @@ before building a snapshot. `DiffuseIrradianceVolume` can supply the sample
 through `SceneRenderView.withDiffuseIrradianceProbe(from:at:)`; the caller
 chooses the receiver point and handles a nil result outside the volume. This
 copies a bounded sample into the view and leaves the source view unchanged.
+Two volumes can be sampled and blended through
+`withBlendedDiffuseIrradianceProbe(from:to:at:weight:)`. Endpoint weights use
+only the selected volume, while interior weights require both volumes to
+contain the receiver; a missing sample returns `nil` so the caller can keep
+its last accepted view. Volume selection and region connectivity remain the
+consumer's responsibility.
 The generic PBR shader evaluates the nine-term
 diffuse response per fragment. It replaces the analytic sky's diffuse term
 while preserving that path's current glossy sky approximation. With no sky,

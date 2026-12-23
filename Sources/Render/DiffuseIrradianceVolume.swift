@@ -102,7 +102,27 @@ public extension SceneRenderView {
     func withDiffuseIrradianceProbe(from volume: DiffuseIrradianceVolume,
                                     at receiver: WorldPosition) -> SceneRenderView? {
         guard let probe = volume.sample(at: receiver)?.sceneDiffuseIrradiance else { return nil }
-        return SceneRenderView(identifier: identifier, previousCameraPose: previousCameraPose,
+        return replacingDiffuseIrradianceProbe(probe)
+    }
+
+    /// Returns a value copy with two connected-region samples blended in linear
+    /// coefficient space. Endpoints require only the selected volume; interior
+    /// weights require both samples. Missing samples leave this view untouched.
+    func withBlendedDiffuseIrradianceProbe(from volume: DiffuseIrradianceVolume,
+                                           to otherVolume: DiffuseIrradianceVolume,
+                                           at receiver: WorldPosition,
+                                           weight: Float) -> SceneRenderView? {
+        guard weight.isFinite, (0...1).contains(weight) else { return nil }
+        if weight == 0 { return withDiffuseIrradianceProbe(from: volume, at: receiver) }
+        if weight == 1 { return withDiffuseIrradianceProbe(from: otherVolume, at: receiver) }
+        guard let first = volume.sample(at: receiver)?.sceneDiffuseIrradiance,
+              let second = otherVolume.sample(at: receiver)?.sceneDiffuseIrradiance,
+              let blended = first.interpolated(to: second, weight: weight) else { return nil }
+        return replacingDiffuseIrradianceProbe(blended)
+    }
+
+    private func replacingDiffuseIrradianceProbe(_ probe: SceneDiffuseIrradianceProbe) -> SceneRenderView? {
+        SceneRenderView(identifier: identifier, previousCameraPose: previousCameraPose,
             currentCameraPose: currentCameraPose, projection: projection, worldOrigin: worldOrigin,
             maximumAxisOffsetMeters: maximumAxisOffsetMeters, visibilityMask: visibilityMask,
             directionalLight: directionalLight, diffuseIrradianceProbe: probe)

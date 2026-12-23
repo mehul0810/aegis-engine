@@ -130,6 +130,50 @@ final class DiffuseIrradianceVolumeTests: XCTestCase {
             views: [selectedNoProbeView], instances: [], budget: tightBudget))
     }
 
+    func testGenericViewBlendsLocalVolumesAndRejectsMissingInteriorSamples() throws {
+        let receiver = try point([1, 1, 1])
+        let minimum = try point([0, 0, 0])
+        let maximum = try point([2, 2, 2])
+        func volume(_ color: SIMD3<Float>, low: WorldPosition,
+                    high: WorldPosition) throws -> Volume {
+            try XCTUnwrap(Volume(minimum: low, maximum: high, dimensions: [2, 2, 2],
+                probes: [Probe](repeating: try constant(color), count: 8),
+                coefficientBudgetBytes: 8 * Probe.logicalUniformBytes))
+        }
+        let firstVolume = try volume([1, 0.5, 0.25], low: minimum, high: maximum)
+        let secondVolume = try volume([3, 1.5, 0.75], low: minimum, high: maximum)
+        let outsideVolume = try volume([8, 8, 8], low: try point([10, 10, 10]), high: try point([12, 12, 12]))
+        let camera = try XCTUnwrap(SceneCameraPose(position: receiver, orientation: .identity))
+        let projection = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 3,
+            aspectRatio: 1, nearPlaneMeters: 0.1, farPlaneMeters: 100))
+        let initial = try XCTUnwrap(constant([0.1, 0.2, 0.3]).sceneDiffuseIrradiance)
+        let view = try XCTUnwrap(SceneRenderView(identifier: .init(rawValue: 2)!,
+            previousCameraPose: camera, currentCameraPose: camera, projection: projection,
+            worldOrigin: receiver, maximumAxisOffsetMeters: 64, diffuseIrradianceProbe: initial))
+
+        let first = try XCTUnwrap(firstVolume.sample(at: receiver)?.sceneDiffuseIrradiance)
+        let second = try XCTUnwrap(secondVolume.sample(at: receiver)?.sceneDiffuseIrradiance)
+        let expected = try XCTUnwrap(first.interpolated(to: second, weight: 0.25))
+        let blended = try XCTUnwrap(view.withBlendedDiffuseIrradianceProbe(from: firstVolume,
+            to: secondVolume, at: receiver, weight: 0.25))
+        XCTAssertEqual(blended.diffuseIrradianceProbe, expected)
+        XCTAssertEqual(view.diffuseIrradianceProbe, initial)
+        XCTAssertEqual(view.worldOrigin, receiver)
+        XCTAssertEqual(view.maximumAxisOffsetMeters, blended.maximumAxisOffsetMeters)
+
+        XCTAssertEqual(view.withBlendedDiffuseIrradianceProbe(from: firstVolume, to: outsideVolume,
+            at: receiver, weight: 0)?.diffuseIrradianceProbe, first)
+        XCTAssertEqual(view.withBlendedDiffuseIrradianceProbe(from: outsideVolume, to: secondVolume,
+            at: receiver, weight: 1)?.diffuseIrradianceProbe, second)
+        XCTAssertNil(view.withBlendedDiffuseIrradianceProbe(from: firstVolume, to: outsideVolume,
+            at: receiver, weight: 0.5))
+        for weight: Float in [-0.01, 1.01, .nan, .infinity] {
+            XCTAssertNil(view.withBlendedDiffuseIrradianceProbe(from: firstVolume, to: secondVolume,
+                at: receiver, weight: weight))
+        }
+        XCTAssertEqual(view.diffuseIrradianceProbe, initial)
+    }
+
     func testStreetSelectsLocalLightingRetainsLastGoodAndRecovers() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let indoor = try constant(.zero)
