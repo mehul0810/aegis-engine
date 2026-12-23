@@ -1,9 +1,28 @@
+import Dispatch
+
 /// Opt-in feedback for one serial renderer. Keep output size fixed. A nil input
 /// means render natively. Supply one completed GPU sample per submitted frame.
 public struct AdaptiveResolution: Sendable {
     /// A lower bound on each axis. If no legal reduced extent meets it, stay native.
     public enum MinimumScale: Sendable { case half, threeQuarters }
 
+    public enum Tier: Sendable {
+        case quality, balanced
+        public var size: SIMD2<Int> {
+            self == .quality ? SIMD2(2560, 1440) : SIMD2(1920, 1080)
+        }
+    }
+
+    public enum Profile: Sendable {
+        case automatic(minimumScale: MinimumScale)
+        case reconstructed4K(initial: Tier)
+    }
+
+    package static let minimumDwellSeconds = 5.0
+    package static let maximumTransitions = 36
+    public let profile: Profile
+    private var entered: Double?
+    private var transitions = 0
     public let minimumScale: MinimumScale
     public let budgetMilliseconds: Double
     private var output = SIMD2<Int>(repeating: 0)
@@ -18,8 +37,16 @@ public struct AdaptiveResolution: Sendable {
     }
 
     public init?(budgetMilliseconds: Double, minimumScale: MinimumScale) {
+        self.init(budgetMilliseconds: budgetMilliseconds, profile: .automatic(minimumScale: minimumScale))
+    }
+
+    public init?(budgetMilliseconds: Double, profile: Profile) {
         guard budgetMilliseconds.isFinite, budgetMilliseconds > 0 else { return nil }
-        self.minimumScale = minimumScale
+        self.profile = profile
+        switch profile {
+        case .automatic(let floor): minimumScale = floor
+        case .reconstructed4K: minimumScale = .half
+        }
         self.budgetMilliseconds = budgetMilliseconds
     }
 
@@ -32,6 +59,8 @@ public struct AdaptiveResolution: Sendable {
     }
 
     public mutating func reset() {
+        entered = nil
+        transitions = 0
         output = .zero
         rejected = false
         level = 0
@@ -43,7 +72,18 @@ public struct AdaptiveResolution: Sendable {
     /// Pressure can veto a quality increase. Missing timing breaks both streaks.
     public mutating func input(width: Int, height: Int, spatialAvailable: Bool,
                                previousGPUTimeMS: Double?, allowIncrease: Bool = true) -> SIMD2<Int>? {
+        input(width: width, height: height, spatialAvailable: spatialAvailable,
+              previousGPUTimeMS: previousGPUTimeMS, allowIncrease: allowIncrease,
+              uptime: Double(DispatchTime.now().uptimeNanoseconds) / 1e9)
+    }
+
+    package mutating func input(width: Int, height: Int, spatialAvailable: Bool,
+                                previousGPUTimeMS: Double?, allowIncrease: Bool = true,
+                                uptime: @autoclosure () -> Double) -> SIMD2<Int>? {
         let size = SIMD2(width, height)
+        if case .reconstructed4K(let initial) = profile {
+            return reconstructed(size, initial, spatialAvailable, previousGPUTimeMS, allowIncrease, uptime())
+        }
         if size != output {
             reset()
             output = size
@@ -60,24 +100,59 @@ public struct AdaptiveResolution: Sendable {
         let intermediate = width.isMultiple(of: 4) && height.isMultiple(of: 4)
         let higher = intermediate ? max(0, level - 1) : 0
         let ratio = Double(Self.quarters[level]) / Double(Self.quarters[higher])
-        if let ms = previousGPUTimeMS, ms.isFinite, ms > 0 {
-            slow = ms > budgetMilliseconds ? min(4, slow + 1) : 0
-            fast = allowIncrease && level > 0 && ms < budgetMilliseconds * 0.8 * ratio * ratio
-                ? fast + 1 : 0
-            if slow == 4 {
-                let lowest = minimumScale == .half ? 2 : 1
-                level = intermediate ? min(lowest, level + 1) : (minimumScale == .half ? 2 : 0)
-                slow = 0
-            } else if fast == 30 {
-                level = higher
-                fast = 0
-            }
-        } else {
-            slow = 0
-            fast = 0
-        }
+        let lowest = minimumScale == .half ? 2 : 1
+        update(previousGPUTimeMS, allowIncrease, higher: higher, ratio: ratio,
+               lower: intermediate ? min(lowest, level + 1) : (minimumScale == .half ? 2 : 0),
+               canSwitch: true)
         guard level > 0 else { return nil }
         let quarter = Self.quarters[level]
         return SIMD2(width * quarter / 4, height * quarter / 4)
+    }
+
+    private mutating func reconstructed(_ size: SIMD2<Int>, _ initial: Tier, _ available: Bool,
+                                        _ ms: Double?, _ allowIncrease: Bool, _ now: Double) -> SIMD2<Int>? {
+        if size != output {
+            reset()
+            output = size
+        }
+        guard size == SIMD2(3840, 2160), available, !rejected, now.isFinite, now >= 0 else {
+            entered = nil
+            slow = 0
+            fast = 0
+            return nil
+        }
+        if let start = entered {
+            let old = level
+            update(ms, allowIncrease, higher: 0, ratio: 0.75, lower: 1,
+                   canSwitch: transitions < Self.maximumTransitions && now - start >= Self.minimumDwellSeconds)
+            if old != level {
+                transitions += 1
+                entered = now
+            }
+        } else {
+            entered = now
+            level = initial == .quality ? 0 : 1
+        }
+        return level == 0 ? Tier.quality.size : Tier.balanced.size
+    }
+
+    private mutating func update(_ ms: Double?, _ allowIncrease: Bool, higher: Int,
+                                 ratio: Double, lower: Int, canSwitch: Bool) {
+        guard let ms, ms.isFinite, ms > 0 else {
+            slow = 0
+            fast = 0
+            return
+        }
+        slow = ms > budgetMilliseconds ? min(4, slow + 1) : 0
+        fast = allowIncrease && level > 0 && ms < budgetMilliseconds * 0.8 * ratio * ratio
+            ? min(30, fast + 1) : 0
+        guard canSwitch else { return }
+        if slow == 4 {
+            level = lower
+            slow = 0
+        } else if fast == 30 {
+            level = higher
+            fast = 0
+        }
     }
 }

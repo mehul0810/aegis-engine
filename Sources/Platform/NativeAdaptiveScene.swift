@@ -15,11 +15,19 @@ public final class NativeAdaptiveScene {
     private let policy: AdaptiveResolution
     private var cut = true
 
-    public init?(rendererBudget: SceneSnapshotRendererBudget, sharedBudget: ResourceResidencyBudget,
+    public convenience init?(rendererBudget: SceneSnapshotRendererBudget, sharedBudget: ResourceResidencyBudget,
                  budgetMilliseconds: Double, maximumFramesInFlight: Int = 2,
                  minimumScale: AdaptiveResolution.MinimumScale = .threeQuarters) {
+        self.init(rendererBudget: rendererBudget, sharedBudget: sharedBudget,
+                  budgetMilliseconds: budgetMilliseconds, maximumFramesInFlight: maximumFramesInFlight,
+                  profile: .automatic(minimumScale: minimumScale))
+    }
+
+    public init?(rendererBudget: SceneSnapshotRendererBudget, sharedBudget: ResourceResidencyBudget,
+                 budgetMilliseconds: Double, maximumFramesInFlight: Int = 2,
+                 profile: AdaptiveResolution.Profile) {
         guard (1...NativeFrameSubmissions.capacity).contains(maximumFramesInFlight),
-              let policy = AdaptiveResolution(budgetMilliseconds: budgetMilliseconds, minimumScale: minimumScale)
+              let policy = AdaptiveResolution(budgetMilliseconds: budgetMilliseconds, profile: profile)
         else { return nil }
         self.rendererBudget = rendererBudget
         self.sharedBudget = sharedBudget
@@ -43,7 +51,7 @@ public final class NativeAdaptiveScene {
     func makeResolution(renderer: SceneSnapshotRenderer) throws -> AdaptiveSceneResolution {
         try AdaptiveSceneResolution(renderer: renderer, ledger: sharedBudget,
             budgetMilliseconds: policy.budgetMilliseconds, maximumFramesInFlight: maximumFramesInFlight,
-            minimumScale: policy.minimumScale)
+            profile: policy.profile)
     }
 
     func encode(_ resolution: AdaptiveSceneResolution, snapshot: RenderSceneSnapshot,

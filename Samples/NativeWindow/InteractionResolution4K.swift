@@ -8,7 +8,7 @@ import MetalFX
 /// Compare the same immutable boarding snapshots before and after a camera cut.
 /// Submit readback separately so it cannot drive the resolution policy.
 @MainActor
-func verifyInteractionResolution4K(overlap: Bool = false) throws {
+func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResolution.Tier? = nil) throws {
     let failure = InteractionSimulation.Failure.verificationFailed
     let cap = 512 << 20
     guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device),
@@ -43,8 +43,11 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
               let buffers = device.makeBuffer(length: bytes * 2, options: .storageModeShared),
               buffers.allocatedSize <= bytes * 2 else { throw failure }
         let native = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger, budgetMilliseconds: 1000 / 60)
+        let spatialSize = tier?.size ?? SIMD2(2880, 1620)
+        let profile = tier.map { AdaptiveResolution.Profile.reconstructed4K(initial: $0) }
+            ?? .automatic(minimumScale: .threeQuarters)
         let adaptive = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger,
-            budgetMilliseconds: 0.000001, minimumScale: .threeQuarters)
+            budgetMilliseconds: tier == nil ? 0.000001 : 1000, maximumFramesInFlight: 1, profile: profile)
         var referenceTimes = [Double](), scaledTimes = [Double]()
         var worstMean = 0.0, worstFraction = 0.0
         var previous: SHA256.Digest?
@@ -52,7 +55,7 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
             try autoreleasepool {
                 let index = cut + offset
                 let reset = offset == -12 || offset == 0
-                let scale = offset >= -8 && offset < 0 || offset >= 4
+                let scale = tier != nil || offset >= -8 && offset < 0 || offset >= 4
                 guard let snapshot = scene.snapshot(route[index], aspect: 16.0 / 9, frame: UInt64(index + 1),
                                                     cabin: offset >= 0) else { throw failure }
                 // Alternate the first draw without capturing Metal resources in
@@ -66,7 +69,7 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
                     let decision = try view.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
                         output: output, frame: frame, spatialEnabled: !reference, reset: reset)
                     let reduced = !reference && scale
-                    guard decision.output == size, decision.input == (reduced ? SIMD2(2880, 1620) : size),
+                    guard decision.output == size, decision.input == (reduced ? spatialSize : size),
                           decision.mode == (reference ? .unavailable : reduced ? .spatial : .native),
                           (decision.previousGPUTimeMS == nil) == reset
                     else { throw RenderError.badCommand("4K resolution mismatch at offset \(offset): \(decision)") }
@@ -117,13 +120,14 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
                 worstFraction = max(worstFraction, fraction)
             }
         }
-        guard scaledTimes.count == 16 else { throw failure }
-        for (name, times) in [("3840x2160", referenceTimes), ("2880x1620 spatial", scaledTimes)] {
+        guard scaledTimes.count == (tier == nil ? 16 : 24) else { throw failure }
+        for (name, times) in [("3840x2160", referenceTimes), ("\(spatialSize.x)x\(spatialSize.y) spatial", scaledTimes)] {
             guard let stats = FrameStatistics(milliseconds: times, budget: 1000 / 60) else { throw failure }
             print(name, "GPU ms p50/p95/p99", stats.medianMilliseconds, stats.p95Milliseconds,
                   stats.p99Milliseconds, "over 16.67ms", stats.overBudget)
         }
-        print("4K offscreen forced transitions, 8 exact native pairs, 16 spatial pairs, presented 0",
+        print(tier != nil ? "4K offscreen fixed starting tier, 24 spatial pairs, presented 0" :
+              "4K offscreen forced transitions, 8 exact native pairs, 16 spatial pairs, presented 0",
               "worst RGB MAE", worstMean, "worst fraction >32", worstFraction)
         return digests
     }

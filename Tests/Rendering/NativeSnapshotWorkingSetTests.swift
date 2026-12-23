@@ -167,6 +167,61 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
             maximumLiveLeaseCount: 8)))
     }
 
+    func testReconstructedHostRecoversAbandonedScaler() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        else { throw XCTSkip("MetalFX spatial device required") }
+        let limit = 512 << 20
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: limit,
+            maximumResidentEstimatedBytes: limit, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: limit, maximumTotalLogicalBytes: limit, maximumLiveLeaseCount: 32)))
+        let budget = try rendererBudget()
+        let controls = try XCTUnwrap(NativeAdaptiveScene(rendererBudget: budget, sharedBudget: ledger,
+            budgetMilliseconds: 0.000001, maximumFramesInFlight: 1, profile: .reconstructed4K(initial: .quality)))
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: [mesh()],
+            budget: budget, sharedBudget: ledger)
+        let resolution = try controls.makeResolution(renderer: renderer)
+        func target(_ width: Int, _ height: Int) throws -> any MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+                width: width, height: height, mipmapped: false)
+            desc.storageMode = .private
+            desc.usage = .renderTarget
+            return try XCTUnwrap(device.makeTexture(descriptor: desc))
+        }
+        let output = try target(3840, 2160)
+        func encode(_ texture: any MTLTexture, abandon: Bool = false) throws -> AdaptiveSceneResolution.Decision {
+            let frame = try renderer.beginFrame()
+            let snapshot = try view(aspectRatio: Float(texture.width) / Float(texture.height))
+            let decision = try controls.encode(resolution, snapshot: snapshot, view: XCTUnwrap(.init(rawValue: 1)),
+                                               output: texture, frame: frame)
+            if abandon {
+                frame.abandon()
+            } else {
+                try frame.submit()
+                controls.submitted(decision)
+                try frame.waitUntilCompleted()
+                XCTAssertEqual(frame.status, .completed)
+            }
+            return decision
+        }
+        XCTAssertEqual(try encode(output).input, SIMD2(2560, 1440))
+        for _ in 0..<3 { XCTAssertEqual(try encode(output).input, SIMD2(2560, 1440)) }
+        try await Task.sleep(for: .seconds(5))
+        XCTAssertEqual(try encode(output).input, SIMD2(1920, 1080))
+        controls.resetFeedback()
+        XCTAssertEqual(try encode(output).input, SIMD2(1920, 1080))
+        XCTAssertEqual(try encode(output, abandon: true).mode, .spatial)
+        let retry = try encode(output)
+        XCTAssertEqual(retry.mode, .spatial)
+        XCTAssertEqual(retry.input, SIMD2(1920, 1080))
+        XCTAssertNil(retry.previousGPUTimeMS)
+        controls.spatialEnabled = false
+        XCTAssertEqual(try encode(output).mode, .unavailable)
+        controls.spatialEnabled = true
+        XCTAssertEqual(try encode(output).mode, .spatial)
+        XCTAssertEqual(try encode(target(256, 256)).mode, .unavailable)
+    }
+
     private func rendererBudget() throws -> SceneSnapshotRendererBudget {
         try XCTUnwrap(.init(maximumMeshes: 4, maximumInstances: 4, maximumResourceBytes: 65_536,
                              maximumTextures: 4, maximumDrawCalls: 4))
@@ -180,11 +235,11 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         return SceneRenderMesh(identifier: try XCTUnwrap(.init(rawValue: 1)), mesh: mesh)
     }
 
-    private func view(horizon: SIMD3<Float>? = nil) throws -> RenderSceneSnapshot {
+    private func view(horizon: SIMD3<Float>? = nil, aspectRatio: Float = 1) throws -> RenderSceneSnapshot {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
         let camera = SceneCameraPose(position: origin, orientation: .identity)
         let projection = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 3,
-                                                                   aspectRatio: 1, nearPlaneMeters: 0.1,
+                                                                   aspectRatio: aspectRatio, nearPlaneMeters: 0.1,
                                                                    farPlaneMeters: 100))
         let view = try XCTUnwrap(SceneRenderView(identifier: .init(rawValue: 1)!,
                                                 previousCameraPose: camera, currentCameraPose: camera,

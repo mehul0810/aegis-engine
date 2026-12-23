@@ -57,13 +57,22 @@ public final class AdaptiveSceneResolution {
 
     /// Preflight a full set of private attachments per generation. Submit each
     /// frame before encoding the next and use distinct, nonaliasing destinations.
-    public init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
+    public convenience init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
                 budgetMilliseconds: Double, maximumFramesInFlight: Int,
                 minimumScale: AdaptiveResolution.MinimumScale = .half,
                 style: ToneMapPass.Style = .reference) throws {
+        try self.init(renderer: renderer, ledger: ledger, budgetMilliseconds: budgetMilliseconds,
+                      maximumFramesInFlight: maximumFramesInFlight,
+                      profile: .automatic(minimumScale: minimumScale), style: style)
+    }
+
+    public init(renderer: SceneSnapshotRenderer, ledger: ResourceResidencyBudget,
+                budgetMilliseconds: Double, maximumFramesInFlight: Int,
+                profile: AdaptiveResolution.Profile,
+                style: ToneMapPass.Style = .reference) throws {
         guard (1...SceneSnapshotRenderer.framesInFlight).contains(maximumFramesInFlight),
               renderer.colorPixelFormat == ToneMapPass.sceneFormat,
-              let policy = AdaptiveResolution(budgetMilliseconds: budgetMilliseconds, minimumScale: minimumScale)
+              let policy = AdaptiveResolution(budgetMilliseconds: budgetMilliseconds, profile: profile)
         else { throw Failure.invalidConfiguration }
         capacity = maximumFramesInFlight
         pending.reserveCapacity(capacity)
@@ -111,12 +120,15 @@ public final class AdaptiveSceneResolution {
         // Consume only a completed prefix, in submission order. Until encoding
         // succeeds, a failed resize or invalid view must leave feedback untouched.
         let destination = ObjectIdentifier(output)
+        var invalidateScalers = false
         var retired = 0
         var restart = reset || native.first?.size != size
         for entry in pending {
             let observation = entry.observation
             let status = observation.status
             if observation.wasAbandoned || status == .error {
+                // An abandoned scaler can still hold a never-enqueued command.
+                invalidateScalers = true
                 restart = true
             } else if status != .completed {
                 break
@@ -138,7 +150,13 @@ public final class AdaptiveSceneResolution {
         }
         var policy = self.policy
         var denied = self.denied
-        let available = supported && spatialEnabled
+        var available = supported && spatialEnabled
+        var preserveTier = false
+        if case .reconstructed4K = policy.profile {
+            available = available && size == SIMD2(3840, 2160)
+            preserveTier = available && !scaled.isEmpty && native.first?.size == size
+            if available && scaled.isEmpty && !denied { restart = true }
+        }
         var elapsed: Double?
         var requested = scaled.first?.size
         if !restart, let last = pending.prefix(retired).last, last.feedback != .stale {
@@ -146,7 +164,8 @@ public final class AdaptiveSceneResolution {
         }
         if restart || !available {
             if restart {
-                policy.reset()
+                // A cut invalidates timings, but cannot bypass the tier dwell or switch limit.
+                if !preserveTier { policy.reset() }
                 denied = false
             }
             requested = policy.input(width: size.x, height: size.y, spatialAvailable: available,
@@ -163,7 +182,8 @@ public final class AdaptiveSceneResolution {
         var nextScaled: [Targets] = []
         if let requested {
             do {
-                nextScaled = requested == scaled.first?.size ? scaled : try generation(requested, output: size)
+                nextScaled = !invalidateScalers && requested == scaled.first?.size
+                    ? scaled : try generation(requested, output: size)
             } catch {
                 policy.rejectScaler()
                 denied = true

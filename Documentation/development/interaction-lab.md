@@ -645,6 +645,24 @@ references. They include cold transitions. This is a short serial test
 with forced load decisions. It measures neither sustained adaptation nor
 physical presentation. No generic device fallback is scored as a spatial pass.
 
+### Reconstructed 4K input sizes
+
+Append `--tiers` to the paired 4K command for two independent runs of the
+same 24 pairs. Both use the per-frame error, distinct output, retirement
+and 512 MiB limits above. Run first at 2560×1440, then at 1920×1080. A
+1,000 ms test budget and fewer than 30 frames keep each starting tier
+through the cut. Any unexpected input size or native fallback fails the
+comparison. Use this to screen the route before considering a visual
+floor. The comparison alone cannot authorize either tier for a game.
+
+For an opt-in 3840×2160 view pass
+`profile: .reconstructed4K(initial: .quality)` or
+`profile: .reconstructed4K(initial: .balanced)` to `NativeAdaptiveScene`
+or `AdaptiveSceneResolution`. Check the actual submission mode and sizes.
+See [ADR 0258](../adr/0258-adaptive-snapshot-resolution.md) for switching
+and fallback. The physical recorder still requires independent timestamps,
+visual samples and joined presentation evidence.
+
 ### Overlapping 4K submissions
 
 Append `--overlap` to the paired 4K command. After the serial comparison

@@ -88,3 +88,25 @@ keeps that request pending. The host publishes `lastSubmission` only after
 the command was committed. This describes a submission, never a completed
 or presented frame. Keep one controls instance per session. The provider
 still owns its simulation clock and how to handle elapsed time after skips.
+
+## Opt-in reconstructed 4K tiers
+
+The physical v2 capture contract has two internal sizes. The automatic
+75% step at 3840×2160 fits neither. Keep existing initializers unchanged
+and share tier dimensions and structural bounds with the collector.
+Use only the selected starting tier at first admission. Four consecutive
+over-budget GPU samples allow reduction to 1920×1080. Thirty consecutive
+samples below 45% of budget with increases permitted allow restoration
+to 2560×1440 (80% headroom threshold adjusted by the pixel ratio).
+Require five seconds of monotonic decision time per tier and at most
+36 changes per uninterrupted sequence. A camera cut clears sample streaks
+and preserves the current tier, dwell and count. Replace scaler resources
+after abandonment because their previous command may never finish.
+
+An unsupported output size, disabled scaling or unavailable MetalFX
+reports native dimensions and unavailable mode. Resource denial holds
+native with denied mode until resize or explicit reset. These events
+break the reconstructed sequence. A new sequence cannot repair an
+invalid capture. The collector independently checks its own recorded
+times and limits. Neither a submitted decision nor a completed command
+establishes that the display presented a frame.

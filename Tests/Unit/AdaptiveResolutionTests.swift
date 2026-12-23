@@ -66,3 +66,52 @@ final class AdaptiveResolutionTests: XCTestCase {
         XCTAssertNil(repeatLoad(1024, 576, available: false))
     }
 }
+
+extension AdaptiveResolutionTests {
+    func testReconstructedDwellPressureAndCut() throws {
+        var policy = try XCTUnwrap(AdaptiveResolution(budgetMilliseconds: 20,
+            profile: .reconstructed4K(initial: .quality)))
+        let quality = SIMD2(2560, 1440), balanced = SIMD2(1920, 1080)
+        func sample(_ time: Double, _ ms: Double? = 21, increase: Bool = true) -> SIMD2<Int>? {
+            policy.input(width: 3840, height: 2160, spatialAvailable: true,
+                         previousGPUTimeMS: ms, allowIncrease: increase, uptime: time)
+        }
+        XCTAssertEqual(sample(0), quality)
+        for _ in 0..<10 { XCTAssertEqual(sample(4.999), quality) }
+        XCTAssertEqual(sample(5), balanced)
+        for _ in 0..<40 { XCTAssertEqual(sample(9.999, 8), balanced) }
+        XCTAssertEqual(sample(10, 8, increase: false), balanced)
+        for _ in 0..<29 { XCTAssertEqual(sample(10, 8), balanced) }
+        XCTAssertEqual(sample(10, nil), balanced)
+        for _ in 0..<29 { XCTAssertEqual(sample(10, 8), balanced) }
+        XCTAssertEqual(sample(10, 8), quality)
+        for _ in 0..<3 { XCTAssertEqual(sample(15), quality) }
+        XCTAssertEqual(sample(15, .nan), quality)
+        for _ in 0..<3 { XCTAssertEqual(sample(15), quality) }
+        XCTAssertEqual(sample(15), balanced)
+    }
+
+    func testReconstructedCapAndFallback() throws {
+        var policy = try XCTUnwrap(AdaptiveResolution(budgetMilliseconds: 16,
+            profile: .reconstructed4K(initial: .balanced)))
+        let quality = SIMD2(2560, 1440), balanced = SIMD2(1920, 1080)
+        func sample(_ t: Double, _ ms: Double, width: Int = 3840, enabled: Bool = true) -> SIMD2<Int>? {
+            policy.input(width: width, height: 2160, spatialAvailable: enabled,
+                         previousGPUTimeMS: ms, uptime: t)
+        }
+        XCTAssertNil(sample(.nan, 1))
+        XCTAssertNil(sample(0, 1, width: 3838))
+        XCTAssertNil(sample(0, 1, enabled: false))
+        XCTAssertEqual(sample(0, 1), balanced)
+        for i in 1...37 {
+            let drop = i.isMultiple(of: 2)
+            var result: SIMD2<Int>?
+            for _ in 0..<30 { result = sample(Double(i * 5), drop ? 30 : 1) }
+            XCTAssertEqual(result, drop || i == 37 ? balanced : quality)
+        }
+        policy.rejectScaler()
+        XCTAssertNil(sample(200, 1))
+        policy.reset()
+        XCTAssertEqual(sample(201, 1), balanced)
+    }
+}

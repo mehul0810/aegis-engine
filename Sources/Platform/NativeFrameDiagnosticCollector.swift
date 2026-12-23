@@ -1,3 +1,4 @@
+import AegisCore
 import Foundation
 import Darwin
 import Dispatch
@@ -123,10 +124,10 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let height: Int
         let qualityRank: Int
 
-        static let balanced1920x1080 = InternalTier(id: "balanced_1920x1080", width: 1920,
-                                                    height: 1080, qualityRank: 0)
-        static let quality2560x1440 = InternalTier(id: "quality_2560x1440", width: 2560,
-                                                   height: 1440, qualityRank: 1)
+        static let balanced1920x1080 = InternalTier(id: "balanced_1920x1080",
+            width: AdaptiveResolution.Tier.balanced.size.x, height: AdaptiveResolution.Tier.balanced.size.y, qualityRank: 0)
+        static let quality2560x1440 = InternalTier(id: "quality_2560x1440",
+            width: AdaptiveResolution.Tier.quality.size.x, height: AdaptiveResolution.Tier.quality.size.y, qualityRank: 1)
         static let adaptiveM1MaxTiers = [balanced1920x1080, quality2560x1440]
     }
 
@@ -140,8 +141,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let maximumVisualSamples: Int
         let maximumVisualSampleDrainSeconds: Double
 
-        static let minimumTierDwellSeconds = 5.0
-        static let maximumTierTransitions = 36
+        static let minimumTierDwellSeconds = AdaptiveResolution.minimumDwellSeconds
+        static let maximumTierTransitions = AdaptiveResolution.maximumTransitions
         static let maximumVisualSamples = 2
         static let maximumVisualSampleDrainSeconds = 5.0
 
