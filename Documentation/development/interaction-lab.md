@@ -674,6 +674,12 @@ This uses a synthetic pressure policy and validates fast GPU samples while
 the balanced tier is held under warning and restored after a normal sample.
 It does not measure operating-system pressure or physical presentation.
 
+The companion `--pressure-monitor` option uses the native pressure monitor
+and the renderer's shared ledger. A temporary reservation raises the ledger
+above the lab warning threshold. The check requires that signal alone to
+explain the warning, then releases the reservation and samples recovery.
+Its thresholds are specific to this test and do not simulate OS pressure.
+
 Run the release lab offscreen on a MetalFX spatial device.
 
 ```sh
