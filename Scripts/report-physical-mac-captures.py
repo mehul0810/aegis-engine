@@ -10,10 +10,12 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import statistics
 import sys
+import tempfile
 from typing import Any
 from uuid import UUID
 import zlib
@@ -265,7 +267,7 @@ def _safe_file(root: Path, relative: Any, label: str, maximum_bytes: int) -> Pat
         if candidate.is_symlink():
             raise BundleError(f"{label} must not use a dangling symlink") from error
         raise MissingEvidenceError(f"{label} is missing") from error
-    except (OSError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise BundleError(f"{label} is missing or escapes the bundle") from error
     current = root
     for part in rel.parts:
@@ -291,7 +293,7 @@ def _safe_directory(root: Path, relative: Any, label: str) -> Path:
         resolved.relative_to(root.resolve(strict=True))
     except FileNotFoundError as error:
         raise MissingEvidenceError(f"{label} is missing") from error
-    except (OSError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise BundleError(f"{label} is missing or escapes the bundle") from error
     current = root
     for part in rel.parts:
@@ -944,15 +946,22 @@ def _preflight_hardware(path: Path, target: tuple[int, int, int] | None = None) 
     }
 
 
-def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
-    manifest_path = _safe_file(run_root, "run.json", "run.json", MAX_JSON_BYTES)
-    manifest = _read_json(manifest_path)
+CAPTURE_COUNT_KEYS = {"acceptedSubmissions", "callbacksReceived", "callbacksMissing", "invalidTimestamps",
+                      "invalidPairs", "segmentBreaks", "excludedSubmissions", "presentationIntervals",
+                      "renderedFrames", "offscreenSamples"}
+
+
+def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] | None = None) -> dict[str, Any]:
+    preparing = draft is not None
+    manifest = draft if preparing else _read_json(_safe_file(run_root, "run.json", "run.json", MAX_JSON_BYTES))
     manifest_keys = {"schemaVersion", "runId", "runIndex", "capturedAtUTC", "hostProfile", "machine",
                      "capture", "captureWindow", "captureEvidence", "workload", "source", "route",
                      "hardwareReportPath", "pixelEvidence"}
-    if "frameLedgerPath" in manifest:
+    if preparing or "frameLedgerPath" in manifest:
         manifest_keys.add("frameLedgerPath")
-    _require_keys(manifest, manifest_keys, "run.json")
+    if preparing:
+        manifest_keys -= {"captureEvidence", "pixelEvidence"}
+    _require_keys(manifest, manifest_keys, "run-input.json" if preparing else "run.json")
     if type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"] != SCHEMA_VERSION:
         raise BundleError("run.json schemaVersion must be 1")
     run_id = _required_string(manifest.get("runId"), "runId", 128)
@@ -1022,22 +1031,6 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     window_end = _required_number(window.get("endSeconds"), "captureWindow.endSeconds")
     if window_start != WARMUP_SECONDS or window_end - window_start != MEASURED_SECONDS:
         raise BundleError("captureWindow must cover exactly the measured portion after the 60-second warm-up")
-
-    evidence = _required_object(manifest.get("captureEvidence"), "captureEvidence")
-    evidence_keys = {"acceptedSubmissions", "callbacksReceived", "callbacksMissing", "invalidTimestamps",
-                     "invalidPairs", "segmentBreaks", "excludedSubmissions", "presentationIntervals",
-                     "renderedFrames", "offscreenSamples"}
-    _require_keys(evidence, evidence_keys, "captureEvidence")
-    evidence_counts = {key: _required_int(evidence.get(key), f"captureEvidence.{key}") for key in evidence_keys}
-    if evidence_counts["acceptedSubmissions"] <= 0:
-        raise BundleError("captureEvidence.acceptedSubmissions must be greater than zero")
-    if evidence_counts["callbacksReceived"] + evidence_counts["callbacksMissing"] != evidence_counts["acceptedSubmissions"]:
-        raise BundleError("capture callback counts must reconcile with accepted submissions")
-    if evidence_counts["callbacksMissing"] != 0:
-        raise MissingEvidenceError("captureEvidence.callbacksMissing must be zero for complete presentation evidence")
-    for key in ("invalidTimestamps", "invalidPairs", "segmentBreaks", "excludedSubmissions"):
-        if evidence_counts[key] != 0:
-            raise BundleError(f"captureEvidence.{key} must be zero for a complete evidence bundle")
 
     workload = _required_object(manifest.get("workload"), "workload")
     _require_keys(workload, {"sceneId", "settingsPath", "settingsSha256"}, "workload")
@@ -1115,6 +1108,30 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
                            or frame_ledger["evidence"]["evidenceScope"] != "physical"):
         raise BundleError("current_device requires a physical v1 frame ledger")
     adaptive_capture = frame_ledger is not None and frame_ledger["schemaVersion"] == ADAPTIVE_SCHEMA_VERSION
+    if preparing:
+        if not adaptive_capture:
+            raise BundleError("manifest preparation requires a v2 adaptive frame ledger")
+        events = _safe_file(run_root, "capture-events.jsonl", "capture-events.jsonl", 64 * 1024 * 1024)
+        if _sha256(events) != frame_ledger["evidence"]["inputSha256"]:
+            raise BundleError("capture-events.jsonl does not match the frame ledger input")
+        counts = frame_ledger["evidence"]["counts"]
+        manifest["captureEvidence"] = {
+            key: counts["presentations"] - 1 if key == "presentationIntervals" else counts[key]
+            for key in CAPTURE_COUNT_KEYS
+        }
+    evidence = _required_object(manifest.get("captureEvidence"), "captureEvidence")
+    _require_keys(evidence, CAPTURE_COUNT_KEYS, "captureEvidence")
+    evidence_counts = {key: _required_int(evidence.get(key), f"captureEvidence.{key}") for key in CAPTURE_COUNT_KEYS}
+    if evidence_counts["acceptedSubmissions"] <= 0:
+        raise BundleError("captureEvidence.acceptedSubmissions must be greater than zero")
+    if evidence_counts["callbacksReceived"] + evidence_counts["callbacksMissing"] != evidence_counts["acceptedSubmissions"]:
+        raise BundleError("capture callback counts must reconcile with accepted submissions")
+    if evidence_counts["callbacksMissing"] != 0:
+        raise MissingEvidenceError("captureEvidence.callbacksMissing must be zero for complete presentation evidence")
+    for key in ("invalidTimestamps", "invalidPairs", "segmentBreaks", "excludedSubmissions"):
+        if evidence_counts[key] != 0:
+            raise BundleError(f"captureEvidence.{key} must be zero for a complete evidence bundle")
+
     adaptive_policy = frame_ledger["capturePolicy"] if adaptive_capture else None
     adaptive_tiers = {tier["id"]: tier for tier in adaptive_policy["internalTiers"]} if adaptive_policy else {}
     rendered_rows = _read_csv(
@@ -1318,6 +1335,11 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if resource_times[0] > window_start + 1 or resource_times[-1] < window_end - 1:
         raise MissingEvidenceError("resource samples must cover the measured capture from start through finish")
 
+    if preparing:
+        if not visual_samples:
+            raise MissingEvidenceError("manifest preparation requires a presented visual sample")
+        first = min(visual_samples, key=lambda sample: sample["frameId"])
+        manifest["pixelEvidence"] = {key: first[key] for key in ("frameId", "internalPNG", "outputPNG")}
     pixel_evidence = _required_object(manifest.get("pixelEvidence"), "pixelEvidence")
     _require_keys(pixel_evidence, {"frameId", "internalPNG", "outputPNG"}, "pixelEvidence")
     key_frame_id = _required_int(pixel_evidence.get("frameId"), "pixelEvidence.frameId", 1)
@@ -1914,6 +1936,32 @@ def _invalid_profile_qualification(error: BundleError) -> dict[str, Any]:
             "reason": str(error), "runs": []}
 
 
+def prepare_adaptive_run(run_root: Path) -> dict[str, Any]:
+    """Derive only ledger-owned fields in a private, quiescent run directory."""
+    if run_root.name not in RUN_NAMES or run_root.is_symlink() or not run_root.is_dir():
+        raise BundleError("expected a regular run-01, run-02 or run-03 directory")
+    destination = run_root / "run.json"
+    if destination.exists() or destination.is_symlink():
+        raise BundleError("run.json already exists")
+    draft = _read_json(_safe_file(run_root, "run-input.json", "run-input.json", MAX_JSON_BYTES))
+    run = _validate_run(run_root, run_root.name, draft=draft)
+    encoded = (json.dumps(draft, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                          allow_nan=False) + "\n").encode("utf-8")
+    if len(encoded) > MAX_JSON_BYTES:
+        raise BundleError("prepared run.json exceeds 1 MiB")
+    # Close before publication. A competing publisher must never be overwritten.
+    with tempfile.TemporaryDirectory(dir=run_root, prefix=".prepare-") as staging:
+        staged = Path(staging) / "run.json"
+        with staged.open("xb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(encoded)
+        os.link(staged, destination)
+    return {"status": "manifest_prepared", "runIndex": draft["runIndex"],
+            "manifestSha256": hashlib.sha256(encoded).hexdigest(),
+            "renderedFrames": run["captureEvidence"]["renderedFrames"],
+            "visualSamples": len(run["visualSamples"]), "performanceTargets": "unverified"}
+
+
 def build_report(bundle: Path) -> dict[str, Any]:
     try:
         root = bundle.resolve(strict=True)
@@ -2003,6 +2051,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("bundle", type=Path, nargs="?", help="directory containing run-01, run-02, and run-03")
+    source.add_argument("--prepare-adaptive-run", type=Path, metavar="RUN_DIR",
+                        help="validate one adaptive run and create run.json from run-input.json and its v2 ledger")
     source.add_argument("--preflight-m1-max-4k60", type=Path, metavar="HARDWARE_JSON",
                         help="check an aegis-demo --hardware-report file for fixed native 4K/60 eligibility only")
     source.add_argument("--preflight-current-device", nargs=4, metavar=("HARDWARE_JSON", "WIDTH", "HEIGHT", "FPS"),
@@ -2011,6 +2061,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", type=Path,
                         help="optional versioned frozen qualification profile; without it, emit diagnostic-only evidence")
     args = parser.parse_args(argv)
+    if args.prepare_adaptive_run is not None:
+        if args.profile is not None or args.output is not None:
+            parser.error("manifest preparation cannot be combined with --profile or --output")
+        try:
+            result = prepare_adaptive_run(args.prepare_adaptive_run)
+        except MissingEvidenceError as error:
+            print(f"Adaptive run incomplete: {error}", file=sys.stderr)
+            return 3
+        except BundleError as error:
+            print(f"Adaptive run rejected: {error}", file=sys.stderr)
+            return 2
+        except OSError as error:
+            print(f"Adaptive run I/O failure (errno {error.errno}). Inspect inputs and destination.", file=sys.stderr)
+            return 2
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.preflight_m1_max_4k60 is not None or args.preflight_current_device:
         if args.profile is not None or args.output is not None:
             parser.error("hardware preflight cannot be combined with --profile or --output")

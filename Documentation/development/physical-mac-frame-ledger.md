@@ -580,7 +580,7 @@ Choose another name after inspecting the existing run. No ledger means
 `ExportFailure.missingLedger`. Incomplete ledgers retain their original
 diagnostics. A dropped presentation has no corresponding PNG pair.
 
-This operation creates the source files only. Supply the separate run
-manifest, hardware report, any remaining measurements and review evidence for
-bundle evaluation. An interruption can leave a hidden staging directory.
+For v2, [prepare the run manifest](physical-mac-performance-capture.md#prepare-an-adaptive-run)
+from the validated ledger and caller-owned inputs. Supply the separate
+review evidence for bundle evaluation. An interruption can leave a hidden staging directory.
 No power-loss durability or automatic cleanup on restart is claimed.

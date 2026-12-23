@@ -628,6 +628,15 @@ def write_run_cadence(run_root: Path, callback_fps: int, rendered_fps: int) -> N
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
+def make_run_input(root: Path) -> dict[str, object]:
+    path = root / "run.json"
+    expected = json.loads(path.read_bytes())
+    draft = {key: value for key, value in expected.items() if key not in {"captureEvidence", "pixelEvidence"}}
+    (root / "run-input.json").write_text(json.dumps(draft), encoding="utf-8")
+    (root / "synthetic-adaptive-frame-events.jsonl").rename(root / "capture-events.jsonl")
+    path.unlink()
+    return expected
+
 def check_synthetic_replay_resources(exported_csv: bytes, *, adaptive: bool = False) -> None:
     """Exercise the ordinary three-run reporter with the Swift test's synthetic resource stream."""
     with tempfile.TemporaryDirectory(prefix="aegis-replay-resources-") as directory:
@@ -636,6 +645,10 @@ def check_synthetic_replay_resources(exported_csv: bytes, *, adaptive: bool = Fa
             add_adaptive_produced_frame_ledger(bundle)
         (bundle / "run-02/resource-samples.csv").write_bytes(exported_csv)
         if adaptive:
+            root = bundle / "run-02"
+            make_run_input(root)
+            subprocess.run([sys.executable, "-B", str(TOOL), "--prepare-adaptive-run", str(root)],
+                           check=True, capture_output=True, text=True, timeout=60)
             # The executable adds qualification status after assembling the report.
             result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle)],
                                     check=True, capture_output=True, text=True, timeout=60)
@@ -1317,6 +1330,76 @@ class PhysicalMacReportTests(unittest.TestCase):
             self.assertIsNone(run["timingMs"]["offscreenCPU"])
             self.assertIsNone(run["timingMs"]["offscreenGPU"])
             self.assertEqual(run["frameLedgerEvidence"]["counts"]["offscreenSamples"], 0)
+
+    def prepare_run(self, root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", str(TOOL), "--prepare-adaptive-run", str(root), *extra],
+                              capture_output=True, text=True, check=False)
+
+    def test_prepare_adaptive_run_round_trip_and_no_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle)
+            for name in reporter.RUN_NAMES:
+                root = bundle / name
+                expected = make_run_input(root)
+                result = self.prepare_run(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = json.loads(result.stdout)
+                self.assertEqual(receipt["performanceTargets"], "unverified")
+                self.assertEqual(receipt["visualSamples"], 2)
+                data = (root / "run.json").read_bytes()
+                self.assertEqual(receipt["manifestSha256"], hashlib.sha256(data).hexdigest())
+                self.assertEqual(json.loads(data), expected)
+                self.assertEqual(self.prepare_run(root).returncode, 2)
+                self.assertEqual((root / "run.json").read_bytes(), data)
+            report = reporter.build_report(bundle)
+            self.assertEqual(len(report["runs"]), 3)
+            self.assertEqual(report["performanceTargets"]["status"], "unverified")
+
+    def test_prepare_adaptive_run_rejects_mixed_or_incomplete_evidence_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = make_bundle(Path(directory))
+            root = bundle / "run-02"
+            add_adaptive_produced_frame_ledger(bundle, run_names=(root.name,))
+            make_run_input(root)
+            draft = root / "run-input.json"
+            original = draft.read_bytes()
+            for path in (draft, root / "frame-ledger"):
+                saved_path = path.rename(root / "saved")
+                path.symlink_to(path.name)
+                error = self.prepare_run(root)
+                self.assertEqual(error.returncode, 2, error.stderr)
+                self.assertNotIn("Traceback", error.stderr)
+                self.assertFalse((root / "run.json").exists())
+                path.unlink()
+                saved_path.rename(path)
+            for field, value in (("captureEvidence", {}), ("pixelEvidence", {}), ("runIndex", 1)):
+                draft.write_text(json.dumps({**json.loads(original), field: value}), encoding="utf-8")
+                self.assertEqual(self.prepare_run(root).returncode, 2)
+                self.assertFalse((root / "run.json").exists())
+            draft.write_bytes(original)
+            self.assertEqual(self.prepare_run(root, "--profile", "unused").returncode, 2)
+            events = root / "capture-events.jsonl"
+            raw = events.read_bytes()
+            events.write_bytes(raw + b" ")
+            error = self.prepare_run(root)
+            self.assertEqual(error.returncode, 2)
+            self.assertIn("does not match the frame ledger", error.stderr)
+            events.write_bytes(raw)
+            for filename in ("resource-samples.csv", "pixels/visual-samples/visual-balanced.output.png"):
+                path = root / filename
+                saved = path.read_bytes()
+                path.unlink()
+                error = self.prepare_run(root)
+                self.assertEqual(error.returncode, 3, error.stderr)
+                self.assertFalse((root / "run.json").exists())
+                path.write_bytes(saved)
+            destination = root / "run.json"
+            destination.symlink_to(draft)
+            self.assertEqual(self.prepare_run(root).returncode, 2)
+            self.assertEqual(draft.read_bytes(), original)
+            destination.unlink()
+            self.assertEqual(self.prepare_run(root).returncode, 0)
 
     def test_adaptive_mixed_tier_report_requires_samples_and_stays_diagnostic_only(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:

@@ -89,6 +89,46 @@ The workload fingerprint is the stable scene ID plus SHA-256 of the included can
 
 `cpu_ms` measures host wall time from the start of per-frame render work through command-buffer commit; it excludes GPU completion waits and presentation. `gpu_ms` measures the submitted Metal command buffer's GPU start-to-end duration. Offscreen timings use the same definitions but remain a separate data lane. Pixel digests cover decoded RGBA8 channel bytes in top-to-bottom row order, with no row padding, color transform, or alpha premultiplication; they do not hash PNG encoding, compression, or metadata.
 
+## Prepare an adaptive run
+
+For a v2 adaptive capture, use a private, caller-owned directory named
+`run-01`, `run-02` or `run-03`. Finish the [Swift export and ledger production](physical-mac-frame-ledger.md#export-a-finalized-report)
+before proceeding. Keep the original `capture-events.jsonl`, PNGs, and
+`resource-samples.csv` together. Add the exact hardware, settings and
+route files used for this capture. Stop all writers to the directory.
+
+Supply `run-input.json` using the v1 manifest fields below. Record the
+actual route start, build, window and device. Preserve the frozen settings
+and hashes. Never substitute a new hardware snapshot or infer clean source
+state from the executable.
+
+| Input | Required fields |
+| --- | --- |
+| Run | `schemaVersion` (1), `runId`, `runIndex` (1–3), `capturedAtUTC`, `hostProfile`, `machine.modelIdentifier` |
+| Files | `hardwareReportPath`, `frameLedgerPath` (producer output directory) |
+| `capture` | `warmupSeconds`, `measuredSeconds`, `targetFPS`, `outputMode`, `internalWidth`, `internalHeight` (first measured tier), `outputWidth`, `outputHeight`, `reconstructionMethod`, `displayID` |
+| `captureWindow` | `clock` (`host-monotonic-seconds-from-route-start`), `startSeconds` (60), `endSeconds` (240) |
+| `source` | `commit`, `buildId`, `binarySha256`, `dirtyTree`, `toolchain` |
+| `workload` | `sceneId`, `settingsPath`, `settingsSha256` |
+| `route` | `routeId`, `tracePath`, `sha256` |
+
+```sh
+python3 Scripts/report-physical-mac-captures.py --prepare-adaptive-run "$CAPTURES/run-01"
+```
+
+The command checks the event stream against the producer input digest,
+derives `captureEvidence` from ledger counts and selects the earliest
+sampled frame for `pixelEvidence`. Supplying either derived field is an
+error. The same single-run validator checks all presented tiers, pixel
+pairs, timing and resource coverage before publishing a new `run.json`
+without overwriting an existing file. Keep the printed manifest SHA-256.
+Exit 3 indicates missing evidence and exit 2 indicates invalid inputs or
+a write failure. Inspect failed attempts and retain them separately.
+
+Preparation does not verify the provenance of caller declarations or
+resource readings. It cannot qualify a run. Repeat for each run and use
+the full report and frozen profile below for cross-run and review gates.
+
 ## Run and report
 
 On the physical Mac, first build the release sample with at most two Swift compiler jobs. The following command gathers a point-in-time hardware snapshot and does not open a window:
@@ -140,10 +180,9 @@ The evaluator processes one frozen profile per invocation and does not join sepa
 
 ## Current producer gap
 
-The v1 fixed-mode path and v2 adaptive collector-to-producer-to-reporter path
-are exercised with synthetic evidence, including a mixed-tier Swift fixture
-consumed by the Python producer. The native sample is not wired to emit the v2
-event stream or bounded post-completion pixel samples. The ledger tool also
-does not collect host callbacks, route input, resources, or thermals, and this
-work has no complete physical bundle. Synthetic fixtures exercise the
-contract without establishing performance.
+The native adaptive snapshot host supports opt-in callback collection,
+paired images and resource sampling. The interactive lab's 4K preflight
+only verifies hidden geometry. The lab does not automatically record a
+route or assemble a physical bundle. Synthetic tests exercise the export,
+ledger and manifest contracts. Independently pinned physical captures,
+reviewed images and sustained performance remain separate requirements.
