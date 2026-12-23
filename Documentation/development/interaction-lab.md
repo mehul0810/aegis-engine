@@ -703,3 +703,32 @@ No resolution change is expected solely because a slow CPU tick occurs.
 The existing lab invocation without the flag keeps its scheduled renderer
 and adaptive cadence. See [ADR 0258](../adr/0258-adaptive-snapshot-resolution.md)
 for the public entry point and accounting limits.
+
+### Exact 4K window on the main screen
+
+From the engine root, build with `swift build -c release -j 2`. Check the
+current main screen without ordering a window or requesting a drawable.
+
+```sh
+.build/release/aegis-demo --snapshot-interaction-lab --drive --doors --adaptive-resolution --4k --preflight
+```
+
+The hidden view must report 3840 × 2160 backing pixels on a matching
+active mode. Both active refresh and advertised maximum must reach 60.
+A missing mode, scaled desktop with different backing dimensions, or
+unavailable MetalFX spatial scaler fails admission. Use the ordinary
+windowed route above if this configuration is unavailable.
+
+When ready for a visible, screen-sized window, run the same command
+without `--preflight`. Click the window if needed for keyboard focus.
+Use **Command-W** to close. If the display binding changes, the host
+reports an interruption and closes. Repeat preflight before restarting.
+No display settings change. The menu bar,
+Dock and other windows can still obstruct the view. This route starts at
+2560 × 1440 internal resolution and requests spatial reconstruction to
+3840 × 2160. The existing policy can change tiers or fall back to native.
+
+The lab does not automatically record a physical run. A hidden view size
+and the offscreen tier checks provide no fresh-frame, sustained cadence
+or visual acceptance evidence. Follow the [physical capture protocol](physical-mac-performance-capture.md)
+for independent consumer runs.

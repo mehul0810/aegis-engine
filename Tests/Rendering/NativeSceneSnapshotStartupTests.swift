@@ -2,12 +2,52 @@ import AegisCore
 import AegisMetal
 import AegisPlatform
 import AppKit
+import MetalKit
 import XCTest
 
 private final class NativeSnapshotStartupDelegateSentinel: NSObject, NSApplicationDelegate {}
 
 @MainActor
 final class NativeSceneSnapshotStartupTests: XCTestCase {
+    func testReconstructedDisplayAdmissionRequiresExactBackingAndActiveCadence() {
+        func accepts(_ size: CGSize = CGSize(width: 1920, height: 1080), scale: CGFloat = 2,
+                     width: Int? = 3840, height: Int? = 2160, hz: Double? = 60, fps: Int? = 60) -> Bool {
+            NativeReconstructedDisplay.accepts(frame: CGRect(origin: CGPoint(x: -1920, y: 120), size: size),
+                scale: scale, width: width, height: height, refresh: hz, maximumFPS: fps)
+        }
+        XCTAssertTrue(accepts())
+        XCTAssertTrue(accepts(CGSize(width: 3840, height: 2160), scale: 1, hz: 120, fps: 120))
+        XCTAssertFalse(accepts(CGSize(width: 1280, height: 800)))
+        XCTAssertFalse(accepts(CGSize(width: 1919.99, height: 1080)))
+        XCTAssertFalse(accepts(scale: .nan))
+        XCTAssertFalse(accepts(width: nil))
+        XCTAssertFalse(accepts(height: 1080))
+        XCTAssertFalse(accepts(hz: nil))
+        XCTAssertFalse(accepts(hz: 59.94))
+        XCTAssertFalse(accepts(hz: .infinity))
+        XCTAssertFalse(accepts(fps: 30))
+        XCTAssertFalse(accepts(fps: nil))
+    }
+
+    func testHiddenReconstructedWindowRejectsStaleDrawableAndRecovers() throws {
+        _ = NSApplication.shared
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let display = try? NativeReconstructedDisplay(device: device)
+        else { throw XCTSkip("Requires active exact 4K60 mode and MetalFX spatial") }
+        let view = MTKView(frame: CGRect(origin: .zero, size: display.frame.size), device: device)
+        view.isPaused = true
+        let window = try display.makeWindow(view: view)
+        defer { window.close() }
+        XCTAssertFalse(window.isVisible)
+        XCTAssertTrue(window.canBecomeKey)
+        view.autoResizeDrawable = false
+        view.drawableSize = CGSize(width: 1920, height: 1080)
+        XCTAssertThrowsError(try display.validate(view))
+        view.drawableSize = CGSize(width: 3840, height: 2160)
+        XCTAssertNoThrow(try display.validate(view))
+        XCTAssertFalse(window.isVisible)
+    }
+
     func testStartupFailureReceiptIsBoundedRedactedAndStageMatched() throws {
         struct PrivateStartupError: Error, CustomStringConvertible {
             var description: String { "private-fixture/path/should-not-be-serialized" }

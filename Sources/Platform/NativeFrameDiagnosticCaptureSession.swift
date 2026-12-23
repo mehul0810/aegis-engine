@@ -853,9 +853,13 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     /// MetalKit can report a different pixel extent and restore it between two submitted frames.
     /// Ignore setup and warm-up, but retain the interruption even if the next drawable matches.
     func recordReplayDrawableSize(_ size: CGSize, atHostTime now: CFTimeInterval) {
-        guard NativeFrameDiagnosticCollector.validRouteTime(now - routeStartHostTime),
-              size.width != CGFloat(replayTarget.outputWidth) || size.height != CGFloat(replayTarget.outputHeight)
+        guard size.width != CGFloat(replayTarget.outputWidth) || size.height != CGFloat(replayTarget.outputHeight)
         else { return }
+        recordMeasuredInterruption(atHostTime: now)
+    }
+
+    func recordMeasuredInterruption(atHostTime now: CFTimeInterval) {
+        guard NativeFrameDiagnosticCollector.validRouteTime(now - routeStartHostTime) else { return }
         recordSegmentBreak()
     }
 

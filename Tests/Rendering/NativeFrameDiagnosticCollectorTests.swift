@@ -174,6 +174,17 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertTrue(diagnostics.contains { $0["code"] as? String == "visual_sample_missing_for_presented_tier" })
     }
 
+    func testDisplayInterruptionOnlyBreaksMeasuredWindow() async throws {
+        let session = try snapshotSession()
+        for time in [1059.0, 1060, 1240, 1241] {
+            session.recordMeasuredInterruption(atHostTime: time)
+        }
+        let result = await session.finishAfterCallbacks(by: .now() + 1)
+        let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
+        XCTAssertEqual(report.segmentBreaks, 2)
+        XCTAssertFalse(report.captureEvidenceComplete)
+    }
+
     func testSnapshotMeasuredTierAfterWarmupAndTransientResize() async throws {
         let session = try snapshotSession()
         let other = CGSize(width: 2560, height: 1440)

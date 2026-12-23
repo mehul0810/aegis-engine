@@ -1,3 +1,4 @@
+import Metal
 import AegisCore
 import AegisPlatform
 import Foundation
@@ -224,7 +225,8 @@ final class SnapshotInteractionLab {
         }
     }
 
-    static func run(drive: Bool, doors: Bool = false, adaptiveResolution: Bool = false) throws {
+    static func run(drive: Bool, doors: Bool = false, adaptiveResolution: Bool = false,
+                    display: NativeReconstructedDisplay? = nil, device: (any MTLDevice)? = nil) throws {
         let route: Route = try drive ? .drive(VehicleTrip(doors: doors)) : .box(InteractionSimulation())
         let scene = try drive ? VehicleTripScene(doors: doors) : nil
         let session = try SnapshotInteractionLab(route: route)
@@ -238,11 +240,16 @@ final class SnapshotInteractionLab {
             guard let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
                 maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: cap,
                 maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: cap,
-                maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 32),
-                  let adaptive = NativeAdaptiveScene(rendererBudget: try HomeScene.limits().rendererBudget,
-                      sharedBudget: ResourceResidencyBudget(limits: limits), budgetMilliseconds: 1000 / 60)
+                maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 32)
             else { throw Failure.replayMismatch }
-            controls = adaptive
+            let budget = try HomeScene.limits().rendererBudget
+            let ledger = ResourceResidencyBudget(limits: limits)
+            if let display {
+                controls = NativeAdaptiveScene(rendererBudget: budget, sharedBudget: ledger, display: display)
+            } else {
+                controls = NativeAdaptiveScene(rendererBudget: budget, sharedBudget: ledger, budgetMilliseconds: 1000 / 60)
+            }
+            guard controls != nil else { throw Failure.replayMismatch }
         } else {
             controls = nil
         }
@@ -274,6 +281,7 @@ final class SnapshotInteractionLab {
         if let controls {
             failure = NativeSceneSnapshotApp.runReportingStartupFailure(
                 meshes: meshes, viewIdentifier: SnapshotLabScene.viewID, title: title, adaptive: controls,
+                device: device ?? MTLCreateSystemDefaultDevice(),
                 input: input, overlay: session.overlay, snapshotProvider: provider)
         } else {
             failure = NativeSceneSnapshotApp.runReportingStartupFailure(

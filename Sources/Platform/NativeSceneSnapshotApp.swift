@@ -348,7 +348,8 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
                                                underlyingError: SnapshotHostError.rendererNotStarted)
             }
             let rendererHandle = try retainNativeHostResource(renderer, in: lifecycle.runtime)
-            let bounds = NSRect(x: 0, y: 0, width: 1280, height: 800)
+            let bounds = NSRect(origin: .zero, size: adaptive?.display?.frame.size
+                ?? NSSize(width: 1280, height: 800))
             let sceneView: MTKView
             if let input {
                 let inputView = NativeSceneInputView(frame: bounds, device: renderer.device)
@@ -366,16 +367,20 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
                                              snapshotProvider: snapshotProvider)
             if let adaptive { try coordinator.enableAdaptive(adaptive) }
             coordinator.cadenceController = cadence.controller()
-            sceneView.delegate = coordinator
-
-            let window = NSWindow(contentRect: sceneView.frame,
+            let window: NSWindow
+            if let display = adaptive?.display {
+                window = try display.makeWindow(view: sceneView)
+            } else {
+                window = NSWindow(contentRect: sceneView.frame,
                                   styleMask: [.titled, .closable, .resizable, .miniaturizable],
                                   backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.minSize = NSSize(width: 640, height: 400)
+                window.isReleasedWhenClosed = false
+                window.minSize = NSSize(width: 640, height: 400)
+                window.center()
+                window.contentView = sceneView
+            }
             window.title = title
-            window.center()
-            window.contentView = sceneView
+            sceneView.delegate = coordinator
             overlay?.install(on: sceneView)
             window.delegate = self
             view = sceneView
@@ -385,7 +390,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             input?.start()
             window.makeKeyAndOrderFront(nil)
             if input != nil { window.makeFirstResponder(sceneView) }
-            NSApp.activate(ignoringOtherApps: true)
+            if adaptive?.display == nil { NSApp.activate(ignoringOtherApps: true) }
             print("Generic scene host requested \(sceneView.preferredFramesPerSecond) FPS at startup.")
         } catch {
             failStartup(error)
@@ -416,12 +421,33 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         shutdownComplete = true
     }
 
+    private func checkDisplay() {
+        guard !isShuttingDown, let display = adaptive?.display, let view else { return }
+        do { try display.validate(view) } catch {
+            adaptive?.capture?.recordSegmentBreak()
+            FileHandle.standardError.write(Data(
+                "4K route interrupted. Display or drawable changed. Run preflight again before restarting.\n".utf8))
+            window?.close()
+        }
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) { checkDisplay() }
+    func windowDidChangeBackingProperties(_ notification: Notification) { checkDisplay() }
+    func windowDidMove(_ notification: Notification) { checkDisplay() }
+    func windowDidResize(_ notification: Notification) { checkDisplay() }
+
     func windowDidChangeScreen(_ notification: Notification) {
+        checkDisplay()
         driver?.cadenceController?.invalidate()
         if let view { driver?.cadenceController?.apply(to: view) }
     }
 
-    func windowDidResignKey(_ notification: Notification) { input?.enqueue(.focus(false)) }
+    func windowDidResignKey(_ notification: Notification) {
+        if adaptive?.display != nil {
+            adaptive?.capture?.recordMeasuredInterruption(atHostTime: CACurrentMediaTime())
+        }
+        input?.enqueue(.focus(false))
+    }
     func windowDidBecomeKey(_ notification: Notification) {
         if window?.firstResponder === view { input?.enqueue(.focus(true)) }
     }
@@ -610,12 +636,12 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
         // The provider can attach capture during this very draw.
         let drawStart = load == nil && adaptive == nil ? 0 : CACurrentMediaTime()
         guard let drawable = view.currentDrawable else { return }
-        draw(output: drawable.texture, drawable: drawable, load: load, drawStart: drawStart)
+        draw(output: drawable.texture, drawable: drawable, load: load, drawStart: drawStart, view: view)
     }
 
     // The offscreen control uses the same admission, encoding and completion path.
     func draw(output: any MTLTexture, drawable: (any CAMetalDrawable)? = nil,
-              load: NativeCadenceWindow? = nil, drawStart: Double = 0) {
+              load: NativeCadenceWindow? = nil, drawStart: Double = 0, view: MTKView? = nil) {
         guard !drawing, let renderer = rendererHandle.resource else { return }
         drawing = true
         defer {
@@ -674,9 +700,16 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
             defer { observation?.finish(committedAt: committedAt, handlerInstalled: handlerInstalled) }
             if let drawable {
                 if let decision, let capture = adaptive?.controls.capture {
+                    // A provider may attach capture before the window has ever been key.
+                    // Admission and focus must agree on the measured interval at its edges.
+                    let requestedAt = CACurrentMediaTime()
+                    if adaptive?.controls.display != nil,
+                       view?.window?.isKeyWindow != true || view?.window?.occlusionState.contains(.visible) != true {
+                        capture.recordMeasuredInterruption(atHostTime: requestedAt)
+                    }
                     observation = capture.beginSnapshot(routeFrameID: snapshot.frameIdentifier, decision: decision,
                         drawableSize: SIMD2(drawable.texture.width, drawable.texture.height),
-                        cpuStart: drawStart, requestedAt: CACurrentMediaTime())
+                        cpuStart: drawStart, requestedAt: requestedAt)
                     if let observation, let adaptive {
                         capture.snapshotSamples?.stage(observation.receipt, width: decision.input.x,
                                                        resolution: adaptive.resolution, frame: frame)

@@ -142,3 +142,22 @@ presentation token. Keep pixel conversion, digesting and PNG encoding
 off the submission and Metal callback threads. The caller owns the
 resulting artifacts. See the [ledger contract](../development/physical-mac-frame-ledger.md)
 for timing, memory and review limits.
+
+## Exact-screen startup
+
+A display mode alone cannot determine the drawable size of a resizable
+window. For an exact 4K route, construct `NativeReconstructedDisplay`
+with the rendering device and intended screen, pass it to the
+`NativeAdaptiveScene` display initializer and use that same device in
+`NativeSceneSnapshotApp.runReportingStartupFailure`. The existing
+windowed initializers retain their sizing and activation behavior.
+
+Use a borderless window in global screen coordinates with a local view
+origin. Recheck the active mode, display identity, device registry ID,
+backing geometry and configured drawable size after attaching the view
+and on screen or geometry changes. A mismatch rejects startup or closes
+the bound host. During the measured interval, losing key status or
+drawing without focus or visible window status interrupts an attached
+capture. Initial focus acquisition during warm-up is allowed. Keep
+mode queries outside the frame loop. A matching window alone cannot
+establish foreground visibility, actual presentation or hardware profile.

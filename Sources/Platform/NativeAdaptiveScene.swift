@@ -15,6 +15,17 @@ public final class NativeAdaptiveScene {
     public let sharedBudget: ResourceResidencyBudget
     private let policy: AdaptiveResolution
     private var cut = true
+    private(set) var display: NativeReconstructedDisplay?
+
+    /// Request an exact, borderless 4K screen. Command-W closes this host.
+    public convenience init?(rendererBudget: SceneSnapshotRendererBudget, sharedBudget: ResourceResidencyBudget,
+                             display: NativeReconstructedDisplay, initial: AdaptiveResolution.Tier = .quality,
+                             maximumFramesInFlight: Int = 2) {
+        self.init(rendererBudget: rendererBudget, sharedBudget: sharedBudget, budgetMilliseconds: 1000 / 60,
+                  maximumFramesInFlight: maximumFramesInFlight, profile: .reconstructed4K(initial: initial))
+        self.display = display
+    }
+
     private(set) var capture: NativeFrameDiagnosticCaptureSession?
 
     /// Attach one v2 timing diagnostic to this view before the measured route.
