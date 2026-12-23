@@ -20,8 +20,10 @@ The native street host can start from `NativeStreetInitialCheckpoint` via
 and runtime clock before starting. Its first frame input exposes the restored
 snapshot before consuming queued controls; this does not establish presentation.
 The game still owns its objective, streamed state, animation and durable save
-policy. Restart creates a fresh street simulation. The generated courier's
-`--play` path does not yet consume this checkpoint; see #146 and #90.
+policy. Restart creates a fresh street simulation. The engine-owned generated
+courier can opt in with `--play-resume`; that bounded example restores its own
+regional state but does not establish an independent game or general interactive
+save. See #146 and #90.
 
 The [interaction lab](../development/interaction-lab.md) maps window and
 controller events to game actions. It pauses the clock on focus loss, advances

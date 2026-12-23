@@ -38,21 +38,85 @@ extension RegionalDrive {
         return map
     }
 
-    @MainActor static func play() throws {
-        let (layout, border) = try loadRoute()
-        let objective = Objective(border)
+    @MainActor static func resumeSeed(_ name: String) throws -> ResumeSeed {
+        var seed: ResumeSeed?
+        _ = try run(["--resume", name], onRestored: { seed = $0 })
+        guard let seed else { throw Failure.checkpoint }
+        return seed
+    }
+
+    @MainActor static func feedback(table: SceneMeshResourceTable, skin: StreetMeshSkin,
+                                    state: PlayState, seed: ResumeSeed?) throws -> NativeStreetPresentation {
+        var result = NativeStreetPresentation(actorMeshes: table, pedestrianSkin: skin, onStep: state.step,
+            pose: { _ in state.motion.pose }, update: state.update, reset: state.reset)
+        if let seed {
+            guard let checkpoint = NativeStreetInitialCheckpoint(data: seed.checkpoint, contentID: seed.contentID,
+                                                                  tick: seed.tick) else { throw Failure.mismatch }
+            result = result.withInitialCheckpoint(checkpoint)
+        }
+        return result
+    }
+
+    @MainActor static func play(resuming name: String? = nil) throws {
+        let seed = try name.map(resumeSeed)
+        let route: (StreetLayout, Int)
+        if let seed { route = (seed.layout, seed.border) } else { route = try loadRoute() }
+        let (layout, border) = route
         let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
         let motion = try CourierMotion(skin.binding.skeleton, start: layout.playerStart)
-        let feedback = NativeStreetPresentation(actorMeshes: table, pedestrianSkin: skin, onStep: { motion.step($0) },
-            pose: { _ in motion.pose }, update: objective.update, reset: {
-                motion.reset(layout.playerStart)
-                objective.reset()
-            })
+        let state = try PlayState(border: border, motion: motion, start: layout.playerStart, seed: seed)
+        let presentation = try feedback(table: table, skin: skin, state: state, seed: seed)
         guard NativeStreetApp.runReportingStartupFailure(layout: layout, title: "Courier · Esc to close",
-                                                         presentation: feedback,
+                                                         presentation: presentation,
                                                          decoration: try streetscape(border: border),
                                                          directionalShadow: try shadows()) == nil
         else { throw Failure.nativeStartup }
+        guard !state.failed else { throw Failure.route }
+    }
+
+    struct ResumeCheckReport: Encodable {
+        let status = "verified"
+        let scope = "offscreen-state-only"
+        let initialTick: UInt64
+        let finalTick: UInt64
+        let owner: UInt64 = 2
+        let deliveries: Int = 1
+        let fallback: Bool
+    }
+
+    /// Exercise the exact game-owned resume state without opening a window.
+    @MainActor static func verifyPlayResume(_ name: String) throws {
+        let seed = try resumeSeed(name)
+        let (layout, border) = (seed.layout, seed.border)
+        let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
+        let motion = try CourierMotion(skin.binding.skeleton, start: layout.playerStart)
+        let state = try PlayState(border: border, motion: motion, start: layout.playerStart, seed: seed)
+        _ = try feedback(table: table, skin: skin, state: state, seed: seed)
+        var sim = StreetSimulation(layout: layout)
+        try sim.restoreCheckpoint(seed.checkpoint, contentID: seed.contentID, tick: seed.tick)
+        guard sim.snapshot == seed.snapshot, state.world?.tick == seed.tick,
+              state.objective.stage == (seed.snapshot.goalReached ? .delivered : .handoff) else { throw Failure.mismatch }
+        for _ in seed.tick..<417 {
+            if sim.snapshot.goalReached { break }
+            let previous = state.world?.tick
+            sim.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(throttle: 1), onStep: state.step)
+            guard !state.failed, state.world?.tick == previous.map({ $0 + 1 }) else { throw Failure.route }
+        }
+        guard sim.snapshot.goalReached, let world = state.world, world.delivered,
+              world.district.actorStates[1]?.relationships[7] == 1 else { throw Failure.route }
+        let finalTick = world.tick
+        sim.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(), onStep: state.step)
+        guard !state.failed, world.tick == finalTick + 1, world.district.pending.isEmpty,
+              world.district.actorStates[1]?.activity == nil,
+              world.district.actorStates[1]?.relationships[7] == 1,
+              state.update(sim.snapshot).contains("Delivered"), state.objective.stage == .delivered
+        else { throw Failure.route }
+        let report = ResumeCheckReport(initialTick: seed.tick, finalTick: finalTick, fallback: seed.fallback)
+        state.reset()
+        guard state.world == nil, state.objective.stage == .approach, !state.failed else { throw Failure.route }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        print(String(decoding: try encoder.encode(report), as: UTF8.self))
     }
 
     struct RenderReport: Encodable {

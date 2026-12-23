@@ -21,7 +21,7 @@ from phase_runner import PhaseError, run_phase
 
 PRODUCT = "CleanRoomGame"
 # SHA-256 of the sorted path-to-digest map from the regional engine pin.
-SHADER_MANIFEST = "1451fae01c8e9b9f1c4603691d0fe2e4e11b23da2b5c63a6e25677988b68fd06"
+SHADER_MANIFEST = "e4a2df780dff76ecba8ba28b7fadf198142f694cc8023f726df3c8861b093132"
 ASSET_FILES = {
     f"{ASSETS}/Scenes/street-v1.json": "612343ebe0e8512b2ed242de384c61799e1f9b5c928b25fc2f2c943ae3ea8a46",
     f"{ASSETS}/Scenes/rig-lab-v1.json": "ea36d91129f0eedc276645bdb45b14b356c374f5c5caff94d1d73de0b68197fd",

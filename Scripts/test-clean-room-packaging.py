@@ -161,6 +161,29 @@ def exercise(root, cli, spec, require_metal):
     changes = [dict(schemaVersion=True), dict(steps=False), dict(goalZMeters=-1)]
     if spec["schemaVersion"] == 2:
         check(sum(path.endswith(".metal") for path in actual) == 11, "Missing shader resources")
+        def regional(*args):
+            result = subprocess.run([binary, *args], cwd=output, env={"PATH": os.defpath},
+                                    timeout=5, capture_output=True, check=True)
+            return json.loads(result.stdout)
+        saved = regional("--save", "Trip")
+        slot = output / "Trip"
+        before = {path.name: path.read_bytes() for path in slot.iterdir()}
+        resumed = regional("--play-resume-check", "Trip")
+        check(all(type(resumed.get(key)) is int for key in ("initialTick", "finalTick", "owner", "deliveries"))
+              and type(resumed.get("fallback")) is bool, "Invalid native-resume report types")
+        check(resumed == {"status": "verified", "scope": "offscreen-state-only",
+                          "initialTick": saved["steps"], "finalTick": full["steps"],
+                          "owner": 2, "deliveries": 1, "fallback": False},
+              "Relocated native-resume state diverged")
+        check(before == {path.name: path.read_bytes() for path in slot.iterdir()},
+              "Relocated resume modified the save")
+        (slot / "checkpoint-0").write_bytes(before["checkpoint-0"][:-1])
+        corrupted = {path.name: path.read_bytes() for path in slot.iterdir()}
+        fallback = regional("--play-resume-check", "Trip")
+        check(type(fallback.get("fallback")) is bool and fallback == dict(resumed, fallback=True),
+              "Relocated native resume did not recover the older generation")
+        check(corrupted == {path.name: path.read_bytes() for path in slot.iterdir()},
+              "Relocated fallback modified the save")
         if require_metal:
             render_check(binary, output, full, receipt["previews"])
         changes.extend([dict(deliveries=True), dict(vehicleZMeters=float("nan")),

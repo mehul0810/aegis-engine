@@ -21,6 +21,17 @@ enum RegionalDrive {
         let fallback: Bool
     }
 
+    struct ResumeSeed {
+        let layout: StreetLayout
+        let border: Int
+        let checkpoint: Data
+        let contentID: UInt64
+        let tick: UInt64
+        let snapshot: SceneSnapshot
+        let group: WorldStateGroup
+        let fallback: Bool
+    }
+
     static func boundary() throws -> Int {
         guard let url = Bundle.module.url(forResource: "handoff", withExtension: "txt")
         else { throw Failure.resources }
@@ -45,7 +56,8 @@ enum RegionalDrive {
     }
 
     static func run(_ args: [String], onStep: (SceneSnapshot) -> Void = { _ in },
-                    observe: (SceneSnapshot) -> Void = { _ in }) throws -> Report {
+                    observe: (SceneSnapshot) -> Void = { _ in },
+                    onRestored: (ResumeSeed) -> Void = { _ in }) throws -> Report {
         let mode = args.first ?? ""
         guard args.isEmpty || args == ["--inspect"] ||
             (args.count == 2 && ["--save", "--resume", "--finish", "--inspect-save"].contains(mode) &&
@@ -170,6 +182,7 @@ enum RegionalDrive {
 
         let active: WorldStateGroup
         var previous: WorldStateGroup?
+        var restored: ResumeSeed?
         if let store {
             guard let payload = try store.load() else { throw Failure.checkpoint }
             let saved: WorldStateGroup
@@ -188,6 +201,10 @@ enum RegionalDrive {
                 if sim.snapshot.goalReached {
                     guard let value = depot.deltas[3]?.value else { throw Failure.mismatch }
                     crossing = UInt64(value)
+                    if mode == "--resume" {
+                        onRestored(ResumeSeed(layout: layout, border: border, checkpoint: bytes, contentID: contentID, tick: tick,
+                                              snapshot: sim.snapshot, group: group, fallback: false))
+                    }
                     return report("completed", owner: 2, delivered: 1)
                 }
                 crossing = tick
@@ -199,6 +216,14 @@ enum RegionalDrive {
                 return report("saved", owner: fallback ? 1 : 2, delivered: 0)
             }
             active = try fallback ? transferred(saved) : saved
+            if mode == "--resume" {
+                let bytes: Data
+                if let savedBytes = saved.simulation { bytes = savedBytes }
+                else { bytes = try sim.checkpoint(contentID: contentID, tick: tick) }
+                restored = ResumeSeed(layout: layout, border: border, checkpoint: bytes,
+                                      contentID: contentID, tick: tick, snapshot: sim.snapshot,
+                                      group: active, fallback: fallback)
+            }
         } else {
             try driveToBoundary()
             let bytes = try sim.checkpoint(contentID: contentID, tick: tick)
@@ -226,6 +251,7 @@ enum RegionalDrive {
         } else {
             try validate(record, final)
         }
+        if let restored { onRestored(restored) }
         return report("completed", owner: 2, delivered: 1)
     }
 
@@ -233,6 +259,8 @@ enum RegionalDrive {
         do {
             let args = Array(CommandLine.arguments.dropFirst())
             if args == ["--play"] { try play(); return }
+            if args.count == 2 && args[0] == "--play-resume" { try play(resuming: args[1]); return }
+            if args.count == 2 && args[0] == "--play-resume-check" { try verifyPlayResume(args[1]); return }
             if args == ["--play-render-check"] || args.first == "--capture-cycle" || args.first == "--capture-stage" {
                 try renderRoute(args)
                 return

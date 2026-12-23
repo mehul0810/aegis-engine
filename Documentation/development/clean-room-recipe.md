@@ -55,7 +55,7 @@ have a smaller `arrivalStep`.
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
 same goal range and 512-byte limit. Both versions reject extra or duplicate
-keys. Version 2 pins AEGIS to `87938fefa61040547affc0182bb142a211035b59`
+keys. Version 2 pins AEGIS to `c949b507e1927f855dfa355eab35eed64af85697`
 with the same Jolt revision as version 1. From the engine root run
 
 ```sh
@@ -147,6 +147,21 @@ pressing E to exit. R resets the trip. Escape closes the window.
 Interactive steering uses the same layout and street simulation as the
 scripted trip. The live session has no disk writes. The checkpoint commands
 above accept the defined fixed-input route only.
+
+Use `--play-resume SLOT` to open the native route from a previously validated
+scripted checkpoint. The slot is read without modification. A recovered
+pre-transfer generation transfers ownership in memory before play; a completed
+delivery stays complete. The game restores its objective and two regional pages,
+initializes courier motion from the saved snapshot, advances a pending event once
+on the next accepted tick, and resets
+to a fresh route on R. State errors are shown in the title and require reset.
+This is not an interactive save or a general arbitrary-route persistence format.
+
+`--play-resume-check SLOT` exercises the same game-owned resume state in a fresh
+process without a window. It validates the saved state and remaining scripted
+route, checks one extra tick after delivery, and verifies reset. Its
+`offscreen-state-only` result does not establish native presentation or visual
+quality.
 
 ### Supplying actors from a game
 

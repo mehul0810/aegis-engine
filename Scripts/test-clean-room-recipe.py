@@ -24,6 +24,12 @@ def require(value, message):
         raise SystemExit(message)
 
 
+def check_resume_types(value):
+    require(type(value) is dict and all(type(value.get(key)) is int for key in
+            ("initialTick", "finalTick", "owner", "deliveries")) and type(value.get("fallback")) is bool,
+            "Native resume report has invalid value types")
+
+
 def check_template_lock(root, regional=False):
     checked = runpy.run_path(str(CREATE))["checked_pins"]
     template = BRIEF.parent / "Regional" if regional else BRIEF.parent
@@ -83,11 +89,11 @@ def regional_route(root, cli, generate):
     report = generate("Courier", brief)
     require(report == generate("CourierCopy", brief), "Regional source provenance changed")
     pins = report["pins"]
-    require(pins == {"aegis-engine": "87938fefa61040547affc0182bb142a211035b59",
+    require(pins == {"aegis-engine": "c949b507e1927f855dfa355eab35eed64af85697",
                      "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
             "Unexpected regional pin")
     for leaf in ("Package.swift", "Package.resolved", "Sources/CleanRoomGame/handoff.txt",
-                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/CourierMotion.swift",
+                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/ResumeState.swift", "Sources/CleanRoomGame/CourierMotion.swift",
                  "Sources/CleanRoomGame/CourierArms.swift", "Sources/CleanRoomGame/CourierFigure.swift"):
         path = project / leaf
         data = path.read_bytes()
@@ -130,7 +136,20 @@ def regional_route(root, cli, generate):
     (root / "TripLink").symlink_to(trip, target_is_directory=True)
     launch("--resume", "TripLink", error="checkpoint")
     launch("--finish", "TripLink", error="checkpoint")
+    launch("--play-resume", "TripLink", error="checkpoint")
     require(launch("--resume", "Trip") == full, "Resume diverged from uninterrupted play")
+    live = launch("--play-resume-check", "Trip")
+    check_resume_types(live)
+    for invalid in (dict(live, deliveries=True), dict(live, fallback=0)):
+        try:
+            check_resume_types(invalid)
+        except SystemExit:
+            continue
+        raise SystemExit("Native resume type control accepted an invalid value")
+    require(live == {"status": "verified", "scope": "offscreen-state-only",
+                     "initialTick": saved["steps"], "finalTick": full["steps"],
+                     "owner": 2, "deliveries": 1, "fallback": False},
+            "Native resume state diverged from the scripted route")
     require(files == {p: p.read_bytes() for p in trip.iterdir()}, "Restore modified a checkpoint")
     latest = trip / "checkpoint-0"
     # Recreate the exact page-only generations written by the e0924c0 generator.
@@ -144,6 +163,7 @@ def regional_route(root, cli, generate):
         old = body + hashlib.sha256(body).digest()
         require(hashlib.sha256(old).hexdigest() == old_hashes[path.name], "Legacy fixture drift")
         (legacy / path.name).write_bytes(old)
+    require(launch("--play-resume-check", "Legacy") == live, "Legacy native resume diverged")
     require(launch("--resume", "Legacy") == full and launch("--finish", "Legacy") == full
             and launch("--inspect-save", "Legacy") == full, "Legacy migration failed")
     # Intact checksum but wrong content, tick, or invalid simulation flags must fail closed.
@@ -166,8 +186,14 @@ def regional_route(root, cli, generate):
     for action in ("--resume", "--finish"):
         launch(action, "Trip", error="mismatch")
         require(latest.read_bytes() == drift, "Divergent suffix changed the crossing")
+    launch("--play-resume", "Trip", error="mismatch")
+    launch("--play-resume-check", "Trip", error="mismatch")
     latest.write_bytes(files[latest][:-1])
     require(launch("--resume", "Trip") == dict(full, fallback=True), "Fallback diverged")
+    recovered_live = launch("--play-resume-check", "Trip")
+    check_resume_types(recovered_live)
+    require(recovered_live == dict(live, fallback=True),
+            "Native fallback state diverged")
     require(launch("--inspect-save", "Trip") == dict(saved, fallback=True, owner=1),
             "Inspection applied a transfer")
     require(latest.read_bytes() == files[latest][:-1], "Fallback silently wrote a repair")
@@ -214,6 +240,10 @@ def regional_route(root, cli, generate):
     require(completed != files and launch("--inspect-save", "Trip") == full
             and launch("--finish", "Trip") == full and launch("--resume", "Trip") == full,
             "Delivery did not survive restart")
+    completed_live = launch("--play-resume-check", "Trip")
+    check_resume_types(completed_live)
+    require(completed_live == dict(live, initialTick=full["steps"]),
+            "Completed native resume changed the delivered state")
     require(completed == {p: p.read_bytes() for p in trip.iterdir()}, "Completion was published twice")
     final_slot = trip / "checkpoint-1"
     body = completed[final_slot][:-32]
