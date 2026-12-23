@@ -1,4 +1,6 @@
 import contextlib
+import copy
+from datetime import timedelta
 import io
 import json
 import os
@@ -338,6 +340,177 @@ class BridgeTests(unittest.TestCase):
         args[-1] = digest(args[0])
         with self.assertRaises(ValueError):
             bridge["consumer"](*args)
+
+
+class RuntimeAuditTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory(prefix="aegis-runtime-audit-")
+        cls.root = Path(cls.folder.name)
+        document, error = bridge["VALIDATOR"]["load_registry"]()
+        assert error is None
+        cls.entry = next(item for item in document["capabilities"]
+                         if item.get("maturityLevel") == 3
+                         and item.get("qualification", {}).get("workload", {}).get("kind") == "runtime"
+                         and len(item["qualification"]["requiredTiers"]) == 1)
+        cls.q = cls.entry["qualification"]
+        cls.tier = cls.q["requiredTiers"][0]
+        cls.hardware = cls.q["tierResults"][0]["hardwareReport"]["sha256"]
+        cls.profile = cls.root / "profile.json"
+        cls.profile.write_bytes(encode(dict(schemaVersion=1, framesPerLap=2, minimumFPS=1.5,
+                                            peakResidentBytes=2000, growthBytes=10, p99FrameMS=600)))
+        cls.profile_hash = digest(cls.profile.read_bytes())
+        cls.traces = []
+        for number, duration in enumerate((1800, 1800, 7200)):
+            path = cls.root / f"trace{number}"
+            with path.open("w") as stream:
+                for lap in range(duration + 1):
+                    first = 1 + number * 20000 + lap
+                    stream.write(json.dumps(dict(lap=lap + 1, timestamps=[first, first + 0.5],
+                                                 residentBytes=700, gpuBytes=900)) + "\n")
+            cls.traces.append(path)
+        cls.package = digest(b"synthetic package")
+        controls = {key: dict(result="passed", sha256=digest(key.encode()))
+                    for key in bridge["VALIDATOR"]["RELEASE_CONTROLS"]}
+        reviewed = bridge["VALIDATOR"]["_parse_qualification_utc_timestamp"](cls.q["review"]["reviewedAtUTC"])
+        base = (reviewed + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        utc = lambda instant: instant.strftime("%Y-%m-%dT%H:%M:%SZ")
+        sessions = [dict(startUTC=utc(base + timedelta(hours=i)), endUTC=utc(base + timedelta(hours=j)),
+                         result="passed", captureSHA256=digest(path.read_bytes()), p99FrameMS=500,
+                         peakResidentBytes=1000, growthBytes=0)
+                    for path, (i, j) in zip(cls.traces, ((0, 1), (1, 2), (2, 5)))]
+        cls.dossier = dict(schemaVersion=1, qualificationSHA256=bridge["VALIDATOR"]["_canonical_sha256"](cls.q),
+                           packageSHA256=cls.package, reviewer="Synthetic reviewer", decision="approved",
+                           reviewedAtUTC=utc(base + timedelta(days=1)), tiers={cls.tier: dict(
+                               hardwareSHA256=cls.hardware, controls=controls,
+                               limits=dict(frozenAtUTC=utc(base - timedelta(hours=1)), p99FrameMS=600,
+                                           peakResidentBytes=2000, growthBytes=10), sessions=sessions)})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.folder.cleanup()
+
+    def setUp(self):
+        self.draft = copy.deepcopy(self.dossier)
+        self.sessions = [(path, 1000) for path in self.traces]
+
+    def audit(self, **overrides):
+        args = dict(tier=self.tier, engine=self.q["engineRevision"], consumer_revision=self.q["consumer"]["revision"],
+                    package=self.package, hardware=self.hardware,
+                    reviewed=bridge["VALIDATOR"]["_canonical_sha256"](self.draft), profile_digest=self.profile_hash)
+        args.update(overrides)
+        return bridge["audit_runtime"](self.entry, encode(self.draft), self.profile, self.sessions, **args)
+
+    def test_three_real_synthetic_traces_and_cli(self):
+        result = self.audit()
+        self.assertEqual(result["status"], "consistent")
+        self.assertFalse(result["promotion"])
+        self.assertIn("package-identity", result["unverified"])
+        self.assertEqual(len(result["sessions"]), 3)
+        dossier_path = self.root / "private-dossier.json"
+        dossier_path.write_bytes(encode(self.draft))
+        command = [sys.executable, str(Path(__file__).with_name("qualification-report.py")),
+                   "--audit-runtime", self.entry["id"], "--tier", self.tier,
+                   "--engine", self.q["engineRevision"], "--consumer", self.q["consumer"]["revision"],
+                   "--package-sha256", self.package, "--hardware-sha256", self.hardware,
+                   "--reviewed-sha256", bridge["VALIDATOR"]["_canonical_sha256"](self.draft),
+                   "--profile-sha256", self.profile_hash, "--dossier", str(dossier_path),
+                   "--profile", str(self.profile)]
+        for path in self.traces:
+            command.extend(("--session", str(path), "1000"))
+        process = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(json.loads(process.stdout)["status"], "consistent")
+        self.assertNotIn(str(self.root), process.stdout)
+        changed_rss = command.copy()
+        changed_rss[-1] = "1001"
+        failed = subprocess.run(changed_rss, capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(json.loads(failed.stdout)["check"], "measurements")
+        reordered = command.copy()
+        first, second = reordered.index(str(self.traces[0])), reordered.index(str(self.traces[1]))
+        reordered[first], reordered[second] = reordered[second], reordered[first]
+        failed = subprocess.run(reordered, capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(json.loads(failed.stdout)["check"], "capture")
+
+    def test_pins_profile_budget_measurements_and_duplicate_captures_are_rejected(self):
+        for change in (dict(engine="3"*40), dict(package="3"*64), dict(hardware="3"*64),
+                       dict(reviewed="3"*64), dict(profile_digest="3"*64)):
+            with self.subTest(change=change), self.assertRaises(bridge["AuditMismatch"]):
+                self.audit(**change)
+        tier = self.draft["tiers"][self.tier]
+        tier["limits"]["p99FrameMS"] = 601
+        with self.assertRaises(bridge["AuditMismatch"]):
+            self.audit()
+        tier["limits"]["p99FrameMS"] = 600
+        tier["sessions"][0]["p99FrameMS"] = 501
+        with self.assertRaises(bridge["AuditMismatch"]):
+            self.audit()
+        tier["sessions"][0]["p99FrameMS"] = 500
+        tier["sessions"][1]["captureSHA256"] = tier["sessions"][0]["captureSHA256"]
+        with self.assertRaises(bridge["AuditMismatch"]):
+            self.audit()
+
+    def test_invalid_session_count_rss_and_symlink(self):
+        for sessions in (self.sessions[:2], self.sessions + self.sessions[:1], [(self.traces[0], 0)] * 3):
+            self.sessions = sessions
+            with self.assertRaises(ValueError):
+                self.audit()
+        link = self.root / "trace-link"
+        link.symlink_to(self.traces[0])
+        self.sessions = [(link, 1000), (self.traces[1], 1000), (self.traces[2], 1000)]
+        with self.assertRaises(OSError):
+            self.audit()
+        fifo = self.root / "trace-fifo"
+        os.mkfifo(fifo)
+        self.sessions[0] = (fifo, 1000)
+        with self.assertRaises(ValueError):
+            self.audit()
+
+    def test_changed_capture_failed_fps_and_short_pilot(self):
+        changed = self.root / "changed-trace"
+        changed.write_bytes(self.traces[0].read_bytes().replace(b'"gpuBytes": 900', b'"gpuBytes": 901', 1))
+        self.sessions[0] = (changed, 1000)
+        with self.assertRaisesRegex(bridge["AuditMismatch"], "capture"):
+            self.audit()
+        self.sessions[0] = (self.traces[0], 1000)
+        profile = self.root / "strict-profile"
+        data = json.loads(self.profile.read_bytes())
+        data["minimumFPS"] = 2.1
+        profile.write_bytes(encode(data))
+        original = self.profile
+        self.profile = profile
+        try:
+            with self.assertRaisesRegex(bridge["AuditMismatch"], "budget"):
+                self.audit(profile_digest=digest(profile.read_bytes()))
+        finally:
+            self.profile = original
+        pilot = self.root / "pilot"
+        with self.traces[0].open() as source, pilot.open("w") as output:
+            for _, line in zip(range(31), source):
+                output.write(line)
+        self.sessions[0] = (pilot, 1000)
+        with self.assertRaises(ValueError):
+            self.audit()
+
+    def test_cli_redacts_missing_private_paths(self):
+        missing = self.root / "private-missing-trace"
+        dossier_path = self.root / "private-dossier.json"
+        dossier_path.write_bytes(encode(self.draft))
+        command = [sys.executable, str(Path(__file__).with_name("qualification-report.py")),
+                   "--audit-runtime", self.entry["id"], "--tier", self.tier,
+                   "--engine", self.q["engineRevision"], "--consumer", self.q["consumer"]["revision"],
+                   "--package-sha256", self.package, "--hardware-sha256", self.hardware,
+                   "--reviewed-sha256", bridge["VALIDATOR"]["_canonical_sha256"](self.draft),
+                   "--profile-sha256", self.profile_hash, "--dossier", str(dossier_path),
+                   "--profile", str(self.profile)]
+        for path in (missing, self.traces[1], self.traces[2]):
+            command.extend(("--session", str(path), "1000"))
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["status"], "rejected")
+        self.assertNotIn("private", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

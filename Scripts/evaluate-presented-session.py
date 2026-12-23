@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import stat
 import sys
@@ -25,14 +26,25 @@ def number(value):
     return value
 
 
+def open_regular(path, limit):
+    """Open a bounded regular file without following the final symlink."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit)
+        return os.fdopen(fd, "rb"), info.st_size
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def evaluate(profile, trace, duration, maximum_rss):
     require(duration in (15, 1800, 7200))
     require(type(maximum_rss) is int and 0 < maximum_rss <= 2**63 - 1)
-    for path in (profile, trace):
-        require(stat.S_ISREG(path.lstat().st_mode))
-    with profile.open("rb") as source:
+    source, profile_size = open_regular(profile, 4096)
+    with source:
         raw = source.read(4097)
-    require(len(raw) <= 4096)
+    require(len(raw) == profile_size)
     limits = json.loads(raw, object_pairs_hook=unique)
     require(isinstance(limits, dict) and set(limits) == {
         "schemaVersion", "framesPerLap", "minimumFPS", "peakResidentBytes", "growthBytes", "p99FrameMS"})
@@ -47,7 +59,8 @@ def evaluate(profile, trace, duration, maximum_rss):
     intervals = []
     over_limit = streak = longest = worst_ms = worst_frame = 0
     laps = peak_gpu = total_bytes = 0
-    with trace.open("rb") as stream:
+    stream, trace_size = open_regular(trace, 96 * 1024 * 1024)
+    with stream:
         while True:
             line = stream.readline(32769)
             if not line:
@@ -86,6 +99,7 @@ def evaluate(profile, trace, duration, maximum_rss):
             peak_gpu = max(peak_gpu, row["gpuBytes"])
             if laps == 1:
                 initial = resident
+    require(total_bytes == trace_size)
     elapsed = previous - first
     require(laps >= 2 and duration <= elapsed <= duration + 20)
     intervals.sort()

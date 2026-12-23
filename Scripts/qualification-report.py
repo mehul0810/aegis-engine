@@ -10,10 +10,12 @@ import runpy
 import stat
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LAB = runpy.run_path(str(ROOT / "Scripts/validation-lab.py"))
 VALIDATOR = runpy.run_path(str(ROOT / "Scripts/validate-capabilities.py"))
+PRESENTED = runpy.run_path(str(ROOT / "Scripts/evaluate-presented-session.py"))
 CAPABILITY = "static_mesh_and_material_pack"
 WORKLOAD = dict(id="static_scene_v5", version="1.0", kind="runtime")
 LIMIT = 256 * 1024
@@ -40,6 +42,77 @@ def parse(data):
     require(type(obj) is dict, "object required")
     LAB["encode"](obj)  # Reject non-finite values, even in unused fields.
     return obj
+
+
+class AuditMismatch(ValueError):
+    """A well-formed candidate does not match the supplied evidence."""
+
+
+def audit_runtime(entry, dossier_bytes, profile_path, sessions, *, tier, engine, consumer_revision,
+                  package, hardware, reviewed, profile_digest):
+    """Re-evaluate one tier's traces; supplied identities are not authenticated."""
+    for value, length in ((engine, 40), (consumer_revision, 40), (package, 64),
+                          (hardware, 64), (reviewed, 64), (profile_digest, 64)):
+        require(isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value), "digest")
+    require(isinstance(tier, str) and 0 < len(tier) <= 128 and len(sessions) == 3, "tier and sessions")
+    require(all(type(rss) is int and 0 < rss <= 2**63 - 1 for _, rss in sessions), "rss")
+
+    def match(condition, reason):
+        if not condition:
+            raise AuditMismatch(reason)
+
+    q = entry["qualification"]
+    match(entry["maturityLevel"] >= 3 and q["workload"]["kind"] == "runtime", "runtime-qualification")
+    match((q["engineRevision"], q["consumer"]["revision"]) == (engine, consumer_revision), "pins")
+    dossier = VALIDATOR["_decode_document"](dossier_bytes)
+    require(type(dossier) is dict, "dossier")
+    dossier_digest = VALIDATOR["_canonical_sha256"](dossier)
+    match(dossier_digest == reviewed, "reviewed-dossier")
+    if entry["maturityLevel"] == 4:
+        match(entry["releaseSHA256"] == reviewed, "registered-dossier")
+    match(dossier.get("packageSHA256") == package, "package")
+    # Reuse the authoritative validator on a private temporary copy. It
+    # validates the draft without changing the registry or publishing it.
+    with tempfile.TemporaryDirectory(prefix="aegis-release-audit-") as directory:
+        folder = Path(directory) / "Documentation/development/release-evidence"
+        folder.mkdir(parents=True)
+        (folder / (dossier_digest + ".json")).write_bytes(dossier_bytes)
+        errors = []
+        VALIDATOR["_validate_release"](dict(entry, releaseSHA256=dossier_digest),
+                                       Path(directory), "candidate", errors)
+        match(not errors, "dossier-contract")
+    match(tier in q["requiredTiers"], "tier")
+    selected = dossier["tiers"][tier]
+    match(selected["hardwareSHA256"] == hardware, "hardware")
+    profile_bytes = read(profile_path, 4096)
+    match(digest(profile_bytes) == profile_digest, "profile")
+    profile = parse(profile_bytes)
+    limits = selected["limits"]
+    match(all(type(profile.get(k)) in (int, float) and profile.get(k) == limits[k]
+              for k in ("p99FrameMS", "peakResidentBytes", "growthBytes")), "limits")
+    qualified = VALIDATOR["_parse_qualification_utc_timestamp"](q["review"]["reviewedAtUTC"])
+    outputs = []
+    for index, ((trace, rss), recorded, duration) in enumerate(zip(
+            sessions, selected["sessions"], VALIDATOR["RELEASE_MIN_SECONDS"])):
+        start = VALIDATOR["_parse_qualification_utc_timestamp"](recorded["startUTC"])
+        end = VALIDATOR["_parse_qualification_utc_timestamp"](recorded["endUTC"])
+        match(start >= qualified, "session-before-qualification")
+        result = PRESENTED["evaluate"](profile_path, Path(trace), duration, rss)
+        match(result["profileSHA256"] == profile_digest, "profile")
+        match(result["captureSHA256"] == recorded["captureSHA256"], "capture")
+        match(not result["failed"], "budget")
+        match((end - start).total_seconds() >= result["seconds"], "duration")
+        match(all(result[key] == recorded[key] for key in
+                  ("p99FrameMS", "peakResidentBytes", "growthBytes")), "measurements")
+        outputs.append(dict(session=index + 1, captureSHA256=result["captureSHA256"],
+                            seconds=result["seconds"], fps=result["fps"]))
+    return dict(schemaVersion=1, status="consistent", capability=entry["id"], tier=tier,
+                dossierSHA256=dossier_digest, profileSHA256=profile_digest, sessions=outputs,
+                unverified=["package-identity", "hardware-identity", "utc-provenance",
+                            "workload-identity", "profile-freeze", "presented-frame-origin",
+                            "trace-completeness", "process-completion",
+                            "maximum-rss-source", "independent-review"],
+                promotion=False)
 
 
 def consumer(entry_bytes, capture_bytes, engine, revision, budget, reviewed):
@@ -285,6 +358,31 @@ class ReportParser(argparse.ArgumentParser):
 def main():
     parser = ReportParser(allow_abbrev=False, description=__doc__,
                           epilog="Use --inventory [--engine SHA --consumer SHA] or --roadmap [--changed PATH] [--table].")
+    if sys.argv[1:2] == ["--audit-runtime"]:
+        parser.add_argument("--audit-runtime", required=True, metavar="CAPABILITY")
+        for option in ("tier", "engine", "consumer", "package-sha256", "hardware-sha256",
+                       "reviewed-sha256", "profile-sha256", "dossier", "profile"):
+            parser.add_argument("--" + option, required=True)
+        parser.add_argument("--session", nargs=2, action="append", required=True, metavar=("TRACE", "MAX_RSS"))
+        args = parser.parse_args()
+        try:
+            document, error = VALIDATOR["load_registry"]()
+            require(error is None and not VALIDATOR["validate_document"](document), "registry")
+            matches = [item for item in document["capabilities"] if item["id"] == args.audit_runtime]
+            require(len(matches) == 1, "capability")
+            sessions = [(path, int(rss)) for path, rss in args.session]
+            result = audit_runtime(matches[0], read(args.dossier), Path(args.profile), sessions,
+                                   tier=args.tier, engine=args.engine, consumer_revision=args.consumer,
+                                   package=args.package_sha256, hardware=args.hardware_sha256,
+                                   reviewed=args.reviewed_sha256, profile_digest=args.profile_sha256)
+            print(LAB["encode"](result).decode())
+            return 0
+        except AuditMismatch as error:
+            print(json.dumps(dict(schemaVersion=1, status="mismatch", check=str(error), promotion=False)))
+            return 1
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
+            print('{"schemaVersion":1,"status":"rejected","check":"invalid evidence","promotion":false}')
+            return 2
     if sys.argv[1:2] == ["--roadmap"]:
         parser.add_argument("--roadmap", action="store_true")
         parser.add_argument("--changed", action="append", default=[], metavar="PATH")

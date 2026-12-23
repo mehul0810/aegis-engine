@@ -102,6 +102,30 @@ hardware, frozen limits and raw captures against the reviewed candidate; a
 valid dossier digest alone does not establish this binding. The presented
 trace evaluator does not itself record package or hardware identity.
 
+For a private draft against an existing qualified runtime capability, the
+optional trace consistency check reuses the release validator and presented
+session evaluator:
+
+```sh
+python3 Scripts/qualification-report.py --audit-runtime CAPABILITY --tier TIER \
+  --engine ENGINE_SHA --consumer CONSUMER_SHA --package-sha256 PACKAGE_SHA256 \
+  --hardware-sha256 HARDWARE_SHA256 --reviewed-sha256 DOSSIER_SHA256 \
+  --profile-sha256 PROFILE_SHA256 --dossier DOSSIER --profile PROFILE \
+  --session TRACE_1 MAX_RSS_1 --session TRACE_2 MAX_RSS_2 --session TRACE_3 MAX_RSS_3
+```
+
+Supply the canonical dossier digest and the raw profile digest separately from
+the candidate files. The check compares the exact qualification pins, tier,
+package, profile limits, trace digests and reported measurements. It evaluates
+two 1,800-second traces and one 7,200-second trace, each allowing at most 20
+seconds beyond that duration, against the same profile. A different valid
+session duration needs separate review. Exit 0 means these comparisons are
+consistent, 1 means a mismatch, and 2 means invalid input. The result never
+promotes a capability. Trace timestamps cannot prove that frames were actually
+presented or that the whole session was captured. Package, workload and
+hardware identity, UTC times, profile freeze, process completion, RSS source
+and independent review still require separately retained evidence.
+
 ## Reviewing a candidate
 
 Add one `--release-scope ID` per requested capability to
