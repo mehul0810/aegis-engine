@@ -416,7 +416,17 @@ public struct NPCDecision: Sendable {
             let dx = Double(item.cell.x - observer.x), dy = Double(item.cell.y - observer.y)
             let distanceSquared = dx * dx + dy * dy
             let distance = distanceSquared.squareRoot()
-            let insideFOV = distance == 0 || (dx * facing.x + dy * facing.y) / (distance * forwardLength) >= sightCosine
+            let dot = dx * facing.x + dy * facing.y
+            // Avoid rounding outside [-1, 1] at the exact angular endpoints.
+            let exactlyAligned: Bool
+            if sightCosine == 1 {
+                let left = dx * facing.y, right = dy * facing.x
+                exactlyAligned = left == right &&
+                    (-left).addingProduct(dx, facing.y) == (-right).addingProduct(dy, facing.x)
+            } else { exactlyAligned = false }
+            let insideFOV = distance == 0 || sightCosine == -1 ||
+                (sightCosine == 1 ? dot > 0 && exactlyAligned
+                                  : dot / (distance * forwardLength) >= sightCosine)
             var sight = false
             if item.visible && distanceSquared <= Double(sightRadius * sightRadius) && insideFOV {
                 sightChecks += 1

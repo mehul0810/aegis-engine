@@ -2,6 +2,30 @@ import AegisCore
 import XCTest
 
 final class NPCDecisionTests: XCTestCase {
+    func testFieldOfViewEndpointsPreserveObservedKnowledge() throws {
+        func observe(cosine: Double, facing: SIMD2<Double>, target: NPCDecision.Cell,
+                     clear: Bool = true) throws -> (NPCDecision.Result, NPCDecision.Knowledge) {
+            var mind = try XCTUnwrap(NPCDecision(memoryCapacity: 1, memoryTicks: 10, sightRadius: 8,
+                                                 cosHalfFOV: cosine))
+            let result = try mind.advance(tick: 1, observer: .zero, facing: facing,
+                stimuli: [.init(id: 7, cell: target, visible: true, hearingRadius: 0, strength: 1)],
+                grid: nil, routeExpansionBudget: 0, hasLineOfSight: { _, _ in clear }, utility: { _, _ in 1 })
+            return (result, try XCTUnwrap(mind.knowledge(in: 1)))
+        }
+        for (cosine, facing, target) in [(-1.0, SIMD2<Double>(1, 5), NPCDecision.Cell(-1, -5)),
+                                          (1.0, SIMD2<Double>(1, 1), NPCDecision.Cell(1, 1))] {
+            let (result, saved) = try observe(cosine: cosine, facing: facing, target: target)
+            XCTAssertEqual(result.attention?.id, 7)
+            var restored = try XCTUnwrap(NPCDecision(resuming: saved, in: 1, through: 1,
+                                                       sightRadius: 8, cosHalfFOV: cosine))
+            XCTAssertEqual(try restored.advance(tick: 2, observer: .zero, facing: facing, stimuli: [],
+                grid: nil, routeExpansionBudget: 0, hasLineOfSight: { _, _ in true }, utility: { _, _ in 1 }).attention?.id, 7)
+        }
+        XCTAssertNil(try observe(cosine: 1, facing: [1, 1], target: [1, 2]).0.attention)
+        XCTAssertNil(try observe(cosine: 1, facing: [0.47, 0.47.nextDown], target: [5, 5]).0.attention)
+        XCTAssertNil(try observe(cosine: 1, facing: [1, 1], target: [-1, -1]).0.attention)
+        XCTAssertNil(try observe(cosine: -1, facing: [1, 5], target: [-1, -5], clear: false).0.attention)
+    }
     func testKnowledgeDoesNotRetainOversizedObservationStorage() throws {
         var items = [NPCDecision.Memory]()
         items.reserveCapacity(65_536)
