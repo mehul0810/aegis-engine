@@ -422,7 +422,17 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
             try frame.submit()
             observation.finish(committedAt: CACurrentMediaTime(), handlerInstalled: true)
             try frame.waitUntilCompleted()
-            observation.complete(frame.status, start: frame.gpuStartTime, end: frame.gpuEndTime, at: CACurrentMediaTime())
+            let completedAt = CACurrentMediaTime()
+            var completedOutput: Data?
+            if presented {
+                var bytes = Data(count: 3840 * 2160 * 4)
+                bytes.withUnsafeMutableBytes { (storage: UnsafeMutableRawBufferPointer) in
+                    output.getBytes(storage.baseAddress!, bytesPerRow: 3840 * 4,
+                                    from: MTLRegionMake2D(0, 0, 3840, 2160), mipmapLevel: 0)
+                }
+                completedOutput = bytes
+            }
+            observation.complete(frame.status, start: frame.gpuStartTime, end: frame.gpuEndTime, at: completedAt)
             // Synthetic callback only. No drawable is presented in this control.
             _ = session.bridge.recordPresentationTime(presented ? CACurrentMediaTime() : 0,
                                                        for: observation.receipt.presentationToken)
@@ -484,8 +494,32 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
                             from: MTLRegionMake2D(0, 0, size.x, size.y), mipmapLevel: 0)
                     }
                     XCTAssertNotEqual(actual[0], actual[(size.y / 2 * size.x + size.x / 2) * 4])
-                    XCTAssertEqual(actual, try decode(CGBitmapInfo.byteOrder32Little.rawValue
-                                                      | CGImageAlphaInfo.premultipliedFirst.rawValue))
+                    func compare(_ lhs: Data, _ rhs: Data, _ label: String) {
+                        guard lhs != rhs else { return }
+                        let first = lhs.withUnsafeBytes { (left: UnsafeRawBufferPointer) in
+                            rhs.withUnsafeBytes { (right: UnsafeRawBufferPointer) -> Int? in
+                                for i in 0..<min(left.count, right.count) where left[i] != right[i] { return i }
+                                return nil
+                            }
+                        }
+                        XCTFail("\(label), tier \(tier), first differing byte: \(first.map(String.init) ?? "length")")
+                    }
+                    let before = try XCTUnwrap(completedOutput)
+                    compare(actual, before, "Output changed after GPU completion")
+                    var swizzled = rgba
+                    swizzled.withUnsafeMutableBytes { (storage: UnsafeMutableRawBufferPointer) in
+                        let p = storage.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                        for i in stride(from: 0, to: storage.count, by: 4) {
+                            let red = p[i]
+                            p[i] = p[i + 2]
+                            p[i + 2] = red
+                        }
+                    }
+                    compare(before, swizzled, "Captured RGBA differs from completed output")
+                    let decoded = try decode(CGBitmapInfo.byteOrder32Little.rawValue
+                                             | CGImageAlphaInfo.premultipliedFirst.rawValue)
+                    compare(swizzled, decoded, "PNG decodes differently into BGRA")
+                    XCTAssertEqual(actual, decoded)
                 }
             }
         }
