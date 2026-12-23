@@ -25,6 +25,13 @@ returns the completed tick, snapshot and exact simulation bytes; a nested frame
 is rejected before reading input. Capture callbacks run on the main actor, so
 the game must stage matching game-owned state and schedule durable I/O elsewhere.
 An unchanged tick does not imply identical clock or pending-input state.
+The optional `NativeStreetCheckpointCapture.publishing` factory accepts one
+game-owned publication handle. While it is pending, the host admits no second
+capture and waits for its terminal outcome during normal close or Quit without
+cancelling it. The game retains its writer and separate scheduler, which must
+complete off the main actor; failure permits shutdown but is not a saved game.
+This waits for the publication outcome, not retirement of the game's scheduler.
+This does not guarantee forced termination or stalled-storage recovery.
 The game still owns its objective, streamed state, animation and durable save
 policy. Restart creates a fresh street simulation. The engine-owned generated
 courier can opt in with `--play-resume`; that bounded example restores its own

@@ -1,4 +1,5 @@
 import AegisCore
+import AegisAssets
 import AegisMetal
 @testable import AegisPlatform
 import AppKit
@@ -86,6 +87,148 @@ private typealias LegacyNativeStreetRun = @MainActor (
 ) -> Void
 
 final class NativeStreetLifecycleTests: XCTestCase {
+    @MainActor
+    func testQuitWaitsForGameCheckpointPublicationWithoutCancellation() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try CheckpointStore(directory: directory)
+        let reservation = CheckpointWriter.minimumReservation
+        let config = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2,
+                                                                 maximumOutstandingMemoryBytes: reservation + 1))
+        let jobs = EngineJobSystem(configuration: config)
+        let gate = StreetShutdownGate()
+        let started = expectation(description: "writer queue blocker started")
+        let blocker = try jobs.submit(estimatedMemoryBytes: 1) { started.fulfill(); await gate.pause() }
+        await fulfillment(of: [started], timeout: 3)
+        let writer = try CheckpointWriter(store: store, jobs: jobs, estimatedMemoryBytes: reservation) { bytes in
+            guard bytes.count == 88 else { throw CheckpointStore.Failure.invalid }
+        }
+        var submissions = 0, captured: Data?, replies = [Bool]()
+        var publication: EngineJobHandle<Void>?
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture.publishing(contentID: 42, requested: { _ in true },
+            publish: { result in
+                guard case let .success(value) = result else { XCTFail("Capture failed"); return nil }
+                submissions += 1
+                captured = value.data
+                publication = try? writer.submit(value.data)
+                return publication
+            }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        let host = Application(layout: .testStreet, title: "Publication drain", presentation: presentation,
+                               decoration: nil, pointLight: nil)
+        host.terminationReply = { replies.append($0) }
+        _ = try host.startSession(device: device)
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        XCTAssertEqual(submissions, 1)
+        XCTAssertNil(try XCTUnwrap(publication).outcome)
+        host.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        XCTAssertEqual(submissions, 1)
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(replies.isEmpty)
+        XCTAssertNil(try XCTUnwrap(publication).outcome)
+        await gate.release()
+        _ = try await blocker.value()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while replies.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(replies, [true])
+        XCTAssertEqual(try store.load(), try XCTUnwrap(captured))
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+        await jobs.shutdown()
+        XCTAssertEqual(jobs.metrics.reservedMemoryBytes, 0)
+    }
+
+    @MainActor
+    func testReentrantQuitWaitsForPublicationCallbackToReturnHandle() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let config = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1))
+        let jobs = EngineJobSystem(configuration: config)
+        var host: Application!, replies = [Bool](), checked = false
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture.publishing(contentID: 42, requested: { _ in true },
+            publish: { _ in
+                let ticket = try? jobs.submit(estimatedMemoryBytes: 1) { }
+                XCTAssertNotNil(ticket)
+                XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+                let end = Date(timeIntervalSinceNow: 0.3)
+                while Date() < end {
+                    _ = RunLoop.main.run(mode: .modalPanel, before: Date(timeIntervalSinceNow: 0.02))
+                }
+                XCTAssertTrue(replies.isEmpty)
+                checked = true
+                return ticket
+            }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        host = Application(layout: .testStreet, title: "Reentrant publication", presentation: presentation,
+                           decoration: nil, pointLight: nil)
+        host.terminationReply = { replies.append($0) }
+        defer { host.stopSession(); host = nil }
+        _ = try host.startSession(device: device)
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        XCTAssertTrue(checked)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while replies.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(replies, [true])
+        await jobs.shutdown()
+    }
+
+    @MainActor
+    func testQuitInsideCheckpointRequestDoesNotAdmitPublication() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        var host: Application!, replies = [Bool](), publishes = 0
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture.publishing(contentID: 42, requested: { _ in
+            XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+            return true
+        }, publish: { _ in publishes += 1; return nil }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        host = Application(layout: .testStreet, title: "Request quit", presentation: presentation,
+                           decoration: nil, pointLight: nil)
+        host.terminationReply = { replies.append($0) }
+        defer { host.stopSession(); host = nil }
+        _ = try host.startSession(device: device)
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        XCTAssertEqual(publishes, 0)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while replies.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(replies, [true])
+    }
+
+    @MainActor
+    func testFailedCheckpointPublicationAllowsQuitWithoutReportingSuccess() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let config = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1))
+        let jobs = EngineJobSystem(configuration: config)
+        var ticket: EngineJobHandle<Void>?, replies = [Bool]()
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture.publishing(contentID: 42, requested: { _ in true },
+            publish: { _ in
+                ticket = try? jobs.submit(estimatedMemoryBytes: 1) { () throws -> Void in
+                    throw CheckpointStore.Failure.invalid
+                }
+                return ticket
+            }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        let host = Application(layout: .testStreet, title: "Failed publication", presentation: presentation,
+                               decoration: nil, pointLight: nil)
+        host.terminationReply = { replies.append($0) }
+        _ = try host.startSession(device: device)
+        defer { host.stopSession() }
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        let job = try XCTUnwrap(ticket)
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        do { try await job.value(); XCTFail("Failure reported as success") } catch CheckpointStore.Failure.invalid {}
+        let deadline = ContinuousClock.now + .seconds(5)
+        while replies.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(replies, [true])
+        await jobs.shutdown()
+    }
     @MainActor
     func testRequestedStreetCheckpointMatchesCompletedFrameAndPendingInput() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }

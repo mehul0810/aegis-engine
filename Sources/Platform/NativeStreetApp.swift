@@ -82,6 +82,8 @@ struct CameraSubmissionClock {
 private final class Driver: NSObject, MTKViewDelegate {
     private var completedStreetTick: UInt64? = 0
     private var isPreparingFrame = false
+    private var checkpointAdmissionOpen = true
+    private var checkpointPublication: EngineJobHandle<Void>?
     private let rendererHandle: EngineResourceHandle<StreetRenderer>
     private let runtime: EngineRuntime
     private let title: String
@@ -150,24 +152,37 @@ private final class Driver: NSObject, MTKViewDelegate {
 
     func closeFrameAdmission() { submissions.close() }
 
-    func closeRuntimeAdmission() { lifecycle.stopAdmission() }
+    func closeRuntimeAdmission() {
+        checkpointAdmissionOpen = false
+        lifecycle.stopAdmission()
+    }
+
+    private func shutdownReady() -> Bool {
+        guard !isPreparingFrame, submissions.metrics.pendingCount == 0,
+              checkpointPublication == nil || checkpointPublication?.outcome != nil else { return false }
+        return runtime.shutdown().completed
+    }
 
     func stopSubmissions(onStopped: @escaping @MainActor () -> Void = {}) {
-        lifecycle.stopAdmission()
+        closeRuntimeAdmission()
         // Preserve the synchronous fast path for an idle session. Pending GPU
         // frames and non-cooperative jobs retain this driver and its owners.
-        if submissions.metrics.pendingCount == 0, runtime.shutdown().completed { onStopped(); return }
+        if shutdownReady() { onStopped(); return }
         // AppKit can be running a nested event loop while the main dispatch
         // queue is occupied. Poll on its common modes so retirement can finish.
         nextShutdownReport = CACurrentMediaTime() + shutdownReportInterval
         let timer = Timer(timeInterval: 0.1, repeats: true) { [self] timer in
             let stopped = MainActor.assumeIsolated {
                 let pending = submissions.metrics.pendingCount
-                if pending == 0 && runtime.shutdown().completed { return true }
+                if shutdownReady() { return true }
                 let now = CACurrentMediaTime()
                 if now >= nextShutdownReport {
                     if pending > 0 {
                         print("Street shutdown waiting for \(pending) GPU frame(s).")
+                    } else if isPreparingFrame {
+                        print("Street shutdown waiting for a frame callback to return.")
+                    } else if checkpointPublication != nil && checkpointPublication?.outcome == nil {
+                        print("Street shutdown waiting for a checkpoint publication.")
                     } else {
                         print("Street shutdown waiting for \(runtime.jobMetrics?.runningJobCount ?? 0) job(s) or lifecycle retirement.")
                     }
@@ -257,13 +272,21 @@ private final class Driver: NSObject, MTKViewDelegate {
     }
 
     private func captureCheckpoint(_ simulation: StreetSimulation) {
-        guard let capture = presentation?.checkpointCapture, capture.requested(simulation.snapshot) else { return }
-        guard let tick = completedStreetTick else { capture.receive(.failure(.tickOverflow)); return }
+        guard checkpointAdmissionOpen else { return }
+        if let pending = checkpointPublication {
+            guard pending.outcome != nil else { return }
+            checkpointPublication = nil
+        }
+        guard let capture = presentation?.checkpointCapture, capture.requested(simulation.snapshot),
+              checkpointAdmissionOpen else { return }
+        guard let tick = completedStreetTick else {
+            checkpointPublication = capture.publish(.failure(.tickOverflow)); return
+        }
         do {
             let data = try simulation.checkpoint(contentID: capture.contentID, tick: tick)
-            capture.receive(.success(.init(data: data, tick: tick, snapshot: simulation.snapshot)))
+            checkpointPublication = capture.publish(.success(.init(data: data, tick: tick, snapshot: simulation.snapshot)))
         } catch {
-            capture.receive(.failure(.invalidSimulation))
+            checkpointPublication = capture.publish(.failure(.invalidSimulation))
         }
     }
 
@@ -953,14 +976,32 @@ public struct NativeStreetCheckpointCapture {
 
     fileprivate let contentID: UInt64
     fileprivate let requested: @MainActor (SceneSnapshot) -> Bool
-    fileprivate let receive: @MainActor (Result<Value, Failure>) -> Void
+    fileprivate let publish: @MainActor (Result<Value, Failure>) -> EngineJobHandle<Void>?
 
     public init?(contentID: UInt64, requested: @escaping @MainActor (SceneSnapshot) -> Bool,
                  receive: @escaping @MainActor (Result<Value, Failure>) -> Void) {
         guard contentID != 0 else { return nil }
         self.contentID = contentID
         self.requested = requested
-        self.receive = receive
+        self.publish = { result in receive(result); return nil }
+    }
+
+    private init(contentID: UInt64, requested: @escaping @MainActor (SceneSnapshot) -> Bool,
+                 publish: @escaping @MainActor (Result<Value, Failure>) -> EngineJobHandle<Void>?) {
+        self.contentID = contentID
+        self.requested = requested
+        self.publish = publish
+    }
+
+    /// Return the handle for the accepted game-owned publication. The host retains at most one
+    /// pending handle and waits for its terminal outcome on close or Quit without cancelling it.
+    /// Keep the writer and its separately owned scheduler alive and able to finish off the main
+    /// actor after host admission closes. A handle alone does not own its scheduler.
+    /// A failed outcome permits shutdown but is not a successful save. Nil means no write was admitted.
+    public static func publishing(contentID: UInt64, requested: @escaping @MainActor (SceneSnapshot) -> Bool,
+                                  publish: @escaping @MainActor (Result<Value, Failure>) -> EngineJobHandle<Void>?) -> Self? {
+        guard contentID != 0 else { return nil }
+        return Self(contentID: contentID, requested: requested, publish: publish)
     }
 }
 
