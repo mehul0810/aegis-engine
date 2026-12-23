@@ -100,14 +100,16 @@ struct SceneSnapshotEnvironment {
     }
 }
 
+func sceneBackground(_ atmosphere: SceneAtmosphere?, fallback: MTLClearColor) -> MTLClearColor {
+    guard let atmosphere, atmosphere.usesHazeBackground else { return fallback }
+    let rgb = atmosphere.linearHazeColor
+    return MTLClearColorMake(Double(rgb.x), Double(rgb.y), Double(rgb.z), 1)
+}
+
 extension SceneSnapshotRenderTargetSet {
     /// Use a view's explicit horizon color only when requested by its author.
     public func makeRenderPassDescriptor(atmosphere: SceneAtmosphere?,
                                          fallback: MTLClearColor) -> MTLRenderPassDescriptor {
-        guard let atmosphere, atmosphere.usesHazeBackground else {
-            return makeRenderPassDescriptor(clearColor: fallback)
-        }
-        let rgb = atmosphere.linearHazeColor
-        return makeRenderPassDescriptor(clearColor: MTLClearColorMake(Double(rgb.x), Double(rgb.y), Double(rgb.z), 1))
+        makeRenderPassDescriptor(clearColor: sceneBackground(atmosphere, fallback: fallback))
     }
 }

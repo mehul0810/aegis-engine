@@ -2,10 +2,125 @@ import AegisCore
 @testable import AegisMetal
 @testable import AegisPlatform
 import Metal
+import MetalFX
 import XCTest
 
 @MainActor
 final class NativeSnapshotWorkingSetTests: XCTestCase {
+    func testAdaptiveHostSubmissionCutResizeAndDrain() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+        let limit = 16 << 20
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: limit, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: limit, maximumTotalLogicalBytes: limit, maximumLiveLeaseCount: 32)))
+        let budget = try rendererBudget()
+        XCTAssertNil(NativeAdaptiveScene(rendererBudget: budget, sharedBudget: ledger, budgetMilliseconds: .nan))
+        XCTAssertNil(NativeAdaptiveScene(rendererBudget: budget, sharedBudget: ledger,
+                                         budgetMilliseconds: 16, maximumFramesInFlight: 4))
+        let controls = try XCTUnwrap(NativeAdaptiveScene(rendererBudget: budget, sharedBudget: ledger,
+                                                          budgetMilliseconds: 0.000001))
+        let owner = SnapshotRendererOwner(meshes: [try mesh()], device: device, workingSet: nil, adaptive: controls)
+        let subsystem = EngineSubsystem(identifier: "snapshot-renderer", start: { try owner.start() },
+                                        stop: { owner.stop() })
+        let runtime = try makeNativeSnapshotRuntime(configuration: .nativeLab, rendererSubsystem: subsystem)
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let handle = try runtime.retainResource(XCTUnwrap(owner.renderer))
+        XCTAssertEqual(handle.resource?.colorPixelFormat, .rgba16Float)
+        let blue = try view(horizon: [0, 0, 1])
+        let red = try view(horizon: [1, 0, 0])
+        var snapshot = blue
+        var now = 1.0, calls = 0
+        var failures = [String]()
+        var skip = false
+        var driver: SnapshotDriver? = SnapshotDriver(renderer: handle, submissions: lifecycle.submissions,
+            viewIdentifier: try XCTUnwrap(.init(rawValue: 1)), workingSet: nil, snapshotProvider: { aspect, _, _ in
+                XCTAssertEqual(aspect, 1)
+                calls += 1
+                return skip ? nil : snapshot
+            }, failureClock: { now }, failureSink: { failures.append($0) })
+        try driver?.enableAdaptive(controls)
+        func output(_ side: Int) throws -> any MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+                width: side, height: side, mipmapped: false)
+            descriptor.usage = .renderTarget
+            descriptor.storageMode = .shared
+            return try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        }
+        let target = try output(256), resized = try output(128)
+        func draw(_ texture: any MTLTexture) async throws -> AdaptiveSceneResolution.Decision {
+            let initial = lifecycle.submissions.metrics.retiredCount
+            driver?.draw(output: texture)
+            for _ in 0..<500 {
+                if lifecycle.submissions.metrics.retiredCount > initial { break }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            XCTAssertEqual(lifecycle.submissions.metrics.retiredCount, initial + 1)
+            XCTAssertFalse(lifecycle.submissions.hasGPUFailure)
+            return try XCTUnwrap(controls.lastSubmission)
+        }
+        func pixels() -> [UInt32] {
+            var data = [UInt32](repeating: 0, count: 256 * 256)
+            data.withUnsafeMutableBytes { bytes in
+                target.getBytes(bytes.baseAddress!, bytesPerRow: 1024, from: MTLRegionMake2D(0, 0, 256, 256),
+                                mipmapLevel: 0)
+            }
+            return data
+        }
+        let initial = try await draw(target)
+        XCTAssertNil(initial.previousGPUTimeMS)
+        let reference = pixels()
+        XCTAssertNotEqual(reference[0], reference[128 * 256 + 128])
+        XCTAssertGreaterThan(Int(reference[0] & 255) - Int((reference[0] >> 16) & 255), 100)
+        for _ in 0..<3 { _ = try await draw(target) }
+        snapshot = red
+        let lowered = try await draw(target)
+        let supported = MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        XCTAssertEqual(lowered.input, supported ? SIMD2(192, 192) : SIMD2(256, 256))
+        XCTAssertEqual(lowered.output, SIMD2(256, 256))
+        let corner = pixels()[0]
+        XCTAssertGreaterThan(Int((corner >> 16) & 255) - Int(corner & 255), 100)
+        snapshot = blue
+        controls.resetFeedback()
+        skip = true
+        driver?.draw(output: target)
+        XCTAssertEqual(controls.lastSubmission?.input, lowered.input)
+        skip = false
+        let cut = try await draw(target)
+        XCTAssertNil(cut.previousGPUTimeMS)
+        XCTAssertEqual(pixels(), reference)
+        let free = limit - ledger.snapshot.currentEstimatedByteCount
+        let lease = try ledger.admit(XCTUnwrap(ResourceResidencyEstimate(logicalByteCount: free,
+            estimatedByteCount: free)), to: .resident)
+        let before = calls
+        driver?.draw(output: resized)
+        XCTAssertEqual(calls, before)
+        XCTAssertEqual(driver?.lastFailureReceipt?.kind, .renderTargetAllocationFailed)
+        XCTAssertEqual(controls.lastSubmission?.output, initial.output)
+        driver?.draw(output: resized)
+        XCTAssertEqual(calls, before)
+        controls.spatialEnabled = false
+        let recovered = try await draw(target)
+        XCTAssertEqual(recovered.mode, .unavailable)
+        XCTAssertEqual(pixels(), reference)
+        XCTAssertTrue(ledger.release(lease))
+        now += 2
+        let smaller = try await draw(resized)
+        XCTAssertEqual(smaller.output, SIMD2(128, 128))
+        lifecycle.stopAdmission()
+        let callsAtStop = calls
+        XCTAssertEqual(failures.count, 1)
+        let peak = ledger.snapshot.peakEstimatedByteCount
+        driver?.draw(output: try output(2048))
+        XCTAssertEqual(calls, callsAtStop)
+        XCTAssertEqual(failures.count, 1)
+        XCTAssertEqual(ledger.snapshot.peakEstimatedByteCount, peak)
+        driver = nil
+        guard case .stopped = await lifecycle.shutdown(timeout: 2) else { return XCTFail("Host did not drain") }
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 0)
+    }
+
     func testDriverReportsDeniedResizeAndRateLimitsWithoutLosingLastGoodTarget() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device is required") }
         let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [])
@@ -65,7 +180,7 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         return SceneRenderMesh(identifier: try XCTUnwrap(.init(rawValue: 1)), mesh: mesh)
     }
 
-    private func view() throws -> RenderSceneSnapshot {
+    private func view(horizon: SIMD3<Float>? = nil) throws -> RenderSceneSnapshot {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
         let camera = SceneCameraPose(position: origin, orientation: .identity)
         let projection = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 3,
@@ -80,10 +195,16 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         let instance = SceneRenderInstance(identifier: .init(rawValue: 2)!, entityIdentifier: .init(rawValue: 3)!,
                                            meshIdentifier: .init(rawValue: 1)!, previousPose: pose,
                                            currentPose: pose, visibilityMask: .max)
+        var air = [SceneRenderIdentifier: SceneAtmosphere]()
+        if let horizon {
+            air[try XCTUnwrap(.init(rawValue: 1))] = try XCTUnwrap(SceneAtmosphere(linearHazeColor: horizon,
+                extinctionPerMeter: 0, wetness: 0, reflectsWetSurfaces: false,
+                usesHazeBackground: true, usesWetnessMask: false))
+        }
         return try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0,
                                                  views: [view], instances: [instance],
                                                  budget: .init(maximumViews: 1, maximumInstances: 1,
-                                                               maximumLogicalBytes: 4096)!))
+                                                               maximumLogicalBytes: 4096)!, localLights: nil, atmospheres: air))
     }
 
     func testSharedTargetReservationRejectsAndRecoversTransactionally() throws {

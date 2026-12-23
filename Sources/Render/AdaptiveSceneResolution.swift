@@ -38,6 +38,7 @@ public final class AdaptiveSceneResolution {
     private var nextSlot = 0
     private var pending: [Submission] = []
     private var native: [Targets] = []
+    private var prepared: [Targets] = []
     private var scaled: [Targets] = []
     private var denied = false
 
@@ -73,18 +74,40 @@ public final class AdaptiveSceneResolution {
         tone = try ToneMapPass(device: renderer.device, style: style)
     }
 
-    /// Retry a rejected scaler or invalidate feedback on a camera cut. Resize is
-    /// transactional. On failure abandon this frame and retry the old output size.
-    public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
-                       output: any MTLTexture, frame: SceneSnapshotFrame,
-                       spatialEnabled: Bool = true, allowIncrease: Bool = true,
-                       reset: Bool = false) throws -> Decision {
+    private func validatedSize(_ output: any MTLTexture) throws -> SIMD2<Int> {
         let size = SIMD2(output.width, output.height)
         guard output.device === renderer.device, output.textureType == .type2D,
               output.pixelFormat == ToneMapPass.outputFormat, output.sampleCount == 1,
               output.usage.contains(.renderTarget), output.storageMode != .memoryless,
               (1...4096).contains(size.x), (1...4096).contains(size.y),
               size.x * size.y <= 8_388_608 else { throw Failure.invalidOutput }
+        return size
+    }
+
+    private func generation(_ input: SIMD2<Int>, output: SIMD2<Int>) throws -> [Targets] {
+        try (0..<capacity).map { _ in
+            try Targets(renderer.device, input, output: output, ledger: ledger)
+        }
+    }
+
+    // Reserve the mandatory generation before the host drains game input.
+    // The caller discards staging even when the provider skips a frame.
+    package func prepareNativeOutput(_ output: any MTLTexture) throws {
+        let size = try validatedSize(output)
+        if native.first?.size != size {
+            prepared = try generation(size, output: size)
+        }
+    }
+
+    package func discardPreparedOutput() { prepared = [] }
+
+    /// Retry a rejected scaler or invalidate feedback on a camera cut. Resize is
+    /// transactional. On failure abandon this frame and retry the old output size.
+    public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                       output: any MTLTexture, frame: SceneSnapshotFrame,
+                       spatialEnabled: Bool = true, allowIncrease: Bool = true,
+                       reset: Bool = false) throws -> Decision {
+        let size = try validatedSize(output)
         // Consume only a completed prefix, in submission order. Until encoding
         // succeeds, a failed resize or invalid view must leave feedback untouched.
         let destination = ObjectIdentifier(output)
@@ -105,12 +128,14 @@ public final class AdaptiveSceneResolution {
               active.allSatisfy({ $0.output != destination && $0.observation.status != .notEnqueued })
         else { throw Failure.busy }
         try frame.validateEncoding(for: renderer)
-        func generation(_ input: SIMD2<Int>) throws -> [Targets] {
-            try (0..<capacity).map { _ in
-                try Targets(renderer.device, input, output: size, ledger: ledger)
-            }
+        let nextNative: [Targets]
+        if native.first?.size == size {
+            nextNative = native
+        } else if prepared.first?.size == size {
+            nextNative = prepared
+        } else {
+            nextNative = try generation(size, output: size)
         }
-        let nextNative = native.first?.size == size ? native : try generation(size)
         var policy = self.policy
         var denied = self.denied
         let available = supported && spatialEnabled
@@ -138,7 +163,7 @@ public final class AdaptiveSceneResolution {
         var nextScaled: [Targets] = []
         if let requested {
             do {
-                nextScaled = requested == scaled.first?.size ? scaled : try generation(requested)
+                nextScaled = requested == scaled.first?.size ? scaled : try generation(requested, output: size)
             } catch {
                 policy.rejectScaler()
                 denied = true
@@ -146,6 +171,8 @@ public final class AdaptiveSceneResolution {
         }
         let targets = nextScaled.isEmpty ? nextNative[nextSlot] : nextScaled[nextSlot]
         let mode: Mode = denied ? .denied : !available ? .unavailable : nextScaled.isEmpty ? .native : .spatial
+        targets.pass.colorAttachments[0].clearColor = sceneBackground(snapshot.atmospheres[viewIdentifier],
+            fallback: MTLClearColorMake(0, 0, 0, 1))
         try renderer.encode(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: targets.pass, frame: frame)
         do {
             try frame.resolveAdaptiveScene(owner: targets, input: targets.color, scaler: targets.scaler,

@@ -224,37 +224,64 @@ final class SnapshotInteractionLab {
         }
     }
 
-    static func run(drive: Bool, doors: Bool = false) throws {
+    static func run(drive: Bool, doors: Bool = false, adaptiveResolution: Bool = false) throws {
         let route: Route = try drive ? .drive(VehicleTrip(doors: doors)) : .box(InteractionSimulation())
         let scene = try drive ? VehicleTripScene(doors: doors) : nil
         let session = try SnapshotInteractionLab(route: route)
         let input = NativeSceneInput()
         var failed = false
-        if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(
-            meshes: try scene?.meshes ?? SnapshotLabScene.makeMeshes(), viewIdentifier: SnapshotLabScene.viewID,
-            title: drive ? "AEGIS Interaction Lab · Driving" : "AEGIS Interaction Lab", cadence: .adaptive(maximum: .oneTwenty),
-            workingSet: try drive ? HomeScene.limits() : nil, input: input, overlay: session.overlay, snapshotProvider: { aspect, frame, elapsed in
-                if !failed {
-                    do {
-                        try session.update(input.drain(), elapsed: elapsed)
-                        session.overlay.present(session.content)
-                    } catch {
-                        failed = true
-                        session.overlay.present(SceneOverlayContent(heading: "Simulation stopped",
-                            hint: "Close and reopen the lab to restart."))
-                    }
+        let meshes = try scene?.meshes ?? SnapshotLabScene.makeMeshes()
+        let title = drive ? "AEGIS Interaction Lab · Driving" : "AEGIS Interaction Lab"
+        let controls: NativeAdaptiveScene?
+        if adaptiveResolution {
+            let cap = 768 << 20
+            guard let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
+                maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: cap,
+                maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: cap,
+                maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 32),
+                  let adaptive = NativeAdaptiveScene(rendererBudget: try HomeScene.limits().rendererBudget,
+                      sharedBudget: ResourceResidencyBudget(limits: limits), budgetMilliseconds: 1000 / 60)
+            else { throw Failure.replayMismatch }
+            controls = adaptive
+        } else {
+            controls = nil
+        }
+        let provider: NativeSceneSnapshotProvider = { aspect, frame, elapsed in
+            if !failed {
+                do {
+                    let cabin = session.cabin
+                    try session.update(input.drain(), elapsed: elapsed)
+                    if cabin != session.cabin { controls?.resetFeedback() }
+                    session.overlay.present(session.content)
+                } catch {
+                    failed = true
+                    session.overlay.present(SceneOverlayContent(heading: "Simulation stopped",
+                        hint: "Close and reopen the lab to restart."))
                 }
-                switch route {
-                case .drive(let trip): return scene?.snapshot(trip.state, aspect: aspect, frame: frame, cabin: session.cabin)
-                case .box(let simulation):
-                    return SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: frame,
-                        elapsedSeconds: Double(simulation.tickCount) / 60,
-                        interactivePose: simulation.pose,
-                        pedestrianPosition: simulation.pedestrianPosition,
-                        pedestrianWalking: simulation.pedestrianWalking,
-                        pedestrianYaw: simulation.pedestrianYaw)
-                }
-            }) {
+            }
+            switch route {
+            case .drive(let trip): return scene?.snapshot(trip.state, aspect: aspect, frame: frame, cabin: session.cabin)
+            case .box(let simulation):
+                return SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: frame,
+                    elapsedSeconds: Double(simulation.tickCount) / 60,
+                    interactivePose: simulation.pose,
+                    pedestrianPosition: simulation.pedestrianPosition,
+                    pedestrianWalking: simulation.pedestrianWalking,
+                    pedestrianYaw: simulation.pedestrianYaw)
+            }
+        }
+        let failure: NativeHostStartupFailure?
+        if let controls {
+            failure = NativeSceneSnapshotApp.runReportingStartupFailure(
+                meshes: meshes, viewIdentifier: SnapshotLabScene.viewID, title: title, adaptive: controls,
+                input: input, overlay: session.overlay, snapshotProvider: provider)
+        } else {
+            failure = NativeSceneSnapshotApp.runReportingStartupFailure(
+                meshes: meshes, viewIdentifier: SnapshotLabScene.viewID, title: title,
+                cadence: .adaptive(maximum: .oneTwenty), workingSet: try drive ? HomeScene.limits() : nil,
+                input: input, overlay: session.overlay, snapshotProvider: provider)
+        }
+        if let failure {
             presentNativeHostStartupFailure(failure)
             throw failure
         }

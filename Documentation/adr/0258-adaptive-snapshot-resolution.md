@@ -64,3 +64,27 @@ The serial check in [the interaction lab](../development/interaction-lab.md)
 is a transition and recovery test. Qualification still needs matched
 moving-scene quality, native overlay and physical pacing, pressure and
 thermal measurements on each pinned profile under #130, #5 and #93.
+
+## Native host opt-in
+
+Use the `NativeSceneSnapshotApp.runReportingStartupFailure` overload taking
+a `NativeAdaptiveScene` for one window session. Supply the renderer budget
+and a single shared ledger for the HDR renderer and its private attachments.
+This path replaces scheduled SDR graph targets for that session. The
+existing host overloads still use the graph and its heap limits.
+
+The driver checks admission and stages the mandatory native generation
+before invoking the game provider. An invalid drawable or denied generation
+produces a redacted allocation receipt and uses the existing resize retry
+interval. Returning to a supported size can resume rendering. A skipped
+snapshot releases staging. A denied optional spatial generation can still
+submit native output. The drawable dimensions set the camera aspect and
+output resolution. The AppKit overlay remains a separate native view.
+Both render paths use the authored horizon when requested.
+
+Change `spatialEnabled` or `allowIncrease` in the provider. Call
+`resetFeedback()` on camera discontinuities. A skipped provider result
+keeps that request pending. The host publishes `lastSubmission` only after
+the command was committed. This describes a submission, never a completed
+or presented frame. Keep one controls instance per session. The provider
+still owns its simulation clock and how to handle elapsed time after skips.

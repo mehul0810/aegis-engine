@@ -88,5 +88,22 @@ final class NativeSceneSnapshotStartupTests: XCTestCase {
         let subsystemFailure = failure?.underlyingError as? EngineSubsystemStartFailure
         XCTAssertEqual(subsystemFailure?.subsystemIdentifier, "snapshot-renderer")
         XCTAssertEqual(subsystemFailure?.underlyingError as? SceneSnapshotRendererError, .unavailable)
+
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: 0, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: 0, maximumTotalLogicalBytes: 0, maximumLiveLeaseCount: 0)))
+        let controls = try XCTUnwrap(NativeAdaptiveScene(rendererBudget: .standard, sharedBudget: ledger,
+                                                         budgetMilliseconds: 16))
+        let adaptiveFailure = NativeSceneSnapshotApp.runReportingStartupFailure(
+            meshes: [], viewIdentifier: viewIdentifier, title: "Adaptive startup failure",
+            configuration: configuration, adaptive: controls, device: nil,
+            snapshotProvider: { _, _, _ in XCTFail("Provider called during startup failure"); return nil })
+        XCTAssertEqual(adaptiveFailure?.stage, .subsystemStartup)
+        XCTAssertEqual(adaptiveFailure?.receipt.subsystemStartup?.rollbackOrder, ["snapshot-renderer"])
+        XCTAssertTrue(app.delegate === sentinel)
+        XCTAssertEqual(app.activationPolicy(), .accessory)
+        XCTAssertNil(controls.lastSubmission)
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 0)
     }
 }

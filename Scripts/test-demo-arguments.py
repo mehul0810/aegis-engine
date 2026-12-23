@@ -1994,6 +1994,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--snapshot-interaction-lab", "--snapshot-lab"],
                  ["--snapshot-interaction-lab", "--drive", "extra"],
                  ["--snapshot-interaction-lab", "--doors"],
+                 ["--snapshot-interaction-lab", "--drive", "--adaptive-resolution"],
+                 ["--snapshot-interaction-lab", "--drive", "--doors", "--adaptive-resolution", "extra"],
                  ["--snapshot-interaction-metal-check", "--capture-door", "--capture"],
                  ["--snapshot-interaction-metal-check", "--drive"], ["--snapshot-interaction-check", "extra"],
                  ["--snapshot-interaction-check", "--worker-costs", "extra"],

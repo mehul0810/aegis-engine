@@ -100,12 +100,32 @@ public enum NativeSceneSnapshotApp {
         input: NativeSceneInput?, overlay: NativeSceneOverlay? = nil,
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
-        let app = NSApplication.shared
         let delegate = SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier,
                                            title: title, configuration: configuration,
                                            cadence: cadence, workingSet: workingSet,
                                            device: device, input: input, overlay: overlay,
                                            snapshotProvider: snapshotProvider)
+        return run(delegate)
+    }
+
+    /// Opt into HDR scene rendering with a fixed native sRGB drawable and independent UI.
+    /// Renderer and adaptive targets share the caller's ledger instead of graph heaps.
+    @discardableResult
+    public static func runReportingStartupFailure(
+        meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
+        title: String, configuration: EngineConfiguration = .nativeLab,
+        cadence: NativeFrameCadence = .fixed(.sixty), adaptive: NativeAdaptiveScene,
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        input: NativeSceneInput? = nil, overlay: NativeSceneOverlay? = nil,
+        snapshotProvider: @escaping NativeSceneSnapshotProvider
+    ) -> NativeHostStartupFailure? {
+        run(SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier, title: title,
+            configuration: configuration, cadence: cadence, adaptive: adaptive, device: device,
+            input: input, overlay: overlay, snapshotProvider: snapshotProvider))
+    }
+
+    private static func run(_ delegate: SnapshotApplication) -> NativeHostStartupFailure? {
+        let app = NSApplication.shared
         let appState = NativeApplicationStateScope(application: app, delegate: delegate,
                                                     activationPolicy: .regular)
         defer { appState.restore() }
@@ -266,6 +286,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     private let configuration: EngineConfiguration
     private let cadence: NativeFrameCadence
     private let workingSet: NativeSceneSnapshotWorkingSet?
+    private let adaptive: NativeAdaptiveScene?
     private let device: (any MTLDevice)?
     private let input: NativeSceneInput?
     private let overlay: NativeSceneOverlay?
@@ -285,6 +306,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
          configuration: EngineConfiguration = .nativeLab,
          cadence: NativeFrameCadence = .fixed(.sixty),
          workingSet: NativeSceneSnapshotWorkingSet? = nil,
+         adaptive: NativeAdaptiveScene? = nil,
          device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
          input: NativeSceneInput? = nil, overlay: NativeSceneOverlay? = nil,
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
@@ -294,6 +316,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         self.configuration = configuration
         self.cadence = cadence
         self.workingSet = workingSet
+        self.adaptive = adaptive
         self.device = device
         self.input = input
         self.overlay = overlay
@@ -304,7 +327,8 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         guard !didAttemptStartup else { return }
         didAttemptStartup = true
         do {
-            let rendererOwner = SnapshotRendererOwner(meshes: meshes, device: device, workingSet: workingSet)
+            let rendererOwner = SnapshotRendererOwner(meshes: meshes, device: device, workingSet: workingSet,
+                                                      adaptive: adaptive)
             let rendererSubsystem = EngineSubsystem(identifier: "snapshot-renderer", start: {
                 try rendererOwner.start()
             }, stop: {
@@ -340,6 +364,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             let coordinator = SnapshotDriver(renderer: rendererHandle, submissions: lifecycle.submissions,
                                              viewIdentifier: viewIdentifier, workingSet: workingSet,
                                              snapshotProvider: snapshotProvider)
+            if let adaptive { try coordinator.enableAdaptive(adaptive) }
             coordinator.cadenceController = cadence.controller()
             sceneView.delegate = coordinator
 
@@ -491,13 +516,19 @@ final class SnapshotRendererOwner: @unchecked Sendable {
     private let lock = NSLock()
     private let meshes: [SceneRenderMesh]
     private let device: (any MTLDevice)?
-    private let workingSet: NativeSceneSnapshotWorkingSet?
+    private let color: MTLPixelFormat
+    private let budget: SceneSnapshotRendererBudget
+    private let ledger: ResourceResidencyBudget?
     private var storedRenderer: SceneSnapshotRenderer?
 
-    init(meshes: [SceneRenderMesh], device: (any MTLDevice)?, workingSet: NativeSceneSnapshotWorkingSet?) {
+    @MainActor
+    init(meshes: [SceneRenderMesh], device: (any MTLDevice)?, workingSet: NativeSceneSnapshotWorkingSet?,
+         adaptive: NativeAdaptiveScene? = nil) {
         self.meshes = meshes
         self.device = device
-        self.workingSet = workingSet
+        color = adaptive == nil ? .bgra8Unorm_srgb : ToneMapPass.sceneFormat
+        budget = adaptive?.rendererBudget ?? workingSet?.rendererBudget ?? .standard
+        ledger = adaptive?.sharedBudget ?? workingSet?.sharedBudget
     }
 
     var renderer: SceneSnapshotRenderer? {
@@ -507,9 +538,8 @@ final class SnapshotRendererOwner: @unchecked Sendable {
     }
 
     func start() throws {
-        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
-                                                 meshes: meshes, budget: workingSet?.rendererBudget ?? .standard,
-                                                 sharedBudget: workingSet?.sharedBudget)
+        let renderer = try SceneSnapshotRenderer(device: device, color: color, meshes: meshes,
+                                                 budget: budget, sharedBudget: ledger)
         lock.lock()
         storedRenderer = renderer
         lock.unlock()
@@ -555,6 +585,17 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
         self.failureSink = failureSink
     }
 
+    private var drawing = false
+    private var adaptive: (controls: NativeAdaptiveScene, resolution: AdaptiveSceneResolution)?
+
+    func enableAdaptive(_ controls: NativeAdaptiveScene) throws {
+        guard let renderer = rendererHandle.resource, workingSet == nil, adaptive == nil else {
+            throw AdaptiveSceneResolution.Failure.invalidConfiguration
+        }
+        adaptive = (controls, try controls.makeResolution(renderer: renderer))
+        controls.beginSession()
+    }
+
     var cadenceController: NativeCadenceController?
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         cadenceController?.drawableResized()
@@ -566,11 +607,38 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
         cadenceController?.apply(to: view)
         let load = cadenceController?.window
         let drawStart = load == nil ? 0 : CACurrentMediaTime()
-        guard let renderer = rendererHandle.resource,
-              let drawable = view.currentDrawable else { return }
-        let width = drawable.texture.width
-        let height = drawable.texture.height
-        guard let targets = targetSet(width: width, height: height, device: renderer.device) else { return }
+        guard let drawable = view.currentDrawable else { return }
+        draw(output: drawable.texture, drawable: drawable, load: load, drawStart: drawStart)
+    }
+
+    // The offscreen control uses the same admission, encoding and completion path.
+    func draw(output: any MTLTexture, drawable: (any CAMetalDrawable)? = nil,
+              load: NativeCadenceWindow? = nil, drawStart: Double = 0) {
+        guard !drawing, let renderer = rendererHandle.resource else { return }
+        drawing = true
+        defer {
+            adaptive?.resolution.discardPreparedOutput()
+            drawing = false
+        }
+        let width = output.width, height = output.height
+        let graph: SceneSnapshotRenderTargetSet?
+        if let adaptive {
+            let metrics = submissions.metrics
+            guard !metrics.isClosed,
+                  metrics.pendingCount + metrics.reservedCount < adaptive.controls.maximumFramesInFlight,
+                  resizeRetryGate.shouldAttempt(width: width, height: height, now: failureClock()) else { return }
+            do {
+                try adaptive.resolution.prepareNativeOutput(output)
+            } catch {
+                resizeRetryGate.recordFailure(width: width, height: height, now: failureClock())
+                reportFrameFailure(.init(kind: .renderTargetAllocationFailed))
+                return
+            }
+            graph = nil
+        } else {
+            guard let targets = targetSet(width: width, height: height, device: renderer.device) else { return }
+            graph = targets
+        }
         guard let ticket = submissions.reserve() else { return }
         var submitted = false
         defer { if !submitted { submissions.abandon(ticket) } }
@@ -586,15 +654,25 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
         do {
             let frame = try renderer.beginFrame()
             sceneFrame = frame
-            let pass = targets.makeRenderPassDescriptor(atmosphere: snapshot.atmospheres[viewIdentifier],
-                                                        fallback: MTLClearColorMake(0.035, 0.055, 0.085, 1))
-            _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: viewIdentifier,
-                                             renderTargets: targets, pass: pass, frame: frame)
-            try renderer.encodeResolve(renderTargets: targets, to: drawable.texture, frame: frame)
-            if let load { drawable.addPresentedHandler { load.presented(at: $0.presentedTime) } }
-            try frame.present(drawable)
+            var decision: AdaptiveSceneResolution.Decision?
+            if let adaptive {
+                decision = try adaptive.controls.encode(adaptive.resolution, snapshot: snapshot,
+                    view: viewIdentifier, output: output, frame: frame)
+                resizeRetryGate.recordSuccess()
+            } else if let targets = graph {
+                let pass = targets.makeRenderPassDescriptor(atmosphere: snapshot.atmospheres[viewIdentifier],
+                                                            fallback: MTLClearColorMake(0.035, 0.055, 0.085, 1))
+                _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: viewIdentifier,
+                                                 renderTargets: targets, pass: pass, frame: frame)
+                try renderer.encodeResolve(renderTargets: targets, to: output, frame: frame)
+            }
+            if let drawable {
+                if let load { drawable.addPresentedHandler { load.presented(at: $0.presentedTime) } }
+                try frame.present(drawable)
+            }
             guard try submissions.submit(ticket, committing: { try frame.submit() }) else { return }
             submitted = true
+            if let decision { adaptive?.controls.submitted(decision) }
             // Register after submission. This frame rejects completion handlers while it is
             // unsubmitted, and an already-completed command invokes a later registration at once.
             let cpu = load == nil ? 0 : CACurrentMediaTime() - drawStart

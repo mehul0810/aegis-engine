@@ -661,3 +661,24 @@ Opaque driver and MetalFX costs are outside this estimate. The event wait
 artificially delays work. Only the serial phase reports GPU timings.
 Overlapping submissions do not prove simultaneous GPU execution, a speedup
 or any fresh presentations.
+
+### Interactive adaptive driving
+
+Run `.build/release/aegis-demo --snapshot-interaction-lab --drive --doors --adaptive-resolution`
+in an unlocked graphical session. This opens the native lab and takes focus.
+The exact flag sequence selects the same door, driving, keyboard, controller
+and menu logic with a 60 Hz presentation request, 16.67 ms GPU budget,
+two submission slots and a 75% minimum per axis. The sample uses a 768 MiB
+shared ledger for planned renderer and target charges. Driver allocations,
+drawable storage and MetalFX scratch are separate. Use a drawable no larger
+than 4096 per axis and 8,388,608 total pixels. Reduce the window size if the
+host reports a target allocation failure.
+
+Check the outside view, enter the car and toggle the cabin camera with
+**C** or **LB** while driving with the door closed. Open the pause menu
+and check selection, text and focus through resize. The host resets GPU
+feedback on the camera switch and draws the overlay outside the HDR scene.
+No resolution change is expected solely because a slow CPU tick occurs.
+The existing lab invocation without the flag keeps its scheduled renderer
+and adaptive cadence. See [ADR 0258](../adr/0258-adaptive-snapshot-resolution.md)
+for the public entry point and accounting limits.
