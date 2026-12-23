@@ -86,7 +86,7 @@ final class SceneEnvironmentTests: XCTestCase {
     private func snapshot(origin: WorldPosition, views: [SceneRenderView], lights: [SceneLocalLight] = [],
                           atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
                           rain: SceneRainVolume? = nil, glazing: SceneGlazing? = nil,
-                          bouncePanels: [SceneBouncePanel] = []) throws -> RenderSceneSnapshot {
+                          bouncePanels: [SceneBouncePanel] = [], blockers: [SceneSunBlocker] = []) throws -> RenderSceneSnapshot {
         let pose = try XCTUnwrap(SceneRenderPose(position: XCTUnwrap(origin.offset(by: [0, 0, -3])),
                                                 orientation: .identity))
         let instance = SceneRenderInstance(identifier: id(2), entityIdentifier: id(3), meshIdentifier: id(4),
@@ -94,7 +94,126 @@ final class SceneEnvironmentTests: XCTestCase {
         let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 2, maximumInstances: 1,
                                                               maximumLogicalBytes: 1_048_576))
         return try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: views,
-            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres, rain: rain, glazing: glazing, bouncePanels: bouncePanels))
+            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres, rain: rain, glazing: glazing, bouncePanels: bouncePanels, sunBlockers: blockers))
+    }
+
+    func testLegacySunBlockerDoesNotShadowLocalLights() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        let box = try XCTUnwrap(SceneSunBlocker(minimum: XCTUnwrap(origin.offset(by: [-0.2, -0.2, -2.6])),
+                                                maximum: XCTUnwrap(origin.offset(by: [0.2, 0.2, -2.4]))))
+        for pbr in [false, true] {
+            let harness = try Harness(device: device, pbr: pbr)
+            let unblocked = try harness.render(snapshot(origin: origin, views: [camera],
+                lights: [light(origin: origin)], atmospheres: [id(1): .neutral]), view: id(1)).0
+            let legacy = try harness.render(snapshot(origin: origin, views: [camera],
+                lights: [light(origin: origin)], atmospheres: [id(1): .neutral], blockers: [box]), view: id(1)).0
+            XCTAssertEqual(legacy, unblocked)
+        }
+    }
+
+    func testOptInLocalLightBoxesMatchFiniteSegmentControls() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        // Independent double-precision segment reference. Boundary-only contact
+        // and a receiver already inside a proxy are intentionally unshadowed.
+        func blocked(_ low: SIMD3<Double>, _ high: SIMD3<Double>) -> Bool {
+            let start = SIMD3<Double>(0, 0, -3), end = SIMD3<Double>(0, 0, -2)
+            if (0..<3).allSatisfy({ low[$0] <= start[$0] && start[$0] <= high[$0] }) { return false }
+            var interval = 0.0...1.0
+            for axis in 0..<3 {
+                let d = end[axis] - start[axis]
+                if d == 0 {
+                    if start[axis] <= low[axis] || start[axis] >= high[axis] { return false }
+                } else {
+                    let a = (low[axis] - start[axis]) / d, b = (high[axis] - start[axis]) / d
+                    let lower = max(interval.lowerBound, min(a, b))
+                    let upper = min(interval.upperBound, max(a, b))
+                    if lower >= upper { return false }
+                    interval = lower...upper
+                }
+            }
+            return interval.lowerBound > 0.001 && interval.lowerBound < 0.999
+        }
+        let cases: [(SIMD3<Double>, SIMD3<Double>)] = [
+            ([-0.2,-0.2,-2.6], [0.2,0.2,-2.4]), // between
+            ([-0.2,-0.2,-1.7], [0.2,0.2,-1.5]), // beyond lamp
+            ([-0.2,-0.2,-3.6], [0.2,0.2,-3.4]), // behind receiver
+            ([-0.2,-0.2,-2.1], [0.2,0.2,-1.9]), // emitter inside
+            ([-0.2,-0.2,-2.9995], [0.2,0.2,-2.8]), // entry within self-shadow bias
+            ([0.3,-0.2,-2.6], [0.5,0.2,-2.4]), // parallel and outside
+            ([0,-0.2,-2.6], [0.2,0.2,-2.4]), // parallel grazing
+            ([-0.2,-0.2,-3.1], [0.2,0.2,-2.9]) // receiver inside
+        ]
+        let cone = try XCTUnwrap(SceneSpotCone(direction: [0,0,-1], innerCosine: 0.98, outerCosine: 0.9))
+        let away = try XCTUnwrap(SceneSpotCone(direction: [0,0,1], innerCosine: 0.98, outerCosine: 0.9))
+        for displacement in [0.0, 1e12] {
+            let origin = try XCTUnwrap(WorldPosition(meters: [displacement, 0, -displacement]))
+            let camera = try view(1, origin: origin, mask: 1)
+            for pbr in [false, true] {
+                let harness = try Harness(device: device, pbr: pbr)
+                for spot in [nil, cone] {
+                    let emitter = try light(origin: origin, mask: 1, cone: spot)
+                    let lit = try harness.render(snapshot(origin: origin, views: [camera], lights: [emitter],
+                        atmospheres: [id(1): .neutral]), view: id(1)).0
+                    let dark = try harness.render(snapshot(origin: origin, views: [camera],
+                        atmospheres: [id(1): .neutral]), view: id(1)).0
+                    XCTAssertGreaterThan(lit.x, dark.x + 0.01)
+                    for (low, high) in cases {
+                        let box = try XCTUnwrap(SceneSunBlocker(minimum: XCTUnwrap(origin.offset(by: low)),
+                            maximum: XCTUnwrap(origin.offset(by: high)), visibilityMask: 1, occludesLocalLights: true))
+                        let result = try harness.render(snapshot(origin: origin, views: [camera], lights: [emitter],
+                            atmospheres: [id(1): .neutral], blockers: [box]), view: id(1)).0
+                        let expected = blocked(low, high) ? dark : lit
+                        for c in 0..<3 { XCTAssertEqual(result[c], expected[c], accuracy: 0.002, "pbr=\(pbr) box=\(low)") }
+                    }
+                    let filtered = try XCTUnwrap(SceneSunBlocker(minimum: XCTUnwrap(origin.offset(by: cases[0].0)),
+                        maximum: XCTUnwrap(origin.offset(by: cases[0].1)), visibilityMask: 2, occludesLocalLights: true))
+                    let ignored = try harness.render(snapshot(origin: origin, views: [camera], lights: [emitter],
+                        atmospheres: [id(1): .neutral], blockers: [filtered]), view: id(1)).0
+                    for c in 0..<3 { XCTAssertEqual(ignored[c], lit[c], accuracy: 0.002) }
+                    XCTAssertEqual(try harness.render(snapshot(origin: origin, views: [camera], lights: [emitter],
+                        atmospheres: [id(1): .neutral]), view: id(1)).0, lit)
+                }
+                let wrongWay = try harness.render(snapshot(origin: origin, views: [camera],
+                    lights: [light(origin: origin, mask: 1, cone: away)], atmospheres: [id(1): .neutral]), view: id(1)).0
+                let noLight = try harness.render(snapshot(origin: origin, views: [camera],
+                    atmospheres: [id(1): .neutral]), view: id(1)).0
+                for c in 0..<3 { XCTAssertEqual(wrongWay[c], noLight[c], accuracy: 0.002) }
+            }
+        }
+    }
+
+    func testLocalLightObliqueSegmentsAndLayerFiltering() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin, mask: 3)
+        for pbr in [false, true] {
+            let harness = try Harness(device: device, pbr: pbr)
+            let dark = try harness.render(snapshot(origin: origin, views: [camera],
+                atmospheres: [id(1): .neutral]), view: id(1)).0
+            for sign in [-1.0, 1.0] {
+                let end = SIMD3<Double>(sign * 0.6, sign * 0.4, -2)
+                let emitter = try XCTUnwrap(SceneLocalLight(identifier: id(10),
+                    position: XCTUnwrap(origin.offset(by: end)), linearColor: [1, 0.7, 0.4],
+                    intensity: 2, rangeMeters: 4, visibilityMask: 3))
+                // Analytic midpoint of the receiver-to-emitter segment; the box
+                // surrounds it in all three axes for both signs.
+                let midpoint = SIMD3<Double>(end.x / 2, end.y / 2, -2.5)
+                let box = try XCTUnwrap(SceneSunBlocker(
+                    minimum: XCTUnwrap(origin.offset(by: midpoint - SIMD3(repeating: 0.1))),
+                    maximum: XCTUnwrap(origin.offset(by: midpoint + SIMD3(repeating: 0.1))),
+                    visibilityMask: 2, occludesLocalLights: true))
+                let scene = try snapshot(origin: origin, views: [camera], lights: [emitter],
+                    atmospheres: [id(1): .neutral], blockers: [box])
+                let lit = try harness.render(scene, view: id(1), layers: 1).0
+                let shadowed = try harness.render(scene, view: id(1), layers: 2).0
+                XCTAssertGreaterThan(lit.x, dark.x + 0.01)
+                for component in 0..<3 {
+                    XCTAssertEqual(shadowed[component], dark[component], accuracy: 0.002)
+                }
+            }
+        }
     }
 
     func testPointLightFalloffAndSpotCutoffMatchIndependentCPUReference() throws {

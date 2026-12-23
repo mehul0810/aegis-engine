@@ -11,7 +11,7 @@ private enum SceneEnvironmentReferenceError: Error {
 
 /// Windowless synthetic controls and timings. The CPU time ends at submission;
 /// GPU time covers the command buffer. Neither measures presentation cadence.
-func runSceneEnvironmentReference(measureStages: Bool = false) throws {
+func runSceneEnvironmentReference(measureStages: Bool = false, measureLocalOcclusion: Bool = false) throws {
     let width = 320, height = 180, rowBytes = 320 * 4
     let limit = 16 * 1024 * 1024
     guard let device = MTLCreateSystemDefaultDevice() else { throw SceneEnvironmentReferenceError.device }
@@ -64,7 +64,8 @@ func runSceneEnvironmentReference(measureStages: Bool = false) throws {
               shared.snapshot.resident.estimatedByteCount == targets.allocatedByteCount + renderer.logicalResourceByteCount else {
             throw SceneEnvironmentReferenceError.reservation
         }
-        func snapshot(count: Int, spot: Bool = false, haze: SceneAtmosphere? = nil) throws -> RenderSceneSnapshot {
+        func snapshot(count: Int, spot: Bool = false, haze: SceneAtmosphere? = nil,
+                      blockers: [SceneSunBlocker] = []) throws -> RenderSceneSnapshot {
             var lights: [SceneLocalLight] = []
             for index in 0..<count {
                 let x = Float(index % 8) * 0.45 - 1.5
@@ -77,7 +78,8 @@ func runSceneEnvironmentReference(measureStages: Bool = false) throws {
             guard let lightSet = SceneLocalLightSet(lights),
                   let value = RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: [view],
                       instances: [instance], budget: snapshotBudget, localLights: lightSet,
-                      atmospheres: haze.map { [id(1): $0] } ?? [:]) else { throw SceneEnvironmentReferenceError.fixture }
+                      atmospheres: haze.map { [id(1): $0] } ?? [:], rain: nil, glazing: nil,
+                      bouncePanels: [], sunBlockers: blockers) else { throw SceneEnvironmentReferenceError.fixture }
             return value
         }
         func render(_ snapshot: RenderSceneSnapshot, capture: Bool, cull: Bool = false,
@@ -115,6 +117,40 @@ func runSceneEnvironmentReference(measureStages: Bool = false) throws {
         func capture(_ value: RenderSceneSnapshot) throws -> [UInt8] {
             guard let pixels = try render(value, capture: true).2 else { throw SceneEnvironmentReferenceError.image("missing readback") }
             return pixels
+        }
+        if measureLocalOcclusion {
+            func boxes(enabled: Bool) throws -> [SceneSunBlocker] {
+                try (0..<16).map { index in
+                    let y = 2.5 + Double(index) * 0.1
+                    guard let low = WorldPosition(meters: [-5, y, -12]),
+                          let high = WorldPosition(meters: [5, y + 0.05, 2]),
+                          let box = SceneSunBlocker(minimum: low, maximum: high,
+                                                    occludesLocalLights: enabled)
+                    else { throw SceneEnvironmentReferenceError.fixture }
+                    return box
+                }
+            }
+            let disabled = try snapshot(count: 32, blockers: boxes(enabled: false))
+            let enabled = try snapshot(count: 32, blockers: boxes(enabled: true))
+            guard try capture(disabled) == capture(enabled) else {
+                throw SceneEnvironmentReferenceError.image("boxes beyond the emitters changed pixels")
+            }
+            var off: [Double] = [], on: [Double] = []
+            for iteration in 0..<35 {
+                let order = iteration.isMultiple(of: 2) ? [disabled, enabled] : [enabled, disabled]
+                for value in order {
+                    let result = try render(value, capture: false)
+                    guard result.3 == 32 else { throw SceneEnvironmentReferenceError.fixture }
+                    if iteration >= 5 {
+                        if value.sunBlockers.first?.occludesLocalLights == true { on.append(result.1) }
+                        else { off.append(result.1) }
+                    }
+                }
+            }
+            guard let a = FrameStatistics(milliseconds: off), let b = FrameStatistics(milliseconds: on),
+                  b.p95Milliseconds <= 33.34 else { throw SceneEnvironmentReferenceError.timing }
+            print("local-occlusion offscreen=\(width)x\(height) lights=32 boxes=16 warmup=5 samples=30 gpu_ms_off_p50=\(a.medianMilliseconds) p95=\(a.p95Milliseconds) p99=\(a.p99Milliseconds) on_p50=\(b.medianMilliseconds) p95=\(b.p95Milliseconds) p99=\(b.p99Milliseconds) target_bytes=\(targets.allocatedByteCount) renderer_bytes=\(renderer.logicalResourceByteCount)")
+            return
         }
         let dry = try capture(snapshot(count: 0))
         let point = try capture(snapshot(count: 1))

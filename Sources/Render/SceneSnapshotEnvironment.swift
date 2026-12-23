@@ -2,7 +2,7 @@ import AegisCore
 import Metal
 import simd
 
-/// Fragment slot 2, snapshot ABI 14. Two header vectors, four per emitter and two per panel,
+/// Fragment slot 2, snapshot ABI 17. Two header vectors, four per emitter and two per panel,
 /// two per sun blocker and two optional sky endpoints, at most 3,008 bytes copied once per view. No references survive encoding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]
@@ -76,15 +76,18 @@ struct SceneSnapshotEnvironment {
             packed[0].y += 4
         }
         // Bits 2...5 contain the panel count. Bits 6...10 contain the blocker count.
+        var hasLocalOccluder = false
         for box in snapshot.sunBlockers where box.visibilityMask & visible != 0 {
             guard let low = box.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
                   let high = box.maximum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
                   (0..<3).allSatisfy({ low[$0] < high[$0] && max(abs(low[$0]),abs(high[$0])) <= 65536 })
             else { throw SceneSnapshotRendererError.invalidView }
-            packed.append(SIMD4(low,0))
+            packed.append(SIMD4(low, box.occludesLocalLights ? 1 : 0))
             packed.append(SIMD4(high,0))
             packed[0].y += 64
+            hasLocalOccluder = hasLocalOccluder || box.occludesLocalLights
         }
+        if hasLocalOccluder { packed[0].y += 4096 } // Bit 12: at least one local-light proxy.
         if let sky = haze.skylight {
             packed[0].y += 2048 // Bit 11. Append after the filtered panel and blocker lists.
             packed.append(SIMD4(sky.zenith, 0))

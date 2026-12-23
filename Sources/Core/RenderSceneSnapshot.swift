@@ -393,13 +393,25 @@ public struct SceneSunBlocker: Equatable, Sendable {
     public static let maximumCount = 16
     public let minimum, maximum: WorldPosition
     public let visibilityMask: UInt64
+    /// Opt-in hard proxy visibility for direct snapshot point and spot lights.
+    /// Boxes containing the receiver, and boxes entered within 1 mm of it,
+    /// are ignored to limit self-shadowing. This may leak light near a wall.
+    /// The bias uses local Float coordinates; precision degrades at large local offsets.
+    /// It does not provide soft shadows, transparent transmission, or indirect visibility.
+    public let occludesLocalLights: Bool
 
     public init?(minimum: WorldPosition, maximum: WorldPosition, visibilityMask: UInt64 = .max) {
+        self.init(minimum: minimum, maximum: maximum, visibilityMask: visibilityMask, occludesLocalLights: false)
+    }
+
+    public init?(minimum: WorldPosition, maximum: WorldPosition, visibilityMask: UInt64 = .max,
+                 occludesLocalLights: Bool) {
         let extent = maximum.meters - minimum.meters
         guard (0..<3).allSatisfy({ (0.01...1024).contains(extent[$0]) }) else { return nil }
         self.minimum = minimum
         self.maximum = maximum
         self.visibilityMask = visibilityMask
+        self.occludesLocalLights = occludesLocalLights
     }
 }
 

@@ -372,6 +372,43 @@ static float3 snapshot_radiance(constant float4 *emitter, float3 eye, float3 rel
     return emitter[1].rgb * (emitter[1].w * attenuation);
 }
 
+// Finite receiver-to-emitter segment against explicitly opted-in opaque boxes.
+// Origins inside a proxy and intersections within 1 mm of either endpoint
+// are ignored to avoid self-shadowing. No soft or transparent shadow is implied.
+static bool snapshot_local_blocked(constant float4 *environment, constant float4 *emitter,
+                                   float3 eye, float3 relative) {
+    uint flags = uint(environment[0].y);
+    if ((flags & 4096u) == 0u) return false;
+    float3 delta = (emitter[0].xyz - eye) - relative;
+    float distance = length(delta);
+    if (distance <= 0.002f) return false;
+    float bias = 0.001f / distance;
+    uint lights = min(uint(environment[0].x), 32u);
+    uint panels = min((flags >> 2) & 15u, 12u);
+    uint count = min((flags >> 6) & 31u, 16u);
+    uint start = 2u + 4u * lights + 2u * panels;
+    for (uint i = 0; i < count; ++i) {
+        constant float4 *box = environment + start + 2u * i;
+        if (box[0].w < 0.5f) continue;
+        float3 lo = (box[0].xyz - eye) - relative;
+        float3 hi = (box[1].xyz - eye) - relative;
+        if (all(lo <= 0.0f) && all(hi >= 0.0f)) continue;
+        float enter = 0.0f, leave = 1.0f;
+        bool hit = true;
+        for (uint axis = 0; axis < 3; ++axis) {
+            if (abs(delta[axis]) < 1e-8f) {
+                if (lo[axis] >= 0.0f || hi[axis] <= 0.0f) { hit = false; break; }
+            } else {
+                float a = lo[axis] / delta[axis], b = hi[axis] / delta[axis];
+                enter = max(enter, min(a, b));
+                leave = min(leave, max(a, b));
+            }
+        }
+        if (hit && enter > bias && enter < 1.0f - bias && leave > enter) return true;
+    }
+    return false;
+}
+
 static float3 snapshot_haze(float3 lit, float meters, constant float4 *environment) {
     if (environment && (uint(environment[0].y) & 3u) != 0u) {
         float extinction = environment[1].w;
@@ -423,6 +460,8 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
             float3 toward;
             constant float4 *emitter = environment + 2 + 4 * i;
             float3 radiance = snapshot_radiance(emitter, camera.eye.xyz, in.eyeRelative, toward);
+            if (any(radiance > 0.0f) && snapshot_local_blocked(environment, emitter, camera.eye.xyz, in.eyeRelative))
+                radiance = float3(0);
             lit += base * radiance * saturate(dot(n, toward));
         }
     }
@@ -1648,6 +1687,8 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
             float3 toward;
             constant float4 *emitter = environment + 2 + 4 * i;
             float3 radiance = snapshot_radiance(emitter, camera.eye.xyz, in.eyeRelative, toward);
+            if (any(radiance > 0.0f) && snapshot_local_blocked(environment, emitter, camera.eye.xyz, in.eyeRelative))
+                radiance = float3(0);
             if (any(radiance > 0.0f)) {
                 float panelFilm = -1.0f;
                 if (coverage > 0 && emitter[3].y > 0) {
