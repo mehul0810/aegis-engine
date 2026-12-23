@@ -55,7 +55,7 @@ have a smaller `arrivalStep`.
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
 same goal range and 512-byte limit. Both versions reject extra or duplicate
-keys. Version 2 pins AEGIS to `56c661a574f4a7d16c644106b428b6f360ba1db1`
+keys. Version 2 pins AEGIS to `d554379039a222f4429949230b4bb9e9de28da8e`
 with the same Jolt revision as version 1. From the engine root run
 
 ```sh
@@ -110,9 +110,12 @@ checkpoint intact. Use a new slot for another attempt. Restore with
 `"$game" --play-restore Trip Live`. Both slots require exclusive access, and
 the original scripted `Trip` must remain unchanged and available. The live
 slot contains one generation, so corruption of that generation has no live
-fallback; retain the scripted slot. Closing before the success message has no
-write-drain guarantee. This bounded example saves driving only, not on-foot
-gait or general gameplay state.
+fallback; retain the scripted slot. Normal window close or Quit waits for an
+already admitted write to reach an outcome; quitting does not start a save,
+and a failed write still permits exit. Wait for the success message to confirm
+publication. Forced termination, stalled storage and retirement of the separate
+game scheduler are not covered. This bounded example saves driving only, not
+on-foot gait or general gameplay state.
 
 For disposable headless checks, `--live-save-check Trip Live` writes a new
 slot using a steered simulation, and `--live-inspect Trip Live` validates and

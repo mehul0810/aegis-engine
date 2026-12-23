@@ -64,9 +64,9 @@ extension RegionalDrive {
                 && abs(scene.car.heading) >= 0.02 && scene.speed > 0
         }
 
-        func submit(data: Data, tick: UInt64, snapshot: SceneSnapshot, world: LiveWorld) {
+        func submit(data: Data, tick: UInt64, snapshot: SceneSnapshot, world: LiveWorld) -> EngineJobHandle<Void>? {
             guard ticket == nil, !failed, tick == world.tick, snapshot.driving, !snapshot.goalReached else {
-                failed = true; return
+                failed = true; return nil
             }
             do {
                 let bytes = Self.magic + seed.checkpoint + data
@@ -75,7 +75,8 @@ extension RegionalDrive {
                 ticket = try writer.submit(group, replacing: nil, validatingSimulation: { bytes, group in
                     _ = try Self.validate(bytes, group: group, source: frozen)
                 })
-            } catch { failed = true }
+                return ticket
+            } catch { failed = true; return nil }
         }
 
         nonisolated static func validate(_ bytes: Data, group: WorldStateGroup, source: ResumeSeed) throws -> StreetSimulation {
@@ -132,11 +133,11 @@ extension RegionalDrive {
         if let slot, let seed {
             let live = try LiveSave(seed: seed, slot: slot)
             save = live
-            guard let capture = NativeStreetCheckpointCapture(contentID: seed.contentID,
+            guard let capture = NativeStreetCheckpointCapture.publishing(contentID: seed.contentID,
                 requested: { live.requested($0, world: state.world, failed: state.failed) },
-                receive: { result in
-                    guard case let .success(value) = result, let world = state.world else { live.reject(); return }
-                    live.submit(data: value.data, tick: value.tick, snapshot: value.snapshot, world: world)
+                publish: { result in
+                    guard case let .success(value) = result, let world = state.world else { live.reject(); return nil }
+                    return live.submit(data: value.data, tick: value.tick, snapshot: value.snapshot, world: world)
                 }) else { throw Failure.checkpoint }
             presentation = NativeStreetPresentation(actorMeshes: table, pedestrianSkin: skin, onStep: state.step,
                 pose: { _ in state.motion.pose }, update: { scene in
@@ -233,10 +234,11 @@ extension RegionalDrive {
         }
         guard save.requested(simulation.snapshot, world: world, failed: false) else { throw Failure.route }
         let data = try simulation.checkpoint(contentID: seed.contentID, tick: world.tick)
-        save.submit(data: data, tick: world.tick, snapshot: simulation.snapshot, world: world)
+        guard let ticket = save.submit(data: data, tick: world.tick, snapshot: simulation.snapshot, world: world)
+        else { throw Failure.checkpoint }
         let deadline = Date().addingTimeInterval(3)
         while !save.finished && !save.hasFailed && Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
-        guard save.finished else { throw Failure.checkpoint }
+        guard save.finished, case .success? = ticket.outcome else { throw Failure.checkpoint }
         try inspectLive(source: source, slot: slot)
     }
 }
