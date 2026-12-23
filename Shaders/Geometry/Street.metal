@@ -1541,6 +1541,27 @@ static float camera_stops(float aperture, float seconds, float iso, float refere
 
 } // namespace aegis
 #else
+// L2 real spherical harmonics contain cosine-convolved diffuse irradiance
+// divided by pi. The bounded nine float4 coefficients follow emitters, panels,
+// blockers and optional sky endpoints in the generic snapshot environment.
+static float3 diffuse_probe_radiance(float3 n, constant float4 *coefficients) {
+    float x = n.x, y = n.y, z = n.z;
+    float basis[9] = {
+        0.2820947918f,
+        0.4886025119f * y,
+        0.4886025119f * z,
+        0.4886025119f * x,
+        1.0925484306f * x * y,
+        1.0925484306f * y * z,
+        0.3153915653f * (3.0f * z * z - 1.0f),
+        1.0925484306f * x * z,
+        0.5462742153f * (x * x - y * y)
+    };
+    float3 result = float3(0.0f);
+    for (uint i = 0; i < 9; ++i) result += coefficients[i].rgb * basis[i];
+    return max(result, float3(0.0f));
+}
+
 static float4 shade_material_normal(Varying in, constant Camera &camera, float2 factors,
                                     float3 sampledColor, float3 n, float sunVisibility,
                                     float3 upper, float3 lower, bool hasEnvironment,
@@ -1573,6 +1594,10 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     uint boxes = min((flags >> 6) & 31u, 16u);
     uint panels = min((flags >> 2) & 15u, 12u);
     bool skylight = (flags & 2048u) != 0;
+    bool diffuseProbe = (flags & 8192u) != 0u;
+    uint probeOffset = environment
+        ? 2u + 4u * min(uint(environment[0].x), 32u) + 2u * (panels + boxes) + (skylight ? 2u : 0u)
+        : 2u;
     if (skylight) {
         uint start = 2 + 4 * min(uint(environment[0].x), 32u) + 2 * (panels + boxes);
         // Smooth two-sided sheets can interpolate a normal facing away from the eye.
@@ -1583,6 +1608,23 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     }
     float3 lit = hasEnvironment ? material_environment(n, v, base, metallic, factors.y, upper, lower)
                                 : base * (1.0f - metallic) * 0.03f;
+    if (diffuseProbe && environment) {
+        float3 irradiance = diffuse_probe_radiance(n, environment + probeOffset);
+        float nv = saturate(dot(n, v));
+        float3 f0 = mix(float3(0.04f), base, metallic);
+        float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - nv, 5.0f);
+        float3 diffuse = irradiance * base * (1.0f - metallic) * (1.0f - fresnel);
+        if (hasEnvironment) {
+            float3 mean = (upper + lower) * 0.5f;
+            float3 skyDiffuse = mean + (upper - lower) * (n.y / 3.0f);
+            float3 reflected = reflect(-v, n);
+            float3 mirrorRadiance = mean + (upper - lower) * (reflected.y * 0.5f);
+            float3 filtered = mix(mirrorRadiance, skyDiffuse, factors.y * factors.y);
+            lit = diffuse + filtered * fresnel;
+        } else {
+            lit = diffuse;
+        }
+    }
     float3 ray = reflect(-v, n);
     float3 reflectedScene = float3(0);
     float skyWeight = 1;
@@ -1614,7 +1656,8 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         lit += base * (1.f - metallic) * bounce;
         // Bounded slab intersections in view-local metres. Use a parallel-axis
         // test instead of dividing by zero for an axis-aligned sun.
-        if (boxes > 0 && (skylight || dot(n, sun) > 0)) {
+        bool indirectEnvironment = skylight || diffuseProbe;
+        if (boxes > 0 && (indirectEnvironment || dot(n, sun) > 0)) {
             float obscurance = 0.f;
             float reflectionOcclusion = 0.f;
             float3 p = in.world + n * 0.004f;
@@ -1624,7 +1667,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
             for (uint i = 0; i < boxes; ++i) {
                 float3 lo = environment[offset + 2*i].xyz - p;
                 float3 hi = environment[offset + 2*i + 1].xyz - p;
-                if (skylight) {
+                if (indirectEnvironment) {
                     // Fade indirect contact at nearby proxies. Ignore a receiver's own
                     // plane and boxes behind it. Max avoids double counting overlaps.
                     float3 nearest = clamp(float3(0), lo, hi);
@@ -1754,27 +1797,6 @@ struct InstancedMaterialPalette { float4 road; float4 structures; float4 vehicle
 static float3 environment_normal(float3 normal) {
     float lengthSquared = dot(normal, normal);
     return lengthSquared > 1e-8f ? normal * rsqrt(lengthSquared) : float3(0, 1, 0);
-}
-
-// L2 real spherical harmonics contain normalized diffuse irradiance. The source
-// probe is reduced offline at initialization, so this adds a fixed nine-term
-// evaluation per PBR fragment and has no per-pixel texture sampling.
-static float3 diffuse_probe_radiance(float3 n, constant float4 *coefficients) {
-    float x = n.x, y = n.y, z = n.z;
-    float basis[9] = {
-        0.2820947918f,
-        0.4886025119f * y,
-        0.4886025119f * z,
-        0.4886025119f * x,
-        1.0925484306f * x * y,
-        1.0925484306f * y * z,
-        0.3153915653f * (3.0f * z * z - 1.0f),
-        1.0925484306f * x * z,
-        0.5462742153f * (x * x - y * y)
-    };
-    float3 result = float3(0.0f);
-    for (uint i = 0; i < 9; ++i) result += coefficients[i].rgb * basis[i];
-    return max(result, float3(0.0f));
 }
 
 static float4 shade_material_probe(Varying in, constant Camera &camera, float2 factors,

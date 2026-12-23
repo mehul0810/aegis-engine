@@ -2,8 +2,9 @@ import AegisCore
 import Metal
 import simd
 
-/// Fragment slot 2, snapshot ABI 18. Two header vectors, four per emitter and two per panel,
-/// two per sun blocker and two optional sky endpoints, at most 3,008 bytes copied once per view. No references survive encoding.
+/// Fragment slot 2, snapshot ABI 19. Two header vectors, four per emitter and two per panel,
+/// two per sun blocker, two optional sky endpoints and nine diffuse SH coefficients,
+/// at most 3,152 bytes copied once per view. No references survive encoding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]
     private let vectors: [SIMD4<Float>]
@@ -13,7 +14,8 @@ struct SceneSnapshotEnvironment {
          frustum: SceneSnapshotCameraFrustum?) throws {
         let atmosphere = snapshot.atmospheres[view.identifier]
         let lights = snapshot.lightsByView[view.identifier] ?? []
-        if lights.isEmpty && atmosphere == nil && snapshot.bouncePanels.isEmpty && snapshot.sunBlockers.isEmpty {
+        if lights.isEmpty && atmosphere == nil && snapshot.bouncePanels.isEmpty && snapshot.sunBlockers.isEmpty &&
+            view.diffuseIrradianceProbe == nil {
             vectors = Self.empty
             return
         }
@@ -23,7 +25,8 @@ struct SceneSnapshotEnvironment {
         let visible = layerMask & view.visibilityMask
         let haze = atmosphere ?? .neutral
         var packed: [SIMD4<Float>] = []
-        packed.reserveCapacity(2 + lights.count * 4 + snapshot.bouncePanels.count * 2)
+        packed.reserveCapacity(2 + lights.count * 4 + snapshot.bouncePanels.count * 2 +
+                               snapshot.sunBlockers.count * 2 + (view.diffuseIrradianceProbe == nil ? 0 : 9))
         // Header y carries the atmosphere mode without growing the per-view payload.
         let mode: Float = atmosphere == nil ? 0 : (haze.usesWetnessMask ? 2 : 1)
         packed.append([0, mode, haze.wetness, haze.reflectsWetSurfaces ? 1 : 0])
@@ -100,6 +103,10 @@ struct SceneSnapshotEnvironment {
             packed[0].y += 2048 // Bit 11. Append after the filtered panel and blocker lists.
             packed.append(SIMD4(sky.zenith, 0))
             packed.append(SIMD4(sky.ground, 0))
+        }
+        if let probe = view.diffuseIrradianceProbe {
+            packed[0].y += 8192 // Bit 13: one view-wide diffuse E/pi probe follows optional sky rows.
+            packed.append(contentsOf: probe.coefficients)
         }
         vectors = packed
     }

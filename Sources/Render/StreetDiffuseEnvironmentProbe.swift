@@ -1,3 +1,4 @@
+import AegisCore
 import simd
 
 /// A bounded equirectangular environment reduced to diffuse irradiance SH.
@@ -13,6 +14,12 @@ public struct StreetDiffuseEnvironmentProbe: Equatable, Sendable {
     /// Real SH basis coefficients contain normalized diffuse irradiance in linear RGB.
     /// The fixed environment convention is +Y up, +X longitude zero, and +Z positive longitude.
     let shaderCoefficients: [SIMD4<Float>]
+
+    /// Renderer-neutral form for a generic scene view. It keeps the probe's
+    /// established basis and bounded coefficients without transferring its source image.
+    public var sceneDiffuseIrradiance: SceneDiffuseIrradianceProbe? {
+        SceneDiffuseIrradianceProbe(coefficients: shaderCoefficients)
+    }
 
     /// Builds an L2 cosine-convolved probe from row-major, linear RGB lat-long texels.
     /// Rows run from the north pole to the south pole. Pixel storage is bounded before integration.

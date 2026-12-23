@@ -158,15 +158,19 @@
     "Documentation/adr/0006-directional-shadow-reference.md"
   ],
   "diffuse_image_based_lighting": [
+    "Sources/Core/SceneDiffuseIrradianceProbe.swift",
+    "Sources/Render/SceneSnapshotEnvironment.swift",
+    "Sources/Core/RenderSceneSnapshot.swift",
+    "Shaders/Geometry/Street.metal",
+    "Tests/Unit/SceneDiffuseIrradianceProbeTests.swift",
+    "Documentation/adr/0264-generic-view-diffuse-probe.md",
+    "Tests/Rendering/SceneEnvironmentTests.swift",
     "Sources/Assets/RadianceEnvironmentImage.swift",
     "Documentation/adr/0051-bounded-rgbe-diffuse-input.md",
     "Sources/Render/StreetDiffuseEnvironmentProbe.swift",
-    "Documentation/adr/0021-diffuse-image-probe.md",
-    "Documentation/architecture/render-capability-audit.md",
     "Sources/Render/DiffuseIrradianceVolume.swift",
     "Tests/Rendering/DiffuseIrradianceVolumeTests.swift",
-    "Documentation/adr/0215-diffuse-irradiance-volume.md",
-    "Documentation/development/functional-qualification-2026-12-17.md"
+    "Documentation/adr/0215-diffuse-irradiance-volume.md"
   ],
   "temporal_reconstruction_and_metalfx": [
     "Tests/Rendering/HDRSpatialUpscalePassTests.swift",

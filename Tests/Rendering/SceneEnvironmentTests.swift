@@ -16,6 +16,7 @@ final class SceneEnvironmentTests: XCTestCase {
         let rowBytes = 256
 
         init(device: any MTLDevice, normal: SIMD3<Float> = [0, 0, 1], pbr: Bool = false,
+             metallic: Float = 0,
              mask: UInt8? = nil, coat: Float = 0, baseColor: SceneMesh.BaseColor? = nil,
              budget: SceneSnapshotRendererBudget = .standard) throws {
             let vertices = [
@@ -28,7 +29,7 @@ final class SceneEnvironmentTests: XCTestCase {
             }
             let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2],
                                                linearColor: [0.5, 0.5, 0.5], baseColor: baseColor,
-                                               metallicRoughness: pbr ? .init(metallic: 0, roughness: 0.9) : nil,
+                                               metallicRoughness: pbr ? .init(metallic: metallic, roughness: 0.9) : nil,
                                                metallicRoughnessMap: map, clearcoatFactor: coat,
                                                clearcoatRoughnessFactor: coat * 0.1))
             renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
@@ -65,7 +66,8 @@ final class SceneEnvironmentTests: XCTestCase {
     }
 
     private func view(_ identifier: UInt64, origin: WorldPosition, mask: UInt64 = .max,
-                      orientation: SceneRenderOrientation = .identity) throws -> SceneRenderView {
+                      orientation: SceneRenderOrientation = .identity,
+                      probe: SceneDiffuseIrradianceProbe? = nil) throws -> SceneRenderView {
         let camera = SceneCameraPose(position: origin, orientation: orientation)
         let projection = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 3,
             aspectRatio: 1, nearPlaneMeters: 0.1, farPlaneMeters: 100))
@@ -73,7 +75,61 @@ final class SceneEnvironmentTests: XCTestCase {
                                                              linearColor: [1, 1, 1], intensity: 0))
         return try XCTUnwrap(SceneRenderView(identifier: id(identifier), previousCameraPose: camera,
             currentCameraPose: camera, projection: projection, worldOrigin: origin,
-            maximumAxisOffsetMeters: 100, visibilityMask: mask, directionalLight: key))
+            maximumAxisOffsetMeters: 100, visibilityMask: mask, directionalLight: key,
+            diffuseIrradianceProbe: probe))
+    }
+
+    func testGenericPBRUsesPerViewDiffuseProbeAndKeepsNoProbeFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        var coefficients = [SIMD4<Float>](repeating: .zero, count: 9)
+        let radiance = SIMD3<Float>(0.18, 0.32, 0.55)
+        coefficients[0] = SIMD4(radiance * (2 * sqrt(Float.pi)), 0)
+        // Exercise the z-direction basis term as well as the constant term.
+        coefficients[2] = [0.12, 0.08, 0.04, 0]
+        let probe = try XCTUnwrap(SceneDiffuseIrradianceProbe(coefficients: coefficients))
+        let harness = try Harness(device: device, pbr: true)
+        let noProbe = try XCTUnwrap(snapshot(origin: origin, views: [view(1, origin: origin)],
+            atmospheres: [id(1): .neutral]))
+        // Keep one far blocker in the payload so the shader reads the probe at
+        // a nonzero packed offset without changing the center receiver's light.
+        let farBlocker = try XCTUnwrap(SceneSunBlocker(
+            minimum: XCTUnwrap(origin.offset(by: [50, 50, 50])),
+            maximum: XCTUnwrap(origin.offset(by: [51, 51, 51]))))
+        let withProbe = try XCTUnwrap(snapshot(origin: origin,
+            views: [view(1, origin: origin, probe: probe)], atmospheres: [id(1): .neutral],
+            blockers: [farBlocker]))
+        let fallback = try harness.render(noProbe, view: id(1)).0
+        let lit = try harness.render(withProbe, view: id(1)).0
+        let expectedRadiance = try XCTUnwrap(probe.diffuseRadiance(normal: [0, 0, 1]))
+            * SIMD3<Float>(repeating: 0.5 * 0.96)
+        XCTAssertEqual(lit.x, expectedRadiance.x, accuracy: 0.004)
+        XCTAssertEqual(lit.y, expectedRadiance.y, accuracy: 0.004)
+        XCTAssertEqual(lit.z, expectedRadiance.z, accuracy: 0.004)
+        XCTAssertGreaterThan(lit.x, fallback.x + 0.05)
+
+        let sky = try XCTUnwrap(SceneAtmosphere.Skylight(zenith: [0.3, 0.5, 0.8], ground: [0.1, 0.2, 0.3]))
+        let skyAtmosphere = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0,
+            wetness: 0, reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+            skylight: sky))
+        let withSky = try XCTUnwrap(snapshot(origin: origin,
+            views: [view(1, origin: origin, probe: probe)], atmospheres: [id(1): skyAtmosphere],
+            blockers: [farBlocker]))
+        let litWithSky = try harness.render(withSky, view: id(1)).0
+        let skyMean = (sky.zenith + sky.ground) * 0.5
+        let expectedWithSky = expectedRadiance + skyMean * 0.04
+        for channel in 0..<3 {
+            XCTAssertEqual(litWithSky[channel], expectedWithSky[channel], accuracy: 0.004,
+                           "The probe follows the optional sky rows in the packed environment")
+        }
+        XCTAssertEqual(try harness.render(noProbe, view: id(1)).0, fallback,
+                       "The opt-out image remains repeatable after a probe submission")
+
+        let metallic = try Harness(device: device, pbr: true, metallic: 1)
+        let metalResult = try metallic.render(withProbe, view: id(1)).0
+        let metalMagnitude = sqrt(metalResult.x * metalResult.x + metalResult.y * metalResult.y + metalResult.z * metalResult.z)
+        XCTAssertLessThan(metalMagnitude, 0.01,
+                          "A diffuse probe contributes no Lambertian response to a pure metal")
     }
 
     private func light(origin: WorldPosition, z: Double = -2, range: Float = 4, mask: UInt64 = .max,

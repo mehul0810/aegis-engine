@@ -61,7 +61,8 @@ final class RenderSceneSnapshotTests: XCTestCase {
     private func view(_ id: UInt64, origin: WorldPosition,
                       previous: WorldPosition? = nil, current: WorldPosition? = nil,
                       mask: UInt64 = .max, maximumOffset: Double = 100,
-                      directionalLight: SceneRenderDirectionalLight? = nil) throws -> SceneRenderView {
+                      directionalLight: SceneRenderDirectionalLight? = nil,
+                      probe: SceneDiffuseIrradianceProbe? = nil) throws -> SceneRenderView {
         let previous = try cameraPose(previous ?? origin)
         let current = try cameraPose(current ?? origin)
         return try XCTUnwrap(SceneRenderView(identifier: identifier(id),
@@ -70,7 +71,28 @@ final class RenderSceneSnapshotTests: XCTestCase {
                                               projection: projection(), worldOrigin: origin,
                                               maximumAxisOffsetMeters: maximumOffset,
                                               visibilityMask: mask,
-                                              directionalLight: directionalLight))
+                                              directionalLight: directionalLight,
+                                              diffuseIrradianceProbe: probe))
+    }
+
+    func testViewProbeHasBoundedSnapshotPayloadAndBudgetAccounting() throws {
+        var coefficients = [SIMD4<Float>](repeating: .zero, count: 9)
+        coefficients[0] = [1, 0.5, 0.25, 0]
+        let probe = try XCTUnwrap(SceneDiffuseIrradianceProbe(coefficients: coefficients))
+        let origin = try world()
+        let plain = try view(1, origin: origin)
+        let probed = try view(2, origin: origin, probe: probe)
+        let budget = try budget(views: 2, instances: 0)
+        let withoutProbe = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
+            views: [plain, view(2, origin: origin)], instances: [], budget: budget))
+        let withProbe = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
+            views: [plain, probed], instances: [], budget: budget))
+        XCTAssertEqual(withProbe.logicalElementByteCount - withoutProbe.logicalElementByteCount,
+                       SceneDiffuseIrradianceProbe.logicalCoefficientBytes)
+        XCTAssertEqual(withProbe.views[1].diffuseIrradianceProbe, probe)
+        XCTAssertNil(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
+            views: [plain, probed], instances: [], budget: try self.budget(views: 2, instances: 0,
+                bytes: withProbe.logicalElementByteCount - 1)))
     }
 
     private func budget(views: Int = 4, instances: Int = 128, bytes: Int = 1_048_576)

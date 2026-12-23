@@ -229,12 +229,16 @@ public struct SceneRenderView: Equatable, Sendable {
     public let maximumAxisOffsetMeters: Double
     public let visibilityMask: UInt64
     public let directionalLight: SceneRenderDirectionalLight?
+    /// Optional view-wide diffuse image-probe response. The game selects one
+    /// probe per view and connected lighting region; it has no baked visibility.
+    public let diffuseIrradianceProbe: SceneDiffuseIrradianceProbe?
 
     public init?(identifier: SceneRenderIdentifier,
                  previousCameraPose: SceneCameraPose, currentCameraPose: SceneCameraPose,
                  projection: ScenePerspectiveProjection, worldOrigin: WorldPosition,
                  maximumAxisOffsetMeters: Double, visibilityMask: UInt64 = .max,
-                 directionalLight: SceneRenderDirectionalLight? = nil) {
+                 directionalLight: SceneRenderDirectionalLight? = nil,
+                 diffuseIrradianceProbe: SceneDiffuseIrradianceProbe? = nil) {
         guard maximumAxisOffsetMeters.isFinite, maximumAxisOffsetMeters > 0,
               maximumAxisOffsetMeters <= Double(Float.greatestFiniteMagnitude),
               previousCameraPose.position.relative(to: worldOrigin,
@@ -249,6 +253,7 @@ public struct SceneRenderView: Equatable, Sendable {
         self.maximumAxisOffsetMeters = maximumAxisOffsetMeters
         self.visibilityMask = visibilityMask
         self.directionalLight = directionalLight
+        self.diffuseIrradianceProbe = diffuseIrradianceProbe
     }
 
     public func cameraPose(at alpha: Float) -> SceneCameraPose? {
@@ -529,6 +534,9 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
         // At most 16 atmospheres and 16 × 32 selected lights. Count each retained copy.
         let keyBytes = MemoryLayout<SceneRenderIdentifier>.stride
         var payload = totalBytes + atmospheres.count * (keyBytes + MemoryLayout<SceneAtmosphere>.stride)
+        payload += views.reduce(0) { total, view in
+            total + (view.diffuseIrradianceProbe == nil ? 0 : SceneDiffuseIrradianceProbe.logicalCoefficientBytes)
+        }
         payload += sunBlockers.count * MemoryLayout<SceneSunBlocker>.stride
         payload += bouncePanels.count * MemoryLayout<SceneBouncePanel>.stride
         for panel in bouncePanels {
