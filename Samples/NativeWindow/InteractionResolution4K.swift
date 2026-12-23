@@ -47,6 +47,9 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
             budgetMilliseconds: 0.000001, minimumScale: .threeQuarters)
         var referenceTimes = [Double](), scaledTimes = [Double]()
         var worstMean = 0.0, worstFraction = 0.0
+        // Read the actor-isolated identifier once. Keep Metal captures local
+        // to the synchronous comparison, including on older Swift compilers.
+        let viewID = SnapshotLabScene.viewID
         var previous: SHA256.Digest?
         for offset in -12..<12 {
             try autoreleasepool {
@@ -55,10 +58,10 @@ func verifyInteractionResolution4K(overlap: Bool = false) throws {
                 let scale = offset >= -8 && offset < 0 || offset >= 4
                 guard let snapshot = scene.snapshot(route[index], aspect: 16.0 / 9, frame: UInt64(index + 1),
                                                     cabin: offset >= 0) else { throw failure }
-                @MainActor func draw(_ view: AdaptiveSceneResolution, reference: Bool) throws -> Double {
+                func draw(_ view: AdaptiveSceneResolution, reference: Bool) throws -> Double {
                     let frame = try renderer.beginFrame()
                     defer { frame.abandon() }
-                    let decision = try view.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
+                    let decision = try view.encode(snapshot: snapshot, viewIdentifier: viewID,
                         output: output, frame: frame, spatialEnabled: !reference, reset: reset)
                     let reduced = !reference && scale
                     guard decision.output == size, decision.input == (reduced ? SIMD2(2880, 1620) : size),
