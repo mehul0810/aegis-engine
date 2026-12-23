@@ -1476,6 +1476,16 @@ public final class SceneSnapshotFrame {
         endEncoding()
     }
 
+    func sampleAdaptiveScene(_ sample: AdaptiveSceneResolution.Sample, observation: Observation,
+                             input: any MTLTexture, scaled: any MTLTexture, tone: ToneMapPass) throws -> Bool {
+        guard observation.resources === resources else { return false }
+        _ = try retainUntilCompleted(sample)
+        return try withCommandEncoding { command in
+            tone.encode(source: input, output: sample.internalImage, command: command)
+                && tone.encode(source: scaled, output: sample.outputImage, command: command)
+        }
+    }
+
     func resolveAdaptiveScene(owner: AnyObject, input: any MTLTexture, scaler: HDRSpatialUpscalePass?,
                               tone: ToneMapPass, output: any MTLTexture) throws {
         _ = try retainUntilCompleted(owner)

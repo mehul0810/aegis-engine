@@ -194,8 +194,8 @@ physical scope for each run and rejects explicitly virtual or synthetic host
 models. These checks bind content and declarations. Independent verification
 of the host, event source, and display presentation remains separate.
 Synthetic ledger output and legacy manifests without `frameLedgerPath` can
-still produce diagnostic reports. Adaptive policy and v2 visual sample
-capture remain separate integration gates.
+still produce diagnostic reports. Physical sampling and reviewed adaptive runs
+remain separate qualification gates.
 
 ## Current integration boundary
 
@@ -505,6 +505,33 @@ After the measurement window, await `finishReconstructedCapture()` on the
 controls. A nil result with a session attached means the five-second drain
 timed out. Preserve the timeout and call `finish()` on the retained session
 for diagnostic closeout. Inspect the finalized report and pass its
-`ledgerJSONL` to the existing producer. This adapter collects timings only.
-It leaves `missingVisualSamples` for presented tiers until the separate
-paired pixel readback path exists. A timing-only report cannot qualify.
+`ledgerJSONL` to the existing producer. The original overload collects timing
+only and leaves `missingVisualSamples` for presented tiers.
+
+### Sparse image pairs for adaptive snapshots
+
+Pass `captureVisualSamples: true` to the overload above and finish with
+`await controls.finishReconstructedCapture()`. Allow staging headroom in
+the shared ledger for one pair per tier. Each pair reserves four bytes per
+internal and output pixel plus 2 MiB of driver headroom. The first admitted
+frame of each measured tier gets one attempt. A denial leaves rendering
+active and the evidence incomplete. The two additional SDR resolves
+contribute to CPU and GPU measurements and can affect feedback. Include
+sampling in the frozen workload.
+
+After callback drain the utility queue reads only completed pairs whose
+exact fresh token was presented. The session uses the earlier of the
+caller deadline and route second 245 as its evidence cutoff. It checks
+before each readback and around encoding. An ImageIO call already in
+progress may finish later. Late pairs are discarded. A synchronous
+`finish()` skips image export.
+
+For each entry in `report.visualSamples`, write `internalPNG` and
+`outputPNG` unchanged under `pixels/visual-samples/` as
+`<id>.internal.png` and `<id>.output.png` in the new run directory.
+The caller owns the returned data and must budget for PNG retention
+and temporary CPU encoding memory separately from GPU staging. The
+ledger carries decoded RGBA8 hashes. The images are SDR tone-map
+resolves of the HDR input and MetalFX output on the same command.
+They exclude overlays and display processing. Verify the actual drawable
+callbacks, bundle and independent visual review separately.

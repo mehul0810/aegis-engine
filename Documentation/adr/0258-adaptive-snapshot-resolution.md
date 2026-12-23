@@ -126,3 +126,19 @@ observation. A rejected submission settles both reservations and remains
 a drop. Diagnostics admission cannot veto rendering. Missing or zero
 presented times remain missing. Offscreen draws have no drawable and
 produce no presentation requests.
+
+## Paired visual evidence
+
+Make image capture a separate opt-in on the reconstructed session. Before
+submission the same command resolves the current HDR input and MetalFX
+result through the view's existing tone map into two private-to-capture
+shared textures. This avoids reading a framebuffer-only drawable. The
+frame and capture retain the staging lease through GPU retirement and
+closeout respectively. Bound attempts to one per tier even on denial.
+
+Only the asynchronous finalizer after callback drain can export a pair.
+It requires the committed frame, successful GPU interval and exact
+presentation token. Keep pixel conversion, digesting and PNG encoding
+off the submission and Metal callback threads. The caller owns the
+resulting artifacts. See the [ledger contract](../development/physical-mac-frame-ledger.md)
+for timing, memory and review limits.

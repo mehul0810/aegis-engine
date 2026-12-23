@@ -530,10 +530,13 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         package let frameResources: FrameResources?
         package let resourceWindow: ResourceWindow?
         package let pixelWindow: PixelWindow?
+        public let visualSamples: [VisualSample]
         private let observationRequired: Bool
 
         fileprivate init(_ value: NativeFrameDiagnosticCollector.Report, frameResources: FrameResources?,
-                         observationRequired: Bool, resourceWindow: ResourceWindow?, pixelWindow: PixelWindow?) {
+                         observationRequired: Bool, resourceWindow: ResourceWindow?, pixelWindow: PixelWindow?,
+                         visualSamples: [VisualSample]) {
+            self.visualSamples = visualSamples
             self.value = value
             self.frameResources = frameResources
             self.observationRequired = observationRequired
@@ -573,6 +576,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     public static let finalizationDrainLimitMilliseconds = 250
 
     private let collector: NativeFrameDiagnosticCollector
+    let snapshotSamples: SnapshotSamples?
     private let callbackAdmission: NativeFrameDiagnosticCallbackAdmission
     // Kept module-internal for deterministic tests; hosts register callbacks through this session.
     let bridge: NativeFrameDiagnosticMetalBridge
@@ -622,7 +626,8 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     private static let snapshotMethod = "metalfx-spatial"
 
     init(metadata: Metadata, routeStartHostTime: CFTimeInterval, maximumRequests: Int,
-         adaptive: Bool) throws {
+         adaptive: Bool, captureVisualSamples: Bool = false) throws {
+        snapshotSamples = adaptive && captureVisualSamples ? SnapshotSamples() : nil
         guard routeStartHostTime.isFinite, routeStartHostTime > 0 else {
             throw InitializationError.invalidRouteStartHostTime
         }
@@ -887,13 +892,13 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                continuation.resume(returning: finish(by: deadline))
+                continuation.resume(returning: finish(by: deadline, drained: true))
             }
         }
     }
 
     /// Monotonic-deadline seam for deterministic closeout tests.
-    func finish(by deadline: DispatchTime) -> FinalizationResult {
+    func finish(by deadline: DispatchTime, drained: Bool = false) -> FinalizationResult {
         switch callbackAdmission.closeAndWait(until: deadline) {
         case .timedOut(let records, let registrations):
             return .timedOut(activeRecords: records, activeRegistrations: registrations)
@@ -902,6 +907,8 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         case .alreadyFinalized:
             return .alreadyFinalized
         case .ready:
+            let samples = snapshotSamples?.finish(collector: collector, routeStart: routeStartHostTime,
+                                                  deadline: deadline, drained: drained) ?? []
             let pixels = pixelStream?.finish(collector: collector, by: deadline)
             let resources = replayObserver?.finish(collector: collector, routeStart: routeStartHostTime)
             let window = resourceSeries?.finish(collector: collector, routeStart: routeStartHostTime)
@@ -911,7 +918,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             }
             callbackAdmission.markFinalized()
             return .finalized(Report(value, frameResources: resources, observationRequired: replayObserver != nil,
-                                     resourceWindow: window, pixelWindow: pixels))
+                                     resourceWindow: window, pixelWindow: pixels, visualSamples: samples))
         }
     }
 

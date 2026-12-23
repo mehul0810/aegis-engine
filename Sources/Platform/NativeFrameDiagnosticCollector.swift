@@ -611,6 +611,19 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     /// Records a sparse decoded-pixel sample after GPU completion. The collector accepts only
     /// digests and joins the sample to the original frame and presentation identity; it never
     /// reads a drawable or performs readback in the measured render call.
+    // Called only at closeout, at most once per declared tier.
+    func canReadSnapshot(_ receipt: RenderReceipt) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = receipt.frame
+        guard !isFinalized, id.captureID == captureID, id.frameID > 0,
+              id.frameID <= UInt64(frames.count) else { return false }
+        let row = frames[Int(id.frameID - 1)]
+        return row.identity == id && row.cpuEndSeconds != nil && row.gpu?.completedAtRouteSeconds != nil
+            && row.presentationToken == receipt.presentationToken.value
+            && callbacks.contains { $0.presentationToken == row.presentationToken }
+    }
+
     @discardableResult
     func recordPixelSample(for frame: FrameIdentity, presentationToken: PresentationToken,
                            sampleID: String, sampledAtSeconds: Double,

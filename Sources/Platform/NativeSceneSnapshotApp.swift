@@ -677,6 +677,10 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
                     observation = capture.beginSnapshot(routeFrameID: snapshot.frameIdentifier, decision: decision,
                         drawableSize: SIMD2(drawable.texture.width, drawable.texture.height),
                         cpuStart: drawStart, requestedAt: CACurrentMediaTime())
+                    if let observation, let adaptive {
+                        capture.snapshotSamples?.stage(observation.receipt, width: decision.input.x,
+                                                       resolution: adaptive.resolution, frame: frame)
+                    }
                     observation?.observe(drawable)
                 }
                 if let load { drawable.addPresentedHandler { load.presented(at: $0.presentedTime) } }

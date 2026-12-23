@@ -21,11 +21,19 @@ public final class NativeAdaptiveScene {
     /// Supply the route origin in CACurrentMediaTime seconds and actual build
     /// and host metadata. Declare the expected first measured tier, which may
     /// differ from the startup tier after warmup.
-    /// This does not collect visual samples or verify the hardware declarations.
+    /// Visual sampling is opt-in. Hardware declarations still require independent verification.
     public func beginReconstructedCapture(metadata: NativeFrameDiagnosticCaptureSession.Metadata,
                                           routeStartHostTime: Double,
                                           maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests)
         throws -> NativeFrameDiagnosticCaptureSession {
+        try beginReconstructedCapture(metadata: metadata, routeStartHostTime: routeStartHostTime,
+                                      maximumRequests: maximumRequests, captureVisualSamples: false)
+    }
+
+    public func beginReconstructedCapture(metadata: NativeFrameDiagnosticCaptureSession.Metadata,
+                                          routeStartHostTime: Double,
+                                          maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests,
+                                          captureVisualSamples: Bool) throws -> NativeFrameDiagnosticCaptureSession {
         guard capture == nil, case .reconstructed4K = policy.profile,
               metadata.evidenceScope == .physical, metadata.hostProfile == .m1Max32GB,
               NativeFrameDiagnosticCollector.InternalTier.adaptiveM1MaxTiers.contains(where: {
@@ -33,7 +41,8 @@ public final class NativeAdaptiveScene {
               })
         else { throw NativeFrameDiagnosticCaptureSession.InitializationError.invalidMetadataOrLimits }
         let session = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: routeStartHostTime,
-                                                               maximumRequests: maximumRequests, adaptive: true)
+                                                               maximumRequests: maximumRequests, adaptive: true,
+                                                               captureVisualSamples: captureVisualSamples)
         capture = session
         return session
     }

@@ -18,7 +18,7 @@ public final class HDRSpatialUpscalePass {
     /// storage and the caller's input and resolve targets are separate.
     public let logicalOutputBytes: Int
     public var requiredInputUsage: MTLTextureUsage { scaler.colorTextureUsage }
-    private let output: any MTLTexture
+    let output: any MTLTexture
     private let scaler: any MTLFXSpatialScaler
     private var previousCommand: (any MTLCommandBuffer)?
 

@@ -222,6 +222,46 @@ public final class AdaptiveSceneResolution {
         return Decision(input: targets.size, output: size, mode: mode, previousGPUTimeMS: elapsed)
     }
 
+    /// Read only after successful completion of the exact command that owns this pair.
+    package final class Sample: @unchecked Sendable {
+        package let internalImage: any MTLTexture
+        package let outputImage: any MTLTexture
+        private let lease: ResourceResidencyLease
+
+        fileprivate init?(device: any MTLDevice, ledger: ResourceResidencyBudget, size: SIMD2<Int>) {
+            // Two shared surfaces, rounded for driver alignment. Reject larger allocations.
+            let bytes = (size.x * size.y + 3840 * 2160) * 4
+            let limit = bytes + (2 << 20)
+            guard let estimate = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: limit),
+                  let charge = try? ledger.admit(estimate, to: .staging) else { return nil }
+            func make(_ width: Int, _ height: Int) -> (any MTLTexture)? {
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.outputFormat,
+                    width: width, height: height, mipmapped: false)
+                descriptor.storageMode = .shared
+                descriptor.usage = .renderTarget
+                return device.makeTexture(descriptor: descriptor)
+            }
+            guard let input = make(size.x, size.y), let output = make(3840, 2160),
+                  input.allocatedSize <= limit, output.allocatedSize <= limit - input.allocatedSize
+            else { return nil }
+            internalImage = input
+            outputImage = output
+            lease = charge
+        }
+    }
+
+    /// Resolve the most recently encoded spatial pair before submitting that frame.
+    /// The displayed resolve has already been encoded. No drawable access is required.
+    package func sample(_ frame: SceneSnapshotFrame) -> Sample? {
+        guard case .reconstructed4K = policy.profile, let entry = pending.last, !scaled.isEmpty else { return nil }
+        let targets = scaled[(nextSlot + capacity - 1) % capacity]
+        guard let scaler = targets.scaler,
+              let pair = Sample(device: renderer.device, ledger: ledger, size: targets.size),
+              (try? frame.sampleAdaptiveScene(pair, observation: entry.observation,
+                  input: targets.color, scaled: scaler.output, tone: tone)) == true else { return nil }
+        return pair
+    }
+
     private static func duration(_ observation: SceneSnapshotFrame.Observation) -> Double? {
         let start = observation.gpuStartTime, end = observation.gpuEndTime
         return start > 0 && end > start && end.isFinite ? (end - start) * 1000 : nil

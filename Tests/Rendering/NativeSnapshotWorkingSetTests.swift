@@ -2,6 +2,9 @@ import AegisCore
 @testable import AegisMetal
 @testable import AegisPlatform
 import Metal
+import CryptoKit
+import ImageIO
+import QuartzCore
 import MetalFX
 import XCTest
 
@@ -220,6 +223,101 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         controls.spatialEnabled = true
         XCTAssertEqual(try encode(output).mode, .spatial)
         XCTAssertEqual(try encode(target(256, 256)).mode, .unavailable)
+    }
+
+    func testSparseSpatialPairsMatchOffscreenOutputAndRequirePresentation() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        else { throw XCTSkip("MetalFX spatial device required") }
+        let cap = 512 << 20
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: cap,
+            maximumResidentEstimatedBytes: cap, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: cap, maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 32)))
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: [mesh()],
+            budget: rendererBudget(), sharedBudget: ledger)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+            width: 3840, height: 2160, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = .renderTarget
+        let output = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        let snapshot = try view(horizon: [0, 0, 1], aspectRatio: 16.0 / 9)
+        let digest = String(repeating: "a", count: 64)
+        for (tier, presented) in [(AdaptiveResolution.Tier.quality, true), (.balanced, true), (.quality, false)] {
+            let resolution = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger, budgetMilliseconds: 16,
+                maximumFramesInFlight: 1, profile: .reconstructed4K(initial: tier))
+            let origin = CACurrentMediaTime() - 65
+            let session = try NativeFrameDiagnosticCaptureSession(metadata: .init(
+                evidenceScope: .synthetic, hostProfile: .synthetic,
+                source: .init(commit: String(digest.prefix(40)), buildID: "synthetic", binarySHA256: digest,
+                              toolchain: "synthetic"), hardwareReportSHA256: digest, routeSHA256: digest,
+                workloadSHA256: digest, target: .init(targetFPS: 60, outputMode: .reconstructed,
+                    internalWidth: tier.size.x, internalHeight: tier.size.y, outputWidth: 3840, outputHeight: 2160)),
+                routeStartHostTime: origin, maximumRequests: 4, adaptive: true, captureVisualSamples: true)
+            let start = CACurrentMediaTime()
+            let frame = try renderer.beginFrame()
+            let decision = try resolution.encode(snapshot: snapshot, viewIdentifier: XCTUnwrap(.init(rawValue: 1)),
+                                                 output: output, frame: frame)
+            let observation = try XCTUnwrap(session.beginSnapshot(routeFrameID: 1, decision: decision,
+                drawableSize: SIMD2(3840, 2160), cpuStart: start, requestedAt: CACurrentMediaTime()))
+            let samples = try XCTUnwrap(session.snapshotSamples)
+            // Exhaust staging headroom before attempting the optional pair.
+            let free = cap - ledger.snapshot.currentEstimatedByteCount
+            let reservation = try ledger.admit(XCTUnwrap(ResourceResidencyEstimate(
+                logicalByteCount: free, estimatedByteCount: free)), to: .staging)
+            XCTAssertNil(resolution.sample(frame))
+            XCTAssertTrue(ledger.release(reservation))
+            samples.stage(observation.receipt, width: decision.input.x, resolution: resolution, frame: frame)
+            let charged = ledger.snapshot.staging.estimatedByteCount
+            XCTAssertGreaterThan(charged, 0)
+            samples.stage(observation.receipt, width: decision.input.x, resolution: resolution, frame: frame)
+            XCTAssertEqual(ledger.snapshot.staging.estimatedByteCount, charged)
+            try frame.submit()
+            observation.finish(committedAt: CACurrentMediaTime(), handlerInstalled: true)
+            try frame.waitUntilCompleted()
+            observation.complete(frame.status, start: frame.gpuStartTime, end: frame.gpuEndTime, at: CACurrentMediaTime())
+            // Synthetic callback only. No drawable is presented in this control.
+            _ = session.bridge.recordPresentationTime(presented ? CACurrentMediaTime() : 0,
+                                                       for: observation.receipt.presentationToken)
+            let result = await session.finishAfterCallbacks(by: .now() + 5)
+            guard case .finalized(let report) = result else { return XCTFail("Capture did not drain") }
+            XCTAssertFalse(report.captureEvidenceComplete)
+            XCTAssertEqual(ledger.snapshot.staging.estimatedByteCount, 0)
+            XCTAssertEqual(report.visualSamples.count, presented ? 1 : 0)
+            guard presented else { continue }
+            let pair = try XCTUnwrap(report.visualSamples.first)
+            let lines = try XCTUnwrap(report.ledgerJSONL).split(separator: 10)
+            let rows = try lines.map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let row = try XCTUnwrap(rows.compactMap { $0 }.first { $0["type"] as? String == "visualSample" })
+            XCTAssertEqual(row["sampleId"] as? String, pair.id)
+            for (png, size, key) in [(pair.internalPNG, tier.size, "internalPixelSha256"),
+                                     (pair.outputPNG, decision.output, "outputPixelSha256")] {
+                // Match the physical bundle reporter's noninterlaced RGBA8 IHDR contract.
+                XCTAssertEqual(Array(png.dropFirst(24).prefix(5)), [8, 6, 0, 0, 0])
+                let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
+                let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+                XCTAssertEqual(SIMD2(image.width, image.height), size)
+                let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+                let rect = CGRect(x: 0, y: 0, width: size.x, height: size.y)
+                func decode(_ format: UInt32) throws -> Data {
+                    let context = try XCTUnwrap(CGContext(data: nil, width: size.x, height: size.y,
+                        bitsPerComponent: 8, bytesPerRow: size.x * 4, space: space, bitmapInfo: format))
+                    context.draw(image, in: rect)
+                    return Data(bytes: try XCTUnwrap(context.data), count: size.x * size.y * 4)
+                }
+                let rgba = try decode(CGImageAlphaInfo.premultipliedLast.rawValue)
+                XCTAssertEqual(row[key] as? String, SHA256.hash(data: rgba).map { String(format: "%02x", $0) }.joined())
+                if size == decision.output {
+                    var actual = Data(count: size.x * size.y * 4)
+                    actual.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                        output.getBytes(bytes.baseAddress!, bytesPerRow: size.x * 4,
+                            from: MTLRegionMake2D(0, 0, size.x, size.y), mipmapLevel: 0)
+                    }
+                    XCTAssertNotEqual(actual[0], actual[(size.y / 2 * size.x + size.x / 2) * 4])
+                    XCTAssertEqual(actual, try decode(CGBitmapInfo.byteOrder32Little.rawValue
+                                                      | CGImageAlphaInfo.premultipliedFirst.rawValue))
+                }
+            }
+        }
     }
 
     private func rendererBudget() throws -> SceneSnapshotRendererBudget {

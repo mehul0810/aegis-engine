@@ -652,7 +652,10 @@ same 24 pairs. Both use the per-frame error, distinct output, retirement
 and 512 MiB limits above. Run first at 2560×1440, then at 1920×1080. A
 1,000 ms test budget and fewer than 30 frames keep each starting tier
 through the cut. Any unexpected input size or native fallback fails the
-comparison. Use this to screen the route before considering a visual
+comparison. On the first spatial frame per tier the command also resolves
+a separate sample pair. The test compares every output row against the
+ordinary offscreen destination. That frame includes the extra GPU work
+in its reported duration. Use this to screen the route before considering a visual
 floor. The comparison alone cannot authorize either tier for a game.
 
 For an opt-in 3840×2160 view pass

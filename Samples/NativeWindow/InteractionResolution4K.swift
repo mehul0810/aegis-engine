@@ -73,6 +73,9 @@ func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResoluti
                           decision.mode == (reference ? .unavailable : reduced ? .spatial : .native),
                           (decision.previousGPUTimeMS == nil) == reset
                     else { throw RenderError.badCommand("4K resolution mismatch at offset \(offset): \(decision)") }
+                    let sampling = tier != nil && !reference && offset == -12
+                    let pair = sampling ? view.sample(frame) : nil
+                    if sampling && pair == nil { throw failure }
                     try frame.submit()
                     try frame.waitUntilCompleted()
                     guard frame.status == .completed, frame.gpuStartTime > 0, frame.gpuEndTime > frame.gpuStartTime
@@ -87,6 +90,23 @@ func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResoluti
                     try copy.submit()
                     try copy.waitUntilCompleted()
                     guard copy.status == .completed else { throw failure }
+                    if let pair {
+                        guard pair.internalImage.width == spatialSize.x, pair.internalImage.height == spatialSize.y,
+                              pair.outputImage.width == size.x, pair.outputImage.height == size.y
+                        else { throw failure }
+                        let rowBytes = size.x * 4
+                        var row = [UInt8](repeating: 0, count: rowBytes)
+                        try row.withUnsafeMutableBytes { line in
+                            guard let address = line.baseAddress else { throw failure }
+                            for y in 0..<size.y {
+                                pair.outputImage.getBytes(address, bytesPerRow: rowBytes,
+                                    from: MTLRegionMake2D(0, y, size.x, 1), mipmapLevel: 0)
+                                guard memcmp(address, buffers.contents().advanced(by: bytes + y * rowBytes), rowBytes) == 0
+                                else { throw failure }
+                            }
+                        }
+                        print("4K sparse output matched all rows at offset", offset, "including capture GPU work")
+                    }
                     let duration = (frame.gpuEndTime - frame.gpuStartTime) * 1000
                     if reference { fixed = duration } else { measured = duration }
                 }
