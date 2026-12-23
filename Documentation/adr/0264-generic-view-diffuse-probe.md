@@ -22,7 +22,11 @@ to this value without transferring or retaining its source image.
 
 Each `SceneRenderView` can optionally carry one probe. The game selects a
 connected lighting region for each view; callers can interpolate samples
-before building a snapshot. The generic PBR shader evaluates the nine-term
+before building a snapshot. `DiffuseIrradianceVolume` can supply the sample
+through `SceneRenderView.withDiffuseIrradianceProbe(from:at:)`; the caller
+chooses the receiver point and handles a nil result outside the volume. This
+copies a bounded sample into the view and leaves the source view unchanged.
+The generic PBR shader evaluates the nine-term
 diffuse response per fragment. It replaces the analytic sky's diffuse term
 while preserving that path's current glossy sky approximation. With no sky,
 the probe replaces the legacy 3% ambient fallback. A pure metal receives no

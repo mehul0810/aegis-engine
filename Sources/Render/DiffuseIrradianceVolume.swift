@@ -95,3 +95,16 @@ public extension StreetRenderer {
         return updateDiffuseProbe(sample)
     }
 }
+
+public extension SceneRenderView {
+    /// Returns a value copy with the caller-selected local-volume sample.
+    /// Outside points return nil; this view and its current probe stay unchanged.
+    func withDiffuseIrradianceProbe(from volume: DiffuseIrradianceVolume,
+                                    at receiver: WorldPosition) -> SceneRenderView? {
+        guard let probe = volume.sample(at: receiver)?.sceneDiffuseIrradiance else { return nil }
+        return SceneRenderView(identifier: identifier, previousCameraPose: previousCameraPose,
+            currentCameraPose: currentCameraPose, projection: projection, worldOrigin: worldOrigin,
+            maximumAxisOffsetMeters: maximumAxisOffsetMeters, visibilityMask: visibilityMask,
+            directionalLight: directionalLight, diffuseIrradianceProbe: probe)
+    }
+}

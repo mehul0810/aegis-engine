@@ -85,6 +85,51 @@ final class DiffuseIrradianceVolumeTests: XCTestCase {
         }
     }
 
+    func testVolumeSampleCreatesGenericViewCopyAndRejectsOutsidePoint() throws {
+        let minimum = try point([0, 0, 0])
+        let maximum = try point([2, 2, 2])
+        let probes = try (0..<8).map { try constant([Float($0 + 1), 0.5, 0.25]) }
+        let volume = try XCTUnwrap(Volume(minimum: minimum, maximum: maximum, dimensions: [2, 2, 2],
+            probes: probes, coefficientBudgetBytes: 8 * Probe.logicalUniformBytes))
+        let origin = try point([1, 1, 1])
+        let camera = try XCTUnwrap(SceneCameraPose(position: origin, orientation: .identity))
+        let projection = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 3,
+            aspectRatio: 16.0 / 9.0, nearPlaneMeters: 0.1, farPlaneMeters: 100))
+        let sourceProbe = try constant([0.1, 0.2, 0.3])
+        let oldProbe = try XCTUnwrap(sourceProbe.sceneDiffuseIrradiance)
+        let view = try XCTUnwrap(SceneRenderView(identifier: .init(rawValue: 1)!,
+            previousCameraPose: camera, currentCameraPose: camera, projection: projection,
+            worldOrigin: origin, maximumAxisOffsetMeters: 100, diffuseIrradianceProbe: oldProbe))
+
+        let sampled = try XCTUnwrap(view.withDiffuseIrradianceProbe(from: volume, at: origin))
+        XCTAssertEqual(sampled.diffuseIrradianceProbe,
+                       volume.sample(at: origin)?.sceneDiffuseIrradiance)
+        XCTAssertNotEqual(sampled.diffuseIrradianceProbe, view.diffuseIrradianceProbe)
+        XCTAssertEqual(view.diffuseIrradianceProbe, oldProbe, "The source view remains unchanged")
+        XCTAssertEqual(sampled.identifier, view.identifier)
+        XCTAssertEqual(sampled.currentCameraPose, view.currentCameraPose)
+        XCTAssertEqual(sampled.projection, view.projection)
+        XCTAssertNil(view.withDiffuseIrradianceProbe(from: volume, at: try point([2.01, 1, 1])))
+        XCTAssertEqual(view.diffuseIrradianceProbe, oldProbe, "An outside sample cannot replace the current view")
+
+        let noProbeView = try XCTUnwrap(SceneRenderView(identifier: view.identifier,
+            previousCameraPose: camera, currentCameraPose: camera, projection: projection,
+            worldOrigin: origin, maximumAxisOffsetMeters: 100))
+        let selectedNoProbeView = try XCTUnwrap(noProbeView.withDiffuseIrradianceProbe(from: volume, at: origin))
+        let baseBudget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 0,
+                                                                  maximumLogicalBytes: 1_048_576))
+        let baseSnapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
+            views: [noProbeView], instances: [], budget: baseBudget))
+        let selectedSnapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 2, interpolationAlpha: 1,
+            views: [selectedNoProbeView], instances: [], budget: baseBudget))
+        XCTAssertEqual(selectedSnapshot.logicalElementByteCount - baseSnapshot.logicalElementByteCount,
+                       SceneDiffuseIrradianceProbe.logicalCoefficientBytes)
+        let tightBudget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 0,
+            maximumLogicalBytes: baseSnapshot.logicalElementByteCount + SceneDiffuseIrradianceProbe.logicalCoefficientBytes - 1))
+        XCTAssertNil(RenderSceneSnapshot(frameIdentifier: 3, interpolationAlpha: 1,
+            views: [selectedNoProbeView], instances: [], budget: tightBudget))
+    }
+
     func testStreetSelectsLocalLightingRetainsLastGoodAndRecovers() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let indoor = try constant(.zero)
