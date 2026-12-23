@@ -1,3 +1,5 @@
+import CryptoKit
+import Foundation
 import simd
 
 /// Local joint transform tracks. The caller chooses playback times and crossfade weights.
@@ -101,6 +103,8 @@ extension SkeletalClip {
     package func matches(_ rig: Skeleton) -> Bool {
         skeleton.id == rig.id && skeleton.joints == rig.joints
     }
+
+    package var checkpointSkeleton: Skeleton { skeleton }
 }
 
 /// One sampled destination and at most one frozen source pose. The caller
@@ -188,6 +192,128 @@ public struct SkeletalClipPlayer: Sendable {
         timeSeconds = wrap == .loop ? sum.truncatingRemainder(dividingBy: clip.durationSeconds)
                                     : min(sum, clip.durationSeconds)
         return true
+    }
+}
+
+extension SkeletalClipPlayer {
+    /// Encode one player at a completed game tick. The content ID is game-owned;
+    /// the record also binds the exact rig and ordered clips. Run this explicit,
+    /// bounded operation outside the frame loop. The checksum detects corruption,
+    /// not malicious alteration. Controller, events and renderer history are separate.
+    public func checkpoint(contentID: UInt64, tick: UInt64,
+                           budget: SkeletalPlaybackCheckpointBudget) throws -> Data {
+        guard contentID != 0 else { throw SkeletalPlaybackCheckpointError.incompatible }
+        try checkSkeletalPlaybackBudget(skeleton, clips: clips, budget: budget)
+        let joints = skeleton.joints.count
+        guard let jointWord = UInt32(exactly: joints), let indexWord = UInt32(exactly: index),
+              budget.maximumBytes >= 122,
+              source == nil || joints <= (budget.maximumBytes - 122) / 40,
+              skeleton.globalMatrices(for: pose) != nil,
+              source.map({ skeleton.globalMatrices(for: $0) != nil }) ?? true else {
+            throw SkeletalPlaybackCheckpointError.bounds
+        }
+        let identity = try skeletalPlaybackIdentity(skeleton, clips: clips, budget: budget)
+        var data = Data("AEGSKP01".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            var big = value.bigEndian
+            withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+        }
+        append(contentID); append(tick)
+        data.append(contentsOf: identity)
+        append(jointWord); append(indexWord)
+        switch wrap { case .clamp: data.append(0); case .loop: data.append(1) }
+        data.append(source == nil ? 0 : 1)
+        append(timeSeconds.bitPattern)
+        append((source == nil ? 0 : fadeSeconds).bitPattern)
+        append((source == nil ? 0 : elapsed).bitPattern)
+        if let source {
+            for transform in source.locals {
+                for scalar in [transform.translation.x, transform.translation.y, transform.translation.z,
+                               transform.rotationXYZW.x, transform.rotationXYZW.y, transform.rotationXYZW.z,
+                               transform.rotationXYZW.w, transform.scale.x, transform.scale.y, transform.scale.z] {
+                    append(scalar.bitPattern)
+                }
+            }
+        }
+        data.append(contentsOf: SHA256.hash(data: data))
+        guard data.count <= budget.maximumBytes else { throw SkeletalPlaybackCheckpointError.bounds }
+        return data
+    }
+
+    /// Validate completely before changing the player. The caller must restore
+    /// controller and event state separately at the same tick.
+    public mutating func restoreCheckpoint(_ data: Data, contentID: UInt64, tick: UInt64,
+                                           budget: SkeletalPlaybackCheckpointBudget) throws {
+        guard (122...budget.maximumBytes).contains(data.count) else { throw SkeletalPlaybackCheckpointError.bounds }
+        let bytes = [UInt8](data)
+        guard Array(bytes.prefix(8)) == Array("AEGSKP01".utf8),
+              SHA256.hash(data: Data(bytes.dropLast(32))).elementsEqual(bytes.suffix(32)) else {
+            throw SkeletalPlaybackCheckpointError.malformed
+        }
+        var offset = 8
+        func read(_ count: Int) -> UInt64 {
+            defer { offset += count }
+            return bytes[offset..<(offset + count)].reduce(0) { ($0 << 8) | UInt64($1) }
+        }
+        guard contentID != 0, read(8) == contentID, read(8) == tick else {
+            throw SkeletalPlaybackCheckpointError.incompatible
+        }
+        let identity = Array(bytes[offset..<(offset + 32)]); offset += 32
+        let jointCount = read(4), selected = read(4)
+        let wrapTag = read(1), sourceTag = read(1)
+        let time = Double(bitPattern: read(8)), duration = Double(bitPattern: read(8))
+        let progress = Double(bitPattern: read(8))
+        guard jointCount == UInt64(skeleton.joints.count), selected < UInt64(clips.count),
+              wrapTag <= 1, sourceTag <= 1 else { throw SkeletalPlaybackCheckpointError.malformed }
+        let joints = skeleton.joints.count
+        guard joints <= budget.maximumJoints,
+              sourceTag == 0 || joints <= (budget.maximumBytes - 122) / 40,
+              data.count == 122 + (sourceTag == 1 ? joints * 40 : 0) else {
+            throw SkeletalPlaybackCheckpointError.bounds
+        }
+        guard identity == (try skeletalPlaybackIdentity(skeleton, clips: clips, budget: budget)) else {
+            throw SkeletalPlaybackCheckpointError.incompatible
+        }
+        let chosen = Int(selected), clip = clips[Int(selected)]
+        let restoredWrap: SkeletalClip.Wrap = wrapTag == 0 ? .clamp : .loop
+        guard time.isFinite, time >= 0, (wrapTag == 0 ? time <= clip.durationSeconds : time < clip.durationSeconds),
+              duration.isFinite, progress.isFinite,
+              (sourceTag == 0 ? duration.bitPattern == 0 && progress.bitPattern == 0
+                              : duration > 0 && progress >= 0 && progress < duration),
+              let destination = clip.sample(at: time, wrap: restoredWrap) else {
+            throw SkeletalPlaybackCheckpointError.malformed
+        }
+        var restoredSource: Skeleton.Pose?
+        if sourceTag == 1 {
+            var locals: [Skeleton.Transform] = []
+            locals.reserveCapacity(joints)
+            for _ in 0..<joints {
+                func scalar() -> Float { Float(bitPattern: UInt32(read(4))) }
+                let translation = SIMD3<Float>(scalar(), scalar(), scalar())
+                let rotation = SIMD4<Float>(scalar(), scalar(), scalar(), scalar())
+                let scale = SIMD3<Float>(scalar(), scalar(), scalar())
+                guard let value = Skeleton.Transform(checkpointTranslation: translation, rotationXYZW: rotation, scale: scale)
+                else { throw SkeletalPlaybackCheckpointError.malformed }
+                locals.append(value)
+            }
+            guard let value = skeleton.pose(localTransforms: locals), skeleton.globalMatrices(for: value) != nil else {
+                throw SkeletalPlaybackCheckpointError.malformed
+            }
+            restoredSource = value
+        }
+        let restoredPose: Skeleton.Pose
+        if let restoredSource {
+            let u = Float(progress / duration)
+            guard let value = skeleton.blendedPose(from: restoredSource, to: destination, weight: u * u * (3 - 2 * u))
+            else { throw SkeletalPlaybackCheckpointError.malformed }
+            restoredPose = value
+        } else { restoredPose = destination }
+        guard skeleton.globalMatrices(for: restoredPose) != nil else { throw SkeletalPlaybackCheckpointError.malformed }
+        var candidate = self
+        candidate.index = chosen; candidate.wrap = restoredWrap; candidate.timeSeconds = time
+        candidate.source = restoredSource; candidate.fadeSeconds = duration; candidate.elapsed = progress
+        candidate.pose = restoredPose
+        self = candidate
     }
 }
 

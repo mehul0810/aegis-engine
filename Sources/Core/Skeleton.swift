@@ -20,6 +20,19 @@ public struct Skeleton: Sendable {
             self.scale = scale
         }
 
+        // Playback checkpoints contain already-normalized transforms. Re-normalizing
+        // them here would change their Float bits and can alter an interrupted fade.
+        init?(checkpointTranslation translation: SIMD3<Float>, rotationXYZW: SIMD4<Float>, scale: SIMD3<Float>) {
+            let lengthSquared = simd_length_squared(rotationXYZW)
+            guard translation.indices.allSatisfy({ translation[$0].isFinite }),
+                  scale.indices.allSatisfy({ scale[$0].isFinite && scale[$0] > 0 }),
+                  rotationXYZW.indices.allSatisfy({ rotationXYZW[$0].isFinite }),
+                  (0.999999...1.000001).contains(lengthSquared) else { return nil }
+            self.translation = translation
+            self.rotationXYZW = rotationXYZW
+            self.scale = scale
+        }
+
         /// Both keyframe sampling and pose transitions interpolate in local joint space.
         /// The caller supplies a finite weight in 0...1.
         func interpolated(to other: Transform, weight: Float) -> Transform? {

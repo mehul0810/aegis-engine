@@ -183,6 +183,26 @@ ankle index, skeleton-space target and bend direction. The tip and all
 its ancestors must have unit scale. An unreachable target can clamp.
 Check the reached point before accepting a plant.
 
+The experimental `SkeletalClipPlayer.checkpoint` and `restoreCheckpoint`
+persist the sampled clip, wrap mode and any in-progress fade, including its
+frozen source pose. Supply the same nonzero game content ID and completed tick
+on both calls, and explicit `SkeletalPlaybackCheckpointBudget` limits for
+record bytes, joints, clips, keyframes and joint visits used to identify the
+rig and clip set. The maximum record is 64 KiB. A changed rig, clip order or
+key is rejected even if the caller reuses the content ID. Restore validates
+the complete record before changing the player; its checksum detects accidental
+corruption but does not authenticate untrusted data. These operations traverse
+the admitted animation data and belong outside the frame loop.
+The joint-visit budget must cover `jointCount × (clipCount + 1)`. A record is
+122 bytes without a fade and `122 + 40 × jointCount` bytes during a fade.
+
+Playback state does not include the game controller, root motion, contacts,
+events, physics, meshes or renderer history. The game must save those owners
+at the same tick and reset or restore temporal render history separately. This
+checkpoint requires finite global transforms; it is not a general animation
+graph or a production qualification. The offscreen locomotion check exercises
+a mid-transition player and skinning palette, not physical presentation.
+
 The example is a single diagnostic figure with authored contacts. Arbitrary
 terrain, impact recovery, motion matching, facial animation, crowd capacity
 and production human rendering remain open.

@@ -677,6 +677,7 @@ extension RigLab {
                 if id != nil { result.taggedPoseSteps += 1 }
             }
             let current = lab.displayed
+            if i == 35 * stride { try current.verifyPlaybackCheckpoint() }
             if current.digitSolveMS > 0 { digitTimes.append(current.digitSolveMS) }
             guard current.sampleTime == Float(i) / Float(stride),
                   session.pose?.locals == current.pose.locals else { throw RenderError.badCommand("Replay clock mismatch") }

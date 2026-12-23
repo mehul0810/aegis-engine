@@ -145,6 +145,23 @@ struct RigMotion {
     }
     private(set) var reaction: RigReaction?
     var sourcePose: Skeleton.Pose { player.pose }
+    /// Exercise durable player state on this lab's actual admitted rig and clips.
+    func verifyPlaybackCheckpoint() throws {
+        guard player.isTransitioning,
+              let budget = SkeletalPlaybackCheckpointBudget(maximumBytes: 64 * 1024,
+                maximumJoints: rig.joints.count, maximumClips: 6, maximumKeyframes: keyCount,
+                maximumIdentityJointVisits: rig.joints.count * 7) else { throw RenderError.resources }
+        let bytes = try player.checkpoint(contentID: 0x52494731, tick: UInt64(tick), budget: budget)
+        var restored = player, expected = player
+        guard restored.play(0, fadeSeconds: 0) else { throw RenderError.resources }
+        try restored.restoreCheckpoint(bytes, contentID: 0x52494731, tick: UInt64(tick), budget: budget)
+        guard restored.pose.locals == player.pose.locals,
+              let a = rig.skinningMatrices(for: player.pose), let b = rig.skinningMatrices(for: restored.pose),
+              zip(a, b).allSatisfy({ pair in pair.0.columns.0 == pair.1.columns.0 && pair.0.columns.1 == pair.1.columns.1
+                                  && pair.0.columns.2 == pair.1.columns.2 && pair.0.columns.3 == pair.1.columns.3 }),
+              expected.advance(seconds: 0.04), restored.advance(seconds: 0.04),
+              expected.pose.locals == restored.pose.locals else { throw RenderError.resources }
+    }
     var walkTime: Double? { player.index == Motion.walk.rawValue ? player.timeSeconds : nil }
     private var player: SkeletalClipPlayer
     private(set) var tick = 0
