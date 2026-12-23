@@ -88,6 +88,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     var inspectDrawable: ((CAMetalDrawable, any MTLCommandBuffer, PresentationIntervals.RenderPath, UInt64?) -> Void)?
     weak var probe: WindowProbe?
     private var simulation: StreetSimulation?
+    private var restoredFramePending = false
     private let explicitSession: NativeStreetSceneSession?
     private let meshStream: NativeStreetMeshStream?
     private let diagnosticCapture: NativeFrameDiagnosticCaptureSession?
@@ -126,8 +127,12 @@ private final class Driver: NSObject, MTKViewDelegate {
             meshStream = nil
         }
         if explicitScene == nil {
-            guard let simulation = StreetSimulation(layout: layout, runtime: runtime) else {
+            guard var simulation = StreetSimulation(layout: layout, runtime: runtime) else {
                 throw EngineRuntimeError.invalidState(operation: .advanceClock, currentState: runtime.state)
+            }
+            if let checkpoint = presentation?.initialCheckpoint {
+                try simulation.restoreCheckpoint(checkpoint.data, contentID: checkpoint.contentID, tick: checkpoint.tick)
+                restoredFramePending = true
             }
             self.simulation = simulation
         } else {
@@ -182,11 +187,21 @@ private final class Driver: NSObject, MTKViewDelegate {
         passEncoder.resetTemporalHistory()
     }
     private func frameInput(for view: StreetView) -> NativeStreetFrameInput? {
-        guard let renderer = rendererHandle.resource else { return nil }
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
-        let (input, restart, manualPreviewRequestTimes, droppedManualPreviewRequests) = view.takeInput()
+        return frameInput(elapsed: dt, takeInput: { view.takeInput() }, setTitle: { view.window?.title = $0 })
+    }
+
+    func frameInput(elapsed dt: CFTimeInterval,
+                    takeInput: () -> (Controls, Bool, [CFTimeInterval], Bool),
+                    setTitle: (String) -> Void) -> NativeStreetFrameInput? {
+        guard let renderer = rendererHandle.resource else { return nil }
+        if restoredFramePending, let simulation {
+            restoredFramePending = false
+            return gameplayFrame(simulation.snapshot, renderer: renderer, setTitle: setTitle)
+        }
+        let (input, restart, manualPreviewRequestTimes, droppedManualPreviewRequests) = takeInput()
         for requestedAt in manualPreviewRequestTimes {
             if let request = manualPreviewReceipts.enqueueRequest(at: requestedAt) {
                 print("Manual asset preview request #\(request.id.rawValue) received from F5.")
@@ -221,7 +236,11 @@ private final class Driver: NSObject, MTKViewDelegate {
         // Clear one-shot buttons even if two independent presses arrive on adjacent render frames.
         simulation.advance(elapsed: 0, controls: Controls())
         self.simulation = simulation
-        let scene = simulation.snapshot
+        return gameplayFrame(simulation.snapshot, renderer: renderer, setTitle: setTitle)
+    }
+
+    private func gameplayFrame(_ scene: SceneSnapshot, renderer: StreetRenderer,
+                               setTitle: (String) -> Void) -> NativeStreetFrameInput {
         if let lastDriving, lastDriving != scene.driving {
             renderer.resetCamera()
             submissionClock.reset()
@@ -231,7 +250,7 @@ private final class Driver: NSObject, MTKViewDelegate {
         let stage = presentation?.update(scene) ?? (scene.goalReached ? "Route complete • R to replay" :
             (scene.driving ? "Drive to the green road markers" : "Walk to the car and press E"))
         if stage != displayedStage {
-            view.window?.title = "\(title)   |   \(stage)   |   WASD / arrows · E enter/exit"
+            setTitle("\(title)   |   \(stage)   |   WASD / arrows · E enter/exit")
             displayedStage = stage
         }
         return presentation?.frame(scene) ?? .gameplay(scene)
@@ -525,6 +544,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Internal observability for native lifecycle diagnostics.
     var lifecycleSubmissions: NativeFrameSubmissions? { session.resource?.lifecycleSubmissions }
     var lifecycleRenderer: StreetRenderer? { session.resource?.renderer }
+    func lifecycleFrameInput(elapsed: CFTimeInterval,
+                             takeInput: () -> (Controls, Bool, [CFTimeInterval], Bool)) -> NativeStreetFrameInput? {
+        session.resource?.frameInput(elapsed: elapsed, takeInput: takeInput, setTitle: { _ in })
+    }
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
          pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil,
@@ -567,6 +590,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Shared by the real native launch and offscreen host integration checks.
     func makeRenderer(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
+        guard explicitScene == nil || presentation?.initialCheckpoint == nil else {
+            throw RenderError.badCommand("A street checkpoint requires the simulation scene")
+        }
         if let actors = presentation?.actorMeshes, explicitScene != nil || actors.streetActors == nil {
             throw RenderError.badCommand("Bind both street actors and use the simulation scene")
         }
@@ -868,6 +894,20 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+/// A bounded street-simulation checkpoint. The game owns the matching content ID and completed tick.
+public struct NativeStreetInitialCheckpoint: Sendable {
+    fileprivate let data: Data
+    fileprivate let contentID: UInt64
+    fileprivate let tick: UInt64
+
+    public init?(data: Data, contentID: UInt64, tick: UInt64) {
+        guard data.count == 88, contentID != 0 else { return nil }
+        self.data = data.withUnsafeBytes { Data($0) }
+        self.contentID = contentID
+        self.tick = tick
+    }
+}
+
 /// Optional game-owned feedback. The host publishes snapshots and reset events, not quest rules.
 @MainActor
 public struct NativeStreetPresentation {
@@ -878,6 +918,16 @@ public struct NativeStreetPresentation {
     private let pose: (@MainActor (SceneSnapshot) -> Skeleton.Pose)?
     let update: @MainActor (SceneSnapshot) -> String
     let reset: @MainActor () -> Void
+    private(set) var initialCheckpoint: NativeStreetInitialCheckpoint?
+
+    /// Restore once at startup. The game must restore its own objectives and animation state.
+    /// The first frame input is the saved snapshot before queued input or elapsed time is consumed.
+    /// Restart creates the normal fresh simulation; it does not restore this checkpoint again.
+    public func withInitialCheckpoint(_ checkpoint: NativeStreetInitialCheckpoint) -> Self {
+        var copy = self
+        copy.initialCheckpoint = checkpoint
+        return copy
+    }
 
     public init(update: @escaping @MainActor (SceneSnapshot) -> String,
                 reset: @escaping @MainActor () -> Void) {

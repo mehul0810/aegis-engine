@@ -87,6 +87,130 @@ private typealias LegacyNativeStreetRun = @MainActor (
 
 final class NativeStreetLifecycleTests: XCTestCase {
     @MainActor
+    func testRestoredStreetEmitsSavedStateBeforeQueuedInputAndResetsFresh() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let step = StreetSimulation.fixedStep
+        var expected = StreetSimulation()
+        for _ in 0..<45 { expected.advance(elapsed: step, controls: Controls(throttle: 1)) }
+        expected.advance(elapsed: step / 2, controls: Controls(interact: true))
+        let bytes = try expected.checkpoint(contentID: 42, tick: 45)
+        let checkpoint = try XCTUnwrap(NativeStreetInitialCheckpoint(data: bytes, contentID: 42, tick: 45))
+        XCTAssertNil(NativeStreetInitialCheckpoint(data: Data(bytes.dropLast()), contentID: 42, tick: 45))
+        XCTAssertNil(NativeStreetInitialCheckpoint(data: bytes, contentID: 0, tick: 45))
+        let vertices = [SIMD3<Float>(0, 0, 0), [1, 0, 0], [0, 1, 0]].map {
+            SceneMesh.Vertex(position: $0, normal: [0, 0, 1])
+        }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 1, 1]))
+        let car = SceneMeshResourceTable.Handle(rawValue: 12)
+        let person = SceneMeshResourceTable.Handle(rawValue: 7)
+        let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: car, mesh: mesh),
+                                                         .init(handle: person, mesh: mesh)]))
+        let actors = try XCTUnwrap(table.bindingStreetActors(vehicle: car, pedestrian: person))
+        let rest = try XCTUnwrap(Skeleton.Transform())
+        let rig = try XCTUnwrap(Skeleton(id: 1, joints: [.init(id: 1, parentIndex: nil, restLocal: rest)],
+                                         maximumJoints: 1))
+        let influence = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1, 0, 0, 0]))
+        let binding = try XCTUnwrap(SkinBinding(skeleton: rig, mesh: mesh,
+                                               influences: Array(repeating: influence, count: vertices.count)))
+        let skin = StreetMeshSkin(handle: person, binding: binding,
+                                  framesInFlight: NativeStreetPresentation.skinFrameCount, budgetBytes: 4096)
+        var seen = [SceneSnapshot]()
+        var steps = 0, resets = 0, inputReads = 0
+        let presentation = NativeStreetPresentation(actorMeshes: actors, pedestrianSkin: skin,
+            onStep: { _ in steps += 1 }, pose: { _ in rig.restPose },
+            update: { scene in seen.append(scene); return "fixture" }, reset: { resets += 1 })
+            .withInitialCheckpoint(checkpoint)
+        let host = Application(layout: .testStreet, title: "Checkpoint fixture", presentation: presentation,
+                               decoration: nil, pointLight: nil)
+        _ = try host.startSession(device: device)
+        defer { host.stopSession() }
+        func input() -> (Controls, Bool, [CFTimeInterval], Bool) {
+            inputReads += 1
+            return (Controls(throttle: 1), false, [], false)
+        }
+        guard case let .gameplay(first, _)? = host.lifecycleFrameInput(elapsed: step, takeInput: input)
+        else { return XCTFail("Expected restored street frame") }
+        XCTAssertEqual(first, expected.snapshot)
+        XCTAssertEqual(inputReads, 0)
+        XCTAssertEqual(steps, 0)
+        XCTAssertEqual(seen, [expected.snapshot])
+        guard case let .gameplay(next, _)? = host.lifecycleFrameInput(elapsed: step / 2, takeInput: input)
+        else { return XCTFail("Expected resumed street frame") }
+        expected.advance(elapsed: step / 2, controls: Controls(throttle: 1))
+        expected.advance(elapsed: 0, controls: Controls())
+        XCTAssertEqual(steps, 1)
+        XCTAssertTrue(next.driving)
+        XCTAssertGreaterThan(next.speed, 0)
+        XCTAssertEqual(next, expected.snapshot)
+        XCTAssertEqual(inputReads, 1)
+        guard case let .gameplay(fresh, _)? = host.lifecycleFrameInput(elapsed: 0, takeInput: {
+            (Controls(), true, [], false)
+        }) else { return XCTFail("Expected fresh reset") }
+        XCTAssertEqual(fresh, StreetSimulation().snapshot)
+        XCTAssertEqual(resets, 1)
+    }
+
+    @MainActor
+    func testInvalidStreetCheckpointFailsStartupAndReleasesRuntime() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let valid = try StreetSimulation().checkpoint(contentID: 42, tick: 45)
+        var malformed = valid
+        malformed[0] = 0
+        var wrongClock = valid
+        wrongClock[31] ^= 1
+        var invalidFlag = valid
+        invalidFlag[84] = 2
+        for (data, content, tick) in [(malformed, UInt64(42), UInt64(45)),
+                                       (wrongClock, UInt64(42), UInt64(45)),
+                                       (invalidFlag, UInt64(42), UInt64(45)),
+                                       (valid, UInt64(43), UInt64(45)),
+                                       (valid, UInt64(42), UInt64(46))] {
+            let checkpoint = try XCTUnwrap(NativeStreetInitialCheckpoint(data: data, contentID: content, tick: tick))
+            let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+                .withInitialCheckpoint(checkpoint)
+            let host = Application(layout: .testStreet, title: "Invalid checkpoint", presentation: presentation,
+                                   decoration: nil, pointLight: nil)
+            let runtime = EngineRuntime(configuration: .nativeLab)
+            XCTAssertThrowsError(try host.startSession(device: device, runtimeFactory: { runtime })) { error in
+                XCTAssertEqual((error as? NativeHostStartupFailure)?.stage, .hostSetup)
+            }
+            XCTAssertEqual(runtime.state, .stopped)
+            XCTAssertEqual(runtime.ownedResourceCount, 0)
+            XCTAssertNil(host.lifecycleRenderer)
+        }
+        let checkpoint = try XCTUnwrap(NativeStreetInitialCheckpoint(data: valid, contentID: 42, tick: 45))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withInitialCheckpoint(checkpoint)
+        let recovered = Application(layout: .testStreet, title: "Valid checkpoint", presentation: presentation,
+                                    decoration: nil, pointLight: nil)
+        _ = try recovered.startSession(device: device)
+        XCTAssertNotNil(recovered.lifecycleRenderer)
+        recovered.stopSession()
+        XCTAssertNil(recovered.lifecycleRenderer)
+    }
+
+    @MainActor
+    func testStreetCheckpointRejectsExplicitScene() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let bytes = try StreetSimulation().checkpoint(contentID: 42, tick: 0)
+        let checkpoint = try XCTUnwrap(NativeStreetInitialCheckpoint(data: bytes, contentID: 42, tick: 0))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withInitialCheckpoint(checkpoint)
+        let box = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0, 0.5, 0], size: [1, 1, 1],
+                                                      linearColor: [0.5, 0.5, 0.5]))
+        let snapshot = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 0, 0], boxes: [box]))
+        let scene = try XCTUnwrap(NativeStreetScene(meshTable: XCTUnwrap(SceneMeshResourceTable([])), snapshot: snapshot))
+        let runtime = EngineRuntime(configuration: .nativeLab)
+        let host = Application(layout: .testStreet, title: "Incompatible scene", presentation: presentation,
+                               decoration: nil, pointLight: nil, explicitScene: scene)
+        XCTAssertThrowsError(try host.startSession(device: device, runtimeFactory: { runtime })) { error in
+            XCTAssertEqual((error as? NativeHostStartupFailure)?.stage, .rendererCreation)
+        }
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertEqual(runtime.ownedResourceCount, 0)
+    }
+
+    @MainActor
     func testLegacyFunctionValueSignatureRemainsSourceCompatible() {
         let legacyEntryPoint: LegacyNativeStreetRun = NativeStreetApp.run
         _ = legacyEntryPoint
