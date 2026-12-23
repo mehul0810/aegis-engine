@@ -226,7 +226,8 @@ final class SnapshotInteractionLab {
     }
 
     static func run(drive: Bool, doors: Bool = false, adaptiveResolution: Bool = false,
-                    display: NativeReconstructedDisplay? = nil, device: (any MTLDevice)? = nil) throws {
+                    display: NativeReconstructedDisplay? = nil, device: (any MTLDevice)? = nil,
+                    livePressure: Bool = false) throws {
         let route: Route = try drive ? .drive(VehicleTrip(doors: doors)) : .box(InteractionSimulation())
         let scene = try drive ? VehicleTripScene(doors: doors) : nil
         let session = try SnapshotInteractionLab(route: route)
@@ -253,6 +254,16 @@ final class SnapshotInteractionLab {
         } else {
             controls = nil
         }
+        var pressureMonitor: NativeResourcePressureMonitor?
+        if livePressure {
+            guard let controls else { throw Failure.replayMismatch }
+            let monitor = try makeLivePressureMonitor(controls.sharedBudget)
+            guard controls.startPressureSampling(monitor, intervalNanoseconds: 1_000_000_000,
+                                                  maximumAgeNanoseconds: 3_000_000_000)
+            else { monitor.stop(); throw Failure.replayMismatch }
+            pressureMonitor = monitor
+        }
+        defer { controls?.stopPressureSampling(); pressureMonitor?.stop() }
         let provider: NativeSceneSnapshotProvider = { aspect, frame, elapsed in
             if !failed {
                 do {
@@ -293,6 +304,35 @@ final class SnapshotInteractionLab {
             presentNativeHostStartupFailure(failure)
             throw failure
         }
+    }
+
+    private static func makeLivePressureMonitor(_ ledger: ResourceResidencyBudget) throws -> NativeResourcePressureMonitor {
+        guard let threshold = ResourcePressurePolicy.ByteThresholds(lowWaterBytes: 512 << 20,
+                  warningBytes: 640 << 20, criticalBytes: 736 << 20),
+              let configuration = ResourcePressurePolicy.Configuration(budgetLimits: ledger.limits,
+                  engineEstimateThresholds: threshold, maximumOptionalAdmissionEstimatedBytes: 0,
+                  maximumResidencyReductionEstimatedBytes: 0, minimumRecoverySamples: 3,
+                  recoveryCooldownNanoseconds: 5_000_000_000, observesSystemPressure: true),
+              let monitor = NativeResourcePressureMonitor(budget: ledger, configuration: configuration)
+        else { throw Failure.replayMismatch }
+        return monitor
+    }
+
+    /// Start and stop the real monitor without creating a window or claiming presentation.
+    static func verifyLivePressureSetup() throws {
+        let cap = 768 << 20
+        guard let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
+              maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: cap,
+              maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: cap,
+              maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 32) else { throw Failure.replayMismatch }
+        let ledger = ResourceResidencyBudget(limits: limits)
+        guard let controls = NativeAdaptiveScene(rendererBudget: try HomeScene.limits().rendererBudget,
+              sharedBudget: ledger, budgetMilliseconds: 1000 / 60) else { throw Failure.replayMismatch }
+        let monitor = try makeLivePressureMonitor(ledger)
+        defer { controls.stopPressureSampling(); monitor.stop() }
+        guard controls.startPressureSampling(monitor, intervalNanoseconds: 1_000_000_000,
+                                              maximumAgeNanoseconds: 3_000_000_000) else { throw Failure.replayMismatch }
+        print("Live pressure setup accepted. No window, sampled pressure, or presentation verified.")
     }
 
     /// Exercise the same menu and fixed-step update as the window without synthesizing OS events.

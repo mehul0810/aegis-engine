@@ -761,6 +761,18 @@ Dock and other windows can still obstruct the view. This route starts at
 2560 × 1440 internal resolution and requests spatial reconstruction to
 3840 × 2160. The existing policy can change tiers or fall back to native.
 
+Append `--pressure-live` to the 4K command to sample host memory pressure
+once per second. The lab uses its 768 MiB shared ledger with 512, 640 and
+736 MiB low, warning and critical thresholds. Recovery requires three
+samples and a five-second cooldown. The monitor uses ledger and OS pressure
+signals, without device allocation readings. Until the first OS pressure
+event arrives, or if telemetry becomes stale, quality increases remain
+blocked. The initial quality tier is unchanged. Host shutdown cancels the
+sampler. This experimental mode does not establish physical performance.
+Run `aegis-demo --snapshot-interaction-lab --pressure-live-check` to
+validate shared-ledger setup without opening a window. This starts and stops
+the monitor and sampler without waiting for a pressure reading.
+
 The lab does not automatically record a physical run. A hidden view size
 and the offscreen tier checks provide no fresh-frame, sustained cadence
 or visual acceptance evidence. Follow the [physical capture protocol](physical-mac-performance-capture.md)
