@@ -8,11 +8,12 @@ import QuartzCore
 import MetalFX
 import XCTest
 
+private func waitForPressureSamplerSignal(_ semaphore: DispatchSemaphore) -> Bool {
+    semaphore.wait(timeout: .now() + 1) == .success
+}
+
 @MainActor
 final class NativeSnapshotWorkingSetTests: XCTestCase {
-    nonisolated private static func awaitSignal(_ semaphore: DispatchSemaphore) -> Bool {
-        semaphore.wait(timeout: .now() + 1) == .success
-    }
     func testPressureSamplerDrainsReadBeforeRestart() async throws {
         let cap = 1024
         let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
@@ -34,7 +35,7 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         defer { release.signal(); controls.stopPressureSampling(); monitor.stop() }
         XCTAssertTrue(controls.startPressureSampling(monitor, intervalNanoseconds: 100_000_000,
                                                       maximumAgeNanoseconds: 200_000_000))
-        let didEnter = await Task.detached { Self.awaitSignal(entered) }.value
+        let didEnter = await Task.detached { waitForPressureSamplerSignal(entered) }.value
         XCTAssertTrue(didEnter)
         controls.stopPressureSampling()
         XCTAssertFalse(controls.permitsIncrease(at: DispatchTime.now().uptimeNanoseconds))
