@@ -275,13 +275,15 @@ struct HomeBuilder {
         }
     }
 
-    mutating func box(_ finish: HomeFinish, _ center: HomePoint, _ size: HomePoint, solid: Bool = false, shade: Bool = false) {
+    mutating func box(_ finish: HomeFinish, _ center: HomePoint, _ size: HomePoint, solid: Bool = false,
+                      shade: Bool = false, localShade: Bool = false) {
         let block = HomeSolid(low: center-size*0.5,high: center+size*0.5)
         if solid { solids.append(block) }
         cameraBlocks.append(block)
         if shade {
             blockers.append(SceneSunBlocker(minimum: WorldPosition(meters: SIMD3<Double>(block.low))!,
-                                           maximum: WorldPosition(meters: SIMD3<Double>(block.high))!)!)
+                                           maximum: WorldPosition(meters: SIMD3<Double>(block.high))!,
+                                           occludesLocalLights: localShade)!)
         }
         // Repeat the timber in metric sections without wrapping the sampler
         // or introducing interior faces and duplicate collision boxes.

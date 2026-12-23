@@ -460,3 +460,32 @@ The entrance reset in `--residential-temporal-check`
 exercises this case with the scanned plant in front of the timber screen.
 A mismatch in HDR colour or depth before scaling fails the run even if the
 two final SDR images look the same.
+
+## Experimental local-light floor occlusion
+
+`aegis-demo --residential-lab --local-light-shadows` opts the existing two
+floor slabs into hard box visibility for snapshot point and spot lights. It
+uses the same boxes for sunlight and CPU bounce in both modes, adds no shadow
+proxies, and leaves the default house unchanged. The option cannot currently
+be combined with checkpoint recording or restoration. It does not shadow
+unrepresented walls, provide soft shadows or resolve indirect-light transport.
+
+The ordinary residential check compares night views on both floors, checks
+the unchanged box count and flag-off recovery, and removes the local direct and
+bounce lights for a no-light control. It saves paired local-shadow images when
+`AEGIS_WEATHER_EVIDENCE_DIR` is set. Run the separate paired timing with:
+
+```sh
+.build/release/aegis-demo --residential-check --local-light-shadows --4k
+```
+
+The timing includes the offscreen render and GPU readback. It is not a
+presentation or frame-rate measurement. On one M1 Max run based on engine
+revision `0b0255f822edf5134a02cf63a51bfd106e99d42e`, five warmups and 30
+alternating samples gave GPU p95 14.51 ms off and 18.55 ms on at 3840×2160.
+The result missed the frozen 20% relative ceiling, though it was below the
+33.34 ms absolute ceiling. It does not qualify the option for default use.
+The extra four 4K capture buffers add roughly 127 MiB outside the reported
+logical renderer resources. Matched images showed a darker upstairs bed and
+floor; without an independent lighting reference, this is not a visual-quality
+acceptance or proof that all light leakage is resolved.

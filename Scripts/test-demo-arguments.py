@@ -2151,6 +2151,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--unknown"],
                  ["--residential-front-frames", "extra"], ["--residential-temporal-check", "--4k"],
                  ["--residential-lab", "--record"], ["--residential-lab", "--restore", ""],
+                 ["--residential-lab", "--local-light-shadows", "--record", "unused"],
                  ["--residential-check", "--4k", "--4k"], ["--residential-lab", "--4k"],
                  ["--unexpected"]]
         for arguments in cases:

@@ -5,7 +5,7 @@ extension HomeBuilder {
         box(.paving, [0, -0.12, 0], [16.2, 0.24, 10.2])
         for floor: Float in [3.4, 6.8] {
             // Leave x 6...7.6, z -3...3 open for the separate flight.
-            box(.oak, [-1, floor - 0.1, 0], [14, 0.2, 10], shade: true)
+            box(.oak, [-1, floor - 0.1, 0], [14, 0.2, 10], shade: true, localShade: true)
             box(.oak, [7.8, floor - 0.1, 0], [0.4, 0.2, 10])
             for end: Float in [-4, 4] {
                 box(.oak, [6.8, floor - 0.1, end], [1.6, 0.2, 2])

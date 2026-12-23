@@ -147,7 +147,7 @@ extension HomeScene {
         print("Home route passed: doors, greeting, swim, return, checkpoint, garden, both flights up/down, controls, focus.")
     }
 
-    func verify(uhd: Bool, frontMovie: Bool = false) async throws {
+    func verify(uhd: Bool, frontMovie: Bool = false, measureLocalShadows: Bool = false) async throws {
         if !frontMovie {
             for surface in HomeSurface.allCases {
                 var damaged = try surface.load()
@@ -168,6 +168,8 @@ extension HomeScene {
             residencyBudget: limits.targetBudget)
         let readback = try WeatherReadback(device: renderer.device,width: width,height: height)
         let id = SnapshotLabScene.viewID
+        var timedGPU: [Double] = []
+        var recordGPU = false
         func render(shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
                     indirect: Bool = true, floorReturns: Bool = true, deckSky: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false,
                     grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true, vehicleGlass: Bool = true, cabin: Bool = true, expression: Bool = true) throws -> Data {
@@ -179,7 +181,14 @@ extension HomeScene {
             let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[id],
                                                         fallback: MTLClearColorMake(0,0,0,1))
             _ = try renderer.encode(snapshot: scene, viewIdentifier: id, renderTargets: targets,pass: pass,frame: frame)
-            return try readback.finish(frame,texture: targets.colorTexture)
+            let pixels = try readback.finish(frame,texture: targets.colorTexture)
+            if recordGPU {
+                guard frame.gpuStartTime > 0, frame.gpuEndTime > frame.gpuStartTime else {
+                    throw HomeCheckError.failed("local-shadow GPU timing")
+                }
+                timedGPU.append((frame.gpuEndTime - frame.gpuStartTime) * 1000)
+            }
+            return pixels
         }
         if frontMovie {
             // No desktop capture. Emit only game pixels, one bounded camera pass.
@@ -228,6 +237,65 @@ extension HomeScene {
         walk.state.yaw = -2.46
         let suite = try render()
         captures.append(("suite",suite))
+        // Compare only local visibility. Sun shadows and CPU bounce retain the
+        // same boxes on both sides of this control.
+        let savedState = walk.state
+        walk.state.weather = 2
+        for (name, position, yaw) in [("ground", HomePoint(0, 0, 0), Float(0)),
+                                      ("upper", HomePoint(-2.13, 3.4, -3.76), Float(-2.46))] {
+            walk.state.player = position
+            walk.state.yaw = yaw
+            walk.state.pitch = -0.21
+            localLightShadows = false
+            guard let off = snapshot(16/9, 1), off.sunBlockers.count <= SceneSunBlocker.maximumCount,
+                  off.sunBlockers.allSatisfy({ !$0.occludesLocalLights }) else {
+                throw HomeCheckError.failed("local-shadow default")
+            }
+            let before = try render()
+            localLightShadows = true
+            guard let on = snapshot(16/9, 2), on.sunBlockers.count == off.sunBlockers.count,
+                  on.sunBlockers.filter(\.occludesLocalLights).count == 2 else {
+                throw HomeCheckError.failed("local-shadow box budget")
+            }
+            let after = try render()
+            guard after != before else { throw HomeCheckError.failed("local-shadow control \(name)") }
+            walk.state.lamps = false
+            let noLamp = try render(indirect: false, deckSky: false)
+            localLightShadows = false
+            guard try render(indirect: false, deckSky: false) == noLamp else {
+                throw HomeCheckError.failed("local-shadow no-light control \(name)")
+            }
+            walk.state.lamps = true
+            guard try render() == before else { throw HomeCheckError.failed("local-shadow recovery \(name)") }
+            captures.append(("local-shadow-\(name)-off", before))
+            captures.append(("local-shadow-\(name)-on", after))
+        }
+        if measureLocalShadows {
+            walk.state.player = [0, 0, 0]
+            walk.state.yaw = 0
+            walk.state.pitch = -0.21
+            var offGPU: [Double] = [], onGPU: [Double] = []
+            for iteration in 0..<35 {
+                let order = iteration.isMultiple(of: 2) ? [false, true] : [true, false]
+                for enabled in order {
+                    localLightShadows = enabled
+                    recordGPU = iteration >= 5
+                    timedGPU.removeAll(keepingCapacity: true)
+                    _ = try render()
+                    if recordGPU {
+                        guard let time = timedGPU.first else { throw HomeCheckError.failed("local-shadow timing") }
+                        if enabled { onGPU.append(time) } else { offGPU.append(time) }
+                    }
+                }
+            }
+            recordGPU = false
+            localLightShadows = false
+            guard let offStats = FrameStatistics(milliseconds: offGPU),
+                  let onStats = FrameStatistics(milliseconds: onGPU) else { throw HomeCheckError.failed("local-shadow statistics") }
+            let budgetPassed = onStats.p95Milliseconds <= 33.34 && onStats.p95Milliseconds <= offStats.p95Milliseconds * 1.2
+            print("House local-shadow offscreen \(width)x\(height) warmup=5 samples=30 GPU including readback p95 ms off=\(offStats.p95Milliseconds) on=\(onStats.p95Milliseconds) diagnostic=\(budgetPassed ? "within-budget" : "over-budget")")
+        }
+        walk.state = savedState
         walk.state.lamps = false
         guard try render() != suite else { throw HomeCheckError.failed("reading lights") }
         walk.state = HomeState()

@@ -10,6 +10,7 @@ final class HomeScene {
     typealias ID = SceneRenderIdentifier
     var meshes = [SceneRenderMesh]()
     let walk: HomeWalk
+    var localLightShadows = false
     private let surroundings, vault, shell, front, left, right: [ID]
     private let broadleaf: ID
     private let understory: [ID]
@@ -36,7 +37,7 @@ final class HomeScene {
                      maximum: WorldPosition(meters: [x.1,x.2+2.71,5.045])!,
                      absorption: 0.24,upper: [0.46,0.67,0.88],lower: [0.12,0.19,0.09])!
     }
-    private let blockers: [SceneSunBlocker]
+    private let blockers, localBlockers: [SceneSunBlocker]
     private let solids: [HomeSolid]
 
     init() throws {
@@ -63,7 +64,10 @@ final class HomeScene {
             HomeSolid(low: [x-0.14,0,z-0.14], high: [x+0.14,height,z+0.14])
         }
         let vehicle = Self.vehicle
-        blockers = house.blockers
+        localBlockers = house.blockers
+        blockers = house.blockers.map {
+            SceneSunBlocker(minimum: $0.minimum, maximum: $0.maximum, visibilityMask: $0.visibilityMask)!
+        }
         solids = house.cameraBlocks + garden.cameraBlocks + trunks + [vehicle] + pots + Self.panes.map {
             HomeSolid(low: HomePoint($0.minimum.meters), high: HomePoint($0.maximum.meters))
         }
@@ -393,7 +397,9 @@ final class HomeScene {
         let field = SceneRainVolume(minimum: WorldPosition(meters: [-10,0,-15])!,
             maximum: WorldPosition(meters: [10,8,-7.1])!, phase: Float(tick%30)/30,
             intensity: 0.92, streaks: 2048, driftMeters: [0.72,-0.14])
-        var shadowsForView = blockers
+        // Keep the established route unchanged unless the local-shadow option
+        // is explicitly enabled. Both paths use the same boxes for sun and bounce.
+        var shadowsForView = localLightShadows ? localBlockers : blockers
         func cast(_ position: HomePoint) {
             let low = position + HomePoint(-0.16,0.03,-0.13)
             let high = position + HomePoint(0.16,1.53,0.13)
@@ -439,10 +445,11 @@ final class HomeScene {
     }
 
     static func run(_ arguments: [String]) throws {
-        guard arguments.isEmpty || (arguments.count == 2 && ["--record","--restore"].contains(arguments[0])
+        guard arguments.isEmpty || arguments == ["--local-light-shadows"] || (arguments.count == 2 && ["--record","--restore"].contains(arguments[0])
             && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
         let scene = try HomeScene()
-        let directory = arguments.last.map { URL(fileURLWithPath: $0,isDirectory: true) }
+        scene.localLightShadows = arguments == ["--local-light-shadows"]
+        let directory = arguments.count == 2 ? arguments.last.map { URL(fileURLWithPath: $0,isDirectory: true) } : nil
         if let directory, arguments.first == "--restore" {
             try scene.walk.restore(from: CheckpointStore(directory: directory))
         }
