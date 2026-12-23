@@ -478,3 +478,33 @@ sampling, actual display-mode capture, private route replay, physical captures
 on either Mac, and the three-run report remain separate gates. No physical
 4K/60, reconstructed 4K/30, quality-floor, or failure-threshold result is
 established by this adapter or its synthetic tests.
+
+### Timing diagnostics in the adaptive snapshot host
+
+Create one `NativeAdaptiveScene` with the `reconstructed4K` profile per
+view and route. Before warmup, call
+`beginReconstructedCapture(metadata:routeStartHostTime:maximumRequests:)`
+on those controls. Retain the returned session. Pass the same controls to
+`NativeSceneSnapshotApp.runReportingStartupFailure`. Use the actual
+`CACurrentMediaTime()` at route start, exact source and workload identities,
+and the physical M1 Max 32 GB profile only on that hardware. Metadata is a
+caller declaration. The session cannot authenticate the device. Declare
+the first **measured** internal size in the target. The 60-second warmup
+can change the starting tier. Use 60 FPS and reconstructed 3840×2160
+output. The method recorded by this path is `metalfx-spatial`.
+
+Supply the route's stable frame ID in each snapshot. The host timestamps
+CPU work from draw entry through submit and associates the actual
+resolution decision with its GPU completion and drawable token. From
+seconds 60 through 240 a fallback, undeclared first tier, invalid dwell
+or mismatched drawable invalidates evidence. A transient drawable resize
+counts as a segment break even when the next frame has the expected size.
+Record other interruptions using the session's `recordSegmentBreak()`.
+
+After the measurement window, await `finishReconstructedCapture()` on the
+controls. A nil result with a session attached means the five-second drain
+timed out. Preserve the timeout and call `finish()` on the retained session
+for diagnostic closeout. Inspect the finalized report and pass its
+`ledgerJSONL` to the existing producer. This adapter collects timings only.
+It leaves `missingVisualSamples` for presented tiers until the separate
+paired pixel readback path exists. A timing-only report cannot qualify.

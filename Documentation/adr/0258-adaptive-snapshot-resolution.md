@@ -110,3 +110,19 @@ break the reconstructed sequence. A new sequence cannot repair an
 invalid capture. The collector independently checks its own recorded
 times and limits. Neither a submitted decision nor a completed command
 establishes that the display presented a frame.
+
+## Timing a reconstructed snapshot route
+
+For #130 and #93, use the existing v2 collector, admission gate and Metal
+bridge. The snapshot host reserves the render and its presentation token
+before calling present. The drawable handler supplies presentedTime. The
+command completion handler supplies this command's GPU interval and the
+callback's monotonic route time. The policy's previous GPU sample belongs
+to a different command. Never copy it into the current frame.
+
+Register GPU completion after the snapshot frame commits. Registration
+remains open across submission so finalization cannot seal a half-installed
+observation. A rejected submission settles both reservations and remains
+a drop. Diagnostics admission cannot veto rendering. Missing or zero
+presented times remain missing. Offscreen draws have no drawable and
+produce no presentation requests.

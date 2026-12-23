@@ -1,6 +1,7 @@
 import AegisCore
 import AegisMetal
 import Metal
+import Dispatch
 
 /// Game-owned controls for one generic snapshot host. Changes made inside the
 /// snapshot provider apply to that frame. The AppKit overlay stays at display scale.
@@ -14,6 +15,28 @@ public final class NativeAdaptiveScene {
     public let sharedBudget: ResourceResidencyBudget
     private let policy: AdaptiveResolution
     private var cut = true
+    private(set) var capture: NativeFrameDiagnosticCaptureSession?
+
+    /// Attach one v2 timing diagnostic to this view before the measured route.
+    /// Supply the route origin in CACurrentMediaTime seconds and actual build
+    /// and host metadata. Declare the expected first measured tier, which may
+    /// differ from the startup tier after warmup.
+    /// This does not collect visual samples or verify the hardware declarations.
+    public func beginReconstructedCapture(metadata: NativeFrameDiagnosticCaptureSession.Metadata,
+                                          routeStartHostTime: Double,
+                                          maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests)
+        throws -> NativeFrameDiagnosticCaptureSession {
+        guard capture == nil, case .reconstructed4K = policy.profile,
+              metadata.evidenceScope == .physical, metadata.hostProfile == .m1Max32GB,
+              NativeFrameDiagnosticCollector.InternalTier.adaptiveM1MaxTiers.contains(where: {
+                  $0.width == metadata.target.internalWidth && $0.height == metadata.target.internalHeight
+              })
+        else { throw NativeFrameDiagnosticCaptureSession.InitializationError.invalidMetadataOrLimits }
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: routeStartHostTime,
+                                                               maximumRequests: maximumRequests, adaptive: true)
+        capture = session
+        return session
+    }
 
     public convenience init?(rendererBudget: SceneSnapshotRendererBudget, sharedBudget: ResourceResidencyBudget,
                  budgetMilliseconds: Double, maximumFramesInFlight: Int = 2,
@@ -33,6 +56,15 @@ public final class NativeAdaptiveScene {
         self.sharedBudget = sharedBudget
         self.maximumFramesInFlight = maximumFramesInFlight
         self.policy = policy
+    }
+
+    /// Close admission and drain asynchronously for at most five seconds.
+    /// Nil means absent or timed out. On timeout, finish the retained session
+    /// to inspect missing callbacks. The recorder never supplies their times.
+    public func finishReconstructedCapture() async -> NativeFrameDiagnosticCaptureSession.FinalizationResult? {
+        guard let capture else { return nil }
+        let seconds = NativeFrameDiagnosticCollector.AdaptiveCapturePolicy.maximumVisualSampleDrainSeconds
+        return await capture.finishAfterCallbacks(by: .now() + seconds)
     }
 
     /// Discard feedback on the next accepted submission. A skipped frame keeps the request.

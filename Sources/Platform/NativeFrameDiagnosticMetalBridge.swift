@@ -78,10 +78,12 @@ final class NativeFrameDiagnosticMetalBridge: @unchecked Sendable {
     /// Deterministic seam for synthetic callback fixtures and route-owned adapters.
     func recordGPUCompletion(status: MTLCommandBufferStatus, startSeconds: CFTimeInterval,
                              endSeconds: CFTimeInterval,
-                             for frame: NativeFrameDiagnosticCollector.FrameIdentity) -> GPUOutcome {
+                             for frame: NativeFrameDiagnosticCollector.FrameIdentity,
+                             completedAtHostTime: CFTimeInterval? = nil) -> GPUOutcome {
         defer { callbackAdmission?.settleGPU(frame) }
         return Self.recordGPUCompletion(status: status, startSeconds: startSeconds, endSeconds: endSeconds,
-                                        frame: frame, collector: collector)
+                                        frame: frame, collector: collector,
+                                        completedAtRouteSeconds: completedAtHostTime.map { $0 - routeStartHostTime })
     }
 
     private static func recordPresentationTime(
@@ -118,7 +120,8 @@ final class NativeFrameDiagnosticMetalBridge: @unchecked Sendable {
         startSeconds: CFTimeInterval,
         endSeconds: CFTimeInterval,
         frame: NativeFrameDiagnosticCollector.FrameIdentity,
-        collector: NativeFrameDiagnosticCollector
+        collector: NativeFrameDiagnosticCollector,
+        completedAtRouteSeconds: Double?
     ) -> GPUOutcome {
         guard status == .completed else {
             return .rejected(.commandBufferFailed)
@@ -128,7 +131,8 @@ final class NativeFrameDiagnosticMetalBridge: @unchecked Sendable {
             _ = collector.recordGPUCompletion(for: frame, startSeconds: startSeconds, endSeconds: endSeconds)
             return .rejected(.invalidTiming)
         }
-        guard collector.recordGPUCompletion(for: frame, startSeconds: startSeconds, endSeconds: endSeconds) else {
+        guard collector.recordGPUCompletion(for: frame, startSeconds: startSeconds, endSeconds: endSeconds,
+                                            completedAtRouteSeconds: completedAtRouteSeconds) else {
             return .rejected(.collectorRejected)
         }
         return .recorded

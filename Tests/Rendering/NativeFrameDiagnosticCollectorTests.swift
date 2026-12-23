@@ -1,5 +1,5 @@
 import AegisCore
-import AegisMetal
+@testable import AegisMetal
 @testable import AegisPlatform
 import AppKit
 import CryptoKit
@@ -10,6 +10,150 @@ import QuartzCore
 import XCTest
 
 final class NativeFrameDiagnosticCollectorTests: XCTestCase {
+    private func snapshotSession() throws -> NativeFrameDiagnosticCaptureSession {
+        let base = sessionMetadata()
+        return try NativeFrameDiagnosticCaptureSession(metadata: .init(
+            evidenceScope: .synthetic, hostProfile: .synthetic, source: base.source,
+            hardwareReportSHA256: base.hardwareReportSHA256, routeSHA256: base.routeSHA256,
+            workloadSHA256: base.workloadSHA256, target: .init(targetFPS: 60, outputMode: .reconstructed,
+                internalWidth: 2560, internalHeight: 1440, outputWidth: 3840, outputHeight: 2160)),
+            routeStartHostTime: 1000, maximumRequests: 4, adaptive: true)
+    }
+
+    private func snapshotRequest(_ session: NativeFrameDiagnosticCaptureSession, _ id: UInt64, _ time: Double,
+                                 _ tier: AdaptiveResolution.Tier, mode: AdaptiveSceneResolution.Mode = .spatial,
+                                 drawable: SIMD2<Int> = SIMD2(3840, 2160))
+        -> NativeFrameDiagnosticCaptureSession.SnapshotObservation? {
+        session.beginSnapshot(routeFrameID: id, decision: .init(input: tier.size, output: SIMD2(3840, 2160),
+            mode: mode, previousGPUTimeMS: 99), drawableSize: drawable, cpuStart: time - 0.001, requestedAt: time)
+    }
+
+    @MainActor
+    func testSnapshotCaptureConfigurationAndEmptyDrain() async throws {
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: 1024, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: 1024, maximumTotalLogicalBytes: 1024, maximumLiveLeaseCount: 1)))
+        let controls = try XCTUnwrap(NativeAdaptiveScene(rendererBudget: .standard, sharedBudget: ledger,
+            budgetMilliseconds: 16, profile: .reconstructed4K(initial: .balanced)))
+        let automatic = try XCTUnwrap(NativeAdaptiveScene(rendererBudget: .standard, sharedBudget: ledger,
+                                                          budgetMilliseconds: 16))
+        let base = sessionMetadata()
+        func metadata(_ width: Int) -> NativeFrameDiagnosticCaptureSession.Metadata {
+            .init(evidenceScope: .physical, hostProfile: .m1Max32GB, source: base.source,
+                hardwareReportSHA256: base.hardwareReportSHA256, routeSHA256: base.routeSHA256,
+                workloadSHA256: base.workloadSHA256, target: .init(targetFPS: 60, outputMode: .reconstructed,
+                    internalWidth: width, internalHeight: 1440, outputWidth: 3840, outputHeight: 2160))
+        }
+        XCTAssertThrowsError(try automatic.beginReconstructedCapture(metadata: metadata(2560), routeStartHostTime: 1))
+        XCTAssertThrowsError(try controls.beginReconstructedCapture(metadata: base, routeStartHostTime: 1))
+        XCTAssertThrowsError(try controls.beginReconstructedCapture(metadata: metadata(2880), routeStartHostTime: 1))
+        let session = try controls.beginReconstructedCapture(metadata: metadata(2560), routeStartHostTime: 1,
+                                                              maximumRequests: 4)
+        XCTAssertThrowsError(try controls.beginReconstructedCapture(metadata: metadata(2560), routeStartHostTime: 1))
+        XCTAssertTrue(controls.capture === session)
+        let result = await controls.finishReconstructedCapture()
+        let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
+        XCTAssertEqual(report.renderedFrames, 0)
+        XCTAssertFalse(report.captureEvidenceComplete)
+    }
+
+    func testSnapshotRejectsUnmeasuredCPUStart() throws {
+        let session = try snapshotSession()
+        let output = SIMD2(3840, 2160)
+        for start in [0.0, 1061.0] {
+            XCTAssertNil(session.beginSnapshot(routeFrameID: 1, decision: .init(input: SIMD2(2560, 1440),
+                output: output, mode: .spatial, previousGPUTimeMS: nil), drawableSize: output,
+                cpuStart: start, requestedAt: 1060))
+        }
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        XCTAssertEqual(report.droppedSubmissions, 2)
+        XCTAssertEqual(report.invalidPairs, 2)
+    }
+
+    func testSnapshotJoinsOutOfOrderCallbacksAndRequiresVisualEvidence() throws {
+        let session = try snapshotSession()
+        XCTAssertNil(snapshotRequest(session, 0, 1059, .balanced))
+        let frames = try [XCTUnwrap(snapshotRequest(session, 101, 1060, .quality)),
+                          XCTUnwrap(snapshotRequest(session, 102, 1061, .quality)),
+                          XCTUnwrap(snapshotRequest(session, 103, 1065, .balanced)),
+                          XCTUnwrap(snapshotRequest(session, 104, 1239.9, .quality))]
+        let times = [1060.0, 1061, 1065, 1239.9]
+        for (index, observation) in frames.enumerated() {
+            observation.finish(committedAt: times[index] + 0.001, handlerInstalled: true)
+        }
+        for (index, observation) in frames.enumerated().reversed() {
+            XCTAssertEqual(session.bridge.recordPresentationTime(times[index] + 0.03,
+                for: observation.receipt.presentationToken), .recorded)
+            observation.complete(.completed, start: times[index], end: times[index] + 0.005, at: times[index] + 0.01)
+        }
+        XCTAssertNil(snapshotRequest(session, 105, 1241, .balanced))
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        XCTAssertEqual(report.callbacksReceived, 4)
+        XCTAssertEqual(report.missingGPUCompletions, 0)
+        XCTAssertEqual(report.invalidPairs, 0)
+        XCTAssertEqual(report.droppedEvents, 0)
+        XCTAssertEqual(report.missingVisualSamples, 2)
+        XCTAssertFalse(report.captureEvidenceComplete)
+        let ledger = try XCTUnwrap(report.ledgerJSONL)
+        let rows = try jsonLines(ledger).filter { $0["type"] as? String == "render" }
+        XCTAssertEqual(rows.compactMap { $0["routeFrameId"] as? String }, ["route-101", "route-102", "route-103", "route-104"])
+        XCTAssertEqual(rows.compactMap { $0["transitionReason"] as? String },
+                       ["initial", "reduceInternalResolution", "restoreInternalResolution"])
+        XCTAssertEqual(rows.compactMap { $0["internalWidth"] as? Int }, [2560, 2560, 1920, 2560])
+        XCTAssertTrue(rows.allSatisfy { $0["reconstructionMethod"] as? String == "metalfx-spatial" })
+        for (index, row) in rows.enumerated() {
+            XCTAssertEqual(try XCTUnwrap(row["gpuCompletedAtRouteSeconds"] as? Double),
+                           times[index] + 0.01 - 1000, accuracy: 0.000001)
+        }
+        let produced = try runLedger(ledger)
+        XCTAssertEqual(produced.exitCode, 2)
+        let diagnostics = try XCTUnwrap(produced.evidence["diagnostics"] as? [[String: Any]])
+        XCTAssertTrue(diagnostics.contains { $0["code"] as? String == "visual_sample_missing_for_presented_tier" })
+    }
+
+    func testSnapshotMeasuredTierAfterWarmupAndTransientResize() async throws {
+        let session = try snapshotSession()
+        let other = CGSize(width: 2560, height: 1440)
+        session.recordReplayDrawableSize(other, atHostTime: 1059)
+        XCTAssertNil(snapshotRequest(session, 1, 1059, .balanced))
+        XCTAssertNil(snapshotRequest(session, 2, 1060, .balanced))
+        let frame = try XCTUnwrap(snapshotRequest(session, 3, 1061, .quality))
+        frame.complete(.completed, start: 1061, end: 1061.005, at: 1061.01)
+        XCTAssertEqual(session.bridge.recordPresentationTime(1061.02, for: frame.receipt.presentationToken), .recorded)
+        frame.finish(committedAt: 1061.001, handlerInstalled: true)
+        session.recordReplayDrawableSize(other, atHostTime: 1062)
+        session.recordReplayDrawableSize(CGSize(width: 3840, height: 2160), atHostTime: 1063)
+        let result = await session.finishAfterCallbacks(by: .now() + 1)
+        let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
+        XCTAssertEqual(report.segmentBreaks, 1)
+        XCTAssertEqual(report.droppedSubmissions, 1)
+        XCTAssertEqual(report.renderedFrames, 1)
+        XCTAssertFalse(report.captureEvidenceComplete)
+    }
+
+    func testSnapshotRejectsFallbackEarlySwitchAndAbort() throws {
+        let session = try snapshotSession()
+        let first = try XCTUnwrap(snapshotRequest(session, 1, 1060, .quality))
+        first.finish(committedAt: 1060.001, handlerInstalled: true)
+        first.complete(.error, start: 0, end: 0, at: 1060.002)
+        XCTAssertEqual(session.bridge.recordPresentationTime(0, for: first.receipt.presentationToken),
+                       .rejected(.drawableNotPresentedOrDropped))
+        XCTAssertNil(snapshotRequest(session, 2, 1064.99, .balanced))
+        XCTAssertNil(snapshotRequest(session, 3, 1065, .quality, mode: .denied))
+        XCTAssertNil(snapshotRequest(session, 4, 1066, .balanced, drawable: SIMD2(1280, 720)))
+        let aborted = try XCTUnwrap(snapshotRequest(session, 5, 1067, .balanced))
+        aborted.finish(committedAt: nil, handlerInstalled: false)
+        let report = try XCTUnwrap(finalizedReport(session.finish(by: .now())))
+        XCTAssertFalse(report.captureEvidenceComplete)
+        // Three refusals plus the explicitly aborted reservation.
+        XCTAssertEqual(report.droppedSubmissions, 4)
+        XCTAssertEqual(report.renderedFrames, 1)
+        XCTAssertEqual(report.callbacksReceived, 0)
+        XCTAssertGreaterThan(report.missingGPUCompletions, 0)
+        XCTAssertGreaterThan(report.missingPresentationCallbacks, 0)
+    }
+
     func testFreshFramesRepeatAndDisorderedActualCallbacksReachLedgerCLI() throws {
         let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
         let first = try XCTUnwrap(render(collector, routeFrameID: 1, elapsed: 60.0,

@@ -395,7 +395,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                            drawableWidth: Int, drawableHeight: Int,
                            internalPixelSHA256: String?, outputPixelSHA256: String?,
                            internalTierID: String? = nil, transitionReason: TierTransitionReason? = nil,
-                           outputMode: OutputMode? = nil, reconstructionMethod: String? = nil) -> RenderReceipt? {
+                           outputMode: OutputMode? = nil, reconstructionMethod: String? = nil,
+                           deriveSnapshotTier: Bool = false) -> RenderReceipt? {
         guard admissionGate.enter() else { return nil }
         defer { admissionGate.leave() }
         guard lock.try() else {
@@ -421,6 +422,21 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             OSAtomicIncrement64Barrier(&invalidPairCount)
             noteDrop(submission: true)
             return nil
+        }
+        // Only the snapshot adapter derives a transition. Explicit event streams
+        // must still supply the exact tier and reason themselves.
+        var internalTierID = internalTierID
+        var transitionReason = transitionReason
+        if deriveSnapshotTier, let policy = metadata.adaptiveCapturePolicy,
+           let tier = policy.internalTiers.first(where: { $0.width == internalWidth && $0.height == internalHeight }) {
+            internalTierID = tier.id
+            if let previous = frames.last {
+                if previous.internalTierID != tier.id {
+                    transitionReason = tier.qualityRank == 0 ? .reduceInternalResolution : .restoreInternalResolution
+                }
+            } else if tier.width == metadata.target.internalWidth && tier.height == metadata.target.internalHeight {
+                transitionReason = .initial
+            }
         }
         guard Self.validFrameContract(metadata: metadata, elapsedSeconds: elapsedSeconds,
                                       internalPixelSHA256: internalPixelSHA256,

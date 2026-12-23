@@ -1,3 +1,4 @@
+import AegisMetal
 import Foundation
 import Dispatch
 import Metal
@@ -323,7 +324,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             self.target = target
         }
 
-        fileprivate var collectorValue: NativeFrameDiagnosticCollector.Metadata {
+        fileprivate func collectorValue(adaptive: Bool) -> NativeFrameDiagnosticCollector.Metadata {
             let scope: NativeFrameDiagnosticCollector.EvidenceScope = switch evidenceScope {
             case .synthetic: .synthetic
             case .physical: .physical
@@ -345,7 +346,9 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                          workloadSHA256: workloadSHA256,
                          target: .init(targetFPS: target.targetFPS, outputMode: mode,
                                        internalWidth: target.internalWidth, internalHeight: target.internalHeight,
-                                       outputWidth: target.outputWidth, outputHeight: target.outputHeight))
+                                       outputWidth: target.outputWidth, outputHeight: target.outputHeight),
+                         adaptiveCapturePolicy: adaptive ? .init(reconstructionMethod: snapshotMethod,
+                             internalTiers: NativeFrameDiagnosticCollector.InternalTier.adaptiveM1MaxTiers) : nil)
         }
     }
 
@@ -550,6 +553,8 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         public var presentationRequests: Int { value.presentationRequests }
         public var callbacksReceived: Int { value.callbacksReceived }
         public var missingGPUCompletions: Int { value.missingGPUCompletions }
+        public var missingVisualSamples: Int { value.missingVisualSamples }
+        public var invalidVisualSamples: Int { value.invalidVisualSamples }
         public var missingPixelDigests: Int { value.missingPixelDigests }
         public var missingPresentationCallbacks: Int { value.missingPresentationCallbacks }
         public var invalidFrameRecords: Int { value.invalidFrameRecords }
@@ -608,14 +613,22 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
 
     /// Starts an opt-in route capture. The owner must supply the same host-time domain used by
     /// its route timestamps and `CAMetalDrawable.presentedTime`.
-    public init(metadata: Metadata, routeStartHostTime: CFTimeInterval,
+    public convenience init(metadata: Metadata, routeStartHostTime: CFTimeInterval,
                 maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests) throws {
+        try self.init(metadata: metadata, routeStartHostTime: routeStartHostTime,
+                      maximumRequests: maximumRequests, adaptive: false)
+    }
+
+    private static let snapshotMethod = "metalfx-spatial"
+
+    init(metadata: Metadata, routeStartHostTime: CFTimeInterval, maximumRequests: Int,
+         adaptive: Bool) throws {
         guard routeStartHostTime.isFinite, routeStartHostTime > 0 else {
             throw InitializationError.invalidRouteStartHostTime
         }
         do {
             let collector = try NativeFrameDiagnosticCollector(
-                metadata: metadata.collectorValue,
+                metadata: metadata.collectorValue(adaptive: adaptive),
                 limits: .init(maximumRequests: maximumRequests)
             )
             let admission = NativeFrameDiagnosticCallbackAdmission(maximumRequests: maximumRequests)
@@ -628,6 +641,54 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         }
         self.routeStartHostTime = routeStartHostTime
         replayTarget = metadata.target
+    }
+
+    // Keep the registration open across present and submit. The renderer only
+    // permits GPU completion handlers after commit, even for fast completions.
+    struct SnapshotObservation: Sendable {
+        let session: NativeFrameDiagnosticCaptureSession
+        let receipt: NativeFrameDiagnosticCollector.RenderReceipt
+
+        func observe(_ drawable: any CAMetalDrawable) {
+            session.bridge.observePresentation(on: drawable, for: receipt.presentationToken)
+        }
+
+        func complete(_ status: MTLCommandBufferStatus, start: Double, end: Double, at now: Double) {
+            _ = session.bridge.recordGPUCompletion(status: status, startSeconds: start, endSeconds: end,
+                                                    for: receipt.frame, completedAtHostTime: now)
+        }
+
+        func finish(committedAt: Double?, handlerInstalled: Bool) {
+            let admission = session.callbackAdmission
+            defer { admission.finishRegistration() }
+            if !handlerInstalled { admission.settleGPU(receipt.frame) }
+            if committedAt == nil { admission.settlePresentation(receipt.presentationToken) }
+            _ = session.collector.resolveFreshRender(receipt.frame,
+                outcome: committedAt.map { .committed(cpuEndSeconds: $0) } ?? .aborted)
+        }
+    }
+
+    func beginSnapshot(routeFrameID: UInt64, decision: AdaptiveSceneResolution.Decision,
+                       drawableSize: SIMD2<Int>, cpuStart: Double, requestedAt: Double) -> SnapshotObservation? {
+        let elapsed = requestedAt - routeStartHostTime
+        guard NativeFrameDiagnosticCollector.validRouteTime(elapsed),
+              callbackAdmission.beginRecord() else { return nil }
+        let receipt = collector.recordFreshRender(routeFrameID: routeFrameID, elapsedSeconds: elapsed,
+            cpuStartSeconds: cpuStart > 0 && cpuStart <= requestedAt ? cpuStart : .nan, cpuEndSeconds: nil,
+            internalWidth: decision.input.x, internalHeight: decision.input.y,
+            outputWidth: decision.output.x, outputHeight: decision.output.y,
+            drawableWidth: drawableSize.x, drawableHeight: drawableSize.y,
+            internalPixelSHA256: nil, outputPixelSHA256: nil,
+            outputMode: decision.mode == .spatial ? .reconstructed : .native,
+            reconstructionMethod: Self.snapshotMethod, deriveSnapshotTier: true)
+        callbackAdmission.finishFreshRecord(receipt)
+        guard let receipt else { return nil }
+        guard callbackAdmission.reserveFreshCallbacks(frame: receipt.frame,
+            presentation: receipt.presentationToken) == .registered else {
+            _ = resolveFreshFrame(RenderReceipt(value: receipt), outcome: .aborted)
+            return nil
+        }
+        return SnapshotObservation(session: self, receipt: receipt)
     }
 
     /// Records only values supplied by the route. Missing dimensions or pixel digests remain

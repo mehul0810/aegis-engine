@@ -598,6 +598,7 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
 
     var cadenceController: NativeCadenceController?
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        adaptive?.controls.capture?.recordReplayDrawableSize(size, atHostTime: CACurrentMediaTime())
         cadenceController?.drawableResized()
     }
 
@@ -606,7 +607,8 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         cadenceController?.apply(to: view)
         let load = cadenceController?.window
-        let drawStart = load == nil ? 0 : CACurrentMediaTime()
+        // The provider can attach capture during this very draw.
+        let drawStart = load == nil && adaptive == nil ? 0 : CACurrentMediaTime()
         guard let drawable = view.currentDrawable else { return }
         draw(output: drawable.texture, drawable: drawable, load: load, drawStart: drawStart)
     }
@@ -666,17 +668,29 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
                                                  renderTargets: targets, pass: pass, frame: frame)
                 try renderer.encodeResolve(renderTargets: targets, to: output, frame: frame)
             }
+            var observation: NativeFrameDiagnosticCaptureSession.SnapshotObservation?
+            var committedAt: Double?
+            var handlerInstalled = false
+            defer { observation?.finish(committedAt: committedAt, handlerInstalled: handlerInstalled) }
             if let drawable {
+                if let decision, let capture = adaptive?.controls.capture {
+                    observation = capture.beginSnapshot(routeFrameID: snapshot.frameIdentifier, decision: decision,
+                        drawableSize: SIMD2(drawable.texture.width, drawable.texture.height),
+                        cpuStart: drawStart, requestedAt: CACurrentMediaTime())
+                    observation?.observe(drawable)
+                }
                 if let load { drawable.addPresentedHandler { load.presented(at: $0.presentedTime) } }
                 try frame.present(drawable)
             }
             guard try submissions.submit(ticket, committing: { try frame.submit() }) else { return }
+            if observation != nil { committedAt = CACurrentMediaTime() }
             submitted = true
             if let decision { adaptive?.controls.submitted(decision) }
             // Register after submission. This frame rejects completion handlers while it is
             // unsubmitted, and an already-completed command invokes a later registration at once.
             let cpu = load == nil ? 0 : CACurrentMediaTime() - drawStart
-            try frame.addCompletedHandler { [weak self, submissions, ticket] status, _ in
+            try frame.addCompletedHandler { [weak self, submissions, ticket, observation] status, _ in
+                observation?.complete(status, start: frame.gpuStartTime, end: frame.gpuEndTime, at: CACurrentMediaTime())
                 let acceptedFailure: Bool
                 if status == .error {
                     acceptedFailure = submissions.failGPUCompletion(ticket)
@@ -692,6 +706,7 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
                     self?.reportFrameFailure(NativeFrameFailureReceipt(kind: .gpuCommandCompletionFailed))
                 }
             }
+            handlerInstalled = true
         } catch {
             sceneFrame?.abandon()
             reportFrameFailure(.redactingFrameOperationError(error))
