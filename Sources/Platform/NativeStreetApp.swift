@@ -80,6 +80,8 @@ struct CameraSubmissionClock {
 
 @MainActor
 private final class Driver: NSObject, MTKViewDelegate {
+    private var completedStreetTick: UInt64? = 0
+    private var isPreparingFrame = false
     private let rendererHandle: EngineResourceHandle<StreetRenderer>
     private let runtime: EngineRuntime
     private let title: String
@@ -133,6 +135,7 @@ private final class Driver: NSObject, MTKViewDelegate {
             if let checkpoint = presentation?.initialCheckpoint {
                 try simulation.restoreCheckpoint(checkpoint.data, contentID: checkpoint.contentID, tick: checkpoint.tick)
                 restoredFramePending = true
+                completedStreetTick = checkpoint.tick
             }
             self.simulation = simulation
         } else {
@@ -187,6 +190,7 @@ private final class Driver: NSObject, MTKViewDelegate {
         passEncoder.resetTemporalHistory()
     }
     private func frameInput(for view: StreetView) -> NativeStreetFrameInput? {
+        guard !isPreparingFrame else { return nil }
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
@@ -196,10 +200,15 @@ private final class Driver: NSObject, MTKViewDelegate {
     func frameInput(elapsed dt: CFTimeInterval,
                     takeInput: () -> (Controls, Bool, [CFTimeInterval], Bool),
                     setTitle: (String) -> Void) -> NativeStreetFrameInput? {
+        guard !isPreparingFrame else { return nil }
+        isPreparingFrame = true
+        defer { isPreparingFrame = false }
         guard let renderer = rendererHandle.resource else { return nil }
         if restoredFramePending, let simulation {
             restoredFramePending = false
-            return gameplayFrame(simulation.snapshot, renderer: renderer, setTitle: setTitle)
+            let frame = gameplayFrame(simulation.snapshot, renderer: renderer, setTitle: setTitle)
+            captureCheckpoint(simulation)
+            return frame
         }
         let (input, restart, manualPreviewRequestTimes, droppedManualPreviewRequests) = takeInput()
         for requestedAt in manualPreviewRequestTimes {
@@ -227,16 +236,35 @@ private final class Driver: NSObject, MTKViewDelegate {
         if restart {
             guard let restarted = StreetSimulation(layout: simulation.layout, runtime: runtime) else { return nil }
             simulation = restarted
+            completedStreetTick = 0
             presentation?.reset()
             renderer.resetCamera()
             submissionClock.reset()
             lastDriving = nil
         }
-        simulation.advance(elapsed: dt, controls: input) { presentation?.onStep?($0) }
+        simulation.advance(elapsed: dt, controls: input) { scene in
+            if let tick = completedStreetTick {
+                completedStreetTick = tick == .max ? nil : tick + 1
+            }
+            presentation?.onStep?(scene)
+        }
         // Clear one-shot buttons even if two independent presses arrive on adjacent render frames.
         simulation.advance(elapsed: 0, controls: Controls())
         self.simulation = simulation
-        return gameplayFrame(simulation.snapshot, renderer: renderer, setTitle: setTitle)
+        let frame = gameplayFrame(simulation.snapshot, renderer: renderer, setTitle: setTitle)
+        captureCheckpoint(simulation)
+        return frame
+    }
+
+    private func captureCheckpoint(_ simulation: StreetSimulation) {
+        guard let capture = presentation?.checkpointCapture, capture.requested(simulation.snapshot) else { return }
+        guard let tick = completedStreetTick else { capture.receive(.failure(.tickOverflow)); return }
+        do {
+            let data = try simulation.checkpoint(contentID: capture.contentID, tick: tick)
+            capture.receive(.success(.init(data: data, tick: tick, snapshot: simulation.snapshot)))
+        } catch {
+            capture.receive(.failure(.invalidSimulation))
+        }
     }
 
     private func gameplayFrame(_ scene: SceneSnapshot, renderer: StreetRenderer,
@@ -257,7 +285,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        guard let view = view as? StreetView, let renderer = rendererHandle.resource else { return }
+        guard !isPreparingFrame, let view = view as? StreetView, let renderer = rendererHandle.resource else { return }
         cadenceController?.apply(to: view)
         let load = cadenceController?.window
         let drawStart = load == nil ? 0 : CACurrentMediaTime()
@@ -590,8 +618,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Shared by the real native launch and offscreen host integration checks.
     func makeRenderer(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
-        guard explicitScene == nil || presentation?.initialCheckpoint == nil else {
+        guard explicitScene == nil || (presentation?.initialCheckpoint == nil && presentation?.checkpointCapture == nil) else {
             throw RenderError.badCommand("A street checkpoint requires the simulation scene")
+        }
+        if let initial = presentation?.initialCheckpoint, let capture = presentation?.checkpointCapture,
+           initial.contentID != capture.contentID {
+            throw RenderError.badCommand("Street checkpoint content identities must match")
         }
         if let actors = presentation?.actorMeshes, explicitScene != nil || actors.streetActors == nil {
             throw RenderError.badCommand("Bind both street actors and use the simulation scene")
@@ -908,6 +940,30 @@ public struct NativeStreetInitialCheckpoint: Sendable {
     }
 }
 
+/// A game-requested value checkpoint at the end of a native street frame.
+/// Callbacks run synchronously on the main actor; enqueue durable writes elsewhere.
+@MainActor
+public struct NativeStreetCheckpointCapture {
+    public struct Value: Sendable {
+        public let data: Data
+        public let tick: UInt64
+        public let snapshot: SceneSnapshot
+    }
+    public enum Failure: Error { case tickOverflow, invalidSimulation }
+
+    fileprivate let contentID: UInt64
+    fileprivate let requested: @MainActor (SceneSnapshot) -> Bool
+    fileprivate let receive: @MainActor (Result<Value, Failure>) -> Void
+
+    public init?(contentID: UInt64, requested: @escaping @MainActor (SceneSnapshot) -> Bool,
+                 receive: @escaping @MainActor (Result<Value, Failure>) -> Void) {
+        guard contentID != 0 else { return nil }
+        self.contentID = contentID
+        self.requested = requested
+        self.receive = receive
+    }
+}
+
 /// Optional game-owned feedback. The host publishes snapshots and reset events, not quest rules.
 @MainActor
 public struct NativeStreetPresentation {
@@ -919,6 +975,7 @@ public struct NativeStreetPresentation {
     let update: @MainActor (SceneSnapshot) -> String
     let reset: @MainActor () -> Void
     private(set) var initialCheckpoint: NativeStreetInitialCheckpoint?
+    private(set) var checkpointCapture: NativeStreetCheckpointCapture?
 
     /// Restore once at startup. The game must restore its own objectives and animation state.
     /// The first frame input is the saved snapshot before queued input or elapsed time is consumed.
@@ -926,6 +983,16 @@ public struct NativeStreetPresentation {
     public func withInitialCheckpoint(_ checkpoint: NativeStreetInitialCheckpoint) -> Self {
         var copy = self
         copy.initialCheckpoint = checkpoint
+        return copy
+    }
+
+    /// Capture at most once after all accepted steps, the neutral input update, and `update`.
+    /// The first restored frame is eligible before new input; reset starts again at tick zero.
+    /// Equal ticks can carry different pending-input or clock state. Games must snapshot their
+    /// own state consistently and must not perform blocking I/O in these callbacks.
+    public func withCheckpointCapture(_ capture: NativeStreetCheckpointCapture) -> Self {
+        var copy = self
+        copy.checkpointCapture = capture
         return copy
     }
 

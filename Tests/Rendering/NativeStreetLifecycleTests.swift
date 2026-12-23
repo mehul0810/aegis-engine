@@ -87,6 +87,178 @@ private typealias LegacyNativeStreetRun = @MainActor (
 
 final class NativeStreetLifecycleTests: XCTestCase {
     @MainActor
+    func testRequestedStreetCheckpointMatchesCompletedFrameAndPendingInput() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        XCTAssertNil(NativeStreetCheckpointCapture(contentID: 0, requested: { _ in true }, receive: { _ in }))
+        var requested = false, updates = 0, captureUpdates = [Int]()
+        var captured = [NativeStreetCheckpointCapture.Value]()
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture(contentID: 42, requested: { _ in requested },
+            receive: { result in
+                if case let .success(value) = result { captured.append(value); captureUpdates.append(updates) }
+                else { XCTFail("Unexpected checkpoint failure") }
+            }))
+        let presentation = NativeStreetPresentation(update: { _ in updates += 1; return "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        let host = Application(layout: .testStreet, title: "Capture", presentation: presentation,
+                               decoration: nil, pointLight: nil)
+        _ = try host.startSession(device: device)
+        defer { host.stopSession() }
+        var expected = StreetSimulation(), tick: UInt64 = 0
+        func frame(_ elapsed: Double, _ controls: Controls) throws {
+            expected.advance(elapsed: elapsed, controls: controls) { _ in tick += 1 }
+            expected.advance(elapsed: 0, controls: Controls())
+            let previous = captured.count
+            _ = host.lifecycleFrameInput(elapsed: elapsed, takeInput: { (controls, false, [], false) })
+            if requested {
+                XCTAssertEqual(captured.count, previous + 1)
+                let value = try XCTUnwrap(captured.last)
+                XCTAssertEqual(value.tick, tick)
+                XCTAssertEqual(value.snapshot, expected.snapshot)
+                XCTAssertEqual(value.data, try expected.checkpoint(contentID: 42, tick: tick))
+                XCTAssertEqual(captureUpdates.last, updates)
+            } else { XCTAssertEqual(captured.count, previous) }
+        }
+        let step = StreetSimulation.fixedStep
+        try frame(0, Controls())
+        requested = true
+        try frame(step / 2, Controls())
+        try frame(0, Controls(interact: true)) // Same tick, a new pending edge.
+        XCTAssertEqual(captured[0].tick, captured[1].tick)
+        XCTAssertNotEqual(captured[0].data, captured[1].data)
+        try frame(step / 2, Controls())
+        try frame(step * 2.25, Controls(throttle: 1))
+        try frame(1, Controls(throttle: 1)) // bounded catch-up, one capture
+        var restored = StreetSimulation()
+        let value = try XCTUnwrap(captured.last)
+        try restored.restoreCheckpoint(value.data, contentID: 42, tick: value.tick)
+        XCTAssertEqual(restored.snapshot, expected.snapshot)
+        restored.advance(elapsed: step, controls: Controls(throttle: 1))
+        expected.advance(elapsed: step, controls: Controls(throttle: 1))
+        XCTAssertEqual(restored.snapshot, expected.snapshot)
+    }
+
+    @MainActor
+    func testCapturedPendingInteractionRestoresExactlyOnce() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let step = StreetSimulation.fixedStep
+        var approaching = StreetSimulation()
+        for _ in 0..<45 { approaching.advance(elapsed: step, controls: Controls(throttle: 1)) }
+        let start = try approaching.checkpoint(contentID: 42, tick: 45)
+        let initial = try XCTUnwrap(NativeStreetInitialCheckpoint(data: start, contentID: 42, tick: 45))
+        var values = [NativeStreetCheckpointCapture.Value]()
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture(contentID: 42, requested: { _ in true },
+            receive: { if case let .success(value) = $0 { values.append(value) } else { XCTFail("Capture failed") } }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withInitialCheckpoint(initial).withCheckpointCapture(capture)
+        let host = Application(layout: .testStreet, title: "Pending input", presentation: presentation,
+                               decoration: nil, pointLight: nil)
+        _ = try host.startSession(device: device)
+        defer { host.stopSession() }
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        _ = host.lifecycleFrameInput(elapsed: step / 2, takeInput: { (Controls(interact: true), false, [], false) })
+        let pending = try XCTUnwrap(values.last)
+        XCTAssertEqual(pending.tick, 45)
+        var restored = StreetSimulation()
+        try restored.restoreCheckpoint(pending.data, contentID: 42, tick: 45)
+        restored.advance(elapsed: step / 2, controls: Controls())
+        XCTAssertTrue(restored.snapshot.driving)
+        restored.advance(elapsed: step, controls: Controls())
+        XCTAssertTrue(restored.snapshot.driving)
+    }
+
+    @MainActor
+    func testCheckpointRequestRejectsNestedFrameBeforeInput() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        var host: Application!
+        var nestedInputReads = 0, nestedWasRejected = false, attempted = false
+        var captured: NativeStreetCheckpointCapture.Value?
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture(contentID: 42, requested: { _ in
+            guard !attempted else { return false }
+            attempted = true
+            let nested = host.lifecycleFrameInput(elapsed: StreetSimulation.fixedStep, takeInput: {
+                nestedInputReads += 1
+                return (Controls(throttle: 1), false, [], false)
+            })
+            if case nil = nested { nestedWasRejected = true }
+            return true
+        }, receive: { if case let .success(value) = $0 { captured = value } else { XCTFail("Capture failed") } }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        host = Application(layout: .testStreet, title: "Nested frame", presentation: presentation,
+                           decoration: nil, pointLight: nil)
+        defer { host.stopSession(); host = nil }
+        _ = try host.startSession(device: device)
+        _ = host.lifecycleFrameInput(elapsed: StreetSimulation.fixedStep, takeInput: { (Controls(), false, [], false) })
+        XCTAssertTrue(nestedWasRejected)
+        XCTAssertEqual(nestedInputReads, 0)
+        let value = try XCTUnwrap(captured)
+        XCTAssertEqual(value.tick, 1)
+        var expected = StreetSimulation()
+        expected.advance(elapsed: StreetSimulation.fixedStep, controls: Controls())
+        expected.advance(elapsed: 0, controls: Controls())
+        XCTAssertEqual(value.data, try expected.checkpoint(contentID: 42, tick: 1))
+    }
+
+    @MainActor
+    func testInvalidStreetCaptureReturnsErrorWithoutStoppingHost() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let base = StreetLayout.testStreet
+        let layout = StreetLayout(footprint: base.footprint, buildings: base.buildings,
+                                  playerStart: [100, 7], carStart: base.carStart, goal: base.goal)
+        var errors = 0
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture(contentID: 42, requested: { _ in true },
+            receive: { result in
+                if case .failure(.invalidSimulation) = result { errors += 1 }
+                else { XCTFail("Expected invalid simulation") }
+            }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        let host = Application(layout: layout, title: "Invalid capture", presentation: presentation,
+                               decoration: nil, pointLight: nil)
+        _ = try host.startSession(device: device)
+        defer { host.stopSession() }
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        XCTAssertEqual(errors, 2)
+        XCTAssertNotNil(host.lifecycleRenderer)
+    }
+
+    @MainActor
+    func testStreetCaptureRestoredFrameOverflowAndReset() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let bytes = try StreetSimulation().checkpoint(contentID: 42, tick: .max)
+        let initial = try XCTUnwrap(NativeStreetInitialCheckpoint(data: bytes, contentID: 42, tick: .max))
+        var values = [NativeStreetCheckpointCapture.Value](), overflows = 0, reads = 0
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture(contentID: 42, requested: { _ in true },
+            receive: { result in
+                switch result {
+                case let .success(value): values.append(value)
+                case .failure(.tickOverflow): overflows += 1
+                case .failure: XCTFail("Unexpected checkpoint failure")
+                }
+            }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withInitialCheckpoint(initial).withCheckpointCapture(capture)
+        let host = Application(layout: .testStreet, title: "Capture", presentation: presentation,
+                               decoration: nil, pointLight: nil)
+        _ = try host.startSession(device: device)
+        defer { host.stopSession() }
+        _ = host.lifecycleFrameInput(elapsed: 1, takeInput: { reads += 1; return (Controls(), false, [], false) })
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(values.last?.tick, .max)
+        XCTAssertEqual(values.last?.data, bytes)
+        _ = host.lifecycleFrameInput(elapsed: StreetSimulation.fixedStep, takeInput: { (Controls(), false, [], false) })
+        XCTAssertEqual(overflows, 1)
+        _ = host.lifecycleFrameInput(elapsed: StreetSimulation.fixedStep, takeInput: { (Controls(), true, [], false) })
+        XCTAssertEqual(values.last?.tick, 1)
+        XCTAssertEqual(overflows, 1)
+        let wrong = try XCTUnwrap(NativeStreetCheckpointCapture(contentID: 43, requested: { _ in false }, receive: { _ in }))
+        let invalid = Application(layout: .testStreet, title: "Mismatch",
+            presentation: presentation.withCheckpointCapture(wrong), decoration: nil, pointLight: nil)
+        XCTAssertThrowsError(try invalid.startSession(device: device))
+    }
+
+    @MainActor
     func testRestoredStreetEmitsSavedStateBeforeQueuedInputAndResetsFresh() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let step = StreetSimulation.fixedStep
@@ -208,6 +380,15 @@ final class NativeStreetLifecycleTests: XCTestCase {
         }
         XCTAssertEqual(runtime.state, .stopped)
         XCTAssertEqual(runtime.ownedResourceCount, 0)
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture(contentID: 42, requested: { _ in false }, receive: { _ in }))
+        let captureOnly = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        let captureRuntime = EngineRuntime(configuration: .nativeLab)
+        let captureHost = Application(layout: .testStreet, title: "Incompatible capture", presentation: captureOnly,
+                                      decoration: nil, pointLight: nil, explicitScene: scene)
+        XCTAssertThrowsError(try captureHost.startSession(device: device, runtimeFactory: { captureRuntime }))
+        XCTAssertEqual(captureRuntime.state, .stopped)
+        XCTAssertEqual(captureRuntime.ownedResourceCount, 0)
     }
 
     @MainActor
