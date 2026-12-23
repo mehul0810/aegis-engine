@@ -1,6 +1,7 @@
 import AegisCore
 import AegisMetal
 import AegisPhysics
+import Foundation
 import simd
 
 /// A padded slider meets the stationary shoulder proxy after the reach.
@@ -57,11 +58,61 @@ struct RigReaction {
     }
 
     mutating func accept(_ tick: Int) throws {
-        guard let batch = events.advance(through: UInt64(tick)) else { throw RenderError.resources }
+        guard tick >= 0, let batch = events.advance(through: UInt64(tick)) else { throw RenderError.resources }
         for marker in batch {
             if marker.id == 5 { activated = Int(marker.tick) }
             delivered.append(marker)
         }
+    }
+
+    private struct SavedMarker: Codable, Equatable {
+        let tick: UInt64
+        let id: UInt32
+        init(_ marker: SkeletalEventCursor.Marker) { tick = marker.tick; id = marker.id }
+    }
+    private struct Saved: Codable {
+        let version: Int
+        let tick: Int
+        let onset: Int
+        let speedBits: UInt32
+        let effects: [SavedMarker]
+        let cursor: Data
+    }
+    // These IDs belong to this disposable one-shot lab take, not to a game.
+    private static let contentID: UInt64 = 0x52494745564e5431
+    private static let lifetimeID: UInt64 = 1
+
+    func checkpoint(at tick: Int) throws -> Data {
+        guard (0...576).contains(tick), events.consumedThrough == UInt64(tick) else { throw RenderError.resources }
+        let saved = Saved(version: 1, tick: tick, onset: onset, speedBits: speed.bitPattern,
+                          effects: delivered.map(SavedMarker.init),
+                          cursor: try events.checkpoint(contentID: Self.contentID, lifetimeID: Self.lifetimeID,
+                                                        maximumMarkers: 16))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(saved)
+    }
+
+    mutating func restoreCheckpoint(_ data: Data) throws -> Int {
+        guard data.count <= 4096 else { throw RenderError.resources }
+        let saved = try JSONDecoder().decode(Saved.self, from: data)
+        guard saved.version == 1, (0...576).contains(saved.tick), saved.onset == onset,
+              saved.speedBits == speed.bitPattern,
+              saved.effects.count <= 13 else { throw RenderError.resources }
+        // The lab's effects must match a fresh take, not merely a valid cursor.
+        var expected = self
+        expected.events.reset()
+        expected.delivered.removeAll()
+        expected.activated = nil
+        try expected.accept(saved.tick)
+        guard saved.effects == expected.delivered.map(SavedMarker.init) else { throw RenderError.resources }
+        var candidate = self
+        try candidate.events.restoreCheckpoint(saved.cursor, contentID: Self.contentID, lifetimeID: Self.lifetimeID,
+                                               committedThrough: UInt64(saved.tick), maximumMarkers: 16)
+        candidate.delivered = expected.delivered
+        candidate.activated = expected.activated
+        self = candidate
+        return saved.tick
     }
 
     func position(at time: Float) -> SIMD3<Float> {

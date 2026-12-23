@@ -128,6 +128,66 @@ def streamed_route_census(report, frames):
 
 
 class DemoArgumentsTest(unittest.TestCase):
+    def test_rig_reaction_checkpoint_fresh_process_and_recovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def run(mode, directory, expected=0):
+                result = subprocess.run([DEMO, "--rig-reaction-checkpoint", mode, directory],
+                                        timeout=30, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 0:
+                    report = json.loads(result.stdout)
+                    self.assertEqual((report["finalTick"], report["effectCount"], report["contactCount"]), (576, 13, 1))
+                    return report
+
+            slot = Path(folder) / "take"
+            recorded = run("--record", slot)
+            self.assertEqual(recorded["savedTick"], recorded["contactTick"])
+            files = {p.name: p.read_bytes() for p in slot.iterdir()}
+            self.assertEqual(set(files), {"checkpoint-0", "checkpoint-1"})
+            self.assertEqual(run("--restore", slot), recorded)
+            self.assertEqual({p.name: p.read_bytes() for p in slot.iterdir()}, files)
+            run("--record", slot, 1)
+            self.assertEqual({p.name: p.read_bytes() for p in slot.iterdir()}, files)
+            # An intact but semantically inconsistent newest generation fails closed.
+            newest = files["checkpoint-0"]
+            def swift_json(value):
+                return json.dumps(value, separators=(",", ":"), sort_keys=True).replace("/", "\\/").encode()
+            original_payload = json.loads(newest[8:-32])
+            self.assertEqual(swift_json(original_payload), newest[8:-32])
+            for kind in ("onset", "speed", "effect", "cursor"):
+                payload = json.loads(newest[8:-32])
+                if kind == "onset":
+                    payload["onset"] += 1
+                elif kind == "speed":
+                    payload["speedBits"] ^= 1
+                elif kind == "effect":
+                    payload["effects"][0]["id"] += 1
+                else:
+                    payload["cursor"] = json.loads(files["checkpoint-1"][8:-32])["cursor"]
+                body = newest[:8] + swift_json(payload)
+                damaged = body + sha256(body).digest()
+                (slot / "checkpoint-0").write_bytes(damaged)
+                run("--restore", slot, 1)
+                self.assertEqual((slot / "checkpoint-0").read_bytes(), damaged)
+            (slot / "checkpoint-0").write_bytes(newest)
+            self.assertEqual(run("--restore", slot), recorded)
+            # A damaged generation falls back to the prior accepted tick.
+            (slot / "checkpoint-0").write_bytes(newest[:-1])
+            fallback = run("--restore", slot)
+            self.assertEqual(fallback["savedTick"], fallback["contactTick"] - 1)
+            (slot / "checkpoint-1").write_bytes(b"broken")
+            run("--restore", slot, 1)
+
+            interrupted = Path(folder) / "interrupted"
+            run("--interrupt", interrupted, 73)
+            pending = (interrupted / "checkpoint.pending").read_bytes()
+            resumed = run("--restore", interrupted)
+            self.assertEqual(resumed["savedTick"], resumed["contactTick"] - 1)
+            self.assertEqual((interrupted / "checkpoint.pending").read_bytes(), pending)
+            (interrupted / "checkpoint-1").write_bytes(b"broken")
+            run("--restore", interrupted, 1)
+            self.assertEqual((interrupted / "checkpoint.pending").read_bytes(), pending)
+
     def test_living_world_fresh_process_and_failed_restore(self):
         with tempfile.TemporaryDirectory() as folder:
             page = Path(folder) / "district"

@@ -633,8 +633,21 @@ and atomically persist its effect state with the cursor. A checksum detects
 accidental corruption; it does not authenticate a record. Recovery to an older
 generation rolls back both pieces of local state and can repeat effects already
 sent externally. External delivery still needs its own idempotency protocol.
-The regression exercises synthetic grouped state and interrupted publication;
-the rig lab does not yet persist and restore its interaction state.
+The rig reaction fixture can save its accepted effects and cursor together in
+a disposable directory and restore them in a separate process:
+
+    .build/release/aegis-demo --rig-reaction-checkpoint --record NEW_DIR
+    .build/release/aegis-demo --rig-reaction-checkpoint --restore NEW_DIR
+
+`--interrupt NEW_DIR` exits with status 73 immediately before publishing the
+second generation. Restore replays this fixed, bounded lab route up to the
+saved tick, validates the effect list and cursor, then checks the remaining
+motion and contact against an uninterrupted take. A corrupt newest generation
+falls back to the prior valid one; an intact but inconsistent record fails
+closed. Use the same engine build for record and restore; this fixture does
+not establish compatibility across revisions. These commands use a diagnostic fixture, not an independent game or
+a general motion save. They do not prove physical presentation or external
+exactly-once delivery.
 
 `--reaction` on an extended course pre-rolls 60 fixed steps in a disposable
 two-body Jolt world. A padded slider meets a stationary shoulder proxy.

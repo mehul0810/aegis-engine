@@ -1,6 +1,7 @@
 import AegisCore
 import AegisMetal
 import Dispatch
+import Foundation
 import simd
 
 /// Original Y-up diagnostic figure. The controller owns displacement, heading
@@ -479,6 +480,22 @@ struct RigMotion {
         } else {
             cup?.interrupt(reason, at: tick, pose: pose)
         }
+    }
+
+    /// Rebuild this one diagnostic take from its fixed inputs before installing
+    /// the saved reaction. This is not a general skeletal motion snapshot.
+    static func restoreReactionFixture(_ data: Data) throws -> RigMotion {
+        var fixture = try RigMotion(curb: true, course: .level, longLegs: false, reaction: true,
+                                    performance: false, phonemes: false, secondary: false, fixed: false)
+        guard var savedReaction = fixture.reaction else { throw RenderError.resources }
+        let tick = try savedReaction.restoreCheckpoint(data)
+        for _ in 0..<tick { try fixture.step() }
+        guard let replayed = fixture.reaction,
+              replayed.delivered == savedReaction.delivered,
+              replayed.activated == savedReaction.activated,
+              try replayed.checkpoint(at: tick) == data else { throw RenderError.resources }
+        fixture.reaction = savedReaction
+        return fixture
     }
 
     func handContacts() throws -> [SkeletalBody.Contact] {
