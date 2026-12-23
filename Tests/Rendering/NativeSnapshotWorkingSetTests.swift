@@ -170,6 +170,60 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
             maximumLiveLeaseCount: 8)))
     }
 
+    func testDeniedTierReplacementKeepsOtherInFlightSlot() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device),
+              let gate = device.makeSharedEvent() else { throw XCTSkip("MetalFX and shared events required") }
+        let cap = 768 << 20
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: cap, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: cap, maximumTotalLogicalBytes: cap, maximumLiveLeaseCount: 32)))
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: [mesh()],
+            budget: rendererBudget(), sharedBudget: ledger)
+        let resolution = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger,
+            budgetMilliseconds: 0.000001, maximumFramesInFlight: 2, profile: .reconstructed4K(initial: .quality))
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+            width: 3840, height: 2160, mipmapped: false)
+        desc.storageMode = .private
+        desc.usage = .renderTarget
+        let outputs = try (0..<2).map { _ in try XCTUnwrap(device.makeTexture(descriptor: desc)) }
+        let snapshot = try view(aspectRatio: 16.0 / 9)
+        func submit(_ slot: Int, waitingFor value: UInt64 = 0, rejected: Bool = false) throws -> SceneSnapshotFrame {
+            let frame = try renderer.beginFrame()
+            if value > 0 { try frame.wait(for: gate, value: value) }
+            let decision = try resolution.encode(snapshot: snapshot, viewIdentifier: XCTUnwrap(.init(rawValue: 1)),
+                                                  output: outputs[slot], frame: frame)
+            XCTAssertEqual(decision.input, AdaptiveResolution.Tier.quality.size)
+            XCTAssertEqual(decision.mode, .spatial)
+            XCTAssertEqual(decision.rejectedReplacement, rejected ? AdaptiveResolution.Tier.balanced.size : nil)
+            try frame.submit()
+            return frame
+        }
+        for _ in 0..<3 { try submit(0).waitUntilCompleted() }
+        try await Task.sleep(for: .seconds(5))
+        let before = ledger.snapshot
+        let occupied = cap - before.currentEstimatedByteCount - (70 << 20)
+        let pressure = try ledger.admit(XCTUnwrap(ResourceResidencyEstimate(
+            logicalByteCount: occupied, estimatedByteCount: occupied)), to: .resident)
+        // Retire only the fourth timing. The fifth command still owns its target slot.
+        defer { if gate.signaledValue < 2 { gate.signaledValue = 2 } }
+        let fourth = try submit(0, waitingFor: 1)
+        let fifth = try submit(1, waitingFor: 2)
+        gate.signaledValue = 1
+        try fourth.waitUntilCompleted()
+        XCTAssertEqual(fourth.status, .completed)
+        let retained = try submit(0, rejected: true)
+        XCTAssertTrue(ledger.release(pressure))
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, before.liveLeaseCount)
+        XCTAssertEqual(ledger.snapshot.currentEstimatedByteCount, before.currentEstimatedByteCount)
+        gate.signaledValue = 2
+        for frame in [fifth, retained] {
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed)
+        }
+        try submit(1).waitUntilCompleted()
+    }
+
     func testReconstructedHostRecoversAbandonedScaler() async throws {
         guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device)
         else { throw XCTSkip("MetalFX spatial device required") }

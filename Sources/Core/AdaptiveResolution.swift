@@ -50,6 +50,17 @@ public struct AdaptiveResolution: Sendable {
         self.budgetMilliseconds = budgetMilliseconds
     }
 
+    /// Apply to the last committed tier after a replacement generation failed.
+    /// Retain its switch count and require a fresh dwell and timing streak.
+    package mutating func deferReplacement(
+        uptime: Double = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+    ) {
+        guard case .reconstructed4K = profile, let entered, uptime.isFinite, uptime >= entered else { return }
+        self.entered = uptime
+        fast = 0
+        slow = 0
+    }
+
     /// Discard the failed scaler and hold native until resize or explicit reset.
     public mutating func rejectScaler() {
         rejected = true

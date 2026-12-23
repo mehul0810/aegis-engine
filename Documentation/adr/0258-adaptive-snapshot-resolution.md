@@ -27,7 +27,8 @@ under pressure and `reset: true` on a cut. A resize restarts at native.
 Keep native HDR and depth available. Reserve each new texture before
 allocating, including the spatial pass output. Budget for old and new
 generations during a change. A rejected resize leaves the old size usable.
-A denied spatial generation returns to native until reset or resize.
+For automatic scaling a denied spatial generation returns to native until
+reset or resize. Exact 4K tier replacements follow the rule below.
 The frame retains the selected generation through completion or abandonment.
 The adapter observes submission resources without keeping dropped frame
 wrappers alive. The ledger excludes MetalFX private scratch, driver overhead
@@ -39,8 +40,9 @@ Set `maximumFramesInFlight` to 1, 2 or 3. Match this to the renderer’s
 available transform slots and the caller's memory allowance. Each generation
 allocates a separate color, depth and, for spatial rendering, scaler and
 resolve texture per slot. The whole generation must fit before switching.
-A native allocation error preserves the last usable generation. A spatial
-denial falls back to the already allocated native generation.
+A native allocation error preserves the last usable generation. Keep the
+already allocated native generation as a fallback when no valid spatial
+generation can be retained.
 
 Submit each frame before encoding another. Supply distinct, nonaliasing
 output textures for outstanding submissions. The adapter rejects reuse of
@@ -104,9 +106,20 @@ and preserves the current tier, dwell and count. Replace scaler resources
 after abandonment because their previous command may never finish.
 
 An unsupported output size, disabled scaling or unavailable MetalFX
-reports native dimensions and unavailable mode. Resource denial holds
-native with denied mode until resize or explicit reset. These events
-break the reconstructed sequence. A new sequence cannot repair an
+reports native dimensions and unavailable mode. When the first spatial
+allocation or recreation of invalid scalers fails, hold native with
+denied mode until resize or explicit reset.
+
+If a replacement fails while the current 4K tier is still usable, keep
+its complete generation and render at the same spatial size. Falling
+back to native here would raise pixel work under pressure. Record the
+requested size in `Decision.rejectedReplacement` for that draw. Discard
+pending feedback from before the denial and require another five-second
+dwell plus a fresh timing streak. Only successful changes count toward
+the switch limit. Never retain abandoned or invalidated scalers.
+
+Both native fallback and a rejected replacement interrupt measured
+reconstructed evidence. A new sequence cannot repair an
 invalid capture. The collector independently checks its own recorded
 times and limits. Neither a submitted decision nor a completed command
 establishes that the display presented a frame.

@@ -686,6 +686,8 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         let elapsed = requestedAt - routeStartHostTime
         guard NativeFrameDiagnosticCollector.validRouteTime(elapsed),
               callbackAdmission.beginRecord() else { return nil }
+        // A retained tier is playable, but a failed replacement interrupts qualification.
+        if decision.rejectedReplacement != nil { collector.recordSegmentBreak() }
         let receipt = collector.recordFreshRender(routeFrameID: routeFrameID, elapsedSeconds: elapsed,
             cpuStartSeconds: cpuStart > 0 && cpuStart <= requestedAt ? cpuStart : .nan, cpuEndSeconds: nil,
             internalWidth: decision.input.x, internalHeight: decision.input.y,

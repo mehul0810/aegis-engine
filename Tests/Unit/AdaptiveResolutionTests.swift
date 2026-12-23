@@ -91,6 +91,29 @@ extension AdaptiveResolutionTests {
         XCTAssertEqual(sample(15), balanced)
     }
 
+    func testRejectedReplacementRestartsDwellAndStreakWithoutSpendingASwitch() throws {
+        var policy = try XCTUnwrap(AdaptiveResolution(budgetMilliseconds: 16,
+            profile: .reconstructed4K(initial: .balanced)))
+        func sample(_ time: Double, _ ms: Double = 1) -> SIMD2<Int>? {
+            policy.input(width: 3840, height: 2160, spatialAvailable: true, previousGPUTimeMS: ms, uptime: time)
+        }
+        let balanced = AdaptiveResolution.Tier.balanced.size, quality = AdaptiveResolution.Tier.quality.size
+        XCTAssertEqual(sample(0), balanced)
+        for _ in 0..<29 { XCTAssertEqual(sample(5), balanced) }
+        policy.deferReplacement(uptime: 5)
+        XCTAssertEqual(sample(10), balanced)
+        for _ in 0..<28 { XCTAssertEqual(sample(10), balanced) }
+        policy.deferReplacement(uptime: 10)
+        for _ in 0..<30 { XCTAssertEqual(sample(14.999), balanced) }
+        XCTAssertEqual(sample(15), quality)
+        for index in 2...37 {
+            let reducing = index.isMultiple(of: 2)
+            var value: SIMD2<Int>?
+            for _ in 0..<30 { value = sample(Double(10 + index * 5), reducing ? 20 : 1) }
+            XCTAssertEqual(value, reducing || index == 37 ? balanced : quality)
+        }
+    }
+
     func testReconstructedCapAndFallback() throws {
         var policy = try XCTUnwrap(AdaptiveResolution(budgetMilliseconds: 16,
             profile: .reconstructed4K(initial: .balanced)))

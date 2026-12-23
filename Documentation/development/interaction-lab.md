@@ -666,6 +666,27 @@ See [ADR 0258](../adr/0258-adaptive-snapshot-resolution.md) for switching
 and fallback. The physical recorder still requires independent timestamps,
 visual samples and joined presentation evidence.
 
+### Recovering a denied 4K tier change
+
+Run the release lab offscreen on a MetalFX spatial device.
+
+```sh
+.build/release/aegis-demo --snapshot-interaction-metal-check --adaptive-resolution --4k-offscreen --pressure
+```
+
+The lab freezes a cabin snapshot and tests both transition directions.
+It forces the four-slow or thirty-fast sample streak using 0.000001 ms
+or 1000 ms thresholds and waits for the five-second dwell. A temporary
+reservation leaves 70 MiB of a 512 MiB ledger free. The attempted
+replacement must fail, preserve byte-identical output at the prior tier
+and release its partial charges. After releasing the reservation, a new
+streak and dwell must yield the other tier and a different image. Both
+runs require zero outstanding leases at teardown.
+
+This exercises ledger denial. It does not induce OS memory pressure,
+measure sustained frame rate or present a drawable. Only the test waits
+for GPU completion and dwell. The interactive renderer continues drawing.
+
 ### Overlapping 4K submissions
 
 Append `--overlap` to the paired 4K command. After the serial comparison

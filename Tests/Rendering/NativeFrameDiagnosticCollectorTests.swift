@@ -191,6 +191,24 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertTrue(diagnostics.contains { $0["code"] as? String == "visual_sample_missing_for_presented_tier" })
     }
 
+    func testRetainedTierRecordsSubmissionAndInterruptsQualification() async throws {
+        let session = try snapshotSession()
+        let output = SIMD2(3840, 2160)
+        let observation = try XCTUnwrap(session.beginSnapshot(routeFrameID: 1,
+            decision: .init(input: SIMD2(2560, 1440), output: output, mode: .spatial,
+                            previousGPUTimeMS: 20, rejectedReplacement: SIMD2(1920, 1080)),
+            drawableSize: output, cpuStart: 1060, requestedAt: 1060))
+        observation.finish(committedAt: 1060.001, handlerInstalled: true)
+        observation.complete(.completed, start: 1060, end: 1060.005, at: 1060.01)
+        XCTAssertEqual(session.bridge.recordPresentationTime(1060.02,
+            for: observation.receipt.presentationToken), .recorded)
+        let result = await session.finishAfterCallbacks(by: .now() + 1)
+        let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
+        XCTAssertEqual(report.renderedFrames, 1)
+        XCTAssertEqual(report.segmentBreaks, 1)
+        XCTAssertFalse(report.captureEvidenceComplete)
+    }
+
     func testDisplayInterruptionOnlyBreaksMeasuredWindow() async throws {
         let session = try snapshotSession()
         for time in [1059.0, 1060, 1240, 1241] {

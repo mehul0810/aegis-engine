@@ -19,6 +19,8 @@ public final class AdaptiveSceneResolution {
         public let output: SIMD2<Int>
         public let mode: Mode
         public let previousGPUTimeMS: Double?
+        /// A failed tier replacement. The input and mode still describe the rendered frame.
+        public internal(set) var rejectedReplacement: SIMD2<Int>? = nil
     }
 
     private let renderer: SceneSnapshotRenderer
@@ -180,13 +182,22 @@ public final class AdaptiveSceneResolution {
             }
         }
         var nextScaled: [Targets] = []
+        var rejectedReplacement: SIMD2<Int>?
         if let requested {
             do {
                 nextScaled = !invalidateScalers && requested == scaled.first?.size
                     ? scaled : try generation(requested, output: size)
             } catch {
-                policy.rejectScaler()
-                denied = true
+                if preserveTier && !restart && requested != scaled.first?.size {
+                    // Only a replacement failed. The current scalers still own valid slots.
+                    nextScaled = scaled
+                    rejectedReplacement = requested
+                    policy = self.policy
+                    policy.deferReplacement()
+                } else {
+                    policy.rejectScaler()
+                    denied = true
+                }
             }
         }
         let targets = nextScaled.isEmpty ? nextNative[nextSlot] : nextScaled[nextSlot]
@@ -210,7 +221,7 @@ public final class AdaptiveSceneResolution {
         }
         self.native = nextNative
         pending.removeFirst(retired)
-        if restart || !available || nextScaled.first?.size != scaled.first?.size {
+        if restart || !available || rejectedReplacement != nil || nextScaled.first?.size != scaled.first?.size {
             discardTimings()
         }
         self.scaled = nextScaled
@@ -219,7 +230,8 @@ public final class AdaptiveSceneResolution {
         pending.append(Submission(observation: frame.observation, output: destination,
                                   feedback: available && !denied ? .active : .reportOnly))
         nextSlot = (nextSlot + 1) % capacity
-        return Decision(input: targets.size, output: size, mode: mode, previousGPUTimeMS: elapsed)
+        return Decision(input: targets.size, output: size, mode: mode, previousGPUTimeMS: elapsed,
+                        rejectedReplacement: rejectedReplacement)
     }
 
     /// Read only after successful completion of the exact command that owns this pair.

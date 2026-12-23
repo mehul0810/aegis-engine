@@ -8,7 +8,8 @@ import MetalFX
 /// Compare the same immutable boarding snapshots before and after a camera cut.
 /// Submit readback separately so it cannot drive the resolution policy.
 @MainActor
-func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResolution.Tier? = nil) throws {
+func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResolution.Tier? = nil,
+                                   pressure: Bool = false) throws {
     let failure = InteractionSimulation.Failure.verificationFailed
     let cap = 512 << 20
     guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device),
@@ -42,6 +43,13 @@ func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResoluti
         guard let output = device.makeTexture(descriptor: desc), output.allocatedSize <= estimate,
               let buffers = device.makeBuffer(length: bytes * 2, options: .storageModeShared),
               buffers.allocatedSize <= bytes * 2 else { throw failure }
+        if pressure {
+            guard let tier, let snapshot = scene.snapshot(route[cut], aspect: 16.0 / 9,
+                frame: UInt64(cut + 1), cabin: true) else { throw failure }
+            try verifyTierRecovery(tier, renderer: renderer, ledger: ledger, snapshot: snapshot,
+                                   output: output, buffers: buffers)
+            return []
+        }
         let native = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger, budgetMilliseconds: 1000 / 60)
         let spatialSize = tier?.size ?? SIMD2(2880, 1620)
         let profile = tier.map { AdaptiveResolution.Profile.reconstructed4K(initial: $0) }
@@ -80,16 +88,7 @@ func verifyInteractionResolution4K(overlap: Bool = false, tier: AdaptiveResoluti
                     try frame.waitUntilCompleted()
                     guard frame.status == .completed, frame.gpuStartTime > 0, frame.gpuEndTime > frame.gpuStartTime
                     else { throw failure }
-                    let copy = try renderer.beginFrame()
-                    try copy.withBlitCommandEncoder { blit in
-                        blit.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
-                            sourceSize: .init(width: size.x, height: size.y, depth: 1),
-                            to: buffers, destinationOffset: reference ? 0 : bytes,
-                            destinationBytesPerRow: size.x * 4, destinationBytesPerImage: bytes)
-                    }
-                    try copy.submit()
-                    try copy.waitUntilCompleted()
-                    guard copy.status == .completed else { throw failure }
+                    try readBoardingOutput(renderer, output, buffers, offset: reference ? 0 : bytes)
                     if let pair {
                         guard pair.internalImage.width == spatialSize.x, pair.internalImage.height == spatialSize.y,
                               pair.outputImage.width == size.x, pair.outputImage.height == size.y
@@ -250,4 +249,74 @@ private func verifyOverlappingBoarding(_ device: any MTLDevice, serial: [SHA256.
     guard ledger.snapshot.liveLeaseCount == 0 else { throw failure }
     print("4K offscreen 12 gated pairs, 24 serial matches, presented 0, peak ledger estimate",
           ledger.snapshot.peakEstimatedByteCount, "outstanding leases 0")
+}
+
+/// Force one denied replacement in each direction. Only the lab waits for dwell and readback.
+@MainActor
+private func verifyTierRecovery(_ initial: AdaptiveResolution.Tier, renderer: SceneSnapshotRenderer,
+                                ledger: ResourceResidencyBudget, snapshot: RenderSceneSnapshot,
+                                output: any MTLTexture, buffers: any MTLBuffer) throws {
+    let failure = InteractionSimulation.Failure.verificationFailed
+    let replacement: AdaptiveResolution.Tier = initial == .quality ? .balanced : .quality
+    let streak = initial == .quality ? 4 : 30
+    let size = SIMD2(output.width, output.height), bytes = size.x * size.y * 4
+    let view = try AdaptiveSceneResolution(renderer: renderer, ledger: ledger,
+        budgetMilliseconds: initial == .quality ? 0.000001 : 1000, maximumFramesInFlight: 1,
+        profile: .reconstructed4K(initial: initial))
+
+    func draw(_ tier: AdaptiveResolution.Tier, rejected: Bool = false) throws {
+        try autoreleasepool {
+            let frame = try renderer.beginFrame()
+            defer { frame.abandon() }
+            let decision = try view.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
+                                           output: output, frame: frame)
+            guard decision.mode == .spatial, decision.input == tier.size, decision.output == size,
+                  decision.rejectedReplacement == (rejected ? replacement.size : nil)
+            else { throw RenderError.badCommand("Unexpected tier during pressure check: \(decision)") }
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            guard frame.status == .completed, frame.gpuStartTime > 0, frame.gpuEndTime > frame.gpuStartTime
+            else { throw failure }
+        }
+    }
+
+    try draw(initial)
+    try readBoardingOutput(renderer, output, buffers, offset: 0)
+    for _ in 1..<streak { try draw(initial) }
+    let before = ledger.snapshot
+    // Leave enough room for a scaler output but never the complete replacement.
+    let occupied = ledger.limits.maximumTotalEstimatedBytes - before.currentEstimatedByteCount - (70 << 20)
+    guard occupied > 0, let charge = ResourceResidencyEstimate(logicalByteCount: occupied,
+        estimatedByteCount: occupied) else { throw failure }
+    let blocker = try ledger.admit(charge, to: .resident)
+    Thread.sleep(forTimeInterval: AdaptiveResolution.minimumDwellSeconds)
+    try draw(initial, rejected: true)
+    try readBoardingOutput(renderer, output, buffers, offset: bytes)
+    let first = buffers.contents(), second = first.advanced(by: bytes)
+    guard memcmp(first, second, bytes) == 0, ledger.release(blocker),
+          ledger.snapshot.liveLeaseCount == before.liveLeaseCount,
+          ledger.snapshot.currentEstimatedByteCount == before.currentEstimatedByteCount else { throw failure }
+    for _ in 1..<streak { try draw(initial) }
+    Thread.sleep(forTimeInterval: AdaptiveResolution.minimumDwellSeconds)
+    try draw(replacement)
+    try readBoardingOutput(renderer, output, buffers, offset: bytes)
+    guard memcmp(first, second, bytes) != 0 else { throw failure }
+    print("4K offscreen retained", initial, "byte-exact after denied replacement, recovered", replacement,
+          "presented 0")
+}
+
+@MainActor
+private func readBoardingOutput(_ renderer: SceneSnapshotRenderer, _ output: any MTLTexture,
+                                _ buffers: any MTLBuffer, offset: Int) throws {
+    let copy = try renderer.beginFrame()
+    defer { copy.abandon() }
+    try copy.withBlitCommandEncoder { blit in
+        blit.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+            sourceSize: .init(width: output.width, height: output.height, depth: 1),
+            to: buffers, destinationOffset: offset, destinationBytesPerRow: output.width * 4,
+            destinationBytesPerImage: output.width * output.height * 4)
+    }
+    try copy.submit()
+    try copy.waitUntilCompleted()
+    guard copy.status == .completed else { throw InteractionSimulation.Failure.verificationFailed }
 }
