@@ -491,3 +491,40 @@ The extra four 4K capture buffers add roughly 127 MiB outside the reported
 logical renderer resources. Matched images showed a darker upstairs bed and
 floor; without an independent lighting reference, this is not a visual-quality
 acceptance or proof that all light leakage is resolved.
+
+### Reduced-house contribution-signal preflight
+
+`aegis-demo --residential-light-reference` compares one authored lamp at a
+time in three fixed reduced-house views. Both renderers receive the same
+camera, instances and light. The zero-intensity control retains the light
+record; trace history is reset and the dark result must recover exactly. The
+preflight is bounded to 320×180, the existing 64-mesh and 32,768-triangle
+trace limits, and the existing house renderer budgets. It uses no glass,
+indirect sampling or reflection sampling.
+
+The JSON report classifies red-channel lamp contributions only on pixels
+where the raster contribution meets the stated threshold. It reports excluded,
+ambiguous and anomalous pixels separately and rejects an empty comparison.
+The trace and raster still differ in material and texture handling, and the
+preflight does not establish that a pixel hits the same primary surface in
+both. A high or low contribution is therefore not a geometric visibility
+verdict. The result is neither an independently authored photographic
+reference nor evidence of visual quality, presentation or release readiness.
+
+The repeatability and malformed-argument controls can be run explicitly:
+
+```sh
+AEGIS_TEST_HOUSE_LIGHT_REFERENCE=1 python3 Scripts/test-demo-arguments.py \
+  .build/release/aegis-demo DemoArgumentsTest.test_residential_light_reference
+```
+
+In two identical local runs on M1 Max with macOS 27.0.1, the ground
+same-floor view had both signal bands among 35,855 eligible pixels. Both
+upstairs views were low-only among 14,690 and 20,813 eligible pixels. These
+are contribution categories, not counts of correct or incorrect shadows;
+they leave the upstairs comparison inconclusive. The tested executable's
+SHA-256 was `6f666db69bbf9f05056d1d76e41dd164c355324ec87f0f06faa2755ee3c076b8`
+and the preflight source's SHA-256 was
+`4197024cb93b35d8682d2c5e67664c6a98e2b2806461bc5721558da7ce56b887`, based
+on engine revision `d7147d670f93e337cd78fb60577638d1ce15a857`. These local
+runs are not a registered evidence packet or a qualification.

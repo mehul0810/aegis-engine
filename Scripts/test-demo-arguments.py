@@ -535,6 +535,52 @@ class DemoArgumentsTest(unittest.TestCase):
             print("Courtyard Metal route passed", len(evidence["pngSHA256"]), "captures,",
                   evidence["rendererBytes"], "logical renderer bytes")
 
+    @unittest.skipUnless(os.environ.get("AEGIS_TEST_HOUSE_LIGHT_REFERENCE") == "1",
+                         "Opt-in reduced-house signal reference")
+    def test_residential_light_reference(self):
+        reports = []
+        keys = {"referenceHighProxyRetained", "referenceHighProxySuppressed",
+                "referenceLowProxyRetained", "referenceLowProxySuppressed", "ambiguous", "anomalous"}
+        for _ in range(2):
+            result = subprocess.run([str(DEMO), "--residential-light-reference"],
+                                    capture_output=True, text=True, timeout=180)
+            self.assertEqual(result.returncode, 0, result.stderr[-1200:])
+            report = json.loads(result.stdout)
+            self.assertEqual(report["schemaVersion"], 1)
+            self.assertEqual(report["scope"], "reduced-house-contribution-signal-preflight")
+            self.assertIn("not a visibility or quality verdict", report["interpretation"])
+            self.assertEqual((report["width"], report["height"]), (320, 180))
+            self.assertEqual((report["linearLitThreshold"], report["linearDarkThreshold"],
+                              report["proxyLitFraction"], report["proxyDarkFraction"],
+                              report["negativeDeltaTolerance"], report["maximumProxyFraction"]),
+                             (0.002, 0.00025, 0.8, 0.2, 0.00025, 1.05))
+            self.assertEqual([v["view"] for v in report["views"]],
+                             ["ground-same-floor", "upper-other-floor", "upper-same-floor"])
+            self.assertEqual([v["lampID"] for v in report["views"]], [602, 600, 603])
+            self.assertEqual([v["lampPositionMeters"] for v in report["views"]],
+                             [[0, 2.55, 3], [-4.4, 2.15, -1.8], [0, 5.9, 0]])
+            for view in report["views"]:
+                self.assertEqual((view["lampIntensity"], view["lampRangeMeters"]), (8, 6))
+                self.assertEqual(len(view["lampColorLinear"]), 3)
+                for actual, expected in zip(view["lampColorLinear"], (1, 0.63, 0.34)):
+                    self.assertAlmostEqual(actual, expected, places=6)
+                self.assertEqual(view["eligiblePixels"] + view["excludedPixels"], 320 * 180)
+                self.assertGreater(view["eligiblePixels"], 0)
+                self.assertLessEqual(view["excludedNegative"], view["excludedPixels"])
+                self.assertEqual(set(view["counts"]), keys)
+                self.assertEqual(sum(view["counts"].values()), view["eligiblePixels"])
+                counts = view["counts"]
+                high = counts["referenceHighProxyRetained"] + counts["referenceHighProxySuppressed"]
+                low = counts["referenceLowProxyRetained"] + counts["referenceLowProxySuppressed"]
+                expected = "both" if high and low else "high-only" if high else "low-only" if low else "none"
+                self.assertEqual(view["signalBands"], expected)
+            ground = report["views"][0]["counts"]
+            self.assertGreater(ground["referenceHighProxyRetained"] + ground["referenceHighProxySuppressed"], 0,
+                               "same-floor control has no measurable trace contribution")
+            reports.append(report)
+        self.assertEqual(reports[0], reports[1], "repeated signal report changed")
+        print("Repeated house light signal report:", json.dumps(reports[0], sort_keys=True))
+
     @unittest.skipUnless(os.environ.get("AEGIS_TEST_WORKER_PAIRS") == "1", "requires four available physics workers")
     def test_paired_worker_costs(self):
         result = subprocess.run([DEMO, "--snapshot-interaction-check", "--worker-costs", "--paired"],
@@ -2150,6 +2196,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-lab", "--locomotion", "--slow", "--slow"],
                  ["--rig-clip-check", "--locomotion", "--unknown"],
                  ["--residential-front-frames", "extra"], ["--residential-temporal-check", "--4k"],
+                 ["--residential-light-reference", "extra"],
                  ["--residential-lab", "--record"], ["--residential-lab", "--restore", ""],
                  ["--residential-lab", "--local-light-shadows", "--record", "unused"],
                  ["--residential-check", "--4k", "--4k"], ["--residential-lab", "--4k"],
