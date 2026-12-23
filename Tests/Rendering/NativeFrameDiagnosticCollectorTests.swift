@@ -108,14 +108,31 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             defer { try? manager.removeItem(at: parent) }
             try report.writeCapture(in: parent, runName: "run-01")
             let file = parent.appendingPathComponent("run-01/resource-samples.csv")
+            let binding = parent.appendingPathComponent("run-01/resource-binding.json")
             if control == .valid {
                 let rows = try XCTUnwrap(report.resourceWindow?.rows)
                 XCTAssertEqual(rows.map(\.routeFrameID), (0..<180).map { UInt64($0 * 60 + 1) })
-                try verifySyntheticResourceExport(Data(contentsOf: file), adaptive: true)
+                let csv = try Data(contentsOf: file)
+                let events = try Data(contentsOf: parent.appendingPathComponent("run-01/capture-events.jsonl"))
+                let links = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: binding)) as? [String: Any])
+                func digest(_ data: Data) -> String {
+                    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                }
+                XCTAssertEqual(links["schemaVersion"] as? Int, 1)
+                XCTAssertEqual(links["inputSha256"] as? String, digest(events))
+                XCTAssertEqual(links["resourceSamplesSha256"] as? String, digest(csv))
+                let frames = try XCTUnwrap(links["frames"] as? [[String: Any]])
+                XCTAssertEqual(frames.count, rows.count)
+                for (frame, row) in zip(frames, rows) {
+                    XCTAssertEqual(frame["frameId"] as? UInt64, row.frameID)
+                    XCTAssertEqual(frame["routeFrameIdSha256"] as? String, digest(Data("route-\(row.routeFrameID)".utf8)))
+                }
+                try verifySyntheticResourceExport(csv, export: file.deletingLastPathComponent())
                 XCTAssertThrowsError(try report.writeCapture(in: parent, runName: "run-01"))
                 XCTAssertEqual(try manager.contentsOfDirectory(atPath: parent.path), ["run-01"])
             } else {
                 XCTAssertFalse(manager.fileExists(atPath: file.path))
+                XCTAssertFalse(manager.fileExists(atPath: binding.path))
             }
         }
     }
@@ -2527,7 +2544,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         }
     }
 
-    private func verifySyntheticResourceExport(_ csv: Data, adaptive: Bool = false) throws {
+    private func verifySyntheticResourceExport(_ csv: Data, export: URL? = nil) throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let script = root.appendingPathComponent("Scripts/test-report-physical-mac-captures.py")
@@ -2539,9 +2556,11 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         process.arguments = ["python3", "-B", "-c", """
             import runpy, sys
             from pathlib import Path
-            runpy.run_path(sys.argv[1])["check_synthetic_replay_resources"](
-                Path(sys.argv[2]).read_bytes(), adaptive=sys.argv[3] == "adaptive")
-            """, script.path, path.path, adaptive ? "adaptive" : "fixed"]
+            tests = runpy.run_path(sys.argv[1])
+            if sys.argv[3]:
+                tests["check_swift_resource_binding"](Path(sys.argv[3]))
+            tests["check_synthetic_replay_resources"](Path(sys.argv[2]).read_bytes(), adaptive=bool(sys.argv[3]))
+            """, script.path, path.path, export?.path ?? ""]
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {

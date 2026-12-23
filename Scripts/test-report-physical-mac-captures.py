@@ -368,9 +368,33 @@ def add_produced_frame_ledger(bundle: Path) -> None:
         (run_root / "offscreen.csv").unlink()
 
 
+def resource_fixture_events(events: list[dict]) -> list[dict]:
+    """One measured frame per second and a final tier switch in a synthetic run."""
+    first, _, last = [event for event in events if event.get("type") == "render"]
+    samples = [event for event in events if event.get("type") == "visualSample"]
+    renders, callbacks = [], []
+    for number in range(1, 181):
+        second = number + 59
+        frame = dict(last if number == 180 else first)
+        frame.update(frameId=number, routeFrameId=f"route-{100 + number}", presentationToken=f"present-{number}",
+                     elapsedSeconds=second, cpuStartSeconds=second + 40, cpuEndSeconds=second + 40.004,
+                     gpuStartSeconds=second, gpuEndSeconds=second + 0.003)
+        if number == 2:
+            frame["cpuStartSeconds"] -= 0.03
+        if 1 < number < 180:
+            frame["transitionReason"] = None
+        renders.append(frame)
+        callbacks.append(dict(type="presented", callbackId=f"callback-{number}", observedIndex=number,
+                              presentationToken=frame["presentationToken"], presentedAtSeconds=second + 0.05))
+    samples[-1].update(frameId=180, routeFrameId="route-280", presentationToken="present-180")
+    summary = dict(events[-1], acceptedSubmissions=180, callbacksReceived=180,
+                   presentationRequests=180, renderedFrames=180)
+    return [events[0], *renders, *callbacks, *samples, summary]
+
+
 def add_adaptive_produced_frame_ledger(bundle: Path, *,
                                        run_names: tuple[str, ...] = reporter.RUN_NAMES,
-                                       reuse_capture_id: bool = False) -> None:
+                                       reuse_capture_id: bool = False, bind_resources: bool = False) -> None:
     """Attach bounded v2 ledgers and sparse post-completion samples to adaptive runs."""
     fixture_events = json.loads(ADAPTIVE_FRAME_EVENT_FIXTURE.read_text(encoding="utf-8")) \
         if ADAPTIVE_FRAME_EVENT_FIXTURE.suffix == ".json" else [
@@ -397,6 +421,8 @@ def add_adaptive_produced_frame_ledger(bundle: Path, *,
         capture_id = ("00000000-0000-4000-8000-000000000093" if reuse_capture_id else
                       f"00000000-0000-4000-8000-0000000000{reporter.RUN_NAMES.index(run_name) + 1:02d}")
         events = json.loads(json.dumps(fixture_events))
+        if bind_resources:
+            events = resource_fixture_events(events)
         header = events[0]
         header.update({
             "evidenceScope": "physical",
@@ -452,6 +478,15 @@ def add_adaptive_produced_frame_ledger(bundle: Path, *,
             raise AssertionError(f"adaptive frame-ledger producer failed: {produced.stderr}")
 
         producer_evidence = json.loads((ledger_root / "producer-evidence.json").read_text(encoding="utf-8"))
+        if bind_resources:
+            csv_path = run_root / "resource-samples.csv"
+            _write_csv(csv_path, reporter.CSV_HEADERS[csv_path.name],
+                       [[i, i + 59.001, (900000 if i == 90 else 500000) + manifest["runIndex"], 500, "nominal"] for i in range(1, 181)])
+            binding = {"schemaVersion": 1, "inputSha256": producer_evidence["inputSha256"],
+                       "resourceSamplesSha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+                       "frames": [{"frameId": i, "routeFrameIdSha256": hashlib.sha256(
+                           f"route-{100+i}".encode()).hexdigest()} for i in range(1, 181)]}
+            (run_root / "resource-binding.json").write_text(json.dumps(binding), encoding="utf-8")
         counts = producer_evidence["counts"]
         manifest["frameLedgerPath"] = "frame-ledger"
         manifest["captureEvidence"].update({
@@ -636,6 +671,31 @@ def make_run_input(root: Path) -> dict[str, object]:
     (root / "synthetic-adaptive-frame-events.jsonl").rename(root / "capture-events.jsonl")
     path.unlink()
     return expected
+
+def check_swift_resource_binding(root: Path) -> None:
+    """Read the real Swift export. Missing visual samples must still prevent a complete ledger."""
+    checks = unittest.TestCase()
+    with tempfile.TemporaryDirectory() as directory:
+        ledger = Path(directory) / "ledger"
+        result = subprocess.run([sys.executable, "-B", str(PRODUCER), str(root / "capture-events.jsonl"),
+                                 str(ledger)], text=True, capture_output=True, timeout=60)
+        checks.assertEqual(result.returncode, 2, result.stderr)
+        evidence = json.loads((ledger / "producer-evidence.json").read_bytes())
+        checks.assertFalse(evidence["captureEvidenceComplete"])
+        checks.assertIn("visual_sample_missing_for_presented_tier", [d["code"] for d in evidence["diagnostics"]])
+        with (ledger / "rendered-frames.csv").open() as handle:
+            rendered = {int(row["frame_id"]): {"elapsedSeconds": float(row["elapsed_seconds"]),
+                                               "cpuMs": float(row["cpu_ms"]),
+                                               "gpuCompletedAtRouteSeconds": float(row["gpu_completed_at_route_seconds"])}
+                        for row in csv.DictReader(handle)}
+        identities = {int(row["frame_id"]): row["route_frame_id_sha256"]
+                      for row in reporter._read_csv(ledger, "route-frame-identities.csv")
+                      if row["record_type"] == "render"}
+        rows, digest = reporter._resource_samples(root, {"evidence": evidence}, rendered, identities)
+        checks.assertEqual(len(rendered), 10800)
+        checks.assertEqual(len(rows), 180)
+        checks.assertEqual(digest, hashlib.sha256((root / "resource-samples.csv").read_bytes()).hexdigest())
+
 
 def check_synthetic_replay_resources(exported_csv: bytes, *, adaptive: bool = False) -> None:
     """Exercise the ordinary three-run reporter with the Swift test's synthetic resource stream."""
@@ -1334,6 +1394,63 @@ class PhysicalMacReportTests(unittest.TestCase):
     def prepare_run(self, root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-B", str(TOOL), "--prepare-adaptive-run", str(root), *extra],
                               capture_output=True, text=True, check=False)
+
+    def test_bound_resources_reject_swaps_bad_joins_and_recover(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle, bind_resources=True)
+            root = bundle / "run-01"
+            make_run_input(root)
+            csv_path = root / "resource-samples.csv"
+            binding_path = root / "resource-binding.json"
+            csv_bytes, original = csv_path.read_bytes(), binding_path.read_bytes()
+            csv_path.write_bytes((bundle / "run-02" / csv_path.name).read_bytes())
+            self.assertIn("does not match resource-binding", self.prepare_run(root).stderr)
+            binding_path.write_bytes((bundle / "run-02" / binding_path.name).read_bytes())
+            self.assertIn("does not match the frame ledger input", self.prepare_run(root).stderr)
+            csv_path.write_bytes(csv_bytes)
+            for key, value in (("frameId", 1), ("routeFrameIdSha256", "0" * 64)):
+                binding = json.loads(original)
+                binding["frames"][1][key] = value
+                binding_path.write_text(json.dumps(binding))
+                self.assertIn("resource frame", self.prepare_run(root).stderr)
+            # Dropping the peak still leaves a legal two-second gap and contiguous CSV IDs.
+            lines = csv_bytes.splitlines(keepends=True)
+            del lines[90]
+            trimmed = lines[0] + b"".join(str(i).encode() + b"," + line.split(b",", 1)[1]
+                                          for i, line in enumerate(lines[1:], 1))
+            csv_path.write_bytes(trimmed)
+            binding = json.loads(original)
+            del binding["frames"][89]
+            binding["resourceSamplesSha256"] = hashlib.sha256(trimmed).hexdigest()
+            binding_path.write_text(json.dumps(binding))
+            self.assertIn("occupied request second", self.prepare_run(root).stderr)
+            # The second frame has a long CPU interval but completed on the GPU by 61.020.
+            for late in (csv_bytes.replace(b"60.001", b"60.100"), csv_bytes.replace(b"61.001", b"61.025")):
+                self.assertNotEqual(late, csv_bytes)
+                csv_path.write_bytes(late)
+                binding = json.loads(original)
+                binding["resourceSamplesSha256"] = hashlib.sha256(late).hexdigest()
+                binding_path.write_text(json.dumps(binding))
+                self.assertIn("sample time", self.prepare_run(root).stderr)
+            self.assertFalse((root / "run.json").exists())
+            csv_path.write_bytes(csv_bytes)
+            binding_path.write_bytes(original)
+            result = self.prepare_run(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = reporter.build_report(bundle)
+            self.assertEqual(report["runs"][0]["frameLedgerEvidence"]["resourceSamplesSha256"],
+                             hashlib.sha256(csv_bytes).hexdigest())
+            profile = make_adaptive_profile(report, evidence_scope="physical")
+            run = dict(report["runs"][0], machineModelIdentifier="MacBookPro18,2")
+            run["frameLedgerEvidence"] = dict(run["frameLedgerEvidence"])
+            message = "physical adaptive qualification requires resource-binding.json"
+            self.assertNotIn(message, reporter._evaluate_run(root, run, profile, [])["missingEvidence"])
+            del run["frameLedgerEvidence"]["resourceSamplesSha256"]
+            self.assertIn(message, reporter._evaluate_run(root, run, profile, [])["missingEvidence"])
+            csv_path.write_bytes(late)
+            with self.assertRaisesRegex(reporter.BundleError, "does not match resource-binding"):
+                reporter.build_report(bundle)
 
     def test_prepare_adaptive_run_round_trip_and_no_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

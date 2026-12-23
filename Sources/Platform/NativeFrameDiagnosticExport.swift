@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -37,6 +38,7 @@ extension NativeFrameDiagnosticCaptureSession.Report {
                 }
                 if pixels >= 0 { unlinkat(pixels, "visual-samples", AT_REMOVEDIR) }
                 unlinkat(directory, "pixels", AT_REMOVEDIR)
+                unlinkat(directory, "resource-binding.json", 0)
                 unlinkat(directory, "resource-samples.csv", 0)
                 unlinkat(directory, "capture-events.jsonl", 0)
             }
@@ -45,8 +47,12 @@ extension NativeFrameDiagnosticCaptureSession.Report {
             close(directory)
         }
         try Self.write(ledgerJSONL, in: directory, name: "capture-events.jsonl")
-        if let csv = resourceWindow?.csv {
+        if let resourceWindow, let csv = resourceWindow.csv {
+            let binding = ResourceBinding(events: ledgerJSONL, csv: csv, rows: resourceWindow.rows)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
             try Self.write(csv, in: directory, name: "resource-samples.csv")
+            try Self.write(encoder.encode(binding), in: directory, name: "resource-binding.json")
         }
         if !visualSamples.isEmpty {
             guard visualSamples.allSatisfy({ Self.validComponent($0.id) }) else { throw ExportFailure.unavailable }
@@ -61,6 +67,31 @@ extension NativeFrameDiagnosticCaptureSession.Report {
             throw errno == EEXIST ? ExportFailure.alreadyExists : ExportFailure.unavailable
         }
         published = true
+    }
+
+    /// Created off the render path from the settled rows in CSV order.
+    private struct ResourceBinding: Encodable {
+        struct Frame: Encodable {
+            let frameId: UInt64
+            let routeFrameIdSha256: String
+        }
+
+        let schemaVersion = 1
+        let inputSha256: String
+        let resourceSamplesSha256: String
+        let frames: [Frame]
+
+        init(events: Data, csv: Data, rows: [NativeFrameDiagnosticCaptureSession.FrameResources]) {
+            func digest(_ bytes: Data) -> String {
+                SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            }
+            inputSha256 = digest(events)
+            resourceSamplesSha256 = digest(csv)
+            frames = rows.map { row in
+                let route = NativeFrameDiagnosticCollector.routeIdentifier(row.routeFrameID)
+                return Frame(frameId: row.frameID, routeFrameIdSha256: digest(Data(route.utf8)))
+            }
+        }
     }
 
     private static func validComponent(_ name: String) -> Bool {

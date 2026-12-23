@@ -522,10 +522,20 @@ internal tiers does not reset this clock. A stall produces no backfill.
 The report's `resourceWindowCovered` is nil when disabled and false for
 incomplete coverage. `resourceSampleCount` counts validated readings.
 Each must match a committed frame with GPU timing and fall inside that
-frame's CPU interval. `writeCapture` includes `resource-samples.csv` only
-for a covered window. Keep physical process footprint and Metal allocations
+frame's CPU interval. For a covered window, `writeCapture` exports
+`resource-samples.csv` and `resource-binding.json` together. It withholds
+both files for an incomplete window. Keep physical process footprint and Metal allocations
 separate. These counters can overlap and sampling can miss brief peaks.
 Resource coverage is independent of visual and presentation evidence.
+
+The binding has schema version 1. Its `inputSha256` covers the exact
+`capture-events.jsonl` bytes and `resourceSamplesSha256` covers the CSV
+including its header and line endings. Its `frames` array has one entry per
+CSV data row in order. Each entry contains the rendered `frameId` and
+`routeFrameIdSha256` computed from the same UTF-8 route identifier as the
+ledger producer. The exporter computes these digests after closeout.
+Keep these files together and preserve the original bytes. This consistency
+check cannot authenticate a host or establish the accuracy of its counters.
 
 ### Sparse image pairs for adaptive snapshots
 
@@ -574,7 +584,7 @@ python3 Scripts/produce-physical-mac-frame-ledger.py \
 ```
 
 Here `CAPTURES` points to the same directory as `captures`. The exporter
-stages the original JSONL, covered resource CSV and available pairs together and uses an
+stages the original JSONL, covered resource CSV, binding and available pairs together and uses an
 exclusive rename. A collision leaves the existing directory untouched.
 Choose another name after inspecting the existing run. No ledger means
 `ExportFailure.missingLedger`. Incomplete ledgers retain their original

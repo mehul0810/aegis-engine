@@ -77,6 +77,7 @@ Each run contains:
 | `frameLedgerPath/route-frame-identities.csv` | When ledger mode is selected, per-render and per-presentation route-frame digests. The reporter checks their joins against the two ledger CSVs. |
 | `offscreen.csv` | Separate offscreen CPU/GPU timing samples with their own elapsed clock. These never count as presented or newly rendered frames. Legacy pre-ledger captures require samples; in ledger mode the file may be absent or header-only when `offscreenSamples` is zero. |
 | `resource-samples.csv` | Elapsed time, process physical footprint, Metal allocation, and a known thermal state (`nominal`, `fair`, `serious`, or `critical`). Samples must cover the measured window's start and finish with no gap over two seconds. |
+| `resource-binding.json` | Required for physical adaptive qualification. Joins the resource CSV to the producer input and the first submitted frame in every occupied route second. |
 | `pixels/internal.png`, `pixels/output.png` | Full, non-interlaced 8-bit RGBA PNG captures from the same identified rendered frame. The reporter decodes and validates chunks, dimensions, checksums, and pixels. |
 
 The manifest shape is documented in [physical-mac-capture.schema.json](physical-mac-capture.schema.json). CSV column names and bounds are enforced by the report script. Bundle paths must remain relative, regular files; symlinks, missing fields, unknown frame references, mismatched route/build evidence, missing resources, and inconsistent pixel hashes are rejected.
@@ -94,7 +95,7 @@ The workload fingerprint is the stable scene ID plus SHA-256 of the included can
 For a v2 adaptive capture, use a private, caller-owned directory named
 `run-01`, `run-02` or `run-03`. Finish the [Swift export and ledger production](physical-mac-frame-ledger.md#export-a-finalized-report)
 before proceeding. Keep the original `capture-events.jsonl`, PNGs, and
-`resource-samples.csv` together. Add the exact hardware, settings and
+`resource-samples.csv` and [resource binding](physical-mac-frame-ledger.md#adaptive-resource-measurements) together. Add the exact hardware, settings and
 route files used for this capture. Stop all writers to the directory.
 
 Supply `run-input.json` using the v1 manifest fields below. Record the
@@ -124,6 +125,18 @@ pairs, timing and resource coverage before publishing a new `run.json`
 without overwriting an existing file. Keep the printed manifest SHA-256.
 Exit 3 indicates missing evidence and exit 2 indicates invalid inputs or
 a write failure. Inspect failed attempts and retain them separately.
+
+When a binding is present the reporter checks both digests, all frame and
+route identities, and sample times. A reading must fall between its request
+and the request time plus the full CPU duration, a conservative upper
+bound. For adaptive runs it also must occur by GPU completion. A two-second
+gap cannot hide a dropped reading from an occupied second. The reporter
+returns the checked CSV digest in `frameLedgerEvidence.resourceSamplesSha256`.
+
+Older bundles without a binding remain readable for diagnostics. A physical
+adaptive profile reports missing evidence without the binding. Recapture
+with resource sampling enabled instead of attaching a binding after the fact.
+Fixed-mode profiles retain their prior evidence requirements.
 
 Preparation does not verify the provenance of caller declarations or
 resource readings. It cannot qualify a run. Repeat for each run and use

@@ -90,6 +90,8 @@ final class NativeFrameDiagnosticAdmissionGate: @unchecked Sendable {
 /// Record methods use a try-lock and drop the event on contention; serialization happens only
 /// when `finish()` is called away from the render path.
 final class NativeFrameDiagnosticCollector: @unchecked Sendable {
+    static func routeIdentifier(_ id: UInt64) -> String { "route-\(id)" }
+
     static let maximumPresentationRequests = 50_000
     private static let maximumEventBytes = 64 * 1024 * 1024
     static let measuredWindowStart = 60.0
@@ -1352,7 +1354,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
 
         init(_ frame: FrameRecord, cpuEndSeconds: Double) {
             frameId = frame.identity.frameID
-            routeFrameId = "route-\(frame.identity.routeFrameID)"
+            routeFrameId = NativeFrameDiagnosticCollector.routeIdentifier(frame.identity.routeFrameID)
             presentationToken = "present-\(frame.presentationToken)"
             elapsedSeconds = frame.elapsedSeconds
             cpuStartSeconds = frame.cpuStartSeconds
@@ -1411,7 +1413,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             captureId = captureID.uuidString.lowercased()
             sampleId = sample.sampleID
             frameId = sample.identity.frameID
-            routeFrameId = "route-\(sample.identity.routeFrameID)"
+            routeFrameId = NativeFrameDiagnosticCollector.routeIdentifier(sample.identity.routeFrameID)
             presentationToken = "present-\(sample.presentationToken)"
             sampledAtSeconds = sample.sampledAtSeconds
             internalWidth = policy.internalTiers.first(where: { $0.id == frame.internalTierID })?.width ?? 0
@@ -1458,7 +1460,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
 
         init(_ frame: FrameRecord, cpuEndSeconds: Double) {
             frameId = frame.identity.frameID
-            routeFrameId = "route-\(frame.identity.routeFrameID)"
+            routeFrameId = NativeFrameDiagnosticCollector.routeIdentifier(frame.identity.routeFrameID)
             presentationToken = "present-\(frame.presentationToken)"
             elapsedSeconds = frame.elapsedSeconds
             cpuStartSeconds = frame.cpuStartSeconds
@@ -1518,7 +1520,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
 
         init(_ repeated: RepeatRecord) {
             frameId = repeated.identity.frameID
-            routeFrameId = "route-\(repeated.identity.routeFrameID)"
+            routeFrameId = NativeFrameDiagnosticCollector.routeIdentifier(repeated.identity.routeFrameID)
             presentationToken = "present-\(repeated.presentationToken)"
             elapsedSeconds = repeated.elapsedSeconds
             drawableWidth = repeated.drawableWidth

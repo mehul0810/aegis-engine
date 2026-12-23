@@ -321,7 +321,7 @@ def _validate_sha(value: Any, label: str) -> str:
 
 
 def _read_csv(root: Path, name: str, *, allow_empty: bool = False,
-              expected_header: list[str] | None = None,
+              expected_header: list[str] | None = None, expected_sha: str | None = None,
               allowed_empty_fields: set[str] | None = None) -> list[dict[str, str]]:
     path = _safe_file(root, name, name, MAX_CSV_BYTES)
     try:
@@ -329,6 +329,8 @@ def _read_csv(root: Path, name: str, *, allow_empty: bool = False,
             raw = handle.read(MAX_CSV_BYTES + 1)
         if len(raw) > MAX_CSV_BYTES:
             raise BundleError(f"{name} exceeds {MAX_CSV_BYTES} bytes")
+        if expected_sha is not None and hashlib.sha256(raw).hexdigest() != expected_sha:
+            raise BundleError(f"{name} does not match resource-binding.json")
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise BundleError(f"{name} must be readable UTF-8 CSV: {error}") from error
@@ -518,7 +520,7 @@ def _read_frame_ledger(run_root: Path, relative: Any, manifest: dict[str, Any], 
 
 def _validate_frame_ledger_rows(ledger: dict[str, Any], evidence_counts: dict[str, int],
                                 rendered: dict[int, dict[str, Any]], presented_rows: list[dict[str, str]],
-                                offscreen_count: int, repeated_frame_presentations: int) -> None:
+                                offscreen_count: int, repeated_frame_presentations: int) -> dict[int, str]:
     counts = ledger["evidence"]["counts"]
     expected = {
         "acceptedSubmissions": evidence_counts["acceptedSubmissions"],
@@ -570,6 +572,54 @@ def _validate_frame_ledger_rows(ledger: dict[str, Any], evidence_counts: dict[st
                                      "route identity presentation route_frame_id_sha256")
         if route_digest != frame_digests.get(frame_id):
             raise BundleError("route-frame-identities.csv presentation route identity does not match its rendered frame")
+    return frame_digests
+
+
+def _resource_samples(root: Path, ledger: dict[str, Any] | None, rendered: dict[int, dict[str, Any]],
+                      frame_digests: dict[int, str]) -> tuple[list[dict[str, str]], str | None]:
+    name = "resource-binding.json"
+    path = root / name
+    if not path.exists() and not path.is_symlink():
+        return _read_csv(root, "resource-samples.csv"), None
+    if ledger is None:
+        raise BundleError("resource-binding.json requires a frame ledger")
+    binding = _read_json(_safe_file(root, name, name, MAX_JSON_BYTES))
+    _require_keys(binding, {"schemaVersion", "inputSha256", "resourceSamplesSha256", "frames"}, name)
+    if _required_int(binding["schemaVersion"], "resource binding version") != 1:
+        raise BundleError("unsupported resource binding version")
+    if binding["inputSha256"] != ledger["evidence"]["inputSha256"]:
+        raise BundleError("resource binding does not match the frame ledger input")
+    digest = _validate_sha(binding["resourceSamplesSha256"], "resourceSamplesSha256")
+    links = binding["frames"]
+    if not isinstance(links, list) or not 1 <= len(links) <= MEASURED_SECONDS + 1:
+        raise BundleError("resource binding requires at most one frame per measured second")
+    rows = _read_csv(root, "resource-samples.csv", expected_sha=digest)
+    if len(rows) != len(links):
+        raise BundleError("resource binding must cover every CSV row")
+    # The sampler never skips an occupied second or backfills an idle one.
+    first_frames: dict[int, int] = {}
+    for frame_id, render in rendered.items():
+        first_frames.setdefault(int(render["elapsedSeconds"]), frame_id)
+    if len(links) != len(first_frames):
+        raise BundleError("resource binding must cover every occupied request second")
+    for row, link, expected_id in zip(rows, links, first_frames.values()):
+        frame = _required_object(link, "resource frame")
+        _require_keys(frame, {"frameId", "routeFrameIdSha256"}, "resource frame")
+        frame_id = _required_int(frame["frameId"], "resource frameId", 1)
+        if frame_id != expected_id:
+            raise BundleError("resource frame must be the first submission of its second")
+        if frame["routeFrameIdSha256"] != frame_digests[frame_id]:
+            raise BundleError("resource frame does not match the route identity")
+        start = rendered[frame_id]["elapsedSeconds"]
+        # The request occurs inside CPU submission. Its full duration is a conservative upper bound.
+        latest = math.nextafter(start + rendered[frame_id]["cpuMs"] / 1000, math.inf)
+        gpu_completion = rendered[frame_id]["gpuCompletedAtRouteSeconds"]
+        if gpu_completion is not None:
+            latest = min(latest, gpu_completion)
+        sampled = _csv_number(row, "elapsed_seconds", "resource elapsed_seconds")
+        if not start <= sampled <= latest:
+            raise BundleError("resource sample time does not match its submission")
+    return rows, digest
 
 
 def _validate_adaptive_visual_samples(run_root: Path, ledger: dict[str, Any],
@@ -1294,8 +1344,8 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
     offscreen_rows = (_read_csv(run_root, "offscreen.csv") if frame_ledger is None
                       else _read_ledger_offscreen_csv(run_root, evidence_counts["offscreenSamples"]))
     if frame_ledger is not None:
-        _validate_frame_ledger_rows(frame_ledger, evidence_counts, rendered, presented_rows,
-                                    len(offscreen_rows), repeated_frame_presentations)
+        frame_digests = _validate_frame_ledger_rows(
+            frame_ledger, evidence_counts, rendered, presented_rows, len(offscreen_rows), repeated_frame_presentations)
         if unpresented_rendered_frames:
             raise BundleError("complete producer frame-ledger has rendered frames without a presentation callback")
     offscreen_cpu = [_csv_number(row, "cpu_ms", "offscreen cpu_ms") for row in offscreen_rows]
@@ -1309,7 +1359,8 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
     if len(offscreen_rows) != evidence_counts["offscreenSamples"]:
         raise BundleError("captureEvidence.offscreenSamples does not match offscreen.csv")
 
-    resource_rows = _read_csv(run_root, "resource-samples.csv")
+    resource_rows, resource_digest = _resource_samples(
+        run_root, frame_ledger, rendered, frame_digests if frame_ledger is not None else {})
     process_bytes: list[int] = []
     metal_bytes: list[int] = []
     thermals: list[str] = []
@@ -1457,6 +1508,8 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
             "outputSha256": ledger_evidence["outputSha256"],
             "counts": ledger_evidence["counts"],
         }
+        if resource_digest is not None:
+            result["frameLedgerEvidence"]["resourceSamplesSha256"] = resource_digest
     return result
 
 
@@ -1810,6 +1863,8 @@ def _evaluate_run(run_root: Path, run: dict[str, Any], profile: dict[str, Any],
             missing.append("producer frame-ledger scope is required for a physical profile")
         elif ledger_evidence["evidenceScope"] != "physical":
             reasons.append("producer frame-ledger evidence is synthetic and cannot satisfy a physical profile")
+        elif ledger_evidence.get("schemaVersion") == ADAPTIVE_SCHEMA_VERSION and not ledger_evidence.get("resourceSamplesSha256"):
+            missing.append("physical adaptive qualification requires resource-binding.json")
 
     if reasons:
         return {"runId": run.get("runId"), "runIndex": run.get("runIndex"), "tier": profile["profileId"],
