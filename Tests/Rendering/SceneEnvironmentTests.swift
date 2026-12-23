@@ -18,19 +18,24 @@ final class SceneEnvironmentTests: XCTestCase {
         init(device: any MTLDevice, normal: SIMD3<Float> = [0, 0, 1], pbr: Bool = false,
              metallic: Float = 0,
              mask: UInt8? = nil, coat: Float = 0, baseColor: SceneMesh.BaseColor? = nil,
+             mappedNormal: Bool = false,
              budget: SceneSnapshotRendererBudget = .standard) throws {
+            let tangent = mappedNormal ? SIMD4<Float>(1, 0, 0, 1) : nil
             let vertices = [
-                SceneMesh.Vertex(position: [-2, -2, 0], normal: normal),
-                SceneMesh.Vertex(position: [2, -2, 0], normal: normal),
-                SceneMesh.Vertex(position: [0, 2, 0], normal: normal)
+                SceneMesh.Vertex(position: [-2, -2, 0], normal: normal, tangent: tangent),
+                SceneMesh.Vertex(position: [2, -2, 0], normal: normal, tangent: tangent),
+                SceneMesh.Vertex(position: [0, 2, 0], normal: normal, tangent: tangent)
             ]
             let map = try mask.map { alpha in
                 try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [0, 255, 0, alpha]))
             }
+            let normalMap = try mappedNormal
+                ? XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [128, 128, 255, 255]))
+                : nil
             let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2],
                                                linearColor: [0.5, 0.5, 0.5], baseColor: baseColor,
                                                metallicRoughness: pbr ? .init(metallic: metallic, roughness: 0.9) : nil,
-                                               metallicRoughnessMap: map, clearcoatFactor: coat,
+                                               metallicRoughnessMap: map, normalMap: normalMap, clearcoatFactor: coat,
                                                clearcoatRoughnessFactor: coat * 0.1))
             renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
                 meshes: [.init(identifier: SceneRenderIdentifier(rawValue: 4)!, mesh: mesh)], budget: budget)
@@ -130,6 +135,40 @@ final class SceneEnvironmentTests: XCTestCase {
         let metalMagnitude = sqrt(metalResult.x * metalResult.x + metalResult.y * metalResult.y + metalResult.z * metalResult.z)
         XCTAssertLessThan(metalMagnitude, 0.01,
                           "A diffuse probe contributes no Lambertian response to a pure metal")
+
+        let mapped = try Harness(device: device, pbr: true, coat: 0.2, mappedNormal: true)
+        let mappedResult = try mapped.render(withProbe, view: id(1)).0
+        let mappedExpected = expectedRadiance * 0.992
+        for channel in 0..<3 {
+            XCTAssertEqual(mappedResult[channel], mappedExpected[channel], accuracy: 0.004,
+                           "Mapped normals and clearcoat retain the per-view diffuse response")
+        }
+    }
+
+    func testGenericSnapshotViewsKeepTheirDiffuseProbesIndependent() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        func probe(_ radiance: SIMD3<Float>) throws -> SceneDiffuseIrradianceProbe {
+            var coefficients = [SIMD4<Float>](repeating: .zero, count: 9)
+            coefficients[0] = SIMD4(radiance * (2 * sqrt(Float.pi)), 0)
+            return try XCTUnwrap(SceneDiffuseIrradianceProbe(coefficients: coefficients))
+        }
+        let firstProbe = try probe([0.2, 0.4, 0.6])
+        let secondProbe = try probe([0.7, 0.3, 0.1])
+        let scene = try XCTUnwrap(snapshot(origin: origin, views: [
+            view(1, origin: origin, probe: firstProbe),
+            view(2, origin: origin, probe: secondProbe)
+        ], atmospheres: [id(1): .neutral, id(2): .neutral]))
+        let harness = try Harness(device: device, pbr: true)
+        let first = try harness.render(scene, view: id(1)).0
+        let second = try harness.render(scene, view: id(2)).0
+        let firstExpected = try XCTUnwrap(firstProbe.diffuseRadiance(normal: [0, 0, 1])) * 0.5 * 0.96
+        let secondExpected = try XCTUnwrap(secondProbe.diffuseRadiance(normal: [0, 0, 1])) * 0.5 * 0.96
+        for channel in 0..<3 {
+            XCTAssertEqual(first[channel], firstExpected[channel], accuracy: 0.004)
+            XCTAssertEqual(second[channel], secondExpected[channel], accuracy: 0.004)
+        }
+        XCTAssertNotEqual(first, second)
     }
 
     private func light(origin: WorldPosition, z: Double = -2, range: Float = 4, mask: UInt64 = .max,
