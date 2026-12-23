@@ -3,6 +3,76 @@ import XCTest
 import simd
 
 final class VehicleControllerTests: XCTestCase {
+    func testFastSpinningBodyCanBeCapturedAndRestored() throws {
+        for impulse: SIMD3<Float> in [[0, 20, 0], [0, 20, 20]] {
+            let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+            let body = try world.createBox(position: .zero, halfExtent: [0.5, 0.5, 0.5], motion: .dynamic, mass: 1)
+            try world.applyImpulse(impulse, at: [0.5, 0, 0], to: body)
+            let spin = try world.velocity(at: [1, 0, 0], of: body) - world.velocity(at: .zero, of: body)
+            XCTAssertGreaterThan(simd_length(spin), 47)
+            let captured = try world.bodyMotion(of: body)
+            let (_, _, vehicle) = try fixture()
+            let bytes = vehicle.checkpoint(motion: captured, vehicleID: 1, configurationID: 1, tick: 0)
+            let decoded = try vehicle.restoring(bytes, vehicleID: 1, configurationID: 1, tick: 0)
+            XCTAssertEqual(decoded.motion, captured)
+            let restoredWorld = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+            let restored = try restoredWorld.createDynamicBox(restoring: decoded.motion, halfExtent: [0.5, 0.5, 0.5], mass: 1)
+            XCTAssertEqual(try restoredWorld.bodyMotion(of: restored), captured)
+            try world.step(seconds: 1.0 / 1000)
+            try restoredWorld.step(seconds: 1.0 / 1000)
+            XCTAssertEqual(try restoredWorld.bodyMotion(of: restored), try world.bodyMotion(of: body))
+        }
+    }
+
+    func testMotionRecordRoundingBandPreservesVelocityAndRejectsOutside() throws {
+        let (world, body, vehicle) = try fixture()
+        let initial = try vehicle.checkpoint(motion: world.bodyMotion(of: body), vehicleID: 1, configurationID: 1, tick: 0)
+        // Use the pinned Jolt JPH_PI bit pattern for this boundary check.
+        let joltAngularMaximum = Float(bitPattern: 0x40490fdb) * 0.25 * 60
+        for (offset, maximum): (Int, Float) in [(316, 500), (328, joltAngularMaximum)] {
+            var edge = maximum
+            for _ in 0..<4 { edge = edge.nextUp }
+            func record(_ value: Float) -> Data {
+                var data = initial
+                withUnsafeBytes(of: value.bitPattern.bigEndian) { data.replaceSubrange(offset..<(offset + 4), with: $0) }
+                return data
+            }
+            let saved = try vehicle.restoring(record(edge), vehicleID: 1, configurationID: 1, tick: 0)
+            let fresh = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+            let restored = try fresh.createDynamicBox(restoring: saved.motion, halfExtent: [0.5, 0.5, 0.5], mass: 1)
+            XCTAssertEqual(try fresh.bodyMotion(of: restored), saved.motion)
+            XCTAssertThrowsError(try vehicle.restoring(record(edge.nextUp), vehicleID: 1, configurationID: 1, tick: 0), "offset \(offset)")
+            try fresh.step(seconds: 1.0 / 1000)
+            _ = try fresh.bodyMotion(of: restored)
+        }
+    }
+
+    func testFastMultiAxisLinearMotionCanBeCapturedAndRestored() throws {
+        let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+        let body = try world.createBox(position: .zero, halfExtent: [0.5, 0.5, 0.5], motion: .dynamic, mass: 1)
+        try world.applyImpulse([300, 400, 0], to: body)
+        let saved = try world.bodyMotion(of: body)
+        XCTAssertEqual(simd_length(saved.linearVelocity), 500, accuracy: 0.001)
+        let fresh = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+        let restored = try fresh.createDynamicBox(restoring: saved, halfExtent: [0.5, 0.5, 0.5], mass: 1)
+        XCTAssertEqual(try fresh.bodyMotion(of: restored), saved)
+        try fresh.step(seconds: 1.0 / 1000)
+        _ = try fresh.bodyMotion(of: restored)
+    }
+
+    func testSpinningBodyCaptureAcrossDirections() throws {
+        for i in 1...32 {
+            let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+            let body = try world.createBox(position: .zero, halfExtent: [0.5, 0.5, 0.5], motion: .dynamic, mass: 1)
+            let impulse: SIMD3<Float> = [Float(i * 3 - 50) * 0.2, Float(i * 7 - 80) * 0.2,
+                                        Float(i * 11 - 100) * 0.2]
+            try world.applyImpulse(impulse, at: [0.4, 0.3, 0.2], to: body)
+            let saved = try world.bodyMotion(of: body)
+            let fresh = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+            let restored = try fresh.createDynamicBox(restoring: saved, halfExtent: [0.5, 0.5, 0.5], mass: 1)
+            XCTAssertEqual(try fresh.bodyMotion(of: restored), saved, "impulse \(i)")
+        }
+    }
     private func fixture(capacity: Int = 2) throws -> (PhysicsWorld, PhysicsBody, VehicleController) {
         let world = try PhysicsWorld(maxBodies: capacity)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [100, 0.5, 100], motion: .stationary)
@@ -227,7 +297,7 @@ final class VehicleControllerTests: XCTestCase {
         for (offset, values): (Int, [Float]) in [
             (288, [.nan]), (300, [0, 0, 0, 0]),
             (300, [Float(bitPattern: 0x393cbe62), 0, 0, Float(bitPattern: 0x3f7fbe6e)]),
-            (316, [400, 400, 0]), (328, [40, 24.8, 0]), (340, [-1]), (344, [0.1]),
+            (316, [400, 400, 0]), (328, [40, 25, 0]), (328, [47.2, 0, 0]), (340, [-1]), (344, [0.1]),
             (348, [2001]), (352, [.infinity]), (400, [0.6]), (408, [.nan])
         ] {
             XCTAssertThrowsError(try restore(replacing(offset, values)), "offset \(offset)")

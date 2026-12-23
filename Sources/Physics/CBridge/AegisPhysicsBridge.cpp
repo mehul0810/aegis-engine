@@ -37,6 +37,7 @@
 #include <memory>
 #include <new>
 #include <exception>
+#include <limits>
 
 using namespace JPH;
 static constexpr uint32_t maximum_active_worlds = AEGIS_PHYSICS_MAX_ACTIVE_WORLDS;
@@ -570,6 +571,13 @@ static bool valid_vector(AegisPhysicsVector v, float limit) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)
         && std::abs(v.x) <= limit && std::abs(v.y) <= limit && std::abs(v.z) <= limit;
 }
+
+// Jolt's float clamp can leave a vector a few representable values above its
+// nominal length. Bound this rounding allowance; do not clamp saved velocities.
+static float velocityAdmissionLimit(float limit) {
+    for (int i = 0; i < 4; ++i) limit = std::nextafter(limit, std::numeric_limits<float>::infinity());
+    return limit;
+}
 static bool valid_quaternion(AegisPhysicsQuaternion q) {
     if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) return false;
     const double lengthSquared = double(q.x) * q.x + double(q.y) * q.y + double(q.z) * q.z + double(q.w) * q.w;
@@ -665,8 +673,13 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
         const Quat rotation = Quat(orientation.x, orientation.y, orientation.z, orientation.w).Normalized();
         BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), rotation,
             dynamic == 1 ? EMotionType::Dynamic : dynamic >= 2 ? EMotionType::Kinematic : EMotionType::Static, dynamic ? 1 : 0);
-        if (linear.LengthSq() > settings.mMaxLinearVelocity * settings.mMaxLinearVelocity ||
-            angular.LengthSq() > settings.mMaxAngularVelocity * settings.mMaxAngularVelocity) return 0;
+        const float maxLinear = settings.mMaxLinearVelocity, maxAngular = settings.mMaxAngularVelocity;
+        if (linear.Length() > velocityAdmissionLimit(maxLinear) ||
+            angular.Length() > velocityAdmissionLimit(maxAngular)) return 0;
+        // Body creation asserts against its current maximum. Admit the exact
+        // saved value, then restore the normal limits before publication.
+        settings.mMaxLinearVelocity = std::max(maxLinear, linear.Length());
+        settings.mMaxAngularVelocity = std::max(maxAngular, angular.Length());
         settings.mLinearVelocity = linear;
         settings.mAngularVelocity = angular;
         settings.mUserData = token;
@@ -680,6 +693,10 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
         }
         Body *body = interface.CreateBody(settings);
         if (!body) return capacityFailure();
+        if (dynamic == 1) {
+            body->GetMotionProperties()->SetMaxLinearVelocity(maxLinear);
+            body->GetMotionProperties()->SetMaxAngularVelocity(maxAngular);
+        }
         id = body->GetID();
         prepared = world->prepareBody(token, id, dynamic, mass, leaves, rebuild);
     } catch (const std::bad_alloc &) {
@@ -786,9 +803,15 @@ uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysi
 }
 int aegis_physics_valid_motion(AegisPhysicsVector p, AegisPhysicsQuaternion orientation,
     AegisPhysicsVector linear, AegisPhysicsVector angular) {
+    // Match the limits used by add_shape and Jolt's default dynamic bodies.
+    // Rounding the angular limit down rejects a velocity Jolt can produce.
+    const BodyCreationSettings settings;
+    const float maxLinear = settings.mMaxLinearVelocity;
+    const float maxAngular = settings.mMaxAngularVelocity;
+    const float linearLimit = velocityAdmissionLimit(maxLinear), angularLimit = velocityAdmissionLimit(maxAngular);
     return valid_vector(p, 100000) && valid_quaternion(orientation) &&
-        valid_vector(linear, 500) && Vec3(linear.x, linear.y, linear.z).LengthSq() <= 500 * 500 &&
-        valid_vector(angular, 47) && Vec3(angular.x, angular.y, angular.z).LengthSq() <= 47 * 47;
+        valid_vector(linear, linearLimit) && Vec3(linear.x, linear.y, linear.z).Length() <= linearLimit &&
+        valid_vector(angular, angularLimit) && Vec3(angular.x, angular.y, angular.z).Length() <= angularLimit;
 }
 uint64_t aegis_physics_add_moving_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
     AegisPhysicsVector extent, AegisPhysicsQuaternion orientation, float mass, float friction,

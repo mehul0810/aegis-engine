@@ -483,7 +483,13 @@ damping, maximum load, friction, radius, inertia, drive torque, brake
 torque, slip stiffness, maximum steer radians, steers and driven flags.
 The flags are 0 or 1. The template must match byte for byte. The local
 motion path accepts finite position components within 100,000 m, squared
-quaternion length 0.998–1.002 and speeds up to 500 m/s and 47 rad/s.
+quaternion length 0.998–1.002 and speeds up to Jolt's default dynamic-body
+limits: 500 m/s and approximately 47.124 rad/s.
+The motion record permits up to four float representable steps above those
+limits for Jolt clamp rounding. Restoration retains the saved velocity bits
+and reinstates the default limits before the body enters the world. Inputs
+outside that bounded allowance are rejected; this is not a general guarantee
+for arbitrary physics states or future Jolt versions.
 Wheel travel and steering must fit the wheel, absolute angular speed
 cannot exceed 2,000 rad/s and phase stays within ±π. These are local
 record limits. The game retains its own world origin.
