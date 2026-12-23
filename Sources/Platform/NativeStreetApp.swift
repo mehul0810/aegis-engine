@@ -99,6 +99,8 @@ private final class Driver: NSObject, MTKViewDelegate {
     private var submissionClock = CameraSubmissionClock()
     private var lastDriving: Bool?
     private var lastStatus: StreetCameraStatus?
+    private var nextShutdownReport: CFTimeInterval = 0
+    private var shutdownReportInterval: CFTimeInterval = 1
     private var manualPreviewReceipts = ManualMeshPreviewReceiptTracker()
     var cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)?
     var cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
@@ -140,26 +142,38 @@ private final class Driver: NSObject, MTKViewDelegate {
 
     func closeFrameAdmission() { submissions.close() }
 
-    func stopSubmissions() {
+    func closeRuntimeAdmission() { lifecycle.stopAdmission() }
+
+    func stopSubmissions(onStopped: @escaping @MainActor () -> Void = {}) {
         lifecycle.stopAdmission()
         // Preserve the synchronous fast path for an idle session. Pending GPU
         // frames and non-cooperative jobs retain this driver and its owners.
-        if submissions.metrics.pendingCount == 0, runtime.shutdown().completed { return }
-        Task { @MainActor [self] in
-            var interval: TimeInterval = 1
-            while true {
-                switch await lifecycle.shutdown(timeout: interval) {
-                case let .waitingForFrames(frames):
-                    print("Street shutdown waiting for \(frames.pendingCount) GPU frame(s).")
-                case let .waitingForJobs(count, _):
-                    print("Street shutdown waiting for \(count) job(s).")
-                case .stopped:
-                    return
+        if submissions.metrics.pendingCount == 0, runtime.shutdown().completed { onStopped(); return }
+        // AppKit can be running a nested event loop while the main dispatch
+        // queue is occupied. Poll on its common modes so retirement can finish.
+        nextShutdownReport = CACurrentMediaTime() + shutdownReportInterval
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [self] timer in
+            let stopped = MainActor.assumeIsolated {
+                let pending = submissions.metrics.pendingCount
+                if pending == 0 && runtime.shutdown().completed { return true }
+                let now = CACurrentMediaTime()
+                if now >= nextShutdownReport {
+                    if pending > 0 {
+                        print("Street shutdown waiting for \(pending) GPU frame(s).")
+                    } else {
+                        print("Street shutdown waiting for \(runtime.jobMetrics?.runningJobCount ?? 0) job(s) or lifecycle retirement.")
+                    }
+                    shutdownReportInterval = min(shutdownReportInterval * 2, 30)
+                    nextShutdownReport = now + shutdownReportInterval
                 }
-                try? await Task.sleep(for: .seconds(interval))
-                interval = min(interval * 2, 30)
+                return false
+            }
+            if stopped {
+                timer.invalidate()
+                MainActor.assumeIsolated { onStopped() }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -500,7 +514,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let startupDevice: (any MTLDevice)?
     private var didAttemptStartup = false
     private var drainingReplayCapture = false
-    fileprivate var replayCaptureRun: NativeReplayCaptureRun?
+    private var retiringSessions = 0
+    private var terminationPending = false
+    private var terminationReplyScheduled = false
+    private var terminationComplete = false
+    var terminationReply: @MainActor (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
+    var replayCaptureRun: NativeReplayCaptureRun?
     private(set) var startupFailure: NativeHostStartupFailure?
 
     // Internal observability for native lifecycle diagnostics.
@@ -573,39 +592,54 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         runtimeFactory: () throws -> EngineRuntime = { EngineRuntime(configuration: .nativeLab) }
     ) throws -> StreetRenderer {
-        let coordinator = try session.start {
-            let runtime = try runtimeFactory()
-            do {
-                try runtime.start()
-            } catch {
-                _ = runtime.shutdown()
-                throw NativeHostStartupFailure(stage: .subsystemStartup, underlyingError: error)
-            }
-            do {
-                let renderer: StreetRenderer
+        guard !terminationPending && !terminationComplete else {
+            throw NativeHostStartupFailure(stage: .hostSetup,
+                underlyingError: RenderError.badCommand("Application termination is in progress"))
+        }
+        let coordinator: Driver
+        do {
+            coordinator = try session.start {
+                let runtime = try runtimeFactory()
                 do {
-                    renderer = try makeRenderer(device: device)
+                    try runtime.start()
                 } catch {
-                    throw NativeHostStartupFailure(stage: .rendererCreation, underlyingError: error)
+                    _ = runtime.shutdown()
+                    throw NativeHostStartupFailure(stage: .subsystemStartup, underlyingError: error)
                 }
-                let handle = try retainNativeHostResource(renderer, in: runtime)
-                let coordinator: Driver
                 do {
-                    coordinator = try Driver(renderer: renderer, rendererHandle: handle, runtime: runtime,
-                                             layout: layout, title: title, presentation: presentation,
-                                             colorPath: colorPath, explicitScene: explicitScene)
+                    let renderer: StreetRenderer
+                    do {
+                        renderer = try makeRenderer(device: device)
+                    } catch {
+                        throw NativeHostStartupFailure(stage: .rendererCreation, underlyingError: error)
+                    }
+                    let handle = try retainNativeHostResource(renderer, in: runtime)
+                    let coordinator: Driver
+                    do {
+                        coordinator = try Driver(renderer: renderer, rendererHandle: handle, runtime: runtime,
+                                                 layout: layout, title: title, presentation: presentation,
+                                                 colorPath: colorPath, explicitScene: explicitScene)
+                    } catch {
+                        throw NativeHostStartupFailure(stage: .hostSetup, underlyingError: error)
+                    }
+                    coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
+                    coordinator.cameraStatusChanged = cameraStatusChanged
+                    coordinator.probe = probe
+                    coordinator.cadenceController = adaptiveCadence
+                    return coordinator
                 } catch {
-                    throw NativeHostStartupFailure(stage: .hostSetup, underlyingError: error)
+                    _ = runtime.shutdown()
+                    throw error
                 }
-                coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
-                coordinator.cameraStatusChanged = cameraStatusChanged
-                coordinator.probe = probe
-                coordinator.cadenceController = adaptiveCadence
-                return coordinator
-            } catch {
-                _ = runtime.shutdown()
-                throw error
             }
+        } catch {
+            finishTerminationIfReady()
+            throw error
+        }
+        if terminationPending {
+            stopSession()
+            throw NativeHostStartupFailure(stage: .hostSetup,
+                underlyingError: RenderError.badCommand("Application termination is in progress"))
         }
         guard let renderer = coordinator.renderer else {
             stopSession()
@@ -687,14 +721,45 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { !drainingReplayCapture }
     func windowWillClose(_ notification: Notification) {
+        session.resource?.closeRuntimeAdmission()
         reportSaveIntervals()
         replayCaptureRun?.interrupt()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let replayCaptureRun else { return .terminateNow }
-        if !drainingReplayCapture { replayCaptureRun.interrupt() }
-        return .terminateCancel
+        if let replayCaptureRun {
+            if !drainingReplayCapture { replayCaptureRun.interrupt() }
+            return .terminateCancel
+        }
+        if terminationComplete { return .terminateNow }
+        if terminationPending { return .terminateLater }
+        guard session.phase != .idle || retiringSessions > 0 else { return .terminateNow }
+        terminationPending = true
+        session.resource?.closeRuntimeAdmission()
+        reportSaveIntervals()
+        stopSession()
+        finishTerminationIfReady()
+        return .terminateLater
+    }
+
+    private func finishTerminationIfReady() {
+        guard terminationPending, !terminationReplyScheduled, session.phase == .idle, retiringSessions == 0 else { return }
+        terminationReplyScheduled = true
+        // Defer the reply until after AppKit has received .terminateLater.
+        let timer = Timer(timeInterval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.terminationReplyScheduled = false
+                guard self.terminationPending, self.session.phase == .idle, self.retiringSessions == 0 else {
+                    self.finishTerminationIfReady()
+                    return
+                }
+                self.terminationPending = false
+                self.terminationComplete = true
+                self.terminationReply(true)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func reportPresentationCapabilities() {
@@ -778,7 +843,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func stopSession() {
         guard !drainingReplayCapture else { return }
         session.stop { driver in
-            driver.stopSubmissions()
+            retiringSessions += 1
+            driver.stopSubmissions { [weak self] in
+                guard let self else { return }
+                self.retiringSessions -= 1
+                self.finishTerminationIfReady()
+            }
             view?.isPaused = true
             view?.delegate = nil
             driver.inspectDrawable = nil
@@ -790,6 +860,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             view = nil
             window = nil
         }
+        finishTerminationIfReady()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

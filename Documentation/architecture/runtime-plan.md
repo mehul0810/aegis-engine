@@ -30,6 +30,14 @@ for scratch admission, optional workers and collision replacement.
 
 ## Session and scheduler diagnostics
 
+The native street host closes frame and job admission on window close or normal
+Quit. Quit waits for submitted frames and previously stopped sessions before
+replying to AppKit; a common-mode run-loop timer keeps retirement progressing
+inside a nested event loop and reports prolonged waits. It retains owners while
+work remains. Replay capture keeps its separate interruption and closeout path.
+The windowless lifecycle tests exercise these transitions; visible Quit and an
+independently pinned consumer remain open under [#206](https://github.com/mehul0810/aegis-engine/issues/206).
+
 Run `AEGIS_TEST_WARMED_LIFECYCLE=1 swift test --filter testWarmedGenericHostSessionRetirementAndResize`
 for four warmups and 32 measured windowless sessions. Each session submits
 a job, renders at two extents and closes admission with a gated frame in

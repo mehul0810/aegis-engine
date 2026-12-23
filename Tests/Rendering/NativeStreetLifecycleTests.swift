@@ -8,6 +8,10 @@ import MetalKit
 import XCTest
 
 private final class NativeStreetStartupDelegateSentinel: NSObject, NSApplicationDelegate {}
+@MainActor private final class WeakStreetRenderer {
+    weak var value: StreetRenderer?
+    init(_ value: StreetRenderer) { self.value = value }
+}
 private actor StreetShutdownGate {
     private var continuation: CheckedContinuation<Void, Never>?
     private var released = false
@@ -158,6 +162,162 @@ final class NativeStreetLifecycleTests: XCTestCase {
                 host.stopSession()
             }
         }
+    }
+
+    @MainActor
+    func testQuitDefersAndClosesAdmissionForSubmittedFrame() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let host = Application(layout: .testStreet, title: "Quit drain fixture", presentation: nil,
+                               decoration: nil, pointLight: nil)
+        host.terminationReply = { _ in }
+        _ = try host.startSession(device: device)
+        let submissions = try XCTUnwrap(host.lifecycleSubmissions)
+        let ticket = try XCTUnwrap(submissions.reserve())
+        XCTAssertTrue(submissions.submit(ticket))
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        XCTAssertTrue(submissions.metrics.isClosed)
+        XCTAssertNil(submissions.reserve())
+        submissions.complete(ticket)
+        host.stopSession()
+    }
+
+    @MainActor
+    func testWindowCloseClosesFrameAndJobAdmission() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let configuration = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2))
+        let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: configuration)
+        let host = Application(layout: .testStreet, title: "Close admission fixture", presentation: nil,
+                               decoration: nil, pointLight: nil)
+        _ = try host.startSession(device: device, runtimeFactory: { runtime })
+        let submissions = try XCTUnwrap(host.lifecycleSubmissions)
+        host.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertTrue(submissions.metrics.isClosed)
+        XCTAssertNil(submissions.reserve())
+        XCTAssertThrowsError(try runtime.submitJob(estimatedMemoryBytes: 1) { 1 })
+        host.stopSession()
+        XCTAssertEqual(runtime.state, .stopped)
+    }
+
+    @MainActor
+    func testQuitWaitsForPreviouslyStoppedJobsAndCurrentFrame() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let host = Application(layout: .testStreet, title: "Quit drain fixture", presentation: nil,
+                               decoration: nil, pointLight: nil)
+        var replies = [Bool]()
+        host.terminationReply = { replies.append($0) }
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+        let configuration = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2))
+        let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: configuration)
+        weak let firstRenderer = try host.startSession(device: device, runtimeFactory: { runtime })
+        let gate = StreetShutdownGate()
+        let started = expectation(description: "job entered")
+        let job = try runtime.submitJob(estimatedMemoryBytes: 1) {
+            started.fulfill()
+            await gate.pause()
+            return 42
+        }
+        await fulfillment(of: [started], timeout: 3)
+        host.stopSession()
+        XCTAssertNotNil(firstRenderer)
+        weak let secondRenderer = try host.startSession(device: device)
+        let submissions = try XCTUnwrap(host.lifecycleSubmissions)
+        let ticket = try XCTUnwrap(submissions.reserve())
+        XCTAssertTrue(submissions.submit(ticket))
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        XCTAssertTrue(submissions.metrics.isClosed)
+        XCTAssertThrowsError(try host.startSession(device: device))
+        submissions.complete(ticket)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(replies.isEmpty)
+        XCTAssertNotNil(firstRenderer)
+        await gate.release()
+        _ = try? await job.value()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while replies.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(replies, [true])
+        XCTAssertNil(firstRenderer)
+        XCTAssertNil(secondRenderer)
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(replies, [true])
+    }
+
+    @MainActor
+    func testQuitDrainsInsideNestedModalRunLoop() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let host = Application(layout: .testStreet, title: "Nested quit fixture", presentation: nil,
+                               decoration: nil, pointLight: nil)
+        var replies = [Bool]()
+        let renderer = WeakStreetRenderer(try host.startSession(device: device))
+        let submissions = try XCTUnwrap(host.lifecycleSubmissions)
+        let ticket = try XCTUnwrap(submissions.reserve())
+        defer { submissions.complete(ticket); host.stopSession() }
+        host.terminationReply = {
+            XCTAssertEqual(submissions.metrics.retiredCount, 1)
+            XCTAssertEqual(submissions.metrics.pendingCount, 0)
+            replies.append($0)
+        }
+        XCTAssertTrue(submissions.submit(ticket))
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        let retire = Timer(timeInterval: 0.2, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                XCTAssertTrue(replies.isEmpty)
+                XCTAssertNotNil(renderer.value)
+                XCTAssertEqual(submissions.metrics.pendingCount, 1)
+                submissions.complete(ticket)
+            }
+        }
+        RunLoop.main.add(retire, forMode: .modalPanel)
+        let deadline = Date(timeIntervalSinceNow: 3)
+        withExtendedLifetime(host) {
+            while replies.isEmpty && Date() < deadline {
+                _ = RunLoop.main.run(mode: .modalPanel, before: Date(timeIntervalSinceNow: 0.05))
+            }
+        }
+        retire.invalidate()
+        XCTAssertEqual(replies, [true])
+        XCTAssertNil(renderer.value)
+    }
+
+    @MainActor
+    func testQuitDuringStartupUnwindsBeforeReply() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let host = Application(layout: .testStreet, title: "Startup quit fixture", presentation: nil,
+                               decoration: nil, pointLight: nil)
+        var replies = [Bool]()
+        host.terminationReply = { replies.append($0) }
+        let subsystem = EngineSubsystem(identifier: "quit-during-start", start: {
+            MainActor.assumeIsolated {
+                XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+            }
+        }, stop: {})
+        let runtime = try EngineRuntime(configuration: .nativeLab, subsystems: [subsystem])
+        XCTAssertThrowsError(try host.startSession(device: device, runtimeFactory: { runtime }))
+        XCTAssertEqual(runtime.state, .stopped)
+        let deadline = Date(timeIntervalSinceNow: 3)
+        while replies.isEmpty && Date() < deadline {
+            _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+        }
+        XCTAssertEqual(replies, [true])
+        XCTAssertNil(host.lifecycleRenderer)
+    }
+
+    @MainActor
+    func testQuitInterruptsReplayWithoutApprovingTermination() {
+        let host = Application(layout: .testStreet, title: "Replay quit fixture", presentation: nil,
+                               decoration: nil, pointLight: nil)
+        var replies = [Bool]()
+        var stops = 0
+        host.terminationReply = { replies.append($0) }
+        let replay = NativeReplayCaptureRun { stops += 1 }
+        host.replayCaptureRun = replay
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+        XCTAssertEqual(stops, 1)
+        XCTAssertTrue(replies.isEmpty)
+        guard case .incomplete(nil)? = replay.result else { return XCTFail("Expected interrupted capture") }
     }
 
     @MainActor
