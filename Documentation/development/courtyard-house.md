@@ -485,6 +485,8 @@ revision `0b0255f822edf5134a02cf63a51bfd106e99d42e`, five warmups and 30
 alternating samples gave GPU p95 14.51 ms off and 18.55 ms on at 3840×2160.
 The result missed the frozen 20% relative ceiling, though it was below the
 33.34 ms absolute ceiling. It does not qualify the option for default use.
+An enabled-box mask reduced this cost in a later matched offscreen run; its
+measurements and remaining limits are recorded in [ADR 0262](../adr/0262-local-occluder-mask.md).
 The extra four 4K capture buffers add roughly 127 MiB outside the reported
 logical renderer resources. Matched images showed a darker upstairs bed and
 floor; without an independent lighting reference, this is not a visual-quality

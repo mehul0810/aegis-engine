@@ -2,7 +2,7 @@ import AegisCore
 import Metal
 import simd
 
-/// Fragment slot 2, snapshot ABI 17. Two header vectors, four per emitter and two per panel,
+/// Fragment slot 2, snapshot ABI 18. Two header vectors, four per emitter and two per panel,
 /// two per sun blocker and two optional sky endpoints, at most 3,008 bytes copied once per view. No references survive encoding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]
@@ -76,7 +76,9 @@ struct SceneSnapshotEnvironment {
             packed[0].y += 4
         }
         // Bits 2...5 contain the panel count. Bits 6...10 contain the blocker count.
-        var hasLocalOccluder = false
+        let blockerStart = packed.count
+        var localOccluderMask: UInt32 = 0
+        var blockerIndex: UInt32 = 0
         for box in snapshot.sunBlockers where box.visibilityMask & visible != 0 {
             guard let low = box.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
                   let high = box.maximum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
@@ -85,9 +87,15 @@ struct SceneSnapshotEnvironment {
             packed.append(SIMD4(low, box.occludesLocalLights ? 1 : 0))
             packed.append(SIMD4(high,0))
             packed[0].y += 64
-            hasLocalOccluder = hasLocalOccluder || box.occludesLocalLights
+            if box.occludesLocalLights { localOccluderMask |= 1 << blockerIndex }
+            blockerIndex += 1
         }
-        if hasLocalOccluder { packed[0].y += 4096 } // Bit 12: at least one local-light proxy.
+        if localOccluderMask != 0 {
+            // This lane was reserved in ABI 17. Keep blocker order and xyz
+            // unchanged for sun, sky and glass. A 16-bit mask is exact in Float.
+            packed[blockerStart + 1].w = Float(localOccluderMask)
+            packed[0].y += 4096 // Bit 12: at least one local-light proxy.
+        }
         if let sky = haze.skylight {
             packed[0].y += 2048 // Bit 11. Append after the filtered panel and blocker lists.
             packed.append(SIMD4(sky.zenith, 0))

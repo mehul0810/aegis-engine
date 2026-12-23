@@ -216,6 +216,46 @@ final class SceneEnvironmentTests: XCTestCase {
         }
     }
 
+    func testLocalLightMaskTracksFilteredBoxIndicesAndRecovery() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin, mask: 1)
+        func box(_ local: Bool, _ mask: UInt64 = 1, far: Bool = false) throws -> SceneSunBlocker {
+            let x = far ? 200.0 : 0.0
+            return try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [x-0.2,-0.2,-2.6])!,
+                maximum: WorldPosition(meters: [x+0.2,0.2,-2.4])!, visibilityMask: mask,
+                occludesLocalLights: local))
+        }
+        for pbr in [false, true] {
+            let harness = try Harness(device: device, pbr: pbr)
+            let emitter = try light(origin: origin, mask: 1)
+            func image(_ boxes: [SceneSunBlocker]) throws -> SIMD3<Float> {
+                try harness.render(snapshot(origin: origin, views: [camera], lights: [emitter],
+                    atmospheres: [id(1): .neutral], blockers: boxes), view: id(1)).0
+            }
+            let lit = try image([])
+            let dark = try harness.render(snapshot(origin: origin, views: [camera],
+                atmospheres: [id(1): .neutral]), view: id(1)).0
+            let inactive = try box(false), active = try box(true)
+            XCTAssertEqual(try image(Array(repeating: inactive, count: 16)), lit)
+            XCTAssertEqual(try image(Array(repeating: inactive, count: 15) + [active]), dark)
+            XCTAssertEqual(try image([active] + Array(repeating: inactive, count: 15)), dark)
+            XCTAssertEqual(try image(Array(repeating: active, count: 16)), dark)
+            let offRay = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [0.4,-0.2,-2.6])!,
+                maximum: WorldPosition(meters: [0.8,0.2,-2.4])!, occludesLocalLights: true))
+            XCTAssertEqual(try image([offRay, inactive]), lit)
+            XCTAssertEqual(try image([offRay, inactive, active]), dark)
+            // Filtering a leading box changes the packed index of the last one.
+            XCTAssertEqual(try image([box(false, 2)] + Array(repeating: inactive, count: 14) + [active]), dark)
+            XCTAssertEqual(try image(Array(repeating: inactive, count: 15) + [box(true, 2)]), lit)
+            XCTAssertThrowsError(try image([box(false, 1, far: true), active])) {
+                XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidView)
+            }
+            XCTAssertEqual(try image([box(false, 2, far: true), active]), dark)
+            XCTAssertEqual(try image([]), lit)
+        }
+    }
+
     func testPointLightFalloffAndSpotCutoffMatchIndependentCPUReference() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
@@ -396,6 +436,12 @@ final class SceneEnvironmentTests: XCTestCase {
         let shade = try harness.render(covered, view: id(1)).0
         XCTAssertGreaterThan(shade.x, 0)
         XCTAssertLessThan(shade.x, rgb.x * 0.5)
+        let localRoof = try XCTUnwrap(SceneSunBlocker(minimum: roof.minimum, maximum: roof.maximum,
+                                                       occludesLocalLights: true))
+        let localCovered = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 4, interpolationAlpha: 1, views: [camera],
+            instances: base.instances, budget: budget, localLights: nil, atmospheres: [id(1): atmosphere],
+            rain: nil, glazing: nil, bouncePanels: [], sunBlockers: [localRoof], rasterPanes: []))
+        XCTAssertEqual(try harness.render(localCovered, view: id(1)).0, shade)
         XCTAssertEqual(try harness.render(base, view: id(1)).0, before)
     }
 
@@ -670,9 +716,10 @@ final class SceneEnvironmentTests: XCTestCase {
         let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1,
                                                             maximumLogicalBytes: 65536))
         let panel = try XCTUnwrap(SceneBouncePanel(center: origin, halfSizeMeters: [1,1], albedo: .zero))
-        func sample(_ left: Double, enabled: Bool = true) throws -> Float {
+        func sample(_ left: Double, enabled: Bool = true, local: Bool = false) throws -> Float {
             let box = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [left,-1,-1])!,
-                                                   maximum: WorldPosition(meters: [1,1,-0.5])!))
+                                                   maximum: WorldPosition(meters: [1,1,-0.5])!,
+                                                   occludesLocalLights: local))
             let scene = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
                 views: [camera], instances: [], budget: budget, localLights: nil,
                 atmospheres: enabled ? [id(1):atmosphere] : [:], rain: nil, glazing: sheet,
@@ -684,6 +731,7 @@ final class SceneEnvironmentTests: XCTestCase {
         let clear = try sample(0.1)
         XCTAssertEqual(clear, 2*0.04/1.04, accuracy: 0.002)
         XCTAssertEqual(try sample(-1), clear*0.22, accuracy: 0.002)
+        XCTAssertEqual(try sample(-1, local: true), try sample(-1))
         XCTAssertEqual(try sample(-0.014), clear*0.61, accuracy: 0.002)
         XCTAssertEqual(try sample(-1, enabled:false), clear)
         XCTAssertEqual(try sample(0.1), clear)

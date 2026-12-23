@@ -387,9 +387,12 @@ static bool snapshot_local_blocked(constant float4 *environment, constant float4
     uint panels = min((flags >> 2) & 15u, 12u);
     uint count = min((flags >> 6) & 31u, 16u);
     uint start = 2u + 4u * lights + 2u * panels;
-    for (uint i = 0; i < count; ++i) {
+    if (count == 0u) return false;
+    uint mask = uint(environment[start + 1u].w) & ((1u << count) - 1u);
+    while (mask != 0u) {
+        uint i = ctz(mask);
+        mask &= mask - 1u;
         constant float4 *box = environment + start + 2u * i;
-        if (box[0].w < 0.5f) continue;
         float3 lo = (box[0].xyz - eye) - relative;
         float3 hi = (box[1].xyz - eye) - relative;
         if (all(lo <= 0.0f) && all(hi >= 0.0f)) continue;
