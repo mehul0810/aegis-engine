@@ -5,6 +5,12 @@ import XCTest
 import simd
 
 final class HDRTemporalUpscalePassTests: XCTestCase {
+    private struct DeformedVertex {
+        var point: SIMD4<Float>
+        var normal: SIMD4<Float>
+        var texcoord: SIMD4<Float>
+    }
+
     func testBudgetAndAspectBeforeDeviceSupport() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         XCTAssertThrowsError(try HDRTemporalUpscalePass(device: device, inputWidth: Int.max, inputHeight: 360,
@@ -39,6 +45,19 @@ final class HDRTemporalUpscalePassTests: XCTestCase {
         let pixels = try XCTUnwrap(device.makeBuffer(length: 512, options: .storageModeShared))
         let points: [SIMD4<Float>] = [[-0.8,-0.8,0.5,1], [0.8,-0.8,0.5,1], [0,0.8,0.5,1]]
         let vertices = try XCTUnwrap(device.makeBuffer(bytes:points, length:48, options:.storageModeShared))
+        let deformedPoints = points.map { point in
+            DeformedVertex(point: point, normal: [0, 1, 0, 0], texcoord: .zero)
+        }
+        let previousPoints = points.map { point in
+            DeformedVertex(point: point + SIMD4<Float>(0.025, 0, 0, 0),
+                           normal: [0, 1, 0, 0], texcoord: .zero)
+        }
+        let deformedStride = MemoryLayout<DeformedVertex>.stride
+        let deformedVertices = try XCTUnwrap(device.makeBuffer(bytes: deformedPoints,
+            length: deformedPoints.count * deformedStride, options: .storageModeShared))
+        let previousVertices = try XCTUnwrap(device.makeBuffer(bytes: previousPoints,
+            length: previousPoints.count * deformedStride, options: .storageModeShared))
+        let shortPreviousVertices = try XCTUnwrap(device.makeBuffer(length: 32, options: .storageModeShared))
         let order: [UInt16] = [400,0,1,2]
         let indices = try XCTUnwrap(device.makeBuffer(bytes:order, length:8, options:.storageModeShared))
         let identity = matrix_identity_float4x4
@@ -46,6 +65,8 @@ final class HDRTemporalUpscalePassTests: XCTestCase {
             currentModel:identity,previousModel:identity,indices:indices,indexOffset:4,indexCount:3))
         XCTAssertNil(HDRTemporalUpscalePass.RigidDraw(vertices:vertices,vertexCount:6,stride:16,
             currentModel:identity,previousModel:identity))
+        XCTAssertNil(HDRTemporalUpscalePass.RigidDraw(vertices:vertices,vertexCount:3,stride:16,
+            currentModel:identity,previousModel:identity,previousVertices:shortPreviousVertices))
         for frame in 0..<7 {
             let command = try XCTUnwrap(queue.makeCommandBuffer())
             let desc = MTLRenderPassDescriptor()
@@ -70,9 +91,13 @@ final class HDRTemporalUpscalePassTests: XCTestCase {
             current.columns.3.x = 5.0 / 320
             if frame == 6 { current.columns.3.z = 0.2 }
             let indexed = frame == 5
-            let rigid = try XCTUnwrap(HDRTemporalUpscalePass.RigidDraw(vertices:vertices,vertexCount:3,
-                stride:16,currentModel:current,previousModel:identity,indices:indexed ? indices : nil,
-                indexOffset:indexed ? 2 : 0,indexCount:indexed ? 3 : 0))
+            let usesDeformedHistory = frame == 5
+            let rigid = try XCTUnwrap(HDRTemporalUpscalePass.RigidDraw(
+                vertices: usesDeformedHistory ? deformedVertices : vertices, vertexCount: 3,
+                stride: usesDeformedHistory ? deformedStride : 16,
+                currentModel:current,previousModel:identity,indices:indexed ? indices : nil,
+                indexOffset:indexed ? 2 : 0,indexCount:indexed ? 3 : 0,
+                previousVertices: usesDeformedHistory ? previousVertices : nil))
             let output = try XCTUnwrap(pass.encode(source: color, depth: depth, viewProjection: vp,
                                                   reset: frame == 3, jitter: jitter,
                                                   rigidDraws: frame >= 3 ? [rigid] : [], command: command))
@@ -92,7 +117,7 @@ final class HDRTemporalUpscalePassTests: XCTestCase {
                 Float(Float16(bitPattern: pixels.contents().load(fromByteOffset: offset, as: UInt16.self)))
             }
             // Frames 4 and 5 combine camera and object motion. Frame 6 is hidden.
-            let dx: Float = frame == 4 || frame == 5 ? -7 : -2
+            let dx: Float = frame == 4 ? -7 : (frame == 5 ? 1 : -2)
             XCTAssertEqual(read(0), pass.lastReset ? 0 : dx, accuracy: 0.01)
             XCTAssertEqual(read(2), pass.lastReset ? 0 : 1, accuracy: 0.01)
             XCTAssertGreaterThan(read(256), 1)

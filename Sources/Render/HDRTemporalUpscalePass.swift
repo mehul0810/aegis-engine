@@ -3,8 +3,9 @@ import Metal
 import MetalFX
 import simd
 
-/// Serial camera, rigid-object and snapshot vertex-pair reprojection. Depth must cover the opaque scene
-/// in Metal's standard [0,1] range. No skinning or transparent-surface velocity.
+/// Serial camera, rigid-object and caller-supplied deformed-vertex reprojection. Depth must cover the
+/// opaque scene in Metal's standard [0,1] range. The caller owns deformation history; transparent
+/// surface velocity is not supported.
 /// Recreate on resize or abandoned command. Consume output on the same command.
 public final class HDRTemporalUpscalePass {
     public enum Failure: Error, Equatable { case invalidExtent, budget, unsupported, allocation }
@@ -70,10 +71,12 @@ public final class HDRTemporalUpscalePass {
     }
 
     /// Opaque triangles with optional UInt16 indices, with float4 position first, in object space.
-    /// Match the depth producer's transforms and vertex data, without deformation.
+    /// Match the depth producer's transforms and current vertex data. `previousVertices` may hold
+    /// the matching prior deformed positions using the same count, stride, indexing and topology.
     public struct RigidDraw {
         var pair: VertexPair?
         fileprivate let vertices: any MTLBuffer
+        fileprivate let previousVertices: (any MTLBuffer)?
         fileprivate let vertexCount: Int
         fileprivate let stride: UInt32
         fileprivate let indices: (any MTLBuffer)?
@@ -82,7 +85,8 @@ public final class HDRTemporalUpscalePass {
 
         public init?(vertices: any MTLBuffer, vertexCount: Int, stride: Int,
                      currentModel: simd_float4x4, previousModel: simd_float4x4,
-                     indices: (any MTLBuffer)? = nil, indexOffset: Int = 0, indexCount: Int = 0) {
+                     indices: (any MTLBuffer)? = nil, indexOffset: Int = 0, indexCount: Int = 0,
+                     previousVertices: (any MTLBuffer)? = nil) {
             func affine(_ matrix: simd_float4x4) -> Bool {
                 (0..<4).allSatisfy { c in
                     matrix[c].w == (c == 3 ? 1 : 0) && (0..<3).allSatisfy { matrix[c][$0].isFinite }
@@ -91,6 +95,8 @@ public final class HDRTemporalUpscalePass {
             guard (16...4096).contains(stride), stride.isMultiple(of: 16),
                   (3...2_000_000).contains(vertexCount),
                   vertexCount <= vertices.length / stride, vertices.hazardTrackingMode != .untracked,
+                  previousVertices.map({ $0.device === vertices.device &&
+                      $0.hazardTrackingMode != .untracked && vertexCount <= $0.length / stride }) ?? true,
                   affine(currentModel), affine(previousModel) else { return nil }
             if let indices {
                 guard indices.device === vertices.device, indices.hazardTrackingMode != .untracked,
@@ -105,6 +111,7 @@ public final class HDRTemporalUpscalePass {
             self.firstIndex = indexOffset / 2
             self.count = indices == nil ? vertexCount : indexCount
             self.vertices = vertices
+            self.previousVertices = previousVertices
             self.vertexCount = vertexCount
             self.stride = UInt32(stride / 16)
             self.currentModel = currentModel
@@ -325,7 +332,7 @@ public final class HDRTemporalUpscalePass {
                 draw.setVertexBuffer(item.indices ?? item.vertices, offset: 0, index: 6)
                 var weights = item.pair?.weights ?? .zero
                 draw.setVertexBuffer(item.pair?.target ?? item.vertices, offset: 0, index: 7)
-                draw.setVertexBuffer(item.pair?.previous ?? item.vertices, offset: 0, index: 8)
+                draw.setVertexBuffer(item.pair?.previous ?? item.previousVertices ?? item.vertices, offset: 0, index: 8)
                 draw.setVertexBuffer(item.pair?.previousTarget ?? item.vertices, offset: 0, index: 9)
                 draw.setVertexBytes(&weights, length: MemoryLayout<SIMD2<Float>>.stride, index: 10)
                 draw.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: item.count)
