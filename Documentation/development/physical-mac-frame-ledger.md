@@ -508,6 +508,25 @@ for diagnostic closeout. Inspect the finalized report and pass its
 `ledgerJSONL` to the existing producer. The original overload collects timing
 only and leaves `missingVisualSamples` for presented tiers.
 
+### Adaptive resource measurements
+
+Pass `captureResources: true` with an explicit `captureVisualSamples`
+choice to `beginReconstructedCapture`. Existing overloads leave resource
+sampling off. The host reuses the replay resource sampler on the first
+admitted draw in each whole route second, after optional image staging
+and before commit. Sampling and staging costs remain in CPU timing.
+The bounds are 181 readings including the exact end boundary, one second
+of endpoint tolerance and a maximum gap of two seconds. A switch between
+internal tiers does not reset this clock. A stall produces no backfill.
+
+The report's `resourceWindowCovered` is nil when disabled and false for
+incomplete coverage. `resourceSampleCount` counts validated readings.
+Each must match a committed frame with GPU timing and fall inside that
+frame's CPU interval. `writeCapture` includes `resource-samples.csv` only
+for a covered window. Keep physical process footprint and Metal allocations
+separate. These counters can overlap and sampling can miss brief peaks.
+Resource coverage is independent of visual and presentation evidence.
+
 ### Sparse image pairs for adaptive snapshots
 
 Pass `captureVisualSamples: true` to the overload above and finish with
@@ -555,13 +574,13 @@ python3 Scripts/produce-physical-mac-frame-ledger.py \
 ```
 
 Here `CAPTURES` points to the same directory as `captures`. The exporter
-stages the original JSONL and available pairs together and uses an
+stages the original JSONL, covered resource CSV and available pairs together and uses an
 exclusive rename. A collision leaves the existing directory untouched.
 Choose another name after inspecting the existing run. No ledger means
 `ExportFailure.missingLedger`. Incomplete ledgers retain their original
 diagnostics. A dropped presentation has no corresponding PNG pair.
 
 This operation creates the source files only. Supply the separate run
-manifest, hardware and resource measurements and review evidence for
+manifest, hardware report, any remaining measurements and review evidence for
 bundle evaluation. An interruption can leave a hidden staging directory.
 No power-loss durability or automatic cleanup on restart is claimed.

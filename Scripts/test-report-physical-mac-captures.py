@@ -628,14 +628,25 @@ def write_run_cadence(run_root: Path, callback_fps: int, rendered_fps: int) -> N
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def check_synthetic_replay_resources(exported_csv: bytes) -> None:
+def check_synthetic_replay_resources(exported_csv: bytes, *, adaptive: bool = False) -> None:
     """Exercise the ordinary three-run reporter with the Swift test's synthetic resource stream."""
     with tempfile.TemporaryDirectory(prefix="aegis-replay-resources-") as directory:
         bundle = make_bundle(Path(directory))
+        if adaptive:
+            add_adaptive_produced_frame_ledger(bundle)
         (bundle / "run-02/resource-samples.csv").write_bytes(exported_csv)
-        report = reporter.build_report(bundle)
+        if adaptive:
+            # The executable adds qualification status after assembling the report.
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle)],
+                                    check=True, capture_output=True, text=True, timeout=60)
+            report = json.loads(result.stdout)
+        else:
+            report = reporter.build_report(bundle)
     run = report["runs"][1]
     checks = unittest.TestCase()
+    if adaptive:
+        checks.assertEqual(run["frameLedgerEvidence"]["schemaVersion"], 2)
+        checks.assertEqual(report["qualification"]["status"], "diagnostic_only")
     checks.assertEqual(run["samples"]["resource"], 180)
     checks.assertEqual(run["memoryHighWaterBytes"], {"processPhysicalFootprint": 900_000, "metalAllocation": 17_900})
     checks.assertEqual(run["thermal"], {"start": "nominal", "highest": "serious", "finish": "nominal"})

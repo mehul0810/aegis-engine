@@ -252,7 +252,7 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
                               toolchain: "synthetic"), hardwareReportSHA256: digest, routeSHA256: digest,
                 workloadSHA256: digest, target: .init(targetFPS: 60, outputMode: .reconstructed,
                     internalWidth: tier.size.x, internalHeight: tier.size.y, outputWidth: 3840, outputHeight: 2160)),
-                routeStartHostTime: origin, maximumRequests: 4, adaptive: true, captureVisualSamples: true)
+                routeStartHostTime: origin, maximumRequests: 4, adaptive: true, captureVisualSamples: true, captureResources: true)
             let start = CACurrentMediaTime()
             let frame = try renderer.beginFrame()
             let decision = try resolution.encode(snapshot: snapshot, viewIdentifier: XCTUnwrap(.init(rawValue: 1)),
@@ -271,6 +271,7 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
             XCTAssertGreaterThan(charged, 0)
             samples.stage(observation.receipt, width: decision.input.x, resolution: resolution, frame: frame)
             XCTAssertEqual(ledger.snapshot.staging.estimatedByteCount, charged)
+            observation.sampleResources(device: device)
             try frame.submit()
             observation.finish(committedAt: CACurrentMediaTime(), handlerInstalled: true)
             try frame.waitUntilCompleted()
@@ -282,6 +283,12 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
             guard case .finalized(let report) = result else { return XCTFail("Capture did not drain") }
             XCTAssertFalse(report.captureEvidenceComplete)
             XCTAssertEqual(ledger.snapshot.staging.estimatedByteCount, 0)
+            XCTAssertEqual(report.resourceWindowCovered, false)
+            XCTAssertEqual(report.resourceSampleCount, 1)
+            let resource = try XCTUnwrap(report.resourceWindow?.rows.first)
+            XCTAssertEqual(resource.frameID, observation.receipt.frame.frameID)
+            XCTAssertGreaterThan(resource.processBytes, 0)
+            XCTAssertGreaterThanOrEqual(resource.metalBytes, 0)
             XCTAssertEqual(report.visualSamples.count, presented ? 1 : 0)
             let manager = FileManager.default
             let parent = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)

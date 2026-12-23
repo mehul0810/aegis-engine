@@ -10,14 +10,15 @@ import QuartzCore
 import XCTest
 
 final class NativeFrameDiagnosticCollectorTests: XCTestCase {
-    private func snapshotSession() throws -> NativeFrameDiagnosticCaptureSession {
+    private func snapshotSession(maximumRequests: Int = 4, captureResources: Bool = false) throws -> NativeFrameDiagnosticCaptureSession {
         let base = sessionMetadata()
         return try NativeFrameDiagnosticCaptureSession(metadata: .init(
             evidenceScope: .synthetic, hostProfile: .synthetic, source: base.source,
             hardwareReportSHA256: base.hardwareReportSHA256, routeSHA256: base.routeSHA256,
             workloadSHA256: base.workloadSHA256, target: .init(targetFPS: 60, outputMode: .reconstructed,
                 internalWidth: 2560, internalHeight: 1440, outputWidth: 3840, outputHeight: 2160)),
-            routeStartHostTime: 1000, maximumRequests: 4, adaptive: true)
+            routeStartHostTime: 1000, maximumRequests: maximumRequests, adaptive: true,
+            captureResources: captureResources)
     }
 
     private func snapshotRequest(_ session: NativeFrameDiagnosticCaptureSession, _ id: UInt64, _ time: Double,
@@ -52,10 +53,71 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                                                               maximumRequests: 4)
         XCTAssertThrowsError(try controls.beginReconstructedCapture(metadata: metadata(2560), routeStartHostTime: 1))
         XCTAssertTrue(controls.capture === session)
+        XCTAssertNil(session.resourceSeries)
+        let sampled = try XCTUnwrap(NativeAdaptiveScene(rendererBudget: .standard, sharedBudget: ledger,
+            budgetMilliseconds: 16, profile: .reconstructed4K(initial: .quality)))
+        let sampleSession = try sampled.beginReconstructedCapture(metadata: metadata(2560), routeStartHostTime: 1,
+            maximumRequests: 4, captureVisualSamples: false, captureResources: true)
+        XCTAssertNotNil(sampleSession.resourceSeries)
+        XCTAssertNil(sampleSession.snapshotSamples)
+        let empty = await sampled.finishReconstructedCapture()
+        XCTAssertEqual(try XCTUnwrap(finalizedReport(XCTUnwrap(empty))).resourceWindowCovered, false)
         let result = await controls.finishReconstructedCapture()
         let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
         XCTAssertEqual(report.renderedFrames, 0)
+        XCTAssertNil(report.resourceWindowCovered)
         XCTAssertFalse(report.captureEvidenceComplete)
+    }
+
+    func testSnapshotResourcesFollowTierSwitchesAndWithholdIncompleteCSV() throws {
+        enum Control: CaseIterable { case valid, gap, failedGPU, stale }
+        for control in Control.allCases {
+            // Use a full synthetic 60 Hz window for the positive case. Negative
+            // controls need just one submission per second to test coverage.
+            let rate = control == .valid ? 60 : 1
+            let session = try snapshotSession(maximumRequests: 180 * rate, captureResources: true)
+            let series = try XCTUnwrap(session.resourceSeries)
+            var reads = 0
+            for step in 0..<(180 * rate) {
+                let second = step / rate
+                if control == .gap && (90...91).contains(second) { continue }
+                let host = 1060.0 + Double(step) / Double(rate)
+                let tier: AdaptiveResolution.Tier = (45..<120).contains(second) ? .balanced : .quality
+                let request = try XCTUnwrap(snapshotRequest(session, UInt64(step + 1), host, tier))
+                series.record(request.receipt) {
+                    reads += 1
+                    return .init(frame: request.receipt.frame,
+                        hostTime: host + (control == .stale && second == 90 ? 0.01 : 0.0005),
+                        reading: .init(processBytes: second == 45 ? 900_000 : 500_000, metalBytes: second * 100,
+                                       thermalState: second == 60 ? .serious : .nominal))
+                }
+                request.finish(committedAt: host + 0.001, handlerInstalled: true)
+                request.complete(control == .failedGPU && second == 90 ? .error : .completed,
+                                 start: host, end: host + 0.003, at: host + 0.004)
+                XCTAssertEqual(session.bridge.recordPresentationTime(host + 0.005,
+                    for: request.receipt.presentationToken), .recorded)
+            }
+            let report = try XCTUnwrap(finalizedReport(session.finish()))
+            XCTAssertEqual(reads, control == .gap ? 178 : 180)
+            XCTAssertEqual(report.resourceWindowCovered, control == .valid)
+            XCTAssertEqual(report.resourceSampleCount, control == .valid ? 180 : control == .gap ? 178 : 179)
+            XCTAssertFalse(report.captureEvidenceComplete, "Resource coverage cannot replace visual samples")
+            let manager = FileManager.default
+            let parent = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try manager.createDirectory(at: parent, withIntermediateDirectories: false)
+            defer { try? manager.removeItem(at: parent) }
+            try report.writeCapture(in: parent, runName: "run-01")
+            let file = parent.appendingPathComponent("run-01/resource-samples.csv")
+            if control == .valid {
+                let rows = try XCTUnwrap(report.resourceWindow?.rows)
+                XCTAssertEqual(rows.map(\.routeFrameID), (0..<180).map { UInt64($0 * 60 + 1) })
+                try verifySyntheticResourceExport(Data(contentsOf: file), adaptive: true)
+                XCTAssertThrowsError(try report.writeCapture(in: parent, runName: "run-01"))
+                XCTAssertEqual(try manager.contentsOfDirectory(atPath: parent.path), ["run-01"])
+            } else {
+                XCTAssertFalse(manager.fileExists(atPath: file.path))
+            }
+        }
     }
 
     func testSnapshotRejectsUnmeasuredCPUStart() throws {
@@ -2454,7 +2516,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         }
     }
 
-    private func verifySyntheticResourceExport(_ csv: Data) throws {
+    private func verifySyntheticResourceExport(_ csv: Data, adaptive: Bool = false) throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let script = root.appendingPathComponent("Scripts/test-report-physical-mac-captures.py")
@@ -2466,8 +2528,9 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         process.arguments = ["python3", "-B", "-c", """
             import runpy, sys
             from pathlib import Path
-            runpy.run_path(sys.argv[1])["check_synthetic_replay_resources"](Path(sys.argv[2]).read_bytes())
-            """, script.path, path.path]
+            runpy.run_path(sys.argv[1])["check_synthetic_replay_resources"](
+                Path(sys.argv[2]).read_bytes(), adaptive=sys.argv[3] == "adaptive")
+            """, script.path, path.path, adaptive ? "adaptive" : "fixed"]
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {

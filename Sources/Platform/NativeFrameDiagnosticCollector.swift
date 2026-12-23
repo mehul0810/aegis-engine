@@ -565,8 +565,10 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                                   requiresNativeOutput: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard !isFinalized, metadata.adaptiveCapturePolicy == nil,
-              !requiresNativeOutput || metadata.target.outputMode == .native,
+        // Resource counters apply to either output mode. Direct SDR observations
+        // still require a fixed native target.
+        guard !isFinalized,
+              !requiresNativeOutput || (metadata.adaptiveCapturePolicy == nil && metadata.target.outputMode == .native),
               frame.captureID == captureID, frame.frameID > 0, frame.frameID <= UInt64(frames.count),
               Self.validRouteTime(elapsed) else { return false }
         let record = frames[Int(frame.frameID - 1)]

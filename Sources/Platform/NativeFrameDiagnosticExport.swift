@@ -37,6 +37,7 @@ extension NativeFrameDiagnosticCaptureSession.Report {
                 }
                 if pixels >= 0 { unlinkat(pixels, "visual-samples", AT_REMOVEDIR) }
                 unlinkat(directory, "pixels", AT_REMOVEDIR)
+                unlinkat(directory, "resource-samples.csv", 0)
                 unlinkat(directory, "capture-events.jsonl", 0)
             }
             if images >= 0 { close(images) }
@@ -44,6 +45,9 @@ extension NativeFrameDiagnosticCaptureSession.Report {
             close(directory)
         }
         try Self.write(ledgerJSONL, in: directory, name: "capture-events.jsonl")
+        if let csv = resourceWindow?.csv {
+            try Self.write(csv, in: directory, name: "resource-samples.csv")
+        }
         if !visualSamples.isEmpty {
             guard visualSamples.allSatisfy({ Self.validComponent($0.id) }) else { throw ExportFailure.unavailable }
             pixels = try Self.makeDirectory(directory, "pixels")

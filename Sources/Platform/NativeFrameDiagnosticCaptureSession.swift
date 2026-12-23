@@ -545,6 +545,9 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         }
 
         public var ledgerJSONL: Data? { value.ledgerJSONL }
+        /// Nil means resource sampling was disabled. False means the window was incomplete.
+        public var resourceWindowCovered: Bool? { resourceWindow?.covered }
+        public var resourceSampleCount: Int { resourceWindow?.rows.count ?? 0 }
         public var finalized: Bool { value.finalized }
         public var captureEvidenceComplete: Bool {
             value.captureEvidenceComplete && (!observationRequired || frameResources != nil)
@@ -626,7 +629,8 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     private static let snapshotMethod = "metalfx-spatial"
 
     init(metadata: Metadata, routeStartHostTime: CFTimeInterval, maximumRequests: Int,
-         adaptive: Bool, captureVisualSamples: Bool = false) throws {
+         adaptive: Bool, captureVisualSamples: Bool = false, captureResources: Bool = false) throws {
+        if adaptive && captureResources { resourceSeries = NativeReplayResourceSeries() }
         snapshotSamples = adaptive && captureVisualSamples ? SnapshotSamples() : nil
         guard routeStartHostTime.isFinite, routeStartHostTime > 0 else {
             throw InitializationError.invalidRouteStartHostTime
@@ -653,6 +657,10 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     struct SnapshotObservation: Sendable {
         let session: NativeFrameDiagnosticCaptureSession
         let receipt: NativeFrameDiagnosticCollector.RenderReceipt
+
+        func sampleResources(device: any MTLDevice) {
+            session.resourceSeries?.record(receipt) { .sample(frame: receipt.frame, device: device) }
+        }
 
         func observe(_ drawable: any CAMetalDrawable) {
             session.bridge.observePresentation(on: drawable, for: receipt.presentationToken)

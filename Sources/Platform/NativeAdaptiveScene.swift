@@ -34,6 +34,18 @@ public final class NativeAdaptiveScene {
                                           routeStartHostTime: Double,
                                           maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests,
                                           captureVisualSamples: Bool) throws -> NativeFrameDiagnosticCaptureSession {
+        try beginReconstructedCapture(metadata: metadata, routeStartHostTime: routeStartHostTime,
+                                      maximumRequests: maximumRequests, captureVisualSamples: captureVisualSamples,
+                                      captureResources: false)
+    }
+
+    /// Optionally measure process footprint, Metal allocations and thermal state
+    /// once per measured route second. Missing coverage withholds the resource CSV.
+    public func beginReconstructedCapture(metadata: NativeFrameDiagnosticCaptureSession.Metadata,
+                                          routeStartHostTime: Double,
+                                          maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests,
+                                          captureVisualSamples: Bool, captureResources: Bool)
+        throws -> NativeFrameDiagnosticCaptureSession {
         guard capture == nil, case .reconstructed4K = policy.profile,
               metadata.evidenceScope == .physical, metadata.hostProfile == .m1Max32GB,
               NativeFrameDiagnosticCollector.InternalTier.adaptiveM1MaxTiers.contains(where: {
@@ -42,7 +54,8 @@ public final class NativeAdaptiveScene {
         else { throw NativeFrameDiagnosticCaptureSession.InitializationError.invalidMetadataOrLimits }
         let session = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: routeStartHostTime,
                                                                maximumRequests: maximumRequests, adaptive: true,
-                                                               captureVisualSamples: captureVisualSamples)
+                                                               captureVisualSamples: captureVisualSamples,
+                                                               captureResources: captureResources)
         capture = session
         return session
     }
