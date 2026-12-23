@@ -6,6 +6,115 @@ import Metal
 import XCTest
 
 final class NativeStreetSceneTests: XCTestCase {
+    @MainActor private final class TransactionProbe {
+        var effects = 0
+        var session: NativeStreetSceneSession?
+        var stageReentry: NativeStreetSceneSession.AdvanceResult?
+        var commitReentry: NativeStreetSceneSession.AdvanceResult?
+        var committedSnapshot: BoxSceneSnapshot?
+        var committedPose: Skeleton.Pose?
+    }
+
+    func testLegacyCallbackOwnsItsEffectsBeforeValidation() async throws {
+        try await MainActor.run {
+            let (table, initial) = try Self.config()
+            let owner = TransactionProbe()
+            let missing = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: .init(rawValue: 99)))
+            let scene = try XCTUnwrap(NativeStreetScene(meshTable: table, snapshot: initial, update: { current, _ in
+                owner.effects += 1
+                return BoxSceneSnapshot(eye: current.eye, target: current.target, boxes: [], meshPlacements: [missing])
+            }))
+            let session = NativeStreetSceneSession(scene: scene)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, action: true)), .rejectedResource)
+            XCTAssertEqual(owner.effects, 1)
+        }
+    }
+
+    func testStagedRigidUpdateCommitsOnlyAfterCurrentResourceAdmission() async throws {
+        try await MainActor.run {
+            let (table, initial) = try Self.config()
+            let owner = TransactionProbe()
+            let missing = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: .init(rawValue: 99)))
+            let bad = try XCTUnwrap(BoxSceneSnapshot(eye: initial.eye, target: initial.target, boxes: [], meshPlacements: [missing]))
+            let good = try XCTUnwrap(BoxSceneSnapshot(eye: initial.eye + [1, 0, 0], target: initial.target,
+                                                       boxes: initial.boxes, meshPlacements: initial.meshPlacements))
+            let scene = try XCTUnwrap(NativeStreetScene.staging(meshTable: table, snapshot: initial) { _, input in
+                owner.stageReentry = owner.session?.advance(.init(elapsedSeconds: 0))
+                if input.reset { return nil }
+                return .init(snapshot: input.action ? bad : good) {
+                    owner.effects += 1
+                    owner.committedSnapshot = owner.session?.snapshot
+                    owner.commitReentry = owner.session?.advance(.init(elapsedSeconds: 0))
+                }
+            })
+            let session = NativeStreetSceneSession(scene: scene)
+            owner.session = session
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, reset: true)), .unchanged)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, action: true)), .rejectedResource)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0), installedMeshes: []), .rejectedResource)
+            XCTAssertEqual(owner.effects, 0)
+            XCTAssertEqual(session.snapshot, initial)
+            XCTAssertEqual(owner.stageReentry, .alreadyUpdating)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0)), .updated)
+            XCTAssertEqual(owner.effects, 1)
+            XCTAssertEqual(owner.committedSnapshot, good)
+            XCTAssertEqual(owner.commitReentry, .alreadyUpdating)
+            owner.session = nil
+        }
+    }
+
+    func testStagedSkinnedUpdateRejectsInvalidPoseBeforeCommit() async throws {
+        try await MainActor.run {
+            let (staticTable, snapshot) = try Self.config()
+            let asset = try SkinnedMeshPack.bundledLab()
+            let handle = staticTable.entries[0].handle
+            let table = try XCTUnwrap(SceneMeshResourceTable([
+                .init(handle: handle, mesh: asset.binding.mesh), staticTable.entries[1]
+            ]))
+            let skeleton = asset.binding.skeleton
+            let wrong = try XCTUnwrap(Skeleton(id: skeleton.id ^ 1, joints: skeleton.joints, maximumJoints: 2))
+            let pose = try XCTUnwrap(asset.clip.sample(at: asset.clip.durationSeconds * 0.875))
+            let huge = try XCTUnwrap(Skeleton.Transform(translation: [.greatestFiniteMagnitude, 0, 0]))
+            let overflow = try XCTUnwrap(skeleton.pose(localTransforms: [huge, huge]))
+            let missing = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: .init(rawValue: 99)))
+            let badSnapshot = try XCTUnwrap(BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target,
+                                                              boxes: [], meshPlacements: [missing]))
+            let initial = NativeStreetScene.SkinnedFrame(snapshot: snapshot, pose: skeleton.restPose)
+            let skin = StreetMeshSkin(handle: handle, binding: asset.binding, framesInFlight: 3, budgetBytes: 8192)
+            let owner = TransactionProbe()
+            let scene = try XCTUnwrap(NativeStreetScene.stagingSkinned(meshTable: table, initialFrame: initial, skin: skin) { frame, input in
+                let view = input.horizontal < 0 ? badSnapshot : frame.snapshot
+                let candidatePose = input.action ? wrong.restPose : (input.horizontal > 0 ? overflow : pose)
+                let next = NativeStreetScene.SkinnedFrame(snapshot: view, pose: candidatePose)
+                if input.reset {
+                    return .holding(frame: frame) { owner.effects += 1 }
+                }
+                if input.vertical != 0 {
+                    return .holding(frame: next) { owner.effects += 1 }
+                }
+                return .init(frame: next) {
+                    owner.effects += 1
+                    owner.committedPose = owner.session?.pose
+                    owner.commitReentry = owner.session?.advance(.init(elapsedSeconds: 0))
+                }
+            })
+            let session = NativeStreetSceneSession(scene: scene)
+            owner.session = session
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, action: true)), .rejectedResource)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, vertical: 1)), .rejectedResource)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, horizontal: -1)), .rejectedResource)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, horizontal: 1)), .rejectedResource)
+            XCTAssertEqual(owner.effects, 0)
+            XCTAssertEqual(session.pose?.locals, initial.pose.locals)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, reset: true)), .unchanged)
+            XCTAssertEqual(owner.effects, 1)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0)), .updated)
+            XCTAssertEqual(owner.effects, 2)
+            XCTAssertEqual(owner.committedPose?.locals, pose.locals)
+            XCTAssertEqual(owner.commitReentry, .alreadyUpdating)
+            owner.session = nil
+        }
+    }
     private static func config() throws -> (SceneMeshResourceTable, BoxSceneSnapshot) {
         let vertices = [SceneMesh.Vertex(position: [-1, 1, 0], normal: [0, 0, 1]),
                         SceneMesh.Vertex(position: [1, 1, 0], normal: [0, 0, 1]),

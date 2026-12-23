@@ -2,6 +2,9 @@
 
 This inventory covers consumer-facing entry points relevant to issue #15 at AEGIS revision `2cdcd8c67bb85409ca438e5fcab95becafdf4c3c`. SwiftPM exports five libraries and the `aegis-demo` and `aegis-benchmark` lab executables at that revision. Each consumer builds against the APIs in its own lockfile. The project has no cross-revision source, ABI or save compatibility guarantee. See the [manifest](../../Package.swift) and [capability registry](../../CAPABILITIES.json).
 
+Later revisions add [opt-in staged native scene updates](native-street-scene-updates.md).
+They are not available at the older pin described in this inventory.
+
 | Public product | Entry points relevant to game authors | Boundary and evidence |
 | --- | --- | --- |
 | AegisCore | `SceneDocument.decode`, `makeSnapshot(frameIdentifier:interpolationAlpha:)`, `RenderSceneSnapshot` | Static scene JSON uses `schemaVersion: 1` and game-owned mesh IDs. The decoder caps input at 4 MiB, 16 views and 4,096 instances. The game owns asset lookup, scene selection and transitions. [Decoder](../../Sources/Core/SceneDocument.swift) and [tests](../../Tests/Unit/SceneDocumentTests.swift) |

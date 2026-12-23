@@ -24,6 +24,18 @@ public struct NativeStreetSceneInput: Equatable, Sendable {
 public struct NativeStreetScene: Sendable {
     public typealias Update = @MainActor @Sendable (BoxSceneSnapshot, NativeStreetSceneInput) -> BoxSceneSnapshot?
 
+    /// Stage game-owned changes without publishing them. Commit runs once
+    /// after the session accepts the candidate; it must not fail or suspend.
+    public struct StagedUpdate: Sendable {
+        public let snapshot: BoxSceneSnapshot
+        fileprivate let commit: @MainActor @Sendable () -> Void
+        public init(snapshot: BoxSceneSnapshot, commit: @escaping @MainActor @Sendable () -> Void) {
+            self.snapshot = snapshot
+            self.commit = commit
+        }
+    }
+    public typealias StageUpdate = @MainActor @Sendable (BoxSceneSnapshot, NativeStreetSceneInput) -> StagedUpdate?
+
     package struct SectorBinding: Sendable {
         let handle: SceneMeshResourceTable.Handle
         let manifest: WorldSectorManifest
@@ -112,10 +124,36 @@ public struct NativeStreetScene: Sendable {
     }
 
     public typealias SkinnedUpdate = @MainActor @Sendable (SkinnedFrame, NativeStreetSceneInput) -> SkinnedFrame?
+    public struct StagedSkinnedUpdate: Sendable {
+        public let frame: SkinnedFrame
+        fileprivate let commit: @MainActor @Sendable () -> Void
+        fileprivate let reportsUnchanged: Bool
+        public init(frame: SkinnedFrame, commit: @escaping @MainActor @Sendable () -> Void) {
+            self.frame = frame
+            self.commit = commit
+            reportsUnchanged = false
+        }
+
+        /// Commit a control-only change with the identical frame. The session
+        /// reports `.unchanged` after validating and committing the proposal.
+        public static func holding(frame: SkinnedFrame, commit: @escaping @MainActor @Sendable () -> Void) -> Self {
+            Self(frame: frame, commit: commit, reportsUnchanged: true)
+        }
+
+        private init(frame: SkinnedFrame, commit: @escaping @MainActor @Sendable () -> Void,
+                     reportsUnchanged: Bool) {
+            self.frame = frame
+            self.commit = commit
+            self.reportsUnchanged = reportsUnchanged
+        }
+    }
+    public typealias StageSkinnedUpdate = @MainActor @Sendable (SkinnedFrame, NativeStreetSceneInput) -> StagedSkinnedUpdate?
 
     public let meshTable: SceneMeshResourceTable
     public let snapshot: BoxSceneSnapshot
     fileprivate let update: Update?
+    fileprivate var stageUpdate: StageUpdate?
+    fileprivate var stageSkinnedUpdate: StageSkinnedUpdate?
     fileprivate var stageSector: (@MainActor @Sendable (NativeStreetSceneInput) -> SectorUpdate?)?
     package let manualMeshPreview: ManualMeshPreview?
     package private(set) var meshStreaming: MeshStreaming?
@@ -167,6 +205,16 @@ public struct NativeStreetScene: Sendable {
         self.handles = handles
     }
 
+    /// The stage callback must not publish effects. A nil or rejected proposal
+    /// is discarded. This transaction does not cover rendering or persistence.
+    public static func staging(meshTable: SceneMeshResourceTable, snapshot: BoxSceneSnapshot,
+                               manualMeshPreview: ManualMeshPreview? = nil,
+                               update: @escaping StageUpdate) -> Self? {
+        guard var scene = Self(meshTable: meshTable, snapshot: snapshot, manualMeshPreview: manualMeshPreview) else { return nil }
+        scene.stageUpdate = update
+        return scene
+    }
+
     package init?(meshTable: SceneMeshResourceTable, snapshot: BoxSceneSnapshot, meshStreaming: MeshStreaming,
                   update: Update? = nil) {
         guard meshTable.estimatedLogicalBytes <= meshStreaming.budgetBytes else { return nil }
@@ -198,6 +246,14 @@ public struct NativeStreetScene: Sendable {
         skinnedUpdate = update
         self.update = nil
         self.handles = handles
+    }
+
+    /// As above, with pose and skinning validation before game state commits.
+    public static func stagingSkinned(meshTable: SceneMeshResourceTable, initialFrame: SkinnedFrame,
+                                      skin: StreetMeshSkin, update: @escaping StageSkinnedUpdate) -> Self? {
+        guard var scene = Self(meshTable: meshTable, initialFrame: initialFrame, skin: skin) else { return nil }
+        scene.stageSkinnedUpdate = update
+        return scene
     }
 
     fileprivate func supports(_ frame: SkinnedFrame) -> Bool {
@@ -345,11 +401,32 @@ public final class NativeStreetSceneSession {
             }
             return .updated
         }
+        if let pose, let stage = scene.stageSkinnedUpdate {
+            guard let candidate = stage(.init(snapshot: snapshot, pose: pose), input) else { return .unchanged }
+            guard scene.supports(candidate.frame) else { return .rejectedResource }
+            if candidate.reportsUnchanged {
+                guard candidate.frame.snapshot == snapshot, candidate.frame.pose.skeletonID == pose.skeletonID,
+                      candidate.frame.pose.locals == pose.locals else { return .rejectedResource }
+            }
+            snapshot = candidate.frame.snapshot
+            self.pose = candidate.frame.pose
+            candidate.commit()
+            return candidate.reportsUnchanged ? .unchanged : .updated
+        }
         if let pose, let update = scene.skinnedUpdate {
             guard let candidate = update(.init(snapshot: snapshot, pose: pose), input) else { return .unchanged }
             guard scene.supports(candidate) else { return .rejectedResource }
             snapshot = candidate.snapshot
             self.pose = candidate.pose
+            return .updated
+        }
+        if let stage = scene.stageUpdate {
+            guard let candidate = stage(snapshot, input) else { return .unchanged }
+            let supported = installedMeshes.map { NativeStreetScene.valid(candidate.snapshot, handles: $0) }
+                ?? scene.supports(candidate.snapshot)
+            guard supported else { return .rejectedResource }
+            snapshot = candidate.snapshot
+            candidate.commit()
             return .updated
         }
         guard let update = scene.update, let candidate = update(snapshot, input) else { return .unchanged }

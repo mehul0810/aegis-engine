@@ -22,15 +22,15 @@ enum RigLab {
         let clip = asset.clip
         let initial = NativeStreetScene.SkinnedFrame(snapshot: snapshot, pose: bind)
         let skin = StreetMeshSkin(handle: handle, binding: asset.binding, framesInFlight: 3, budgetBytes: 8192)
-        guard let scene = NativeStreetScene(meshTable: table, initialFrame: initial, skin: skin, update: { frame, input in
-            if input.reset { return initial }
+        guard let scene = NativeStreetScene.stagingSkinned(meshTable: table, initialFrame: initial, skin: skin, update: { frame, input in
+            if input.reset { return .init(frame: initial) {} }
             guard input.horizontal != 0 || input.action else { return nil }
             let rotation = frame.pose.locals[1].rotationXYZW
             let angle = 2 * atan2(rotation.z, rotation.w)
             let time = 1 + Double(angle / extent)
             let next = input.action ? (angle > 0 ? 0.25 : 1.75) : time + Double(input.horizontal) * input.elapsedSeconds
             guard let pose = clip.sample(at: next) else { return nil }
-            return .init(snapshot: frame.snapshot, pose: pose)
+            return .init(frame: .init(snapshot: frame.snapshot, pose: pose)) {}
         }) else { throw RenderError.resources }
         return scene
     }

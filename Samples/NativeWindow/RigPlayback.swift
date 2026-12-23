@@ -236,29 +236,38 @@ final class RigPlayback {
         return Frame(snapshot: view, pose: motion.pose)
     }
 
-    private func advance(_ input: NativeStreetSceneInput) -> Frame? {
+    private func stage(_ input: NativeStreetSceneInput) -> NativeStreetScene.StagedSkinnedUpdate? {
         if input.reset {
-            clock.reset()
-            paused = false
-            accepted = initial
-            displayed = initial
-            return frame(initial)
+            guard let view = frame(initial) else { return nil }
+            return .init(frame: view) { [self] in
+                clock.reset()
+                paused = false
+                accepted = initial
+                displayed = initial
+            }
         }
-        if input.action { paused.toggle() }
-        guard !paused, accepted.tick < accepted.end else { return nil }
+        let nextPaused = input.action ? !paused : paused
+        func hold() -> NativeStreetScene.StagedSkinnedUpdate? {
+            guard nextPaused != paused, let view = frame(displayed) else { return nil }
+            return .holding(frame: view) { [self] in paused = nextPaused }
+        }
+        guard !nextPaused, accepted.tick < accepted.end else { return hold() }
         var time = clock
         let update = time.advance(elapsedSeconds: input.elapsedSeconds * (slow ? 0.5 : 1))
-        guard update.status == .advanced else { return nil }
+        guard update.status == .advanced else { return hold() }
         var next = accepted
         do {
             for _ in 0..<update.fixedSteps { try next.step() }
             var render = next
             if update.interpolationAlpha > 0 { try render.step(fraction: update.interpolationAlpha) }
             guard let result = frame(render) else { return nil }
-            clock = time
-            accepted = next
-            displayed = render
-            return result
+            let stagedTime = time, stagedMotion = next, stagedDisplay = render
+            return .init(frame: result) { [self] in
+                clock = stagedTime
+                accepted = stagedMotion
+                displayed = stagedDisplay
+                paused = nextPaused
+            }
         } catch { return nil }
     }
 
@@ -271,8 +280,8 @@ final class RigPlayback {
 
     func scene() throws -> NativeStreetScene {
         guard let start = frame(initial),
-              let scene = NativeStreetScene(meshTable: table, initialFrame: start, skin: skin,
-                                            update: { [self] _, input in advance(input) })
+              let scene = NativeStreetScene.stagingSkinned(meshTable: table, initialFrame: start, skin: skin,
+                                                           update: { [self] _, input in stage(input) })
         else { throw RenderError.resources }
         return scene
     }
