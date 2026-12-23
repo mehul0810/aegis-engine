@@ -7,6 +7,35 @@ final class NPCDecisionCheckpointTests: XCTestCase {
     typealias Progress = NPCDecisionBatch.Progress
     typealias Codec = NPCDecisionCheckpoint
 
+    func testPrecheckedCheckpointRejectsDisconnectedFrontierAtomically() throws {
+        let grid = try XCTUnwrap(NPCNavigationGrid(revision: 2, width: 4, height: 1,
+            walkable: [true, true, true, true], blockers: [[2, 0]]))
+        let actor = try XCTUnwrap(NPCDecision(memoryCapacity: 1, memoryTicks: 20, sightRadius: 6, cosHalfFOV: -1))
+        var actors: [UInt64: NPCDecision] = [1: actor]
+        var batch = NPCDecisionBatch()
+        _ = try batch.advance(tick: 1, actors: &actors, maximumSearches: 1, maximumExpansions: 1,
+            input: { _ in .init(observer: .zero, facing: [1, 0],
+                stimuli: [.init(id: 7, cell: [3, 0], visible: false, hearingRadius: 6, strength: 1)], grid: grid) },
+            hasLineOfSight: { _, _, _ in true }, utility: { _, _, _ in 1 })
+        let progress = try batch.progress(actors: actors)
+        XCTAssertEqual(progress.actors[0].navigation?.pendingExpansions, 1)
+        let knowledge = try XCTUnwrap(actors[1]?.knowledge(in: 1))
+        let original = try Codec.encode(progress, contentID: 42)
+        var altered = original
+        altered[39] |= 1
+        let inconsistent = try Codec.decode(altered, contentID: 42, tick: 1)
+        var restored: [UInt64: NPCDecision] = [1: try XCTUnwrap(NPCDecision(resuming: knowledge,
+            in: 1, through: 1, sightRadius: 6, cosHalfFOV: -1))]
+        XCTAssertThrowsError(try NPCDecisionBatch(resuming: inconsistent, actors: &restored,
+                                                  maximumExpansions: 1, grid: { _ in grid }))
+        XCTAssertEqual(restored[1]?.knowledge(in: 1), knowledge)
+        XCTAssertNil(try batch.progress(actors: restored).actors[0].navigation)
+        let valid = try Codec.decode(original, contentID: 42, tick: 1)
+        let retry = try NPCDecisionBatch(resuming: valid, actors: &restored,
+                                          maximumExpansions: 1, grid: { _ in grid })
+        XCTAssertEqual(try retry.progress(actors: restored), progress)
+    }
+
     func testMovingWithoutSearchBudgetDiscardsOldFrontierBeforeCheckpoint() throws {
         let grid = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 4, height: 1,
             walkable: [true, true, true, true], blockers: []))

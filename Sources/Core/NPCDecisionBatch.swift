@@ -98,6 +98,10 @@ public struct NPCDecisionBatch: Sendable {
         for record in progress.actors {
             guard var actor = actors[record.id] else { throw NPCDecision.Failure.invalidInput }
             let tile = record.navigation == nil ? nil : try grid(record.id)
+            if progress.precheckReachability, let navigation = record.navigation {
+                guard let tile, let start = tile.regions[navigation.start],
+                      start == tile.regions[navigation.goal] else { throw NPCDecision.Failure.invalidInput }
+            }
             try actor.rebuildNavigation(record.navigation, at: progress.tick, grid: tile, remaining: &remaining)
             staged[record.id] = actor
         }
