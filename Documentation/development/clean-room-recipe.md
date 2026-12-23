@@ -117,8 +117,19 @@ is rejected rather than silently replaced by the older record. Normal window clo
 already admitted write to reach an outcome; quitting does not start a save,
 and a failed write still permits exit. Wait for the success message to confirm
 publication. Forced termination, stalled storage and retirement of the separate
-game scheduler are not covered. This bounded example saves driving only, not
-on-foot gait or general gameplay state.
+game scheduler are not covered. This bounded example is not a general gameplay
+save system.
+
+To test the separate on-foot path, use `"$game" --play-save-foot Trip Foot`,
+stop and exit the vehicle in the district, then walk. The versioned record
+preserves this fixture's gait phase and blend for its diagnostic rig; it is
+not a general animation-graph save format. `--play-restore Trip Foot` restores
+the selected checkpoint. The saved character and parked car must be in the
+district. A bounded preflight refuses routes where the car reaches the goal
+before it can stop, before creating the new slot. Use a different new slot for
+`--live-foot-check Trip FootCheck`, which compares restored gait and continued
+state headlessly. These checks do not establish visual continuity or physical
+presentation.
 
 For disposable headless checks, `--live-save-check Trip Live` writes up to two
 generations using a steered simulation; a short route can finish before the

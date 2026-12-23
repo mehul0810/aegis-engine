@@ -19,6 +19,7 @@ extension RegionalDrive {
         private(set) var stage = Stage.approach
         init(_ border: Int) { self.border = Float(border) }
         func reset() { stage = .approach }
+        func restoreDistrict(delivered: Bool) { stage = delivered ? .delivered : .handoff }
 
         func update(_ scene: SceneSnapshot) -> String {
             if scene.goalReached { stage = .delivered }

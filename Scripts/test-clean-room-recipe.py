@@ -94,7 +94,7 @@ def regional_route(root, cli, generate):
                      "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
             "Unexpected regional pin")
     for leaf in ("Package.swift", "Package.resolved", "Sources/CleanRoomGame/handoff.txt",
-                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/ResumeState.swift", "Sources/CleanRoomGame/LiveSave.swift", "Sources/CleanRoomGame/LiveTools.swift", "Sources/CleanRoomGame/CourierMotion.swift",
+                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/ResumeState.swift", "Sources/CleanRoomGame/LiveSave.swift", "Sources/CleanRoomGame/LiveTools.swift", "Sources/CleanRoomGame/FootTools.swift", "Sources/CleanRoomGame/CourierMotion.swift",
                  "Sources/CleanRoomGame/CourierArms.swift", "Sources/CleanRoomGame/CourierFigure.swift"):
         path = project / leaf
         data = path.read_bytes()
@@ -210,6 +210,36 @@ def regional_route(root, cli, generate):
     live_file.write_bytes(live_raw)
     require(launch("--live-inspect", "Trip", "Live") == live_save, "Live save did not recover after repair")
     require(files == {p: p.read_bytes() for p in trip.iterdir()}, "Live workflow modified the source")
+    foot = launch("--live-foot-check", "Trip", "Foot")
+    foot_slot = root / "Foot"
+    foot_files = {p.name: p.read_bytes() for p in foot_slot.iterdir()}
+    require(set(foot_files) == {"checkpoint-0", "checkpoint-1"} and foot["gaitEighths"] > 0
+            and 0 <= foot["gaitPhase"] < 1 and launch("--live-inspect", "Trip", "Foot") == foot,
+            "On-foot checkpoint or restored gait diverged")
+    foot_latest = foot_slot / "checkpoint-0"
+    for change in ("nan", "negative_zero", "one", "weight", "zero_weight", "mode", "district", "overlap"):
+        body = bytearray(foot_files["checkpoint-0"][:-32])
+        if change in ("nan", "negative_zero", "one"):
+            body[-5:-1] = {"nan": bytes.fromhex("7fc00000"), "negative_zero": bytes.fromhex("80000000"),
+                            "one": struct.pack(">f", 1)}[change]
+        elif change == "weight": body[-1] = 9
+        elif change == "zero_weight": body[-1] = 0
+        elif change == "mode": body[-9] = 1
+        elif change == "district": body[-33:-29] = struct.pack(">f", 0)
+        else:
+            body[-37:-33] = body[-25:-21]
+            body[-33:-29] = body[-21:-17]
+        damaged = body + hashlib.sha256(body).digest()
+        foot_latest.write_bytes(damaged)
+        launch("--live-inspect", "Trip", "Foot", error="mismatch")
+        require(foot_latest.read_bytes() == damaged, "Rejected on-foot checkpoint was modified")
+    foot_latest.write_bytes(foot_files["checkpoint-0"][:-1])
+    older_foot = launch("--live-inspect", "Trip", "Foot")
+    require(older_foot["tick"] < foot["tick"] and older_foot["gaitEighths"] == 5,
+            "On-foot fallback did not restore the first gait")
+    foot_latest.write_bytes(foot_files["checkpoint-0"])
+    require(launch("--live-inspect", "Trip", "Foot") == foot, "On-foot recovery failed")
+    require(files == {p: p.read_bytes() for p in trip.iterdir()}, "On-foot workflow modified the source")
     latest = trip / "checkpoint-0"
     # Recreate the exact page-only generations written by the e0924c0 generator.
     legacy = root / "Legacy"
@@ -322,6 +352,10 @@ def regional_route(root, cli, generate):
             control = launch()
             crossing = launch("--save", name)
             if distance == 9 and border == 5:
+                launch("--live-foot-check", name, "ShortFoot", error="route")
+                require(not (root / "ShortFoot").exists(), "Unsupported foot route created a slot")
+                launch("--play-save-foot", name, "ShortFootNative", error="route")
+                require(not (root / "ShortFootNative").exists(), "Unsupported native foot route created a slot")
                 short = launch("--live-save-check", name, "ShortLive")
                 require(short["tick"] > crossing["steps"] and len(list((root / "ShortLive").iterdir())) == 1
                         and launch("--live-inspect", name, "ShortLive") == short,

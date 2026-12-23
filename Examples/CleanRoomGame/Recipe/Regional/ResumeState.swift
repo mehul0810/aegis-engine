@@ -56,7 +56,10 @@ extension RegionalDrive {
             self.start = start
             if let seed {
                 world = try LiveWorld(seed)
-                motion.step(seed.snapshot)
+                if let gait = seed.gait {
+                    guard motion.restore(gait, scene: seed.snapshot) else { throw Failure.mismatch }
+                } else { motion.step(seed.snapshot) }
+                objective.restoreDistrict(delivered: seed.snapshot.goalReached)
                 _ = objective.update(seed.snapshot)
             }
         }

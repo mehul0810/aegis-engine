@@ -195,6 +195,17 @@ def exercise(root, cli, spec, require_metal):
               "Relocated live fallback did not preserve the damaged generation")
         (live_slot / "checkpoint-0").write_bytes(live_before["checkpoint-0"])
         check(regional("--live-inspect", "Trip", "Live") == live, "Relocated live repair failed")
+        foot = regional("--live-foot-check", "Trip", "Foot")
+        foot_slot = output / "Foot"
+        foot_before = {path.name: path.read_bytes() for path in foot_slot.iterdir()}
+        check(set(foot_before) == {"checkpoint-0", "checkpoint-1"} and foot.get("gaitEighths", 0) > 0
+              and regional("--live-inspect", "Trip", "Foot") == foot, "Relocated on-foot restore diverged")
+        (foot_slot / "checkpoint-0").write_bytes(foot_before["checkpoint-0"][:-1])
+        older_foot = regional("--live-inspect", "Trip", "Foot")
+        check(older_foot["tick"] < foot["tick"] and older_foot.get("gaitEighths") == 5,
+              "Relocated on-foot fallback diverged")
+        check((foot_slot / "checkpoint-0").read_bytes() == foot_before["checkpoint-0"][:-1],
+              "Relocated on-foot fallback changed the damaged generation")
         (slot / "checkpoint-0").write_bytes(before["checkpoint-0"][:-1])
         corrupted = {path.name: path.read_bytes() for path in slot.iterdir()}
         fallback = regional("--play-resume-check", "Trip")

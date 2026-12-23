@@ -30,6 +30,7 @@ enum RegionalDrive {
         let snapshot: SceneSnapshot
         let group: WorldStateGroup
         let fallback: Bool
+        var gait: CourierMotion.Gait? = nil
     }
 
     static func validSlot(_ name: String) -> Bool {
@@ -265,10 +266,12 @@ enum RegionalDrive {
             if args == ["--play"] { try play(); return }
             if args.count == 2 && args[0] == "--play-resume" { try play(resuming: args[1]); return }
             if args.count == 3 && args[0] == "--play-save" { try play(resuming: args[1], saving: args[2]); return }
+            if args.count == 3 && args[0] == "--play-save-foot" { try play(resuming: args[1], saving: args[2], onFoot: true); return }
             if args.count == 3 && args[0] == "--play-restore" { try play(liveSource: args[1], liveSlot: args[2]); return }
             if args.count == 3 && args[0] == "--live-save-check" { try checkLiveSave(source: args[1], slot: args[2]); return }
             if args.count == 3 && args[0] == "--live-no-steer-check" { try checkLiveSave(source: args[1], slot: args[2], steering: false); return }
             if args.count == 3 && args[0] == "--live-late-check" { try checkLiveSave(source: args[1], slot: args[2], late: true); return }
+            if args.count == 3 && args[0] == "--live-foot-check" { try checkFootSave(source: args[1], slot: args[2]); return }
             if args.count == 3 && args[0] == "--live-single-check" { try checkLiveSave(source: args[1], slot: args[2], single: true); return }
             if args.count == 3 && args[0] == "--live-fail-second-check" { try checkLiveSave(source: args[1], slot: args[2], failSecond: true); return }
             if args.count == 3 && args[0] == "--live-inspect" { try inspectLive(source: args[1], slot: args[2]); return }

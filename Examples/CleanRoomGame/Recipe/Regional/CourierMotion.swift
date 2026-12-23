@@ -8,6 +8,17 @@ extension RegionalDrive {
 
     /// A flat-lane diagnostic. The simulation owns translation and orientation.
     final class CourierMotion {
+        struct Gait: Sendable {
+            let phase: Float
+            let eighths: UInt8
+
+            init?(phase: Float, eighths: UInt8) {
+                guard phase.isFinite, phase.bitPattern & 0x80000000 == 0, phase < 1, (1...8).contains(eighths)
+                else { return nil }
+                self.phase = phase
+                self.eighths = eighths
+            }
+        }
         private typealias V = SIMD3<Float>
         private let rig: Skeleton
         private var previous: SIMD2<Float>?
@@ -31,6 +42,30 @@ extension RegionalDrive {
             weight = 0
             pose = rig.restPose
             failed = false
+        }
+
+        func checkpoint(_ scene: SceneSnapshot) -> Gait? {
+            let steps = weight * 8
+            guard rig.id == 9003, !failed, !scene.driving, previous == scene.player.position,
+                  steps.isFinite, steps >= 1, steps <= 8, steps.rounded(.towardZero) == steps else { return nil }
+            return Gait(phase: phase, eighths: UInt8(steps))
+        }
+
+        /// Restore without stepping from the route's initial position or decaying the blend.
+        func restore(_ gait: Gait, scene: SceneSnapshot) -> Bool {
+            guard rig.id == 9003, !scene.driving else { return false }
+            let oldPhase = phase, oldWeight = weight, oldPrevious = previous, oldPose = pose, oldFailed = failed
+            phase = gait.phase
+            weight = Float(gait.eighths) / 8
+            previous = scene.player.position
+            guard let stride = stridePose(), let restored = rig.blendedPose(from: rig.restPose, to: stride, weight: weight)
+            else {
+                phase = oldPhase; weight = oldWeight; previous = oldPrevious; pose = oldPose; failed = oldFailed
+                return false
+            }
+            pose = restored
+            failed = false
+            return true
         }
 
         func step(_ scene: SceneSnapshot) {

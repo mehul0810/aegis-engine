@@ -7,7 +7,7 @@ import simd
 
 extension RegionalDrive {
     @MainActor static func play(resuming name: String? = nil, saving slot: String? = nil,
-                                liveSource: String? = nil, liveSlot: String? = nil) throws {
+                                liveSource: String? = nil, liveSlot: String? = nil, onFoot: Bool = false) throws {
         if let slot {
             guard let name, validSlot(name), validSlot(slot), name != slot else { throw Failure.usage }
         }
@@ -22,16 +22,19 @@ extension RegionalDrive {
         let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
         let motion = try CourierMotion(skin.binding.skeleton, start: layout.playerStart)
         let state = try PlayState(border: border, motion: motion, start: layout.playerStart, seed: seed)
+        if seed?.gait != nil, skin.binding.palette(for: motion.pose) == nil { throw Failure.mismatch }
         var presentation = try feedback(table: table, skin: skin, state: state, seed: seed)
         let save: LiveSave?
         if let slot, let seed {
-            let live = try LiveSave(seed: seed, slot: slot)
+            let live = try LiveSave(seed: seed, slot: slot, onFoot: onFoot)
             save = live
             guard let capture = NativeStreetCheckpointCapture.publishing(contentID: seed.contentID,
-                requested: { live.requested($0, world: state.world, failed: state.failed) },
+                requested: { scene in live.requested(scene, world: state.world, failed: state.failed,
+                                                      gait: onFoot ? state.motion.checkpoint(scene) : nil) },
                 publish: { result in
                     guard case let .success(value) = result, let world = state.world else { live.reject(); return nil }
-                    return live.submit(data: value.data, tick: value.tick, snapshot: value.snapshot, world: world)
+                    return live.submit(data: value.data, tick: value.tick, snapshot: value.snapshot, world: world,
+                                       gait: onFoot ? state.motion.checkpoint(value.snapshot) : nil)
                 }) else { throw Failure.checkpoint }
             presentation = NativeStreetPresentation(actorMeshes: table, pedestrianSkin: skin, onStep: state.step,
                 pose: { _ in state.motion.pose }, update: { scene in
@@ -62,6 +65,8 @@ extension RegionalDrive {
         let vehicleX: Float
         let vehicleZ: Float
         let heading: Float
+        let gaitPhase: Float?
+        let gaitEighths: UInt8?
         let owner = 2
         let deliveries = 0
     }
@@ -73,6 +78,7 @@ extension RegionalDrive {
         let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
         let motion = try CourierMotion(skin.binding.skeleton, start: restored.layout.playerStart)
         let state = try PlayState(border: restored.border, motion: motion, start: restored.layout.playerStart, seed: restored)
+        if restored.gait != nil, skin.binding.palette(for: motion.pose) == nil { throw Failure.mismatch }
         _ = try feedback(table: table, skin: skin, state: state, seed: restored)
         guard state.objective.stage == .handoff, let world = state.world,
               world.tick == restored.tick, world.district.pending.isEmpty,
@@ -80,7 +86,7 @@ extension RegionalDrive {
         var simulation = StreetSimulation(layout: restored.layout)
         try simulation.restoreCheckpoint(restored.checkpoint, contentID: restored.contentID, tick: restored.tick)
         simulation.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(), onStep: state.step)
-        guard !state.failed, world.tick == restored.tick + 1, world.district.pending.isEmpty else { throw Failure.mismatch }
+        guard !state.failed, !motion.failed, world.tick == restored.tick + 1, world.district.pending.isEmpty else { throw Failure.mismatch }
         if simulation.snapshot.goalReached {
             guard world.delivered, world.district.actorStates[1]?.activity == nil,
                   world.district.actorStates[1]?.relationships[7] == 1 else { throw Failure.mismatch }
@@ -93,7 +99,8 @@ extension RegionalDrive {
         let report = LiveReport(sourceTick: original.tick, tick: restored.tick,
                                 vehicleX: restored.snapshot.car.position.x,
                                 vehicleZ: restored.snapshot.car.position.y,
-                                heading: restored.snapshot.car.heading)
+                                heading: restored.snapshot.car.heading, gaitPhase: restored.gait?.phase,
+                                gaitEighths: restored.gait?.eighths)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         print(String(decoding: try encoder.encode(report), as: UTF8.self))
