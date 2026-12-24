@@ -1,3 +1,4 @@
+import AppKit
 import AegisAssets
 import AegisCore
 import AegisMetal
@@ -122,13 +123,34 @@ do {
     }
     if routeArguments == displayRoute || routeArguments == displayRoute + ["--preflight"] {
         guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.badCommand("Metal unavailable") }
-        let display = try NativeReconstructedDisplay(device: device)
         if routeArguments.last == "--preflight" {
+            let preflight = NativeReconstructedDisplay.modePreflight(screen: NSScreen.main)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            print(String(decoding: try encoder.encode(preflight), as: UTF8.self))
+            guard preflight.currentModeAccepted else {
+                if preflight.displayID == nil {
+                    print("The main display could not be queried. No capture window was created.")
+                } else if preflight.currentModeMatchesTarget {
+                    print("The active 3840x2160 mode does not meet exact backing geometry or advertised cadence requirements. No capture window was created.")
+                } else if !preflight.modeEnumerationSucceeded {
+                    print("Could not enumerate display modes and the active mode is ineligible. No capture window was created.")
+                } else if preflight.modeListTruncated && preflight.available4K60Modes.isEmpty {
+                    print("The bounded display-mode inventory is incomplete and found no eligible mode. Availability is unknown; no capture window was created.")
+                } else if preflight.available4K60Modes.isEmpty {
+                    print("No eligible 3840x2160 60 Hz display mode was found. No capture window was created.")
+                } else {
+                    print("An eligible 3840x2160 60 Hz mode is available but inactive. Activate it manually; no capture window was created.")
+                }
+                exit(EXIT_FAILURE)
+            }
+            let display = try NativeReconstructedDisplay(device: device)
             let size = try display.checkHiddenView(device: device)
             print("Hidden view preflight only, no presentation. Display \(display.displayID), " +
                   "\(display.refreshHz) Hz, scale \(display.scale), MetalFX spatial supported, " +
                   "drawable size \(Int(size.width))x\(Int(size.height))")
         } else {
+            let display = try NativeReconstructedDisplay(device: device)
             try SnapshotInteractionLab.run(drive: true, doors: true, adaptiveResolution: true,
                                            display: display, device: device)
         }

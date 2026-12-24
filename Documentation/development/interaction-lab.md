@@ -761,11 +761,17 @@ current main screen without ordering a window or requesting a drawable.
 .build/release/aegis-demo --snapshot-interaction-lab --drive --doors --adaptive-resolution --4k --preflight
 ```
 
-The hidden view must report 3840 × 2160 backing pixels on a matching
-active mode. Both active refresh and advertised maximum must reach 60.
-A missing mode, scaled desktop with different backing dimensions, or
-unavailable MetalFX spatial scaler fails admission. Use the ordinary
-windowed route above if this configuration is unavailable.
+The preflight prints a bounded JSON inventory of the current mode and any
+desktop-usable 3840 × 2160 modes at 60 Hz or higher. Mode enumeration is
+read-only; the command never changes display settings. If a qualifying mode is
+available but inactive, preflight exits before creating its hidden view or a
+capture window. If its bounded inventory is incomplete and no candidate was
+found, availability is reported as unknown. If the current mode qualifies, the
+hidden view must report 3840 × 2160 backing pixels, with both active refresh
+and advertised maximum at 60 or higher. Mode availability is not presentation
+evidence. A missing mode, scaled desktop with different backing dimensions, or
+unavailable MetalFX spatial scaler fails admission. Use the ordinary windowed
+route above if this configuration is unavailable.
 
 When ready for a visible, screen-sized window, run the same command
 without `--preflight`. Click the window if needed for keyboard focus.

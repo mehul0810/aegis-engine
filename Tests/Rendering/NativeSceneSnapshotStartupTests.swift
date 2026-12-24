@@ -11,9 +11,11 @@ private final class NativeSnapshotStartupDelegateSentinel: NSObject, NSApplicati
 final class NativeSceneSnapshotStartupTests: XCTestCase {
     func testReconstructedDisplayAdmissionRequiresExactBackingAndActiveCadence() {
         func accepts(_ size: CGSize = CGSize(width: 1920, height: 1080), scale: CGFloat = 2,
-                     width: Int? = 3840, height: Int? = 2160, hz: Double? = 60, fps: Int? = 60) -> Bool {
+                     width: Int? = 3840, height: Int? = 2160, hz: Double? = 60, fps: Int? = 60,
+                     usableForDesktopGUI: Bool = true) -> Bool {
             NativeReconstructedDisplay.accepts(frame: CGRect(origin: CGPoint(x: -1920, y: 120), size: size),
-                scale: scale, width: width, height: height, refresh: hz, maximumFPS: fps)
+                scale: scale, width: width, height: height, refresh: hz, maximumFPS: fps,
+                usableForDesktopGUI: usableForDesktopGUI)
         }
         XCTAssertTrue(accepts())
         XCTAssertTrue(accepts(CGSize(width: 3840, height: 2160), scale: 1, hz: 120, fps: 120))
@@ -27,6 +29,41 @@ final class NativeSceneSnapshotStartupTests: XCTestCase {
         XCTAssertFalse(accepts(hz: .infinity))
         XCTAssertFalse(accepts(fps: 30))
         XCTAssertFalse(accepts(fps: nil))
+        XCTAssertFalse(accepts(usableForDesktopGUI: false))
+    }
+
+    func testDisplayModePreflightSelectsOnlyUniqueEligibleCandidates() {
+        let modes = [
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 1920, pixelHeight: 1080, refreshHz: 120),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: 59.94),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: 120),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: 60),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: 60),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 1600, refreshHz: 120),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: 120,
+                                                   usableForDesktopGUI: false),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: nil),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: .infinity)
+        ]
+
+        XCTAssertEqual(NativeReconstructedDisplay.eligibleModes(modes), [
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: 60),
+            NativeReconstructedDisplay.ModeSummary(pixelWidth: 3840, pixelHeight: 2160, refreshHz: 120)
+        ])
+    }
+
+    func testDisplayModePreflightWithoutScreenIsExplicitAndSafeToEncode() throws {
+        let preflight = NativeReconstructedDisplay.modePreflight(screen: nil)
+
+        XCTAssertEqual(preflight.schemaVersion, 1)
+        XCTAssertNil(preflight.displayID)
+        XCTAssertNil(preflight.currentMode)
+        XCTAssertTrue(preflight.available4K60Modes.isEmpty)
+        XCTAssertFalse(preflight.modeEnumerationSucceeded)
+        XCTAssertFalse(preflight.modeListTruncated)
+        XCTAssertFalse(preflight.currentModeMatchesTarget)
+        XCTAssertFalse(preflight.currentModeAccepted)
+        XCTAssertLessThanOrEqual(try JSONEncoder().encode(preflight).count, 2_000)
     }
 
     func testHiddenReconstructedWindowRejectsStaleDrawableAndRecovers() throws {
