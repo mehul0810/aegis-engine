@@ -290,6 +290,23 @@ struct NativeReplayDrawDiagnostics {
     private(set) var maximumLeadSteps = 0
     private(set) var maximumLagSteps = 0
     private(set) var drawsWithoutTaggedSubmission = 0
+    private var ordered = true
+
+    var expectedMeasuredSteps: Int {
+        plannedSteps - Int(NativeFrameDiagnosticCollector.measuredWindowStart) * stepsPerSecond
+    }
+
+    // Admission uses the submission clock, which can cross a window boundary
+    // after the CPU draw started. Equal counts cannot establish equal route IDs.
+    func accepts(frameID: UInt64, routeFrameID: UInt64) -> Bool {
+        frameID > 0 && frameID <= UInt64(expectedMeasuredSteps)
+            && routeFrameID == UInt64(plannedSteps - expectedMeasuredSteps) + frameID
+    }
+
+    var submittedSchedule: Bool {
+        ordered && consumedSteps == plannedSteps && measuredDraws == expectedMeasuredSteps
+            && drawsWithoutTaggedSubmission == 0
+    }
 
     init?(routeStartHostTime: Double, stepsPerSecond: Int, inputCount: Int) {
         guard inputCount == Int(NativeFrameDiagnosticCollector.measuredWindowEnd) * stepsPerSecond else { return nil }
@@ -307,6 +324,8 @@ struct NativeReplayDrawDiagnostics {
         maximumLeadSteps = max(maximumLeadSteps, consumedSteps - expectedStep)
         maximumLagSteps = max(maximumLagSteps, expectedStep - consumedSteps)
         measuredDraws += 1
+        // Endpoints alone cannot distinguish skipped inputs from repeated draws.
+        if consumedSteps != plannedSteps - expectedMeasuredSteps + measuredDraws { ordered = false }
         if !submittedTaggedFrame { drawsWithoutTaggedSubmission += 1 }
     }
 }

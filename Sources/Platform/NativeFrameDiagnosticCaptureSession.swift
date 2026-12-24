@@ -746,6 +746,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     /// Capture failures leave the submission to its owner and cannot prevent it from committing.
     @MainActor
     func submitReplayFrame(routeFrameID: UInt64?, cpuStartSeconds: CFTimeInterval, drawableSize: Dimensions,
+                           schedule: NativeReplayDrawDiagnostics? = nil,
                            now: () -> CFTimeInterval, register: (RenderReceipt) -> CallbackRegistrationResult,
                            commit: () -> CFTimeInterval) -> CFTimeInterval {
         guard let routeFrameID else { return commit() }
@@ -756,6 +757,10 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                                             outputSize: drawableSize, drawableSize: drawableSize,
                                             internalPixelSHA256: nil, outputPixelSHA256: nil) else {
             return commit()
+        }
+        let frame = receipt.value.frame
+        if let schedule, !schedule.accepts(frameID: frame.frameID, routeFrameID: frame.routeFrameID) {
+            recordSegmentBreak()
         }
         guard register(receipt) == .registered else {
             _ = resolveFreshFrame(receipt, outcome: .aborted)
