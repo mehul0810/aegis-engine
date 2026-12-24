@@ -106,7 +106,10 @@ and preserves the current tier, dwell and count. Replace scaler resources
 after abandonment because their previous command may never finish.
 
 An unsupported output size, disabled scaling or unavailable MetalFX
-reports native dimensions and unavailable mode. When the first spatial
+reports native dimensions and unavailable mode. On the same 4K output,
+re-enabling scaling resumes the last admitted tier with a fresh dwell and
+timing streak. It preserves the switch count so a temporary disable cannot
+bypass pressure or transition limits. When the first spatial
 allocation or recreation of invalid scalers fails, hold native with
 denied mode until resize or explicit reset.
 

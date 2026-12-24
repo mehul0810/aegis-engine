@@ -367,8 +367,12 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertNil(retry.previousGPUTimeMS)
         controls.spatialEnabled = false
         XCTAssertEqual(try encode(output).mode, .unavailable)
+        controls.setPressureDecision(nil, maximumAgeNanoseconds: 1)
         controls.spatialEnabled = true
-        XCTAssertEqual(try encode(output).mode, .spatial)
+        let resumed = try encode(output)
+        XCTAssertEqual(resumed.mode, .spatial)
+        XCTAssertEqual(resumed.input, SIMD2(1920, 1080))
+        XCTAssertNil(resumed.previousGPUTimeMS)
         XCTAssertEqual(try encode(target(256, 256)).mode, .unavailable)
     }
 

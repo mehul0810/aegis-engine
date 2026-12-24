@@ -114,6 +114,26 @@ extension AdaptiveResolutionTests {
         }
     }
 
+    func testReenablingScalingRequiresFreshDwellAndTimingBeforeRestoration() throws {
+        var policy = try XCTUnwrap(AdaptiveResolution(budgetMilliseconds: 16,
+            profile: .reconstructed4K(initial: .quality)))
+        func sample(_ time: Double, _ ms: Double, enabled: Bool = true, increase: Bool = true) -> SIMD2<Int>? {
+            policy.input(width: 3840, height: 2160, spatialAvailable: enabled,
+                         previousGPUTimeMS: ms, allowIncrease: increase, uptime: time)
+        }
+        let quality = AdaptiveResolution.Tier.quality.size, balanced = AdaptiveResolution.Tier.balanced.size
+        XCTAssertEqual(sample(0, 20), quality)
+        for _ in 0..<3 { XCTAssertEqual(sample(5, 20), quality) }
+        XCTAssertEqual(sample(5, 20), balanced)
+        for _ in 0..<29 { XCTAssertEqual(sample(10, 1), balanced) }
+        for _ in 0..<2 { XCTAssertNil(sample(11, 1, enabled: false)) }
+        XCTAssertEqual(sample(12, 1, increase: false), balanced)
+        for _ in 0..<30 { XCTAssertEqual(sample(16.99, 1), balanced) }
+        XCTAssertEqual(sample(17, 1), quality)
+        policy.reset()
+        XCTAssertEqual(sample(18, 1), quality)
+    }
+
     func testReconstructedCapAndFallback() throws {
         var policy = try XCTUnwrap(AdaptiveResolution(budgetMilliseconds: 16,
             profile: .reconstructed4K(initial: .balanced)))
@@ -132,6 +152,9 @@ extension AdaptiveResolutionTests {
             for _ in 0..<30 { result = sample(Double(i * 5), drop ? 30 : 1) }
             XCTAssertEqual(result, drop || i == 37 ? balanced : quality)
         }
+        XCTAssertNil(sample(190, 1, enabled: false))
+        XCTAssertEqual(sample(191, 1), balanced)
+        for _ in 0..<30 { XCTAssertEqual(sample(196, 1), balanced) }
         policy.rejectScaler()
         XCTAssertNil(sample(200, 1))
         policy.reset()

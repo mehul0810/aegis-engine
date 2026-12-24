@@ -23,6 +23,7 @@ public struct AdaptiveResolution: Sendable {
     public let profile: Profile
     private var entered: Double?
     private var transitions = 0
+    private var suspendedLevel: Int?
     public let minimumScale: MinimumScale
     public let budgetMilliseconds: Double
     private var output = SIMD2<Int>(repeating: 0)
@@ -63,6 +64,7 @@ public struct AdaptiveResolution: Sendable {
 
     /// Discard the failed scaler and hold native until resize or explicit reset.
     public mutating func rejectScaler() {
+        suspendedLevel = nil
         rejected = true
         level = 0
         slow = 0
@@ -72,6 +74,7 @@ public struct AdaptiveResolution: Sendable {
     public mutating func reset() {
         entered = nil
         transitions = 0
+        suspendedLevel = nil
         output = .zero
         rejected = false
         level = 0
@@ -127,6 +130,8 @@ public struct AdaptiveResolution: Sendable {
             output = size
         }
         guard size == SIMD2(3840, 2160), available, !rejected, now.isFinite, now >= 0 else {
+            // Losing the scaler invalidates timing, not the last admitted tier.
+            if entered != nil && !rejected { suspendedLevel = level }
             entered = nil
             slow = 0
             fast = 0
@@ -142,7 +147,8 @@ public struct AdaptiveResolution: Sendable {
             }
         } else {
             entered = now
-            level = initial == .quality ? 0 : 1
+            level = suspendedLevel ?? (initial == .quality ? 0 : 1)
+            suspendedLevel = nil
         }
         return level == 0 ? Tier.quality.size : Tier.balanced.size
     }

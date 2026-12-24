@@ -154,8 +154,10 @@ public final class AdaptiveSceneResolution {
         var denied = self.denied
         var available = supported && spatialEnabled
         var preserveTier = false
+        var resetPolicy = true
         if case .reconstructed4K = policy.profile {
             available = available && size == SIMD2(3840, 2160)
+            resetPolicy = native.first?.size != size || denied
             preserveTier = available && !scaled.isEmpty && native.first?.size == size
             if available && scaled.isEmpty && !denied { restart = true }
         }
@@ -167,7 +169,8 @@ public final class AdaptiveSceneResolution {
         if restart || !available {
             if restart {
                 // A cut invalidates timings, but cannot bypass the tier dwell or switch limit.
-                if !preserveTier { policy.reset() }
+                // Re-enabling a scaler must not bypass pressure by resetting to quality.
+                if resetPolicy { policy.reset() }
                 denied = false
             }
             requested = policy.input(width: size.x, height: size.y, spatialAvailable: available,
