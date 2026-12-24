@@ -14,6 +14,7 @@ enum ReplaySessionCLI {
         let presentedFrames: Int
         let comparison: ReplaySession.Report?
         var pilot: NativePresentedSession.Summary?
+        var differences: ReplayDifferences?
         var state: ReplaySession.Report?
         var image: ReplaySession.Report?
         var profile: ReplayCaptureProfile.Report?
@@ -135,6 +136,10 @@ enum ReplaySessionCLI {
             var result = Output(status: comparison?.status ?? "recorded",
                 mode: pilot ? "pilot" : preview ? "preview" : visual ? "offscreen" : "headless",
                 presentedFrames: captureResult.presented, comparison: comparison, pilot: summary)
+            if let expected, comparison?.first != nil {
+                result.differences = try ReplayDifferences(session: expected, observations: observations,
+                                                          gameplay: gameplay, visual: visual)
+            }
             if visual, let expected {
                 // Both fixture streams include the terminal tick. An earlier simulation
                 // mismatch need not have a pixel difference in the corresponding frame.

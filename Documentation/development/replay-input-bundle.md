@@ -255,3 +255,22 @@ The unchanged driving objective must complete in 417 steps with arrival at
 change `vehicle` at frame 58. Malformed input must fail without echoing
 payloads, followed by a matching replay and an unchanged normal drive.
 Independent game qualification remains open.
+
+## Reading a divergence
+
+Exit 2 includes a `differences` summary. Start with `simultaneous`, which
+lists every stream that first differed at the earliest tick. `changes`
+orders the affected streams by first tick, then name. Each row gives
+its first frame, first and last tick and number of changed ticks. Four
+digest words count as one image. With images enabled, frame counts separate
+state-only, image-only and shared differences. Headless runs leave these
+three counters at zero.
+
+`possibleContributors` lists upstream observations that still differ at the
+first affected tick. The latched objective can also reflect earlier differences. Box motion selects the sector. Pedestrian
+activity and sector membership drive the objective. The image depends on
+all five gameplay signals. A camera change can also alter pixels without
+a state difference. The observations alone cannot establish causation.
+For a missed launch, inspect the shared controller input to the tied AI,
+movement and physics observations before diagnosing the later sector and
+objective differences. Raw values and paths stay out of the report.

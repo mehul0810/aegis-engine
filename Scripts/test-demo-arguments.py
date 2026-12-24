@@ -452,11 +452,25 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertTrue(all(100 < count <= 640 * 360 // 2 for count in pixels.values()))
             self.assertEqual(visuals, match)
             missed = self.replay_process(2, *check, "--change-state")
+            self.assertNotIn("differences", match)
+            evidence = missed["differences"]
+            self.assertEqual(evidence["firstTick"], 2)
+            self.assertEqual(evidence["simultaneous"], ["ai", "movement", "physics"])
+            streams = {item["subsystem"]: item for item in evidence["changes"]}
+            self.assertEqual(streams["streaming"]["possibleContributors"], ["movement"])
+            self.assertEqual(streams["objective"]["possibleContributors"], ["ai", "streaming"])
+            self.assertEqual(streams["image"]["firstTick"], 3)
+            self.assertEqual(streams["image"]["firstFrame"], 2)
+            self.assertEqual(streams["image"]["possibleContributors"], ["ai", "movement", "physics"])
+            self.assertGreater(evidence["sharedFrames"], 0)
             self.assertEqual(missed["state"]["first"]["tick"], 2)
             self.assertEqual(missed["image"]["first"]["tick"], 3)
             self.assertEqual((missed["state"]["frame"], missed["image"]["frame"]), (2, 2))
             camera = self.replay_process(2, *check, "--change-image")
             self.assertEqual(camera["state"]["status"], "matched")
+            self.assertEqual(camera["differences"]["imageOnlyFrames"], 1)
+            self.assertEqual(camera["differences"]["changes"], [dict(subsystem="image", firstTick=4,
+                firstFrame=3, lastTick=4, changedTicks=1, possibleContributors=[])])
             self.assertEqual((camera["image"]["first"]["tick"], camera["image"]["frame"]), (4, 3))
 
             # An intermediate checkpoint can diverge without altering the rendered end of the frame.
@@ -471,6 +485,21 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(fault["state"]["first"]["tick"], 2)
             self.assertEqual(fault["image"]["status"], "matched")
             self.assertNotIn("profile", fault)
+            self.assertEqual(fault["differences"]["stateOnlyFrames"], 1)
+            self.assertEqual(fault["differences"]["sharedFrames"], 0)
+            separate = self.replay_process(2, *check, "--change-image")["differences"]
+            self.assertEqual(separate["changes"][-1]["subsystem"], "image")
+            self.assertEqual(separate["changes"][-1]["possibleContributors"], [])
+            # Multiple lanes at frame one are one image. A later motion mismatch
+            # cannot explain that earlier image, even in the same recording.
+            for word in [row for row in point if row["tick"] == 1 and row["subsystem"].startswith("visual.")]:
+                modified = modified.replace(encode(word), encode(dict(word, value=word["value"] ^ 1)), 1)
+            path.write_bytes(modified + sha256(modified).digest())
+            early = self.replay_process(2, *check)["differences"]
+            self.assertEqual(early["simultaneous"], ["image"])
+            self.assertEqual(early["changes"][0]["possibleContributors"], [])
+            self.assertEqual(early["changes"][0]["changedTicks"], 1)
+            self.assertEqual((early["imageOnlyFrames"], early["stateOnlyFrames"], early["sharedFrames"]), (1, 1, 0))
             path.write_bytes(original)
             report = self.replay_process(0, *check, "--profile")
             self.assertEqual(report["presentedFrames"], 0)
