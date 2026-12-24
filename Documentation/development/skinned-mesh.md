@@ -573,6 +573,72 @@ comparison at 24-tick intervals. It does not produce a visibility buffer,
 resolve hidden mesh surfaces, or enable temporal accumulation. The normal
 skinned path keeps drawing the current pose only.
 
+### Walking past the storefront
+
+Use the original diagnostic figure, storefront and follow camera. This
+offscreen check needs macOS 14.4 or newer with reactive MetalFX. It
+reports `unsupported` when that comparison is unavailable. The existing
+[fixed study](../adr/0267-snapshot-skin-motion.md) retains its direct
+rendering fallback.
+
+```sh
+swift build -c release --jobs 2
+work=$(mktemp -d)
+mkdir "$work/linear" "$work/volume"
+demo=.build/release/aegis-demo
+AEGIS_WEATHER_EVIDENCE_DIR="$work/linear" "$demo" --rig-clip-check --locomotion --course level --study --storefront --snapshot-skin
+AEGIS_WEATHER_EVIDENCE_DIR="$work/volume" "$demo" --rig-clip-check --locomotion --course level --study --storefront --snapshot-skin --volume
+```
+
+The lab walks the figure parallel to the opaque shop, using the level
+clip at ticks 72 through 88 and the same frozen lighting on every pass.
+The custom HDR targets use the storefront's daylight horizon. Check at
+least 1,000 clear native pixels per frame against that linear color within
+0.001 per channel and check (1260, 20) within 0.01 in each reconstruction.
+The camera translates 18 cm with unchanged orientation. Each mode saves
+native, baseline, masked and corrected PNGs at ticks 72, 80 and 88 in a
+fresh directory. Omit the environment variable to measure without saving.
+The images use the fixed study's filmic display transform.
+
+Two separate renderers reconstruct 640 × 360 to 1280 × 720 with the
+same eight jitter phases. The baseline runs ordinary temporal MetalFX.
+The second scaler exposes both the depth-masked output and the result
+after local correction. Both runs must have byte-identical input color,
+depth and motion. The first frame
+and cut must have zero vectors over 0.05 input pixels. After the walk,
+replay 72 and 73 with a new cut epoch. Both frames must reproduce the
+original temporal outputs and motion exactly.
+
+A third renderer first draws the empty shop for a native depth control,
+then draws unjittered native color and depth with the actor. Classify actor samples
+by comparing the full and empty native depths. For each visible background
+sample, project its position into the previous camera. Count it as revealed
+only if the prior actor was closer by more than 0.0002 in projected depth
+and removing the actor cleared that obstruction within the same tolerance.
+This nearest-pixel test ignores clear sky and samples outside the prior view.
+Each of 16 transitions needs over 5,000 actor samples, at least 20 revealed
+samples and over 20 actor motion samples differing from camera-only
+projection by more than 0.25 input pixels. Predict camera motion from
+the actual input depth and exclude samples that disagree with the
+nearest native actor depth by more than 0.0002.
+
+Read the JSON verdicts separately. A successful run can report a rejected
+candidate. The comparison uses mean absolute RGB error after mapping each
+nonnegative linear channel x to x/(1+x), clamping negatives to zero.
+Aggregate by pixel across the 16 transitions for the whole image, actor
+and revealed background. Reject an increase over baseline above 0.002 in
+any region. Correction must also match or improve the masked result on
+revealed background. An inactive comparison is inconclusive.
+
+The three renderer budgets are 32 MiB each. Scaler texture limits are
+9 and 17 MiB. Color and depth targets use 13,824,000 logical bytes and
+one staging buffer uses 18,432,000 bytes. The check retains only the
+previous depth pair and bounded current readbacks, plus two sets of
+digests. Serial GPU command times include unequal diagnostic copies.
+They exclude CPU analysis and do not measure presentation or comparative
+renderer speed. This exercise cannot establish production character
+quality, general ghosting control or qualification on another device.
+
 ### One nearby observer
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --study --performance --volume --social

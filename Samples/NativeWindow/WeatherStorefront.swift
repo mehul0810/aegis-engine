@@ -630,10 +630,11 @@ enum WeatherStorefront {
                          sky: SceneAtmosphere, masked: Bool, night: Bool, approach: Double,
                          rain: SceneRainVolume?, panels: Bool, glazed: Bool, bounce: Bool,
                          meshIDs: [SceneRenderIdentifier]? = nil,
-                         poses: [SceneRenderIdentifier: SceneRenderPose] = [:]) -> RenderSceneSnapshot? {
+                         poses: [SceneRenderIdentifier: SceneRenderPose] = [:],
+                         trackingCamera: SceneCameraPose? = nil, actor: SceneRenderInstance? = nil) -> RenderSceneSnapshot? {
         guard (0...1).contains(approach) else { return nil }
         let z = Double(streetEye.z) + Double(insideEye.z - streetEye.z) * approach
-        let camera = SceneCameraPose(position: WorldPosition(meters: [0,Double(streetEye.y),z])!,
+        let camera = trackingCamera ?? SceneCameraPose(position: WorldPosition(meters: [0,Double(streetEye.y),z])!,
             orientation: SceneRenderOrientation(xyzw: [Float(sin(-0.065)),0,0,Float(cos(-0.065))])!)
         guard let lighting = panels ? Self.lighting : pointLighting, let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 1.0472,
                 aspectRatio: aspect, nearPlaneMeters: 0.1, farPlaneMeters: 100),
@@ -646,13 +647,14 @@ enum WeatherStorefront {
                 extinctionPerMeter: sky.extinctionPerMeter * 0.23, wetness: sky.wetness,
                 reflectsWetSurfaces: sky.reflectsWetSurfaces, usesHazeBackground: true,
                 usesWetnessMask: masked),
-              let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: meshIDs?.count ?? 3,
+              let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: (meshIDs?.count ?? 3) + (actor == nil ? 0 : 1),
                 maximumLogicalBytes: 65536),
               let pose = SceneRenderPose(position: origin, orientation: .identity) else { return nil }
-        let instances = (meshIDs ?? [building, fittings, ground]).map {
+        var instances = (meshIDs ?? [building, fittings, ground]).map {
             SceneRenderInstance(identifier: $0, entityIdentifier: $0, meshIdentifier: $0,
                                 previousPose: poses[$0] ?? pose, currentPose: poses[$0] ?? pose)
         }
+        if let actor { instances.append(actor) }
         guard let sheet = SceneGlazing(minimum: WorldPosition(meters: [-5.80,1.07,-2.04])!,
             maximum: WorldPosition(meters: [5.80,2.34,-2.04])!, openingFraction: 2.20/5.80,
             absorption: 0.085, upper: night ? [0.13,0.23,0.39] : [0.63,0.76,0.94],

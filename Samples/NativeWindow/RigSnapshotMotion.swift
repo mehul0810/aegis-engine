@@ -47,6 +47,28 @@ extension RigLab {
         }
     }
 
+    static func snapshotTargets(device: any MTLDevice, scale: Int,
+                                colorUsage: MTLTextureUsage = [], depthUsage: MTLTextureUsage = []) throws -> MTLRenderPassDescriptor {
+        guard scale == 1 || scale == 2 else { throw SnapshotLabSceneError.invalidFixture }
+        func target(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> any MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
+                width: 640 * scale, height: 360 * scale, mipmapped: false)
+            desc.storageMode = .private
+            desc.usage = [.renderTarget, usage]
+            guard let result = device.makeTexture(descriptor: desc) else { throw SnapshotLabSceneError.invalidFixture }
+            return result
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = try target(.rgba16Float, colorUsage)
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.depthAttachment.texture = try target(.depth32Float, depthUsage)
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .store
+        pass.depthAttachment.clearDepth = 1
+        return pass
+    }
+
     /// Drive the generic snapshot path with the study's actual joint poses.
     /// Keep the camera and instance fixed so only deformation can cause motion.
     static func snapshotMotion(_ lab: RigPlayback) throws -> SnapshotMotionReport {
@@ -81,26 +103,8 @@ extension RigLab {
         let scaler = MTLFXTemporalScalerDescriptor.supportsDevice(device)
             ? try HDRTemporalUpscalePass(device: device, inputWidth: w, inputHeight: h,
                 outputWidth: w * 2, outputHeight: h * 2, maximumTextureBytes: 9 << 20) : nil
-        func targets(scale: Int) throws -> MTLRenderPassDescriptor {
-            func target(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> any MTLTexture {
-                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
-                    width: w * scale, height: h * scale, mipmapped: false)
-                desc.storageMode = .private
-                desc.usage = scale == 1 ? [.renderTarget, usage] : .renderTarget
-                guard let result = device.makeTexture(descriptor: desc) else { throw failure }
-                return result
-            }
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = try target(.rgba16Float, scaler?.requiredInputUsage ?? [])
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = try target(.depth32Float, scaler?.requiredDepthUsage ?? [])
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.storeAction = .store
-            pass.depthAttachment.clearDepth = 1
-            return pass
-        }
-        let lowResolution = try targets(scale: 1)
+        let lowResolution = try snapshotTargets(device: device, scale: 1,
+            colorUsage: scaler?.requiredInputUsage ?? [], depthUsage: scaler?.requiredDepthUsage ?? [])
         let count = w * h
         guard let bytes = device.makeBuffer(length: count * 44, options: .storageModeShared) else { throw failure }
         var moving = [Int]()
@@ -194,7 +198,7 @@ extension RigLab {
                   try draw(a.pose, cut: 1, reset: true) == first, try draw(b.pose, cut: 1) == second
             else { throw failure }
             // Only after all history checks. Direct skin draws replace the pose generation.
-            let reference = try targets(scale: 2)
+            let reference = try snapshotTargets(device: device, scale: 2)
             _ = try draw(a.pose, native: true, capture: 72, reference: reference)
             _ = try draw(b.pose, native: true, capture: 96, reference: reference)
             guard faces.count == 2, faces.allSatisfy({ $0.litPixels >= 200 }) else { throw failure }

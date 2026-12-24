@@ -2077,6 +2077,61 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(motion, [0, motion[1], 0, 0, motion[1], 0, motion[1]])
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_snapshot_skin_tracks_storefront_reveals(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
+                   "--study", "--storefront", "--snapshot-skin"]
+        for flags in ([], ["--volume"]):
+            with tempfile.TemporaryDirectory() as directory:
+                env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=directory)
+                run = subprocess.run(command + flags, text=True, capture_output=True, timeout=120, env=env)
+                self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+                result = json.loads(run.stdout)
+                if result["temporal"] == "unsupported":
+                    self.assertEqual(result, {"temporal": "unsupported"})
+                    self.assertEqual(os.listdir(directory), [])
+                    self.skipTest("Reactive temporal comparison unavailable")
+                self.assertEqual(result["temporal"], "measured")
+                names = {f"walk-{tick}-{kind}.png" for tick in (72, 80, 88)
+                         for kind in ("native", "baseline", "masked", "corrected")}
+                self.assertEqual(set(os.listdir(directory)), names)
+                for name in names:
+                    data = (Path(directory) / name).read_bytes()
+                    self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual(struct.unpack(">II", data[16:24]), (1280, 720))
+                self.assertEqual(len({(Path(directory) / f"walk-{i}-native.png").read_bytes()
+                                      for i in (72, 80, 88)}), 3)
+            self.assertTrue(0 < result["rendererBytes"] <= 32 << 20)
+            self.assertAlmostEqual(result["cameraMeters"], 0.18, delta=0.0001)
+            motion = result["movingPixels"]
+            self.assertEqual(len(motion), 19)
+            self.assertEqual(motion[:2], motion[-2:])
+            self.assertEqual(motion[0], 0)
+            self.assertTrue(all(20 <= n <= 640*360 for n in motion[1:17]))
+            for key in ("nativeGPUms", "baselineGPUms", "correctedGPUms"):
+                self.assertEqual(len(result[key]), 16)
+                self.assertTrue(all(math.isfinite(v) and v > 0 for v in result[key]))
+            stats = result["comparison"]
+            self.assertEqual(stats["image"]["samples"], 16 * 1280 * 720)
+            self.assertEqual(len(stats["actorMotionCounts"]), 16)
+            self.assertGreater(min(stats["actorMotionCounts"]), 20)
+            for key, counts, minimum in (("actor", "actorCounts", 5001), ("revealed", "revealCounts", 20)):
+                self.assertEqual(len(stats[counts]), 16)
+                self.assertGreaterEqual(min(stats[counts]), minimum)
+                self.assertEqual(stats[key]["samples"], sum(stats[counts]))
+            regions = [stats[key] for key in ("image", "actor", "revealed")]
+            for item in regions:
+                for kind in ("baseline", "masked", "corrected"):
+                    self.assertTrue(0 <= item[kind] <= 1)
+            for kind in ("masked", "corrected"):
+                if not stats["maskedChanges"] or not stats[kind + "Changes"]:
+                    self.assertEqual(result[kind], "inconclusive")
+                    continue
+                accepted = all(item[kind] <= item["baseline"] + 0.002 for item in regions)
+                if kind == "corrected":
+                    accepted &= stats["revealed"][kind] <= stats["revealed"]["masked"]
+                self.assertEqual(result[kind], "passed" if accepted else "rejected")
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_vertex_history_keeps_current_only_output(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--lighting",
                    "overcast", "--curb", "--study", "--performance", "--phonemes", "--secondary", "--volume"]
@@ -2158,6 +2213,10 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--curb"],
                  ["--rig-clip-check", "--locomotion", "--history"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--snapshot-skin"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--storefront"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--storefront", "--fixed", "--snapshot-skin"],
+                 ["--rig-clip-check", "--locomotion", "--course", "ramp", "--study", "--storefront", "--snapshot-skin"],
+                 ["--rig-lab", "--locomotion", "--course", "level", "--study", "--storefront", "--snapshot-skin"],
                  ["--rig-lab", "--locomotion", "--course", "level", "--study", "--fixed", "--snapshot-skin"],
                  ["--rig-clip-check", "--locomotion", "--weight-shift"],
                  ["--rig-clip-check", "--locomotion", "--course", "stairs", "--double-support"],
