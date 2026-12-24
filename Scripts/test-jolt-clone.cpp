@@ -810,6 +810,26 @@ int main() {
         if (!ids[i]) return 2;
     }
     uint64_t output[] = {11, 12};
+    // Refuse destination scratch while a populated source still owns its slot.
+    for (bool mapping : {true, false}) {
+        denyMapping = mapping;
+        denyAccess = !mapping;
+        AegisPhysicsWorldOwner denied(aegis_physics_clone(world.get(), ids, output, 2, &result));
+        denyMapping = denyAccess = false;
+        if (denied || result != AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED
+            || active_worlds.load() != 1 || output[0] != 11 || output[1] != 12) return 40;
+        AegisPhysicsWorldOwner retry(aegis_physics_clone(world.get(), ids, output, 2, &result));
+        if (!retry || result != AEGIS_PHYSICS_WORLD_CREATE_OK || active_worlds.load() != 2) return 41;
+        for (int i = 0; i < 2; ++i) {
+            AegisPhysicsTransform original{}, restored{};
+            if (!aegis_physics_transform(world.get(), ids[i], &original)
+                || !aegis_physics_transform(retry.get(), output[i], &restored)
+                || original.position.x != float(i * 3) || restored.position.x != original.position.x) return 42;
+            output[i] = 11 + i;
+        }
+    }
+    if (active_worlds.load() != 1) return 43;
+    std::puts("Clone mapping and access refusal preserved source, retry and slot balance");
     uint64_t duplicate[] = {ids[0], ids[0]};
     AegisPhysicsWorldOwner invalid(aegis_physics_clone(world.get(), duplicate, output, 2, &result));
     if (invalid || result != AEGIS_PHYSICS_WORLD_CREATE_FAILED || output[0] != 11 || output[1] != 12) return 8;
