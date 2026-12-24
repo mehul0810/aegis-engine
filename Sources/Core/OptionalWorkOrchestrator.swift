@@ -344,7 +344,7 @@ extension OptionalWorkOrchestrator {
             guard (0...64).contains(minimumRank), (minimumRank...64).contains(currentRank),
                   (minimumRank...64).contains(preferredRank), overlapBytes > 0 else { return nil }
             if let pending = pendingRenderOffer,
-               currentRank != pending.fromRank ||
+               currentRank != pending.fromRank || pending.toRank < minimumRank ||
                 (pending.toRank > pending.fromRank && preferredRank < pending.toRank) {
                 pendingRenderInvalidated = true
             }

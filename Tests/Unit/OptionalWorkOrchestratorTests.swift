@@ -128,6 +128,30 @@ final class OptionalWorkOrchestratorTests: XCTestCase {
         XCTAssertNil(coordinator.finishRenderTransition(delayed, succeeded: true, at: 102))
     }
 
+    func testRaisedMinimumCancelsPendingDowngradeUntilAnotherOffer() throws {
+        var (coordinator, memory, limits) = try makePolicies()
+        let ledger = ResourceResidencyBudget(limits: limits)
+        func sample(_ time: UInt64, minimum: Int) throws -> OptionalWorkOrchestrator.Coordinator.Decision {
+            let pressure = memory.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                 monotonicTimeNanoseconds: time))
+            return try XCTUnwrap(coordinator.evaluateDetailed(pressure: pressure, cpuRatio: 0.2,
+                gpuRatio: 1, storageRatio: 0.2, thermalLimited: false, sampledAt: time, now: time,
+                maximumAge: 10, activePhysics: 1, physicsBytes: 10, streamingBytes: 10,
+                currentRank: 2, minimumRank: minimum, preferredRank: 2, overlapBytes: 64,
+                transitionCooldown: 2))
+        }
+        let offer = try XCTUnwrap(sample(1, minimum: 1).renderOffer)
+        XCTAssertTrue(coordinator.beginRenderTransition(offer, reservedOverlapBytes: 64, at: 1))
+        XCTAssertNil(try sample(2, minimum: 2).renderOffer)
+        XCTAssertFalse(coordinator.isRenderTransitionValid(offer))
+        XCTAssertNil(try sample(3, minimum: 1).renderOffer)
+        XCTAssertNil(coordinator.finishRenderTransition(offer, succeeded: true, at: 3))
+        XCTAssertNil(try sample(4, minimum: 1).renderOffer)
+        let retry = try XCTUnwrap(sample(5, minimum: 1).renderOffer)
+        XCTAssertTrue(coordinator.beginRenderTransition(retry, reservedOverlapBytes: 64, at: 5))
+        XCTAssertEqual(coordinator.finishRenderTransition(retry, succeeded: true, at: 5), 1)
+    }
+
     func testCoordinatedRecoveryAndExpiry() throws {
         let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
             maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,

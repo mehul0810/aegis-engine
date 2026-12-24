@@ -137,6 +137,15 @@ after drain. The stderr summary reports the measured profile choice, which
 can be zero. Suspended loads demonstrate slot contention only. They do not
 measure storage throughput, sustained CPU utilization or frame delivery.
 
+The shared physics check passes the same rigid scratch bound to job admission
+and to `step(seconds:sharedWorkerLimit:scratchBudgetBytes:applyingImpulse:)`.
+A CPU grant cannot override a short scratch grant. Refusal precedes impulse,
+worker selection and contact delivery. Local power limits still apply.
+
+A pending render downgrade is invalid if a newer valid rank range raises
+the minimum above its destination. Lowering the minimum later cannot revive
+that offer. Retire it, observe the normal cooldown and acquire a fresh grant.
+
 ## Measured checkpoint windows (#127)
 
 Use one coordinator and one frozen `TimingBudgets` per ordered workload.
