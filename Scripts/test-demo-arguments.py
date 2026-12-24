@@ -372,6 +372,38 @@ class DemoArgumentsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replay_resource_coverage(frames, [rows[0] | edit, rows[1]], 100)
 
+    @unittest.skipUnless(REPLAY_MODE == "yes", "opt-in direct SDR replay export")
+    def test_streamed_replay_exports_first_measured_action(self):
+        import runpy
+        reporter = runpy.run_path(str(Path(__file__).with_name("report-physical-mac-captures.py")))
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        toolchain = subprocess.check_output(["swift", "--version"], text=True).splitlines()[0]
+        with tempfile.TemporaryDirectory() as parent:
+            folder = Path(parent) / "sample"
+            command = [DEMO, "--streamed-sector-replay-check", revision, toolchain, "--sample", folder]
+            result = subprocess.run(command, capture_output=True, check=True, timeout=120)
+            check = json.loads(result.stdout)
+            self.assertFalse(check["captureEvidenceComplete"])
+            ledger = (folder / "capture-events.jsonl").read_bytes()
+            self.assertEqual(ledger, check["ledgerJSONL"].encode())
+            header, *frames, summary = map(json.loads, ledger.splitlines())
+            self.assertEqual(header["evidenceScope"], "synthetic")
+            self.assertEqual(header["source"]["buildId"], "streamed-sector-sample-serial-sdr-v1")
+            self.assertEqual((len(frames), summary["callbacksReceived"]), (10800, 0))
+            frame = frames[179]
+            self.assertEqual((frame["frameId"], frame["routeFrameId"]), (180, "route-3780"))
+            files = folder / "pixels" / "visual-samples"
+            self.assertEqual(len(list(files.iterdir())), 2)
+            for kind in ("internal", "output"):
+                image = files / f"fixed-180.{kind}.png"
+                pixels = reporter["_png_pixels"](image)
+                self.assertEqual(pixels, (128, 128, frame[kind + "PixelSha256"]))
+                self.assertNotEqual(pixels[2], frames[2][kind + "PixelSha256"])
+                damaged = Path(parent) / "damaged.png"
+                damaged.write_bytes(image.read_bytes()[:-7])
+                with self.assertRaises(reporter["BundleError"]):
+                    reporter["_png_pixels"](damaged)
+
     def test_paced_replay_absolute_deadlines_and_budget(self):
         self.assertTrue(pacing_budget_available(530))
         self.assertFalse(pacing_budget_available(726))
@@ -1019,7 +1051,8 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertEqual(plan["buildID"], "streamed-sector-native-sdr-readback-v1")
                 settings = {"contentVersion": plan["buildID"], "targetFPS": 60, "renderMode": "native",
                             "internalWidth": 1920, "internalHeight": 1080, "outputWidth": 1920, "outputHeight": 1080,
-                            "qualityOptions": {"sectorPackSHA256": packs, "directSDRReadback": "every-frame"},
+                            "qualityOptions": {"sectorPackSHA256": packs, "directSDRReadback": "every-frame",
+                                               "sampleFrameID": 180, "sampleRouteFrameID": 3780},
                             "reconstructionSettings": None}
                 workload = json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()
                 self.assertEqual((dest / "settings.json").read_bytes(), workload)
@@ -2234,6 +2267,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--streamed-sector-replay-capture", "HEAD", "swift", "out", "--prepare"],
                  ["--streamed-sector-replay-capture", "a" * 40, "", "out", "--prepare"],
                  ["--streamed-sector-replay-preflight", "--window-smoke"],
+                 ["--streamed-sector-replay-check", "a" * 40, "swift", "--sample"],
+                 ["--streamed-sector-replay-check", "a" * 40, "swift", "--sample", "--paced"],
                  ["--streamed-sector-replay-check"], ["--streamed-sector-replay-check", "HEAD", "swift"],
                  ["--streamed-sector-replay-check", "a" * 40, "swift", "--window-smoke"],
                  ["--streamed-sector-route-report", "--goal-pack", "--window-smoke"],

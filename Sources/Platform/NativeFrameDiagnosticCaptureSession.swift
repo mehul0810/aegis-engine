@@ -474,7 +474,18 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     }
 
     /// Direct SDR staging counts only. Staging bytes exclude driver overhead and ledger metadata.
+    package struct ReplaySample: Sendable {
+        package let frameID: UInt64
+        package let routeFrameID: UInt64
+
+        package init(frameID: UInt64, routeFrameID: UInt64) {
+            self.frameID = frameID
+            self.routeFrameID = routeFrameID
+        }
+    }
+
     package struct PixelWindow: Sendable {
+        package let sample: VisualSample?
         package let requested: Int
         package let attached: Int
         package let capacityMisses: Int
@@ -492,7 +503,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         private let session: NativeFrameDiagnosticCaptureSession
         package let measuredStart: CFTimeInterval
 
-        package init(metadata: Metadata, expectedFrames: Int) throws {
+        package init(metadata: Metadata, expectedFrames: Int, sample: ReplaySample? = nil) throws {
             guard metadata.evidenceScope == .synthetic, metadata.hostProfile == .synthetic else {
                 throw InitializationError.invalidMetadataOrLimits
             }
@@ -500,7 +511,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             session = try NativeFrameDiagnosticCaptureSession(
                 metadata: metadata, routeStartHostTime: measuredStart - NativeFrameDiagnosticCollector.measuredWindowStart,
                 maximumRequests: expectedFrames, observingDirectSDRFrame: nil,
-                samplingReplayResources: true, captureAllDirectSDRFrames: true)
+                samplingReplayResources: true, captureAllDirectSDRFrames: true, sample: sample)
         }
 
         package func submit(_ input: NativeStreetFrameInput, cpuStart: CFTimeInterval,
@@ -600,8 +611,12 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     convenience init(metadata: Metadata, routeStartHostTime: CFTimeInterval,
                      maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests,
                      observingDirectSDRFrame: UInt64?, samplingReplayResources: Bool = false,
-                     captureAllDirectSDRFrames: Bool = false) throws {
+                     captureAllDirectSDRFrames: Bool = false, sample: ReplaySample? = nil) throws {
         try self.init(metadata: metadata, routeStartHostTime: routeStartHostTime, maximumRequests: maximumRequests)
+        if let sample {
+            guard captureAllDirectSDRFrames, sample.frameID > 0, sample.frameID <= UInt64(maximumRequests),
+                  sample.routeFrameID > 0 else { throw InitializationError.invalidMetadataOrLimits }
+        }
         if samplingReplayResources { resourceSeries = NativeReplayResourceSeries() }
         if observingDirectSDRFrame != nil || captureAllDirectSDRFrames {
             let target = metadata.target
@@ -613,7 +628,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                 replayObserver = NativeReplayFrameObserver(routeFrameID: step)
             } else {
                 pixelStream = NativeReplayPixelStream(width: target.outputWidth, height: target.outputHeight,
-                                                      maximumRequests: maximumRequests)
+                                                      maximumRequests: maximumRequests, sample: sample)
             }
         }
     }
@@ -937,7 +952,8 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             }
             callbackAdmission.markFinalized()
             return .finalized(Report(value, frameResources: resources, observationRequired: replayObserver != nil,
-                                     resourceWindow: window, pixelWindow: pixels, visualSamples: samples))
+                                     resourceWindow: window, pixelWindow: pixels,
+                                     visualSamples: pixels?.sample.map { [$0] } ?? samples))
         }
     }
 

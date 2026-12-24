@@ -329,9 +329,39 @@ A finalized ledger is saved under `capture/capture-events.jsonl` when available.
 Pass it to the producer above with a fresh destination. Never combine inputs
 from separate invocations.
 
-This is a fixed native 1920 × 1080 current-device diagnostic with readback
-overhead. It does not retain representative PNGs, verify visual quality,
-measure interactive input delay or constitute a three-run physical bundle.
+The recorder selects the first measured objective action before launch.
+The bundled trace puts it at measured frame 180, route step 3780.
+Both IDs enter the settings digest. The hash worker copies the selected
+RGBA8 rows before releasing that slot, without Metal row padding. This
+retains one extra 8,294,400-byte image at 1920 × 1080 (at most 33,177,600
+bytes at the supported ceiling), separate from staging and PNG encoder
+memory. Closeout encodes the image only after CPU and GPU records join.
+A missing sample, wrong identity, digest mismatch or expired encoding
+deadline leaves the requested capture incomplete.
+
+Direct SDR uses a single surface. The two PNG files therefore contain the
+same image. For this trace, point the run manifest's `pixelEvidence` at
+frame 180 and the following paths relative to the run root.
+
+- `capture/pixels/visual-samples/fixed-180.internal.png`
+- `capture/pixels/visual-samples/fixed-180.output.png`
+
+Review the decoded pixels against the matching ledger row before evaluating
+visual quality. An image can survive other failures. Its presence alone
+does not establish presentation, interactive latency or a three-run result.
+
+For an offscreen check of the same selection and export code, use a new
+destination under an existing private directory. Use letters, digits, hyphens
+or underscores for the final directory name, at most 128 bytes.
+
+```sh
+"$demo" --streamed-sector-replay-check "$revision" "$toolchain" --sample "$root/sample" > "$root/check.json"
+```
+
+This separate 128 × 128 synthetic workload writes the event stream and
+pixel files directly under the sample directory. It produces no presentation
+callbacks and must report incomplete capture evidence. The normal serial
+and paced checks do not request a PNG.
 
 Full replay windows derive their content size in points from the requested
 native pixels and screen scale. The direct SDR path rejects reconstructed

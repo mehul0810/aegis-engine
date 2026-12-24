@@ -47,6 +47,7 @@ struct SectorRouteReplayTrace {
     }
 
     let inputs: [NativeStreetSceneInput]
+    let objectiveSample: NativeFrameDiagnosticCaptureSession.ReplaySample
     let routeJSON: Data
     let sha256: String
 
@@ -64,6 +65,10 @@ struct SectorRouteReplayTrace {
               measured.count == Self.measuredSeconds * Self.framesPerSecond
         else { throw RenderError.badCommand("SectorRoute replay input count does not match the capture window") }
 
+        guard let objective = measured.firstIndex(of: .action) else {
+            throw RenderError.badCommand("The measured route has no objective action")
+        }
+        objectiveSample = .init(frameID: UInt64(objective + 1), routeFrameID: UInt64(warmup.count + objective + 1))
         let controls = warmup + measured
         let duration = Self.warmupSeconds + Self.measuredSeconds
         var events: [Route.Event] = []

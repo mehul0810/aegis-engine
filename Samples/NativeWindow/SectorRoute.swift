@@ -407,7 +407,9 @@ final class SectorRoute {
             "contentVersion": build, "renderMode": "native", "targetFPS": target.targetFPS,
             "internalWidth": target.internalWidth, "internalHeight": target.internalHeight,
             "outputWidth": target.outputWidth, "outputHeight": target.outputHeight,
-            "qualityOptions": ["sectorPackSHA256": packs, "directSDRReadback": "every-frame"],
+            "qualityOptions": ["sectorPackSHA256": packs, "directSDRReadback": "every-frame",
+                               "sampleFrameID": trace.objectiveSample.frameID,
+                               "sampleRouteFrameID": trace.objectiveSample.routeFrameID],
             "reconstructionSettings": NSNull()
         ]
         let workload = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
@@ -432,7 +434,7 @@ final class SectorRoute {
             workloadSHA256: plan.workloadSHA256, target: target)
         let outcome = try captureStreamedReplay(metadata: metadata, frameRate: .sixty,
             drainTimeout: .seconds(5), samplingReplayResources: true, captureAllDirectSDRFrames: true,
-            expectedDisplay: screen)
+            sample: trace.objectiveSample, expectedDisplay: screen)
         let report: Capture.Report
         switch outcome {
         case .complete(let value), .incomplete(let value): report = value
@@ -453,7 +455,8 @@ final class SectorRoute {
         metadata: NativeFrameDiagnosticCaptureSession.Metadata,
         frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval,
         observingDirectSDRFrame: UInt64? = nil, samplingReplayResources: Bool = false,
-        captureAllDirectSDRFrames: Bool = false, expectedDisplay: NativeHardwareReport.Display
+        captureAllDirectSDRFrames: Bool = false, sample: NativeFrameDiagnosticCaptureSession.ReplaySample? = nil,
+        expectedDisplay: NativeHardwareReport.Display
     ) throws -> NativeReplayCaptureCloseout {
         guard frameRate.rawValue == SectorRouteReplayTrace.framesPerSecond,
               metadata.target.targetFPS == frameRate.rawValue
@@ -469,6 +472,7 @@ final class SectorRoute {
                                                        observingDirectSDRFrame: observingDirectSDRFrame,
                                                        samplingReplayResources: samplingReplayResources,
                                                        captureAllDirectSDRFrames: captureAllDirectSDRFrames,
+                                                       sample: sample,
                                                        expectedDisplay: expectedDisplay,
                                                        acceptsReplayInput: { route.acceptsReplayInput($0) })
     }
@@ -518,7 +522,7 @@ final class SectorRoute {
 
     /// Opt-in serial integrity check. Retain the original v1 ledger and the resource rows
     /// together in memory so the caller can independently join their frame and route IDs.
-    static func checkReplay(revision: String, toolchain: String, paced: Bool) async throws -> Data {
+    static func checkReplay(revision: String, toolchain: String, paced: Bool, sampleDirectory: URL? = nil) async throws -> Data {
         typealias Capture = NativeFrameDiagnosticCaptureSession
         struct Observation: Encodable {
             let device: String
@@ -544,7 +548,9 @@ final class SectorRoute {
         json.outputFormatting = [.sortedKeys]
         let hardware = try json.encode(NativeHardwareReport(device: device, screen: nil))
         let packs = try replayPackDigests()
-        let build = paced ? "streamed-sector-paced-serial-sdr-v1" : "streamed-sector-serial-sdr-v1"
+        let build = if sampleDirectory != nil { "streamed-sector-sample-serial-sdr-v1" }
+            else if paced { "streamed-sector-paced-serial-sdr-v1" }
+            else { "streamed-sector-serial-sdr-v1" }
         let metadata = Capture.Metadata(
             evidenceScope: .synthetic, hostProfile: .synthetic,
             source: .init(commit: revision, buildID: build,
@@ -591,7 +597,8 @@ final class SectorRoute {
             }
         }
         try await run(0..<warmup, capture: nil)
-        let check = try Capture.SerialReplayCheck(metadata: metadata, expectedFrames: count)
+        let check = try Capture.SerialReplayCheck(metadata: metadata, expectedFrames: count,
+            sample: sampleDirectory == nil ? nil : trace.objectiveSample)
         try await run(warmup..<trace.inputs.count, capture: check)
         // Include the last tick's interval. Window coverage still uses actual admissions and readings.
         if paced { try await waitUntil(check.measuredStart + Double(count) / rate) }
@@ -610,6 +617,9 @@ final class SectorRoute {
             throw RenderError.badCommand("Serial replay incomplete after \(duration)s: rendered=\(report.renderedFrames) "
                 + "missingGPU=\(report.missingGPUCompletions) attached=\(pixels.attached) drops=\(report.droppedEvents) "
                 + "resources=\(resources.rows.count) callbacks=\(report.callbacksReceived)")
+        }
+        if let sampleDirectory {
+            try report.writeCapture(in: sampleDirectory.deletingLastPathComponent(), runName: sampleDirectory.lastPathComponent)
         }
         return try json.encode(Observation(
             device: device.name, measuredStart: check.measuredStart, wallSeconds: duration,

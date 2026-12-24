@@ -1357,7 +1357,8 @@ extension NativeStreetApp {
         replayInputs: [NativeStreetSceneInput], metadata: NativeFrameDiagnosticCaptureSession.Metadata,
         frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval,
         observingDirectSDRFrame: UInt64? = nil, samplingReplayResources: Bool = false,
-        captureAllDirectSDRFrames: Bool = false, expectedDisplay: NativeHardwareReport.Display? = nil,
+        captureAllDirectSDRFrames: Bool = false, sample: NativeFrameDiagnosticCaptureSession.ReplaySample? = nil,
+        expectedDisplay: NativeHardwareReport.Display? = nil,
         acceptsReplayInput: (@MainActor @Sendable (NativeStreetSceneInput) -> Bool)? = nil
     ) throws -> NativeReplayCaptureCloseout {
         guard !replayInputs.isEmpty else { throw RenderError.badCommand("A replay capture requires scripted inputs") }
@@ -1376,7 +1377,7 @@ extension NativeStreetApp {
         let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime(),
                                                               observingDirectSDRFrame: observingDirectSDRFrame,
                                                               samplingReplayResources: samplingReplayResources,
-                                                              captureAllDirectSDRFrames: captureAllDirectSDRFrames)
+                                                              captureAllDirectSDRFrames: captureAllDirectSDRFrames, sample: sample)
         let replay = try scene.replayingForWindowProbe(replayInputs, capture: capture,
                                                          acceptsReplayInput: acceptsReplayInput)
         let app = NSApplication.shared
