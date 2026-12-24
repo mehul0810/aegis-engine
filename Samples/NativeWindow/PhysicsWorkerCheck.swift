@@ -121,10 +121,16 @@ extension InteractionSimulation {
         _ = try measure("grid") { try boxes($0, stacked: false) }
         let profile = try measure("stack") { try boxes($0, stacked: true) }
         _ = try measure("convoy") { try convoy(count: 3, batched: true, trial: $0) }
-        try await sharedReplay(profile)
+        try await sharedReplay(.rigid(profile))
+        try await sharedReplay(.characters)
     }
 
-    private static func sharedReplay(_ profile: PhysicsWorkerProfile) async throws {
+    private enum SharedLoad {
+        case rigid(PhysicsWorkerProfile)
+        case characters
+    }
+
+    private static func sharedReplay(_ load: SharedLoad) async throws {
         typealias Stream = WorldSectorStream<Int, UInt8>
         let (policy, configuration) = try optionalBudget()
         let ledger = ResourceResidencyBudget(limits: configuration.budgetLimits)
@@ -141,9 +147,34 @@ extension InteractionSimulation {
             return UInt8(request.id)
         }) else { throw Failure.invalidFixture }
         let requests = (1...4).map { Stream.Request(id: $0, origin: origin, residentBytes: 4) }
-        let target = profile.recommendedWorkers(ceiling: 4)
+        let profile: PhysicsWorkerProfile?
+        switch load {
+        case .rigid(let measured): profile = measured
+        case .characters: profile = nil // The stack calibration excludes capsule movement.
+        }
+        let target = profile?.recommendedWorkers(ceiling: 4) ?? 4
         let (world, bodies) = try boxWorld(WorkerTrial(workers: target, profile: profile), stacked: true)
         let (serial, controls) = try boxWorld(WorkerTrial(workers: 0, profile: nil), stacked: true)
+        func moves(_ scene: PhysicsWorld) throws -> [PhysicsCharacterInput] {
+            guard case .characters = load else { return [] }
+            return try [-8, -6].map { (x: Float) in
+                let actor = try scene.createCapsuleCharacter(feet: [x, 0, 0], radius: 0.3, cylinderHalfHeight: 0.5)
+                return PhysicsCharacterInput(character: actor, horizontalVelocity: [0, 0, 1], headingRadians: 0)
+            }
+        }
+        let actors = try moves(world), reference = try moves(serial)
+        let grant = actors.isEmpty ? PhysicsWorld.rigidStepScratchBoundBytes : PhysicsWorld.characterStepScratchBoundBytes
+        @Sendable func advance(_ scene: PhysicsWorld, _ inputs: [PhysicsCharacterInput], tick: UInt64,
+                               limit: Int) throws -> Int {
+            guard let first = inputs.first else {
+                return try scene.step(seconds: 1 / 240, sharedWorkerLimit: limit, scratchBudgetBytes: grant)
+            }
+            if tick.isMultiple(of: 2) {
+                return try scene.step(seconds: 1 / 240, moving: inputs, sharedWorkerLimit: limit, scratchBudgetBytes: grant)
+            }
+            return try scene.step(seconds: 1 / 240, moving: first.character, horizontalVelocity: first.horizontalVelocity,
+                                  headingRadians: first.headingRadians, sharedWorkerLimit: limit, scratchBudgetBytes: grant)
+        }
         var pressure = ResourcePressurePolicy(configuration: configuration)
         var coordinator = OptionalWorkOrchestrator.Coordinator(policy: policy)
         try runtime.start()
@@ -169,17 +200,31 @@ extension InteractionSimulation {
                         pressure: decision.plan.streamingPressureDecision(atMonotonicTimeNanoseconds: tick))
                     guard runtime.jobMetrics?.runningJobCount == 4 else { throw Failure.verificationFailed }
                 }
-                let grant = PhysicsWorld.rigidStepScratchBoundBytes
                 let job = try runtime.submitPhysicsStep(decision: decision, maximumWorkers: 4,
                     estimatedMemoryBytes: grant,
                     now: { tick == 181 ? tick + 1 : tick }) { limit in
-                    (limit, try world.step(seconds: 1 / 240, sharedWorkerLimit: limit, scratchBudgetBytes: grant))
+                    (limit, try advance(world, actors, tick: tick, limit: limit))
                 }
                 let (limit, admitted) = try await job.value()
                 let held = (61...120).contains(tick) || (181...183).contains(tick)
-                let expected = tick == 60 || tick == 180 || tick >= 184 ? target : 0
-                guard limit == (held ? 0 : 4), admitted == expected else { throw Failure.verificationFailed }
-                try serial.step(seconds: 1 / 240)
+                // Profiled pools need 60 matching ticks. The unprofiled world starts
+                // with its local pool, then both must reacquire after the 60 held ticks.
+                let ready = (actors.isEmpty ? tick == 60 : tick <= 60) || tick == 180 || tick >= 184
+                guard limit == (held ? 0 : 4), admitted == (ready ? target : 0) else { throw Failure.verificationFailed }
+                if let first = reference.first {
+                    if tick.isMultiple(of: 2) {
+                        try serial.step(seconds: 1 / 240, moving: reference)
+                    } else {
+                        try serial.step(seconds: 1 / 240, moving: first.character,
+                                        horizontalVelocity: first.horizontalVelocity, headingRadians: first.headingRadians)
+                    }
+                } else {
+                    try serial.step(seconds: 1 / 240)
+                }
+                for (actor, control) in zip(actors, reference) {
+                    guard try world.characterState(of: actor.character) == serial.characterState(of: control.character)
+                    else { throw Failure.verificationFailed }
+                }
                 for (body, control) in zip(bodies, controls) {
                     guard try world.transform(of: body) == serial.transform(of: control) else {
                         throw Failure.verificationFailed
@@ -195,7 +240,8 @@ extension InteractionSimulation {
         guard await runtime.shutdownAndDrain(timeout: 5) == .drained, runtime.shutdown().completed,
               runtime.jobMetrics?.succeededCount == 224, runtime.jobMetrics?.reservedMemoryBytes == 0,
               ledger.snapshot.liveLeaseCount == 0 else { throw Failure.verificationFailed }
-        let report = "Shared physics: 220 ticks, 4 sector loads, ceiling 4/0/4, selected \(target), zero leases\n"
+        let label = actors.isEmpty ? "Shared physics" : "Shared character physics"
+        let report = "\(label): 220 ticks, 4 sector loads, ceiling 4/0/4, selected \(target), zero leases\n"
         FileHandle.standardError.write(Data(report.utf8))
     }
 }

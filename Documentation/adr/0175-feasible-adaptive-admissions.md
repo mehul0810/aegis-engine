@@ -142,6 +142,20 @@ and to `step(seconds:sharedWorkerLimit:scratchBudgetBytes:applyingImpulse:)`.
 A CPU grant cannot override a short scratch grant. Refusal precedes impulse,
 worker selection and contact delivery. Local power limits still apply.
 
+The same replay also runs in a fresh world with two capsules. It alternates
+one-character and batch movement using the two `step(seconds:moving:…)`
+overloads that accept `sharedWorkerLimit` and `scratchBudgetBytes`. Supply
+`PhysicsWorld.characterStepScratchBoundBytes` to both the runtime and
+the step. A negative limit rejects the tick before movement. Zero permits
+serial execution. The return value is the number of helpers admitted to
+the rigid update, independent of the number of capsules submitted.
+
+Compare both capsules and every dynamic body with the existing serial
+entry points on all 220 ticks. This second workload uses the local
+adaptive policy without borrowing the rigid-only calibration. Require
+the same contention, expiry, recovery and drain checks. These checks
+cover admission and replay. Native allocator exhaustion remains separate.
+
 A pending render downgrade is invalid if a newer valid rank range raises
 the minimum above its destination. Lowering the minimum later cannot revive
 that offer. Retire it, observe the normal cooldown and acquire a fresh grant.

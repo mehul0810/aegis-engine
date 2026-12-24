@@ -490,7 +490,18 @@ public final class PhysicsWorld: @unchecked Sendable {
     public func step(seconds: Float, moving character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
                      headingRadians: Float, jumpSpeed: Float = 0,
                      scratchBudgetBytes: Int = PhysicsWorld.characterStepScratchBoundBytes) throws {
-        let workerLimit = scheduling.currentLimit
+        try step(seconds: seconds, moving: character, horizontalVelocity: horizontalVelocity,
+                 headingRadians: headingRadians, jumpSpeed: jumpSpeed, sharedWorkerLimit: .max,
+                 scratchBudgetBytes: scratchBudgetBytes)
+    }
+
+    /// Apply the shared helper ceiling to the rigid phase of this combined tick.
+    /// Zero permits serial execution. Return the admitted helper count under the step lock.
+    @discardableResult
+    public func step(seconds: Float, moving character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
+                     headingRadians: Float, jumpSpeed: Float = 0, sharedWorkerLimit: Int,
+                     scratchBudgetBytes: Int) throws -> Int {
+        let workerLimit = try admittedWorkerLimit(sharedWorkerLimit)
         lock.lock()
         defer { lock.unlock() }
         try moveCharacterLocked(character, horizontalVelocity: horizontalVelocity, headingRadians: headingRadians,
@@ -499,6 +510,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         // The grant covered both phases. Checking the watermark again after
         // transferring impulses could turn a partial tick into a retry.
         try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
+        return selectedWorkers
     }
 
     /// Move one to maximumCharacters distinct capsules in creation order,
@@ -507,11 +519,19 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// A failure after movement begins requires rebuilding the world.
     public func step(seconds: Float, moving inputs: [PhysicsCharacterInput],
                      scratchBudgetBytes: Int = PhysicsWorld.characterStepScratchBoundBytes) throws {
+        try step(seconds: seconds, moving: inputs, sharedWorkerLimit: .max, scratchBudgetBytes: scratchBudgetBytes)
+    }
+
+    /// Validate the shared grant before moving any capsule. A negative limit is invalid.
+    /// Return the number of helpers admitted for the single rigid update.
+    @discardableResult
+    public func step(seconds: Float, moving inputs: [PhysicsCharacterInput],
+                     sharedWorkerLimit: Int, scratchBudgetBytes: Int) throws -> Int {
         guard (1...Self.maximumCharacters).contains(inputs.count),
               seconds.isFinite, seconds > 0, seconds <= 0.05, scratchBudgetBytes >= 0 else {
             throw PhysicsError.invalidInput
         }
-        let workerLimit = scheduling.currentLimit
+        let workerLimit = try admittedWorkerLimit(sharedWorkerLimit)
         lock.lock()
         defer { lock.unlock() }
         try withUnsafeTemporaryAllocation(of: AegisCharacterMove.self, capacity: inputs.count) { moves in
@@ -535,6 +555,7 @@ public final class PhysicsWorld: @unchecked Sendable {
             try checkCharacterMove(result)
         }
         try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
+        return selectedWorkers
     }
 
     private func moveCharacterLocked(_ character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
@@ -940,9 +961,13 @@ public final class PhysicsWorld: @unchecked Sendable {
     @discardableResult
     public func step(seconds: Float, sharedWorkerLimit: Int, scratchBudgetBytes: Int,
                      applyingImpulse impulse: (body: PhysicsBody, value: SIMD3<Float>)? = nil) throws -> Int {
+        try step(seconds: seconds, workerLimit: admittedWorkerLimit(sharedWorkerLimit),
+                 impulse: impulse, scratchBudgetBytes: scratchBudgetBytes)
+    }
+
+    private func admittedWorkerLimit(_ sharedWorkerLimit: Int) throws -> Int {
         guard sharedWorkerLimit >= 0 else { throw PhysicsError.invalidInput }
-        return try step(seconds: seconds, workerLimit: min(sharedWorkerLimit, scheduling.currentLimit),
-                        impulse: impulse, scratchBudgetBytes: scratchBudgetBytes)
+        return min(sharedWorkerLimit, scheduling.currentLimit)
     }
 
     func step(seconds: Float, workerLimit: Int) throws {
