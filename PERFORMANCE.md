@@ -49,13 +49,13 @@ This single serial run bounds the present CPU scan, sort, and upload path at the
 
 Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-lod-report` on a Metal device to compare full-detail submission with opt-in CPU LOD selection. It uses the same 1280×720 two-view snapshots at 256, 1,024, and 4,096 instances; each instance uses a planar mesh tessellated to 512 triangles in full detail and a two-triangle coarse level. The selected error budget is 0.5 pixels, including the planner's coordinate-dependent Float allowance. Each tier checks byte-identical full-detail and LOD readbacks, red/green layer isolation, submitted instance and triangle counts, and draw calls before timing. Five warmup pairs and 30 measured pairs alternate path order; the report prints CPU encode, GPU, and serial wall p50/p95 (and GPU p99).
 
-The hosted Metal workflow runs this report to catch image or submission regressions. Its timings are runner-specific and are not a reference Apple Silicon result. The fixture does not measure authored geometry, transition stability, display cadence, thermals, or production performance.
+The local macOS release phase runs this report to catch image or submission regressions. Its timings are runner-specific and are not a reference Apple Silicon result. The fixture does not measure authored geometry, transition stability, display cadence, thermals, or production performance.
 
-For revision-bound timing pairs, run `python3 Scripts/test-scene-snapshot-lod-technique-evidence.py "$(swift build -c release --show-bin-path)/aegis-benchmark" "$(git rev-parse HEAD)"` after building that revision. Each tier's JSON retains all 30 measured pairs in execution order, with the first path and both paths' CPU encode, GPU command-buffer, and serial wall times. The checker reports nearest-rank p50 and p95 of the per-pair LOD minus full-detail deltas, plus the number of pairs where LOD was faster. Negative deltas favor LOD. Use these to inspect within-run variation alongside the per-path percentiles. CI checks completeness, ordering, and valid measurements without gating on speed.
+For revision-bound timing pairs, run `python3 Scripts/test-scene-snapshot-lod-technique-evidence.py "$(swift build -c release --show-bin-path)/aegis-benchmark" "$(git rev-parse HEAD)"` after building that revision. Each tier's JSON retains all 30 measured pairs in execution order, with the first path and both paths' CPU encode, GPU command-buffer, and serial wall times. The checker reports nearest-rank p50 and p95 of the per-pair LOD minus full-detail deltas, plus the number of pairs where LOD was faster. Negative deltas favor LOD. Use these to inspect within-run variation alongside the per-path percentiles. The checker validates completeness, ordering and measurements without gating on speed.
 
 For each metric the checker also reports paired p50 and how often LOD was faster in the 15 LOD-first pairs and the 15 full-detail-first pairs. It flags opposite median signs because the pooled result can hide a reversal between the two orders. Treat this split as a diagnostic for the run. It cannot isolate the effect of execution order from other changes during sampling.
 
-To compare two saved runs offline, first capture each built revision with `AEGIS_BENCHMARK_RUNNER_CLASS` set when invoking the checker. Use the same label for the same capture environment, for example `virtual:lab-arm64`. GitHub Actions labels its existing hosted runner with its image and architecture. Save each command's stdout or download the plain GitHub Actions job log. Then run:
+To compare two saved runs offline, first capture each built revision with `AEGIS_BENCHMARK_RUNNER_CLASS` set when invoking the checker. Use the same label for the same capture environment, for example `virtual:lab-arm64`. The default local suite omits the label. Run the checker separately with an accurate environment label and save its stdout for each capture. Then run:
 
 ```sh
 python3 Scripts/test-scene-snapshot-lod-technique-evidence.py --compare baseline.log candidate.log
@@ -67,7 +67,16 @@ Add `--receipt-json comparison.json` to the offline comparison to save a local `
 
 Add `--require-distinct-timings` to reject identical measured samples at any matching instance tier after checking compatibility. The checker sorts the 30 numeric measurement pairs at each tier, keeping both paths and all three metrics together. Log text, revision labels, and reordering those pairs cannot make a copied sample set pass. A match exits with status 2 and prints no timings. With `--receipt-json`, the optional `distinctTimingCheck` field records `passed` or `rejected` and lists the identical instance tiers. A rejected pair can still have a `comparable` compatibility verdict. Ordinary `--compare` still supports inspecting the same log twice. This check detects identical sample sets. Different values alone do not verify when or where a capture ran.
 
-To verify repeat capture on the hosted comparison branch `mg/issue-132-lod-renderer-evidence`, add `AEGIS-LOD-Repeat: yes` as a trailer to the commit at the tip of a normal push. The existing Metal step launches the same release benchmark twice in that job, verifies distinct timing digests, and runs `--compare` on the saved captures. A copy with an altered fixture digest must be rejected with no timing output. Other pushes and pull requests run the benchmark once. To compare the two captures later, save the log lines between each `Begin LOD capture` and its corresponding `End LOD capture` as separate files.
+For repeat capture on a local Mac, set `AEGIS_BENCHMARK_RUNNER_CLASS`
+to match the measured environment and use the same release build for both runs.
+
+    python3 Scripts/test-scene-snapshot-lod-technique-evidence.py --verify-two-captures \
+        "$(swift build -c release --show-bin-path)/aegis-benchmark" "$(git rev-parse HEAD)"
+
+The checker runs the benchmark twice, verifies distinct timing digests,
+compares both captures and rejects an altered fixture digest. Push trailers
+no longer schedule Metal work. For later comparisons, save the lines
+between each `Begin LOD capture` and `End LOD capture` as separate files.
 
 Three release runs on 2026-12-01 passed the readback and submission checks on an Apple M1 Max with macOS 27.0.1. The table shows the minimum–maximum p50 and p95 values across those runs; GPU p99 shows the full range. LOD submitted 256× fewer triangles at every tier. CPU encode p50 was higher for LOD in every paired run; GPU p50 and serial wall p50 were lower in every paired run, but p95 tails varied substantially:
 
@@ -231,10 +240,10 @@ and copying each checkpoint image. Each completed render row carries a
 `routeFrameId` from the scripted input step, including idle settlement and
 reset steps, and the SHA-256 of its completed BGRA8 readback. Resource-only
 rows carry neither field. The synthetic route report exercises these identities
-across two runs in the hosted CLI checks.
+across two runs in the local Metal checks.
 
 Every rendered checkpoint records the sorted `installedMeshHandles` from
-the live residency table and its logical mesh charge. The hosted check
+the live residency table and its logical mesh charge. The local check
 verifies actual handle changes at admission, eviction and reset across both
 runs. It rejects an evicted handle reported at the goal even when the mesh
 count is correct. The report samples process footprint and Metal's device

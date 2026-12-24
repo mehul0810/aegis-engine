@@ -244,7 +244,7 @@ def run_target(package: Path, target: str, disable_swiftpm_sandbox: bool,
         command.append("--disable-sandbox")
     if exact_revision:
         command.append("--force-resolved-versions")
-    command.extend(["-c", "debug", "--package-path", str(package), target])
+    command.extend(["-c", "debug", "--jobs", "2", "--package-path", str(package), target])
     result = subprocess.run(command, check=False, capture_output=True, text=True, env=environment)
     if result.returncode != 0:
         raise SystemExit(
@@ -277,7 +277,7 @@ def main() -> None:
     parser.add_argument(
         "--engine-revision",
         metavar="FULL_COMMIT",
-        help="Verify and build committed engine source. GitHub Actions requires the workflow commit automatically.",
+        help="Verify and build committed engine source. The local macOS release checks pass the checkout HEAD.",
     )
     args = parser.parse_args()
 

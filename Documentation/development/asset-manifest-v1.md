@@ -85,7 +85,7 @@ pack. `COLOR_0` vertex colors are not supported and fail with a source-specific
 compiler diagnostic. The fixture has no texture maps, so it does not test image
 decoding, mip generation, upload, or cross-asset material sharing.
 
-CI runs `Scripts/test-blender-static-manifest.py` against the checked-in export.
+The local macOS release phase runs `Scripts/test-blender-static-manifest.py` against the checked-in export.
 It builds two clean manifest outputs, compares the pack and identity files byte
 for byte, checks the source, manifest, compiler and pack hashes, verifies the
 meter/axis, UV and material results, and confirms that `COLOR_0` is rejected

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 RUNNER = Path(__file__).with_name("run-parser-corpus.py")
@@ -14,6 +15,15 @@ SPEC.loader.exec_module(RUNNER_MODULE)
 
 
 class ParserCorpusRunnerTests(unittest.TestCase):
+    def test_interruption_reaps_the_separate_swift_session(self):
+        for error in (SystemExit(143), KeyboardInterrupt()):
+            with self.subTest(error=error), patch.object(RUNNER_MODULE.subprocess, "Popen") as start, \
+                    patch.object(RUNNER_MODULE, "stop_process") as stop:
+                start.return_value.wait.side_effect = error
+                with self.assertRaises(type(error)):
+                    RUNNER_MODULE.run_suite(RUNNER_MODULE.SUITES[0], RUNNER_MODULE.time.monotonic() + 1)
+                stop.assert_called_once_with(start.return_value)
+
     def test_summary_uses_the_final_xctest_total(self) -> None:
         output = "Suite Executed 3 tests, with 0 failures\nSelected tests Executed 8 tests, with 1 failure"
         self.assertEqual(RUNNER_MODULE.parse_test_summary(output), (8, 1))

@@ -1,5 +1,42 @@
 # Testing
 
+## Verification on pushes and pull requests
+
+GitHub Actions runs one job on Ubuntu 24.04. Run the same checks locally
+with `bash Scripts/verify-portable.sh`. They require Python 3, Bash, Git
+and SwiftPM 6 for package manifest inspection. They cover repository and
+dependency policy, versioning, ownership, pins, qualification reports and
+portable regression fixtures. The hosted result covers only those checks.
+
+## Native checks on a local Mac
+
+Use a trusted checkout with Xcode, Swift 6, the Metal toolchain and a Metal
+device. Review code before running it locally. GitHub never dispatches
+work to the developer's Mac. From the repository root run
+
+    python3 -B Scripts/verify-macos.py
+
+The command runs three required phases in order and stops on failure.
+Each has a 25-minute deadline. To diagnose one phase, append
+`--phase tests`, `--phase release` or `--phase sanitizer`. Keep logs with
+the tested commit, toolchain and any skips. The command checks for a clean checkout
+and unchanged HEAD before and after each phase. For edits in progress,
+run the targeted commands below. The candidate consumer builds
+an archive of HEAD, so uncommitted engine edits cannot enter its build.
+SwiftPM needs its dependency cache or access to the pinned repositories.
+
+- **Tests** cover Swift, Jolt registration, packaging regressions, parser
+  corpus, the pinned sample and PNG comparisons.
+- **Release** builds the products once and runs the offscreen Metal,
+  shader, Jolt admission, save, asset and consumer checks.
+- **Sanitizer** runs AddressSanitizer on Core, assets and physics in a
+  separate SwiftPM build directory. An unavailable sanitizer fails the phase.
+
+These phases do not launch an interactive sample. Keep interactive,
+physical presentation and performance results separate.
+
+## Individual checks and interactive commands
+
 On Apple Silicon, use Xcode with Swift 6 and run:
 
     swift test
@@ -22,25 +59,25 @@ On Apple Silicon, use Xcode with Swift 6 and run:
 
 The [snapshot interaction lab](Documentation/development/interaction-lab.md) documents controls, failure cases, matching visibility checks and the limits of the offscreen evidence.
 
-Unit tests cover core behavior; security tests exercise bounded asset and scene-pack validation. GitHub Actions requires the regular SwiftPM test suite and an AddressSanitizer run of `AegisCoreTests` and `AegisPhysicsTests` on its macOS runner, covering asset input paths and the Swift-to-C++ Jolt bridge. The Metal benchmark needs a real device; it is offscreen and does not establish frame pacing or visual correctness. In the native sample, test walking, vehicle entry and exit, goal feedback, replay, and focus loss.
+Unit tests cover core behavior; security tests exercise bounded asset and scene-pack validation. The local Mac suite runs all SwiftPM tests, then separately instruments `AegisCoreTests` and `AegisPhysicsTests` for asset input paths and the Swift-to-C++ Jolt bridge. The Metal benchmark needs a real device; it is offscreen and does not establish frame pacing or visual correctness. In the native sample, test walking, vehicle entry and exit, goal feedback, replay, and focus loss.
 
-Rendering allocation arithmetic is covered without a GPU. The repository does not yet have a general fuzzing harness or sanitizer configurations for non-macOS runners; CI reports only the macOS AddressSanitizer coverage above. Sustained performance, native visual review, and interactive checks remain hardware/manual gates and are not established by hosted CI.
+Rendering allocation arithmetic is covered without a GPU. The repository does not yet have a general fuzzing harness or sanitizer configurations for non-macOS runners. Sustained performance, native visual review, and interactive checks remain hardware/manual gates and are not established by hosted CI.
 
 The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. The smoke check requests a fixed 60 FPS by default. Add `--fps 30` or `--fps 120` for another fixed request. Interactive street runs default to adaptive cadence. Compare `--adaptive-report` with the active screen and exercise screen changes, stalls and recovery separately from fixed captures. The reported request and the screen's advertised maximum are not measurements of presentation rate. The smoke does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
 
-The hosted workflow runs `aegis-benchmark --ibl-probe-check` to render the existing `Street.metal` environment-material function on four fixed HDR probes (forward, off-axis, multi-lobe, and constant) and three material swatches (dielectric, polished metal, and rough metal). Center-pixel image samples are compared with a 65,536-sample CPU integral; an 8,192-sample result checks oracle convergence. The baseline response, off-axis lobe falloff, roughness response, and constant-environment response are negative/consistency controls. This is a bounded synthetic shader and material-function check, not an authored-scene or production IBL qualification.
+The local release phase runs `aegis-benchmark --ibl-probe-check` to render the existing `Street.metal` environment-material function on four fixed HDR probes (forward, off-axis, multi-lobe, and constant) and three material swatches (dielectric, polished metal, and rough metal). Center-pixel image samples are compared with a 65,536-sample CPU integral; an 8,192-sample result checks oracle convergence. The baseline response, off-axis lobe falloff, roughness response, and constant-environment response are negative/consistency controls. This is a bounded synthetic shader and material-function check, not an authored-scene or production IBL qualification.
 
-The standard hosted Metal workflow first runs `aegis-benchmark --metalfx-capability-check`, which verifies that the 640×360 and 384×216 pilot extents are accepted and that 400×200 is rejected, then checks the documented MetalFX temporal-scaler device capability and macOS 14.4 reactive-mask API availability. Only the explicit unsupported result skips the renderer pilot, and CI reports that skip as a notice; it is not a pass for the renderer gate. When supported, CI runs `aegis-benchmark --metalfx-pilot` and any construction or render failure fails the job. The pilot checks stationary and moving static/car motion inputs, reactive classification, same-input camera-cut and resize parity against a freshly reset scaler, and a matched-input inverted-jitter control whose MetalFX output must differ from the requested-sign output. A CPU projection oracle validates motion vectors; a same-scene render at output resolution supplies a comparison reference for the moving sequence. The reference uses a different resolution and mip derivatives, so it is not ground truth. This synthetic experiment does not enable MetalFX in the engine, establish temporal color safety, qualify production rendering, or replace physical M1 runs.
+The local MetalFX check first runs `aegis-benchmark --metalfx-capability-check`, which verifies that the 640×360 and 384×216 pilot extents are accepted and that 400×200 is rejected, then checks the documented MetalFX temporal-scaler device capability and macOS 14.4 reactive-mask API availability. Only the explicit unsupported result skips the renderer pilot, and the local command reports the skip explicitly. When supported, the local command runs `aegis-benchmark --metalfx-pilot` and any construction or render failure fails the phase. The pilot checks stationary and moving static/car motion inputs, reactive classification, same-input camera-cut and resize parity against a freshly reset scaler, and a matched-input inverted-jitter control whose MetalFX output must differ from the requested-sign output. A CPU projection oracle validates motion vectors; a same-scene render at output resolution supplies a comparison reference for the moving sequence. The reference uses a different resolution and mip derivatives, so it is not ground truth. This synthetic experiment does not enable MetalFX in the engine, establish temporal color safety, qualify production rendering, or replace physical M1 runs.
 
-The hosted LOD qualification check runs the existing `aegis-benchmark --scene-snapshot-lod-report` command with the tested engine revision. It requires `TechniqueCatalog` to select the qualified LOD path, verifies that renderer submission counts report that path and its shared-buffer readback matches the full-detail reference, and emits a revision- and fixture-bound JSON evidence line per tier. Each packet also includes four ordered, uniquely identified frame submissions from the same synthetic scene, with completed-frame status, renderer-observed technique, submitted triangles, and matching pixel readback digests. The trace reuses one pair of color and depth targets; `MTLTexture.allocatedSize` is recorded as a target-pool observation, not as total GPU or process memory. The same packet records the selector being driven by an admitted `ResourceResidencyBudget` lease held through rendering, the over-budget full-detail fallback actually rendered with matching submissions and readback, and the recovered LOD path actually rendered after release and re-admission. A negative control rejects a claimed fallback with no renderer execution evidence. These are caller-estimated synthetic index bytes, not measured Metal or process memory. Other negative controls require an unqualified path to fall back, a selected/renderer mismatch to fail, and incomplete or mismatched repeated-frame evidence to fail. The synthetic fixture and hosted Metal device do not establish physical M1 qualification, authored-scene quality, display cadence, sustained thermals, or production performance. Run its evidence validator controls with `python3 Scripts/test-scene-snapshot-lod-technique-evidence.py --self-test`.
+The local LOD check runs the existing `aegis-benchmark --scene-snapshot-lod-report` command with the tested engine revision. It requires `TechniqueCatalog` to select the qualified LOD path, verifies that renderer submission counts report that path and its shared-buffer readback matches the full-detail reference, and emits a revision- and fixture-bound JSON evidence line per tier. Each packet also includes four ordered, uniquely identified frame submissions from the same synthetic scene, with completed-frame status, renderer-observed technique, submitted triangles, and matching pixel readback digests. The trace reuses one pair of color and depth targets; `MTLTexture.allocatedSize` is recorded as a target-pool observation, not as total GPU or process memory. The same packet records the selector being driven by an admitted `ResourceResidencyBudget` lease held through rendering, the over-budget full-detail fallback actually rendered with matching submissions and readback, and the recovered LOD path actually rendered after release and re-admission. A negative control rejects a claimed fallback with no renderer execution evidence. These are caller-estimated synthetic index bytes, not measured Metal or process memory. Other negative controls require an unqualified path to fall back, a selected/renderer mismatch to fail, and incomplete or mismatched repeated-frame evidence to fail. The synthetic fixture and Metal readbacks do not establish physical M1 qualification, authored-scene quality, display cadence, sustained thermals, or production performance. Run its evidence validator controls with `python3 Scripts/test-scene-snapshot-lod-technique-evidence.py --self-test`.
 
-The hosted Swift tests also exercise graph target allocation pressure and teardown on a Metal device. `testGraphTargetResidencyPressureRejectsOvercommitAndRecoversAfterCleanup` samples the target heap's device-reported `allocatedByteCount`, keeps a target texture alive to verify its engine reservation remains charged, requires a larger allocation to be rejected without changing that charge, then drops the last texture reference and retries the original extent. The test checks the reservation returns to zero before and after the allocation cycle. The heap size is scoped to that target and device; it is not total process memory or a universal GPU memory budget.
+The local Swift tests also exercise graph target allocation pressure and teardown on a Metal device. `testGraphTargetResidencyPressureRejectsOvercommitAndRecoversAfterCleanup` samples the target heap's device-reported `allocatedByteCount`, keeps a target texture alive to verify its engine reservation remains charged, requires a larger allocation to be rejected without changing that charge, then drops the last texture reference and retries the original extent. The test checks the reservation returns to zero before and after the allocation cycle. The heap size is scoped to that target and device; it is not total process memory or a universal GPU memory budget.
 
 `testTableBudgetBackpressurePreservesAdmittedMeshesAndAllowsRetry` fills the registered mesh table while the session overlap budget still has room. The table cap rejects the third handle and leaves the existing readback intact. Evicting one handle frees room to retry the same entry at the exact cap. The test checks that the retained mesh still renders the same pixels, the new mesh visibly renders, and the logical charges drain to zero. The reported bytes cover the registered table's logical mesh charges. Physical allocations and driver memory are outside that accounting.
 
-`testSnapshotRendererRepeatedFramesCompleteWithOneResidentTarget` submits 24 serial offscreen frames through one graph target, waits for each command buffer to complete, and checks a nonempty synthetic mesh readback each time. It asserts the target reservation stays constant across the loop, then uses a retained texture as a cleanup control before requiring teardown to restore zero reserved bytes. The test logs its fixture ID, workflow revision, Metal device name, frame count, and per-target heap size. These are hosted lifecycle observations; they do not establish physical-device frame time or system-wide memory behavior.
+`testSnapshotRendererRepeatedFramesCompleteWithOneResidentTarget` submits 24 serial offscreen frames through one graph target, waits for each command buffer to complete, and checks a nonempty synthetic mesh readback each time. It asserts the target reservation stays constant across the loop, then uses a retained texture as a cleanup control before requiring teardown to restore zero reserved bytes. The test logs its fixture ID, revision label, Metal device name, frame count, and per-target heap size. These are lifecycle observations and they do not establish physical-device frame time or system-wide memory behavior.
 
-`testSnapshotRendererOverlappingFramesRetainAndRetireDistinctTargets` gates two submitted command buffers on a shared Metal event, gives each a different graph target and color fixture, and checks that the separate readback buffers still match their submissions after both complete. While gated, it requires the aggregate target budget to reject a third allocation and confirms both frame-owned targets stay retained. After signaling the event and waiting for both completions, it requires both target reservations to drain, allocates a fresh generation, and renders it successfully. The test logs the fixture ID, workflow revision, device, frame count, and per-target heap size; it makes no timing or system-wide memory claim.
+`testSnapshotRendererOverlappingFramesRetainAndRetireDistinctTargets` gates two submitted command buffers on a shared Metal event, gives each a different graph target and color fixture, and checks that the separate readback buffers still match their submissions after both complete. While gated, it requires the aggregate target budget to reject a third allocation and confirms both frame-owned targets stay retained. After signaling the event and waiting for both completions, it requires both target reservations to drain, allocates a fresh generation, and renders it successfully. The test logs the fixture ID, revision label, device, frame count, and per-target heap size; it makes no timing or system-wide memory claim.
 
 To smoke-test the optional recorder without foregrounding a window, use `swift run -c release aegis-demo --window-smoke --record-presentation intervals.txt` with a new output path, then run the interval analyzer on that file. Check the summary for presented drawable dimensions and any incomplete or mixed-resolution capture. This short background capture tests the recording path only; it is not an interactive pacing baseline.
 
@@ -53,13 +90,13 @@ unit tests and the window smoke test.
 
 ## Offline asset regressions
 
-After the release build, run the same synthetic asset-report fixture as baseline CI on a Mac with Metal access.
+After the release build, run the baseline synthetic asset-report fixture on a Mac with Metal access.
 
     bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
 
 For the manual #27 matrix, run all three checks with the reviewed pair.
 Missing paths or a different patch version fail this mode. The baseline
-CI job still reports absent optional tools as skipped. Each fixture prints
+local run reports absent optional tools as skipped. Each fixture prints
 its status and elapsed time. No downloads or user scenes are needed.
 
     BLENDER=/Applications/Blender.app/Contents/MacOS/Blender \

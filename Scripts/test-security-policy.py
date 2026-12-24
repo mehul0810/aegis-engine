@@ -20,7 +20,7 @@ permissions:
 jobs:
   verify:
     name: Compile and test
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check source
@@ -57,6 +57,14 @@ class SecurityPolicyTests(unittest.TestCase):
         direct = WORKFLOW.replace("      - name: Check source\n        uses:", "      - uses:")
         self.assertEqual(self.validate(direct), 1)
         self.assertEqual(self.validate("# test comment\n" + WORKFLOW), 1)
+
+    def test_only_the_reviewed_ubuntu_runner_is_allowed_in_every_job(self):
+        second = WORKFLOW.split("jobs:\n", 1)[1].replace("  verify:", "  another:")
+        self.assertEqual(self.validate(WORKFLOW + second), 2)
+        for runner in ("macos-26", "macos-latest", "ubuntu-latest", "self-hosted",
+                       "windows-2025", "${{ matrix.os }}", "[ubuntu-24.04, macos-26]"):
+            with self.subTest(runner=runner), self.assertRaisesRegex(SystemExit, "runs-on"):
+                self.validate(WORKFLOW + second.replace("ubuntu-24.04", runner))
 
     def test_run_blocks_preserve_indented_body_as_shell_data(self):
         literal = WORKFLOW.replace(
