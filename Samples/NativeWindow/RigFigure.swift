@@ -69,6 +69,21 @@ enum RigFigure {
         return fabric
     }
 
+    // The collar, cuffs and trousers share the same dark woven fabric.
+    private static func ribbing() throws -> SceneMesh.LinearTexture {
+        var threads = [UInt8]()
+        threads.reserveCapacity(128 * 32 * 4)
+        for j in 0..<32 {
+            for i in 0..<128 {
+                let rib = sin(Float(i)*(.pi/2) + Float(j)*(.pi/16))
+                let thread = (j+i/2).isMultiple(of: 2) ? 138 : 118
+                threads += [UInt8(128+46*rib), UInt8(thread), 245, 255]
+            }
+        }
+        guard let map = SceneMesh.LinearTexture(width: 128, height: 32, rgba: threads) else { throw RenderError.resources }
+        return map
+    }
+
     static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0) throws -> SkinBinding {
         var vertices: [SceneMesh.Vertex] = []
         var indices: [UInt16] = []
@@ -237,8 +252,10 @@ enum RigFigure {
         let colors: [V] = [study ? [0.036,0.053,0.066] : [0.045,0.082,0.13],
                            study ? RigStudy.Surface.skin.finish.0 : [0.62,0.58,0.47], [0.035,0.038,0.05]]
         var materials = try [jacket(wetness: wetness, study: study)] + colors.enumerated().map { i, color -> SceneMesh.Material in
+            let fabric = study && i == 0 ? try ribbing() : nil
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: [0.83,0.38,0.49][i]),
-                  let m = SceneMesh.Material(handle: .init(rawValue: UInt16(i+1)), linearColor: color, metallicRoughness: factors)
+                  let m = SceneMesh.Material(handle: .init(rawValue: UInt16(i+1)), linearColor: color,
+                                             metallicRoughness: factors, normalMap: fabric, normalScale: fabric == nil ? 1 : 0.5)
             else { throw RenderError.resources }
             return m
         }

@@ -433,13 +433,16 @@ has four fingers and an opposed thumb on each rigid hand. Palm landmarks
 remain the reach contract. The [optional grip study](#rotating-handle-and-finger-contact)
 articulates the four right fingers on the level course.
 
-The study places more of the same 32 head columns across the nose and
-eye sockets. The pigment map follows that angle. Lids sample the socket
-in bind space and move with the blink. Only the face uses regional
-roughness. Hands and ears share the fine normal detail with a separate
-roughness map. The ears have concentric relief and the hair uses an
-opaque crown and nine overlapping locks. The jacket has a mapped front
-seam and fabric normals. The sleeve tops and the surrounding jacket
+The nose and eye sockets use a larger share of the 32 head columns.
+The 320 × 144 pigment map follows the same angle and adds eye folds,
+stubble and variation along the hairline. The eyelids sample the socket
+in bind space. The lashes follow the lid anchors, with less travel at
+the corners. The sclera darkens near the corners and upper lid. The
+face has regional roughness. Hands and ears share the fine normal detail
+with a separate roughness map. Directional texture detail breaks up
+highlights on an opaque crown and nine overlapping locks. The jacket has
+a mapped seam and fabric normals. The collar, cuffs and trousers share
+a ribbed normal map. The sleeve tops and the surrounding jacket
 band follow the chest. The mesh builder requires the top rings to sit
 at least 1 mm inside the band at their height. This check covers the
 two open sleeve ends. It cannot guarantee a sealed collar or eliminate
@@ -478,8 +481,8 @@ CLI regression checks changes and repeatability. Judge the shapes and
 surface response separately in the saved views.
 
 The orbital contour, lid edges, brow taper and lip shapes belong to the
-lab mesh. The blink pixel check below covers the tracked frontal view.
-It cannot certify arbitrary angles or continuous skin around the eyes.
+lab mesh. The blink check below samples three views. It cannot certify
+arbitrary angles or continuous skin around the eyes.
 
 ### Direct-light diffusion on one convex patch
 
@@ -522,6 +525,12 @@ control, with peak displacement of 8 mm at tick 334. It compares separate
 body and expression digests across playback variants. At close range a
 matched draw with the irises hidden must change at least 20 pixels with
 eyes open and no pixels above three code values at either blink peak.
+The portrait replay reports `visibleIrisPixels` for the tracked camera
+and `turnedIrisPixels` at −35° and 45° using the photo orbit with pitch
+0 and scale 0.85. Each view checks ticks 80, 84 and 346 in order. The
+two additional views cost twelve serial offscreen draws over the entire
+take. The interactive loop does no extra draws. Without a portrait
+performance the turned list is empty.
 
 These controls are a joint-driven articulation example. Audio synchronization,
 anatomical jaw and tongue motion, arbitrary face rigs and blendshape import

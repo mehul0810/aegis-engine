@@ -1946,7 +1946,8 @@ class DemoArgumentsTest(unittest.TestCase):
                 slow = play(*light, "--diffusion", "--slow")
                 self.assertEqual(reference["diffusionBytes"], 0)
                 self.assertEqual(spread["diffusionBytes"], 129 * 16)
-                for key in ("poseSHA256", "expressionSHA256", "rootSHA256", "bodySHA256", "visibleIrisPixels"):
+                for key in ("poseSHA256", "expressionSHA256", "rootSHA256", "bodySHA256", "visibleIrisPixels",
+                            "turnedIrisPixels"):
                     self.assertEqual(reference[key], spread[key])
                     self.assertEqual(spread[key], slow[key])
                 self.assertNotEqual(reference["surfaces"], spread["surfaces"])
@@ -1973,6 +1974,12 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(layered["blinks"], 2)
         self.assertGreaterEqual(layered["visibleIrisPixels"][0], 20)
         self.assertEqual(layered["visibleIrisPixels"][1:], [0, 0])
+        self.assertEqual(plain["turnedIrisPixels"], [])
+        self.assertEqual(layered["turnedIrisPixels"], slow["turnedIrisPixels"])
+        self.assertEqual([view["yawDegrees"] for view in layered["turnedIrisPixels"]], [-35, 45])
+        for view in layered["turnedIrisPixels"]:
+            self.assertGreaterEqual(view["pixels"][0], 20)
+            self.assertEqual(view["pixels"][1:], [0, 0])
         self.assertLessEqual(layered["facialStep"], 0.006)
         self.assertLessEqual(layered["paletteBytes"], 1536)
         tall = play("--long-legs")
@@ -1982,6 +1989,7 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(talk["poseSHA256"], half["poseSHA256"])
         self.assertEqual(talk["jawPeakTick"], layered["jawPeakTick"])
         self.assertEqual(talk["visibleIrisPixels"][1:], [0, 0])
+        self.assertEqual(talk["turnedIrisPixels"], half["turnedIrisPixels"])
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_secondary_cadence_preserves_assisted_contacts(self):

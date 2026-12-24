@@ -33,6 +33,11 @@ struct RigMeasurements: Encodable {
     var fringeClearance: Float?, flapClearance: Float?
     var faceKeys = 0, blinks = 0
     var visibleIrisPixels = [Int]()
+    struct IrisView: Encodable {
+        let yawDegrees: Float
+        var pixels = [Int]()
+    }
+    var turnedIrisPixels = [IrisView]()
     var facialStep: Float = 0, jawDrop: Float = 0, roundPeak: Float = 0
     var gazeMin: Float = 0, gazeMax: Float = 0, smileError: Float = 0
     var jawPeakTick = 0
@@ -451,6 +456,14 @@ extension RigLab {
         return (plan, resolve, renderer, frame)
     }
 
+    private static func orbitEye(target: SIMD3<Float>, offset: SIMD3<Float>,
+                                 yaw: Float, pitch: Float, scale: Float) -> SIMD3<Float> {
+        let right = simd_normalize(simd_cross(RigMotion.y, offset))
+        let tilt = simd_quatf(angle: -pitch * .pi / 180, axis: right)
+        let orbit = simd_quatf(angle: yaw * .pi / 180, axis: RigMotion.y)
+        return target + orbit.act(tilt.act(offset)) * scale
+    }
+
     static func still(_ lab: RigPlayback, _ photo: Photo) throws -> Data {
         guard photo.tick <= lab.initial.end else { throw RenderError.badCommand("Tick outside take") }
         let session = NativeStreetSceneSession(scene: try lab.scene())
@@ -467,11 +480,8 @@ extension RigLab {
         let target = lab.initial.grip == nil ? original.target : lab.displayed.gripCenter
         let closeOffset = lab.initial.cup == nil ? SIMD3<Float>(0.21,0.14,0.14) : SIMD3<Float>(-0.06,0.15,0.35)
         let offset = lab.initial.grip == nil ? original.eye - original.target : closeOffset
-        let right = simd_normalize(simd_cross(RigMotion.y, offset))
-        let tilt = simd_quatf(angle: -photo.pitch * .pi / 180, axis: right)
-        let orbit = simd_quatf(angle: photo.yaw * .pi / 180, axis: RigMotion.y)
         let eye = lab.initial.grip == nil && photo.yaw == 0 && photo.pitch == 0 && photo.scale == 1
-            ? original.eye : target + orbit.act(tilt.act(offset)) * photo.scale
+            ? original.eye : orbitEye(target: target, offset: offset, yaw: photo.yaw, pitch: photo.pitch, scale: photo.scale)
         let (plan, resolve, renderer, frame) = try prepare(lab)
         guard let view = BoxSceneSnapshot(eye: eye, target: target, boxes: original.boxes,
                                          meshPlacements: original.meshPlacements),
@@ -529,6 +539,9 @@ extension RigLab {
         result.wetness = lab.lighting?.wetness
         result.study = lab.study
         result.portrait = lab.portrait
+        if lab.portrait, lab.initial.performance != nil {
+            result.turnedIrisPixels = [.init(yawDegrees: -35), .init(yawDegrees: 45)]
+        }
         result.diffusionBytes = (lab.skin.diffusion?.samples.count ?? 0) * MemoryLayout<SIMD4<Float>>.stride
         result.materialCount = binding.mesh.materials.count
         result.submeshCount = binding.mesh.submeshes.count
@@ -855,6 +868,16 @@ extension RigLab {
                 guard let control = current.rig.pose(localTransforms: locals) else { throw RenderError.resources }
                 let other = try draw(i % 3, override: control).0
                 result.visibleIrisPixels.append(changedPixels(pixels, other))
+                let front = session.snapshot
+                for index in result.turnedIrisPixels.indices {
+                    let eye = orbitEye(target: front.target, offset: front.eye - front.target,
+                                       yaw: result.turnedIrisPixels[index].yawDegrees, pitch: 0, scale: 0.85)
+                    guard let view = BoxSceneSnapshot(eye: eye, target: front.target, boxes: front.boxes,
+                                                      meshPlacements: front.meshPlacements) else { throw RenderError.resources }
+                    let posed = try draw(i % 3, view: view).0
+                    let hidden = try draw(i % 3, override: control, view: view).0
+                    result.turnedIrisPixels[index].pixels.append(changedPixels(posed, hidden))
+                }
             }
             if lab.neighbor != nil && current.sampleTime == 110 {
                 let a = try background(), b = try background(omitNeighbor: true)
@@ -941,10 +964,14 @@ extension RigLab {
         }
         if let take = previous.performance {
             if lab.portrait {
-                let counts = result.visibleIrisPixels
-                guard counts.count == 3, counts[0] >= 20, counts[1] == 0, counts[2] == 0 else {
-                    throw RenderError.badCommand("Iris visibility mismatch \(counts)")
+                func checkIris(_ counts: [Int], yaw: Float) throws {
+                    guard counts.count == 3, counts[0] >= 20, counts[1] == 0, counts[2] == 0 else {
+                        throw RenderError.badCommand("Iris visibility mismatch \(counts) at yaw \(yaw)")
+                    }
                 }
+                try checkIris(result.visibleIrisPixels, yaw: 0)
+                guard result.turnedIrisPixels.count == 2 else { throw RenderError.resources }
+                for view in result.turnedIrisPixels { try checkIris(view.pixels, yaw: view.yawDegrees) }
             }
             let voiced = (take.sample(at: 334)?.jaw ?? 0) > 0
             guard result.faceKeys <= 64, result.blinks == 2, result.gazeMin < -0.001, result.gazeMax > 0.001,
