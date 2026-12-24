@@ -18,6 +18,30 @@ final class SkeletalBodyTests: XCTestCase {
 
     typealias Limit = SkeletalBody.JointLimit
 
+    func testLandmarkErrorsRequireCompleteIDsAndMeasureDirectedAxes() throws {
+        let skeleton = try rig()
+        func sample(_ points: [SkeletalBody.Landmark]) throws -> SkeletalBody.Sample {
+            let body = try XCTUnwrap(SkeletalBody(version: 1, skeletonID: skeleton.id, skeleton: skeleton,
+                source: .authored, kilograms: 4, segments: [base, tip], landmarks: points, jointLimits: []))
+            return try XCTUnwrap(body.sample(skeleton.restPose))
+        }
+        let root = SkeletalBody.Landmark(id: 3, jointID: 40, localPoint: .zero, localAxis: [0,1,0])
+        let reference = try sample([point, root])
+        let candidate = try sample([
+            .init(id: 3, jointID: 40, localPoint: [0,0,0.125], localAxis: [0,-1,0]),
+            .init(id: 90, jointID: 20, localPoint: [2,0,0], localAxis: [0,1,0])])
+        let errors = try XCTUnwrap(candidate.landmarkErrors(from: reference))
+        XCTAssertEqual(errors.map(\.id), [3, 90])
+        XCTAssertEqual(errors.map(\.distanceMetres), [0.125, 0])
+        XCTAssertEqual(errors[0].axisAngleRadians, .pi, accuracy: 1e-12)
+        XCTAssertEqual(errors[1].axisAngleRadians, .pi / 2, accuracy: 1e-12)
+        XCTAssertNil(try sample([point]).landmarkErrors(from: reference))
+        XCTAssertNil(try sample([point, .init(id: 4, jointID: 40, localPoint: .zero,
+                                              localAxis: [0,1,0])]).landmarkErrors(from: reference))
+        let exact = try XCTUnwrap(reference.landmarkErrors(from: reference))
+        XCTAssertTrue(exact.allSatisfy { $0.distanceMetres == 0 && $0.axisAngleRadians == 0 })
+    }
+
     func testReferenceProfileAdmissionIsOrderIndependentAndPreservesWorkingBody() throws {
         let skeleton = try rig()
         let second = SkeletalBody.Landmark(id: 91, jointID: 40, localPoint: .zero, localAxis: [0,1,0])

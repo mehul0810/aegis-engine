@@ -49,7 +49,19 @@ final class RigPlayback {
         let binding = try RigFigure.binding(rig)
         let clip = try longLegs ? RigMotion.transfer(original, to: rig) : original
         if includeBody {
-            return try SkinnedMeshPack.encode(binding: binding, clip: clip, body: RigMotion.diagnosticBody(rig, grip: nil))
+            let body = try RigMotion.diagnosticBody(rig, grip: nil)
+            let bytes = try SkinnedMeshPack.encode(binding: binding, clip: clip, body: body)
+            let cooked = try SkinnedMeshPack.decode(bytes)
+            // Compare both endpoints and 15 interior poses before publishing any bytes.
+            for step in 0...16 {
+                let time = clip.durationSeconds * Double(step) / 16
+                guard let sourcePose = clip.sample(at: time), let reference = body.sample(sourcePose),
+                      let cookedPose = cooked.clip.sample(at: time), let sample = cooked.body?.sample(cookedPose),
+                      let errors = sample.landmarkErrors(from: reference),
+                      errors.allSatisfy({ $0.distanceMetres <= 1e-5 && $0.axisAngleRadians <= 1e-5 })
+                else { throw RenderError.badCommand("Walk landmark round trip failed at sample \(step)") }
+            }
+            return bytes
         }
         return try SkinnedMeshPack.encode(binding: binding, clip: clip)
     }

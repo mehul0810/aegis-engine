@@ -1090,6 +1090,15 @@ within one part per million. Unit axes must have squared length within
 
 `sample(_:)` returns the pose globals, centre of mass, and landmark points
 and axes in skeleton space. Positions include translation. Axes do not.
+Compare two samples in the same coordinate frame with
+`candidate.landmarkErrors(from: reference)`. Both must use the same landmark
+IDs and meanings. Missing or extra IDs return nil. Results in ascending ID
+order measure point distance in metres and directed axis angle in radians.
+Twist around an axis requires another reference. The diagnostic walk export
+checks 17 uniformly spaced poses including both endpoints against the authored
+take before writing a V2 pack. Both limits are 0.00001 in their respective
+units. This checks round-trip fidelity, not anatomical accuracy.
+
 Keep the profile and skeleton together. The application must give a new ID
 to a changed ordered rig and verify any measurement catalog and rights.
 

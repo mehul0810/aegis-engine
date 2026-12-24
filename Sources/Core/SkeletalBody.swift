@@ -46,6 +46,29 @@ public struct SkeletalBody: Sendable {
         public let globals: [simd_float4x4]
         public let centerOfMass: SIMD3<Double>
         public let landmarks: [UInt32: Frame]
+
+        public struct LandmarkError: Equatable, Sendable {
+            public let id: UInt32
+            public let distanceMetres: Double
+            public let axisAngleRadians: Double
+        }
+
+        /// Compare samples expressed in the same coordinate frame using the caller's
+        /// landmark IDs. Returns nil for incomplete correspondence. This measures
+        /// direction, not twist about the axis, and does not authorize a replacement.
+        public func landmarkErrors(from reference: Sample) -> [LandmarkError]? {
+            guard landmarks.count == reference.landmarks.count else { return nil }
+            var errors: [LandmarkError] = []
+            errors.reserveCapacity(landmarks.count)
+            for id in landmarks.keys.sorted() {
+                guard let candidate = landmarks[id], let expected = reference.landmarks[id] else { return nil }
+                let a = SIMD3<Double>(candidate.axis), b = SIMD3<Double>(expected.axis)
+                let angle = atan2(simd_length(simd_cross(a, b)), simd_dot(a, b))
+                let distance = simd_distance(SIMD3<Double>(candidate.point), SIMD3<Double>(expected.point))
+                errors.append(.init(id: id, distanceMetres: distance, axisAngleRadians: angle))
+            }
+            return errors
+        }
     }
 
     /// The target is the landmark point, not its owning joint's origin.
