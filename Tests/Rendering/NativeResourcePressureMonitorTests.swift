@@ -79,6 +79,28 @@ final class NativeResourcePressureMonitorTests: XCTestCase, @unchecked Sendable 
         }
     }
 
+    func testTransientCriticalDeliveryCannotRecoverThroughMissingFootprint() throws {
+        let budget = try ledger()
+        let readings = LockedReadings()
+        let monitor = Monitor(budget: budget, policy: Policy(configuration: try measured(budget, observe: true)),
+                              source: nil) { readings.next() }
+        monitor.record(.normal)
+        XCTAssertEqual(monitor.sample(at: 0)?.priority, .critical)
+        XCTAssertEqual(monitor.sample(at: 5)?.recoverySamples, 1)
+        monitor.record(.critical)
+        monitor.record(.normal)
+        let gap = try XCTUnwrap(monitor.observe(at: 10))
+        XCTAssertEqual(gap.decision.activeSignals, .systemPressure)
+        XCTAssertEqual(gap.decision.missingSignals, .processFootprint)
+        XCTAssertEqual(gap.decision.optionalAdmission, .deferAdmission(.criticalPressure))
+        XCTAssertEqual(gap.decision.recoverySamples, 0)
+        XCTAssertEqual(monitor.sample(at: 11)?.status, .recoveryPending)
+        XCTAssertEqual(monitor.sample(at: 11)?.recoverySamples, 1)
+        XCTAssertEqual(monitor.sample(at: 12)?.optionalAdmission, .allow(upToEstimatedBytes: 100))
+        monitor.stop()
+        XCTAssertNil(monitor.observe())
+    }
+
     func testDeviceSamplingUsesRealCountersAndHonorsExplicitSignalSelection() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let budget = try ledger()
