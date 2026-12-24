@@ -435,8 +435,8 @@ final class SectorRoute {
             expectedDisplay: screen)
         let report: Capture.Report
         switch outcome {
-        case .complete(let value), .incomplete(.some(let value)): report = value
-        case .incomplete(nil): throw RenderError.badCommand("Replay interrupted or timed out before finalization")
+        case .complete(let value), .incomplete(let value): report = value
+        case .interrupted(let reason): throw RenderError.badCommand("Replay stopped before finalization (\(reason.rawValue))")
         }
         print("Replay frames=\(report.renderedFrames) callbacks=\(report.callbacksReceived) "
               + "missingPixels=\(report.missingPixelDigests) resources=\(report.resourceSampleCount) "

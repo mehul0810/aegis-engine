@@ -321,6 +321,10 @@ It checks each scripted action and reset after simulation. Missing an objective
 or reset breaks the ledger even if held frames present. Closeout allows five
 seconds for draining. Inspect the exit status and diagnostics together.
 A nonzero exit can leave only the inputs or a partial diagnostic record.
+The first interruption is retained through teardown. The CLI distinguishes
+a changed display binding, full occlusion, a closed window, a quit request,
+unavailable closeout, a drain timeout, a finalization conflict and a window
+loop that ended without a result. An outer process timeout is separate.
 A finalized ledger is saved under `capture/capture-events.jsonl` when available.
 Pass it to the producer above with a fresh destination. Never combine inputs
 from separate invocations.

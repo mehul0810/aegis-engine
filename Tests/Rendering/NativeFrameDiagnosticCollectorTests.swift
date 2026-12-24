@@ -2019,9 +2019,9 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(loopStops, 1)
             switch (lastPresentation, run.result) {
-            case (.presented, .complete(let report)?), (.unconsumedSchedule, .incomplete(let report?)?),
-                 (.resizedBetweenFrames, .incomplete(let report?)?),
-                 (.minimizedWhilePending, .incomplete(let report?)?):
+            case (.presented, .complete(let report)?), (.unconsumedSchedule, .incomplete(let report)?),
+                 (.resizedBetweenFrames, .incomplete(let report)?),
+                 (.minimizedWhilePending, .incomplete(let report)?):
                 let interrupted = lastPresentation != .presented
                 XCTAssertEqual(report.captureEvidenceComplete, !interrupted)
                 XCTAssertEqual(report.segmentBreaks, interrupted ? 1 : 0)
@@ -2038,10 +2038,10 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                                interrupted ? ["terminal_summary_segmentbreaks_nonzero"] : [])
                 print("Synthetic replay closeout: \(lastPresentation) callbacks=\(report.callbacksReceived) "
                       + "breaks=\(report.segmentBreaks) ledgerExit=\(produced.exitCode)")
-            case (.dropped, .incomplete(let report?)?):
+            case (.dropped, .incomplete(let report)?):
                 XCTAssertFalse(report.captureEvidenceComplete)
                 XCTAssertEqual(report.missingPresentationCallbacks, 1)
-            case (.pending, .incomplete(nil)?):
+            case (.pending, .interrupted(.drainTimedOut)?):
                 break
             default:
                 XCTFail("Unexpected replay closeout result for \(lastPresentation)")
@@ -2101,17 +2101,29 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testReplayCloseoutWithoutAReportRetainsFirstCause() async {
+        var stops = 0
+        let run = NativeReplayCaptureRun { stops += 1 }
+        await run.closeWith { nil }
+        run.interrupt(.displayBindingChanged)
+        guard case .interrupted(.closeoutUnavailable)? = run.result else {
+            return XCTFail("Expected unavailable closeout")
+        }
+        XCTAssertEqual(stops, 1)
+    }
+
+    @MainActor
     func testReplayWindowOwnerKeepsInterruptionWhenCloseoutReturnsLate() async throws {
         let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
         let report = try XCTUnwrap(finalizedReport(capture.finish()))
         var loopStops = 0
         let run = NativeReplayCaptureRun { loopStops += 1 }
         await run.closeWith {
-            run.interrupt()
+            run.interrupt(.windowOccluded)
             return .incomplete(report)
         }
-        run.interrupt()
-        guard case .incomplete(nil)? = run.result else { return XCTFail("Expected the original interruption result") }
+        run.interrupt(.windowClosed)
+        guard case .interrupted(.windowOccluded)? = run.result else { return XCTFail("Expected the original interruption result") }
         XCTAssertEqual(loopStops, 1)
     }
 
