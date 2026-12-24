@@ -2187,6 +2187,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--streamed-sector-route-report", "--async-prefetch", "--feedback"],
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
                  ["--streamed-sector-route-report", "--goal-pack"],
+                 ["--streamed-sector-replay-preflight", "--window-smoke"],
                  ["--streamed-sector-replay-check"], ["--streamed-sector-replay-check", "HEAD", "swift"],
                  ["--streamed-sector-replay-check", "a" * 40, "swift", "--window-smoke"],
                  ["--streamed-sector-route-report", "--goal-pack", "--window-smoke"],

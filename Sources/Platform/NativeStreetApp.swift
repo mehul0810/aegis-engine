@@ -590,6 +590,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var terminationComplete = false
     var terminationReply: @MainActor (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
     var replayCaptureRun: NativeReplayCaptureRun?
+    var replayWindow: NativeReplayWindow?
     private(set) var startupFailure: NativeHostStartupFailure?
 
     // Internal observability for native lifecycle diagnostics.
@@ -738,7 +739,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         do {
             let renderer = try startSession(device: startupDevice)
             guard let coordinator = session.resource else { return }
-            let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
+            let size = replayWindow?.points ?? CGSize(width: 1200, height: 760)
+            let scene = StreetView(frame: NSRect(origin: .zero, size: size), device: renderer.device)
+            if replayWindow != nil { scene.isPaused = true }
             if explicitScene?.manualMeshPreview != nil { scene.enableManualMeshPreview() }
             scene.colorPixelFormat = .bgra8Unorm_srgb
             if explicitScene?.diagnosticCapture?.requiresReadableDrawable == true {
@@ -749,14 +752,18 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             scene.clearColor = StreetRenderer.sky
             scene.preferredFramesPerSecond = frameRate.rawValue
             scene.delegate = coordinator
-            let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
+            let w: NSWindow
+            if let replayWindow {
+                w = try replayWindow.attach(scene)
+            } else {
+                w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
                              backing: .buffered, defer: false)
-            // The host owns the window until session teardown, including after close.
-            w.isReleasedWhenClosed = false
-            w.minSize = NSSize(width: 640, height: 400)
+                w.isReleasedWhenClosed = false
+                w.minSize = NSSize(width: 640, height: 400)
+                w.center()
+                w.contentView = scene
+            }
             w.title = title
-            w.center()
-            w.contentView = scene
             w.delegate = self
             view = scene
             window = w
@@ -776,6 +783,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 w.makeKeyAndOrderFront(nil)
                 w.makeFirstResponder(scene)
                 NSApp.activate(ignoringOtherApps: true)
+                if let replayWindow {
+                    try replayWindow.validate(scene)
+                    scene.isPaused = false
+                }
             }
             reportPresentationCapabilities()
         } catch {
@@ -790,7 +801,21 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
+    private func checkReplayBinding() {
+        guard let replayWindow, let view, !drainingReplayCapture else { return }
+        do { try replayWindow.validate(view) } catch { replayCaptureRun?.interrupt() }
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) { checkReplayBinding() }
+    func applicationDidChangeScreenParameters(_ notification: Notification) { checkReplayBinding() }
+    func windowDidMove(_ notification: Notification) { checkReplayBinding() }
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window, replayWindow != nil, !drainingReplayCapture,
+              !window.occlusionState.contains(.visible) else { return }
+        replayCaptureRun?.interrupt()
+    }
     func windowDidChangeScreen(_ notification: Notification) {
+        checkReplayBinding()
         adaptiveCadence?.invalidate()
         if let view { adaptiveCadence?.apply(to: view) }
         reportPresentationCapabilities()
@@ -1295,6 +1320,19 @@ final class WindowProbe {
 }
 
 extension NativeStreetApp {
+    /// Use the capture view and placement without ordering a window or acquiring a drawable.
+    package static func preflightReplayWindow(target: NativeFrameDiagnosticCaptureSession.Target,
+                                              frameRate: NativeStreetFrameRate) throws -> UInt32 {
+        _ = NSApplication.shared
+        let binding = try NativeReplayWindow(target: target, rate: frameRate, screen: NSScreen.main)
+        guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.resources }
+        let view = StreetView(frame: CGRect(origin: .zero, size: binding.points), device: device)
+        let window = try binding.attach(view)
+        defer { window.close() }
+        guard !window.isVisible else { throw RenderError.resources }
+        return binding.displayID
+    }
+
     /// Standalone full-window diagnostic. The route supplies its replay inputs and capture metadata.
     package static func captureReplayWindow(
         layout: StreetLayout, title: String, scene: NativeStreetScene,
@@ -1308,6 +1346,7 @@ extension NativeStreetApp {
         if let step = observingDirectSDRFrame, step > UInt64(replayInputs.count) {
             throw RenderError.badCommand("Observed frame must be in the replay trace")
         }
+        let binding = try NativeReplayWindow(target: metadata.target, rate: frameRate, screen: NSScreen.main)
         let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime(),
                                                               observingDirectSDRFrame: observingDirectSDRFrame,
                                                               samplingReplayResources: samplingReplayResources,
@@ -1318,6 +1357,7 @@ extension NativeStreetApp {
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: nil,
                                    pointLight: nil, frameRate: frameRate, explicitScene: replay)
         let run = NativeReplayCaptureRun { stopNativeApplicationLoop(app) }
+        delegate.replayWindow = binding
         delegate.replayCaptureRun = run
         let scope = NativeApplicationStateScope(application: app, delegate: delegate, activationPolicy: .regular)
         defer {

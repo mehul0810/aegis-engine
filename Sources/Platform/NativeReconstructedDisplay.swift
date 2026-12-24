@@ -157,7 +157,7 @@ public struct NativeReconstructedDisplay {
     }
 
     package func makeWindow(view: MTKView) throws -> NSWindow {
-        let window = ReconstructedWindow(contentRect: frame, styleMask: .borderless,
+        let window = NativeCaptureWindow(contentRect: frame, styleMask: .borderless,
                                          backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = view
@@ -183,7 +183,7 @@ public struct NativeReconstructedDisplay {
     }
 }
 
-private final class ReconstructedWindow: NSWindow {
+final class NativeCaptureWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
