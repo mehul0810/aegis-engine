@@ -16,11 +16,12 @@ struct RigTrackingReference {
         SIMD3(Float(pixel.x), Float(pixel.y), Float(pixel.z))
     }
 
+    static func rgb(_ p: Pixel) -> SIMD3<Float> {
+        let positive = simd_max(linearRGB(p), .zero)
+        return positive / (1 + positive)
+    }
+
     static func error(_ native: Pixel, _ baseline: Pixel, _ masked: Pixel, _ corrected: Pixel) -> SIMD3<Double> {
-        func rgb(_ p: Pixel) -> SIMD3<Float> {
-            let positive = simd_max(linearRGB(p), .zero)
-            return positive / (1 + positive)
-        }
         let reference = rgb(native)
         return SIMD3<Double>(Double(simd_reduce_add(abs(rgb(baseline) - reference))),
             Double(simd_reduce_add(abs(rgb(masked) - reference))),
@@ -79,9 +80,9 @@ struct RigTrackingReference {
         }
     }
 
-    /// Project the current background into the previous view. Z is positive
-    /// forward here. Both projections are symmetric, unjittered and parallel.
-    private struct Translation {
+    /// Project from the first camera into the second. Z is positive forward
+    /// here. Both projections are symmetric, unjittered and parallel.
+    struct Translation {
         let delta: SIMD3<Float>
         let focal, scale, near: Float
 

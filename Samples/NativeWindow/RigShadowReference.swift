@@ -14,6 +14,101 @@ struct RigShadowReference: Encodable {
     private(set) var intersectionOverUnion = [Double]()
     private(set) var unshadowedGPUms = [Double]()
     private(set) var shadowError = RigTrackingReference.Region()
+    private(set) var newlyLit = NewlyLit()
+
+    /// An empty-scene depth match can also be a shelf or a wall. Check
+    /// the actual surface point against the authored paving rectangle.
+    private static func pavement(_ frame: RigTrackingReference, _ index: Int,
+                                 projection: ScenePerspectiveProjection) -> Bool {
+        let near = projection.nearPlaneMeters, far = projection.farPlaneMeters
+        let scale = far / (far - near)
+        let distance = near * scale / (scale - frame.depth[index])
+        let focal = 0.5 * Float(height) / tan(0.5 * projection.verticalFieldOfViewRadians)
+        let x = Float(index % width) + 0.5 - Float(width)/2
+        let y = Float(height)/2 - Float(index / width) - 0.5
+        let ray = simd_quatf(vector: frame.camera.orientation.xyzw).act(V(x, y, -focal))
+        let point = V(frame.camera.position.meters) + ray * (distance / focal)
+        return abs(point.y) <= 0.002 && abs(point.x) <= 8 && (-2...6).contains(point.z)
+    }
+
+    /// Compare the same moving background with and without the caster.
+    /// Each entry represents one *previous* native sample. Never infer
+    /// visibility from the scaler under test or from its motion vectors.
+    struct NewlyLit: Encodable {
+        private struct Sample {
+            let index: Int
+            let depth: Float
+            let loss: Float
+        }
+        private var previous = [Sample]()
+        private var camera: SceneCameraPose?
+        private var counts = [Int]()
+        private var signal = 0.0, residual = 0.0
+
+        private static func verdict(_ ratio: Double) -> String {
+            ratio <= 0.20 ? "passed" : "rejected"
+        }
+
+        enum CodingKeys: String, CodingKey { case counts, signal, residual, ratio, verdict }
+
+        func encode(to encoder: Encoder) throws {
+            var out = encoder.container(keyedBy: CodingKeys.self)
+            try out.encode(counts, forKey: .counts)
+            try out.encode(signal, forKey: .signal)
+            try out.encode(residual, forKey: .residual)
+            if signal > 0 { try out.encode(residual / signal, forKey: .ratio) }
+            let measured = counts.count == 16 && counts.allSatisfy { $0 >= 10 }
+                && counts.reduce(0,+) >= 500 && signal > 0
+            try out.encode(measured ? Self.verdict(residual / signal) : "inconclusive", forKey: .verdict)
+        }
+
+        private func drop(_ lit: Pixel, _ shaded: Pixel) -> Float {
+            max(0, simd_reduce_add(RigTrackingReference.rgb(lit) - RigTrackingReference.rgb(shaded)) / 3)
+        }
+
+        mutating func advance(_ frame: RigTrackingReference, projection: ScenePerspectiveProjection,
+                              native: [Pixel], control: [Pixel], temporal: [Pixel], unshadowed: [Pixel]) throws {
+            if let camera {
+                // The existing projection also works in reverse for these
+                // parallel cameras. Match the surface before measuring light.
+                let shift = try RigTrackingReference.Translation(current: camera, prior: frame.camera,
+                                                                projection: projection)
+                var count = 0
+                let width = RigTrackingReference.width
+                for sample in previous {
+                    let center = Point(Float(sample.index % width), Float(sample.index / width)) + 0.5
+                    guard let (point, z) = shift.project(center, depth: sample.depth) else { continue }
+                    let i = Int(point.y) * width + Int(point.x)
+                    guard frame.depth[i] == frame.empty[i], frame.depth[i] < 1,
+                          abs(frame.depth[i] - z) <= 0.0002, native[i] == control[i],
+                          RigShadowReference.pavement(frame, i, projection: projection) else { continue }
+                    signal += Double(sample.loss)
+                    residual += Double(drop(unshadowed[i], temporal[i]))
+                    count += 1
+                }
+                counts.append(count)
+            } else {
+                // A current-only neutral patch and a deliberate half-strength
+                // shadow in mapped light must land on opposite sides of the gate.
+                let lit = Pixel(repeating: 1), half = Pixel(repeating: 1.0/3.0)
+                let contrast = Double(drop(lit, .zero))
+                let held = Double(drop(lit, half)) / contrast
+                guard abs(held - 0.5) < 0.001, Self.verdict(held) == "rejected",
+                      Self.verdict(Double(drop(lit, lit)) / contrast) == "passed" else {
+                    throw SnapshotLabSceneError.invalidFixture
+                }
+            }
+            camera = frame.camera
+            previous.removeAll(keepingCapacity: true)
+        }
+
+        mutating func remember(_ index: Int, depth: Float, native: Pixel, control: Pixel) throws {
+            let loss = drop(control, native)
+            guard loss >= 0.02 else { return }
+            guard previous.count < 32_768 else { throw SnapshotLabSceneError.invalidFixture }
+            previous.append(Sample(index: index, depth: depth, loss: loss))
+        }
+    }
 
     private static func silhouette(_ skin: SkinBinding, motion: RigMotion, turn: simd_quatf, offset: V,
                                    light: V, camera: SceneCameraPose, focal: Float, volume: Bool) throws -> [Bool] {
@@ -60,7 +155,7 @@ struct RigShadowReference: Encodable {
     mutating func measure(reference: RigTrackingReference, view: SceneRenderView, motion: RigMotion,
                           skin: SkinBinding, volume: Bool, turn: simd_quatf, offset: SIMD3<Float>,
                           control: [Pixel], controlDepth: [Float], gpu: Double, native: [Pixel],
-                          baseline: [Pixel], masked: [Pixel], corrected: [Pixel]) throws {
+                          baseline: [Pixel], masked: [Pixel], corrected: [Pixel], unshadowed: [Pixel]) throws {
         let failure = SnapshotLabSceneError.invalidFixture
         guard reference.depth == controlDepth, let sun = view.directionalLight,
               let foot = motion.feet.first(where: { $0.planted }),
@@ -73,6 +168,8 @@ struct RigShadowReference: Encodable {
             light: sun.directionTowardLight, camera: reference.camera, focal: focal, volume: volume)
         let eye = V(reference.camera.position.meters)
         let rotation = simd_quatf(vector: reference.camera.orientation.xyzw)
+        try newlyLit.advance(reference, projection: view.projection, native: native, control: control,
+                             temporal: baseline, unshadowed: unshadowed)
         var changed = 0, contact = 0, union = 0, overlap = 0
         for i in native.indices {
             if reference.depth[i] < reference.empty[i] {
@@ -85,6 +182,10 @@ struct RigShadowReference: Encodable {
             if projected[i] || dark { union += 1 }
             if projected[i] && dark { overlap += 1 }
             guard dark else { continue }
+            guard reference.depth[i] == reference.empty[i], reference.depth[i] < 1 else { throw failure }
+            if Self.pavement(reference, i, projection: view.projection) {
+                try newlyLit.remember(i, depth: reference.depth[i], native: native[i], control: control[i])
+            }
             changed += 1
             let x = Float(i % Self.width) + 0.5 - Float(Self.width)/2
             let y = Float(Self.height)/2 - Float(i / Self.width) - 0.5

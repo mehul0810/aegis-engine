@@ -671,11 +671,41 @@ must fall within 20 cm of the posed stance ankle in three dimensions.
 
 The `shadow` report gives per-frame counts and overlap. Its `shadowError`
 compares the three reconstructions at currently darkened pixels across
-all 17 ticks. It cannot assess trails on newly lit pavement. For matched
+all 17 ticks. Read the separate `newlyLit` comparison below for surfaces
+the shadow has moved away from. For matched
 command times compare `nativeGPUms` with `shadow.unshadowedGPUms` after
 dropping the latter's first entry. Both then cover ticks 73 through 88.
 The captures use one flat receiver and a diagnostic figure. They leave
 photorealism, unrestricted shadow coverage and display performance open.
+
+#### Newly lit pavement
+
+The same `--skin-shadow` run compares two ordinary MetalFX histories.
+The additional unshadowed renderer uses a separate 32 MiB budget and a
+9 MiB scaler texture limit. Sharing the direct control renderer would
+break pose history. Require identical input motion and depth between
+these two histories, identical jitter phases and exact cut replay.
+Compare `walk-*-baseline.png` with `walk-*-unshadowed-baseline.png`.
+
+At each previous native pixel, subtract the shadowed RGB from the
+unshadowed RGB after mapping nonnegative x to x/(1+x). Retain the mean
+channel loss when it reaches 0.02. Refuse more than 32,768 samples.
+Project each retained point into the next camera and use the nearest
+pixel. Require depth agreement within 0.0002, visible background and
+exact equality between the two current native colors. Both native samples
+must unproject inside the pavement bounds and within 2 mm of y=0. Count observations
+per previous pixel. Two samples can round to the same destination.
+
+`shadow.newlyLit.signal` sums the prior native losses on this subset.
+`residual` sums the positive part of the mean mapped channel loss between
+the two current ordinary temporal outputs there. Require 16 transitions
+with at least ten observations each and at least 500 in total. Report
+`inconclusive` for insufficient support. Otherwise reject a residual
+above 20% of the signal. Zero and half-strength controls check the
+decision. A rejection remains visible even if the separate masked and
+corrected reconstruction verdicts pass. Jitter, spatial filtering near
+edges and history reuse can all affect this ratio. It cannot attribute
+an error to a specific internal MetalFX operation.
 
 ### One nearby observer
 

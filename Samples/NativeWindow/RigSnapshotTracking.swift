@@ -160,6 +160,11 @@ extension RigLab {
         }
         let reference = try renderer(shadow), control = try renderer(shadow), corrected = try renderer(shadow)
         let unshadowed = shadow ? try renderer(false) : nil
+        // Direct poses break temporal continuity. Give the comparison its own
+        // unshadowed renderer and an ordinary scaler identical to the baseline.
+        let clearHistory = shadow ? try renderer(false) : nil
+        let clearScaler = shadow ? try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
+            outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20) : nil
         var shadowReport = shadow ? RigShadowReference() : nil
         // Rotate the entire level walk and follow camera to travel parallel to the shop.
         let turn = simd_quatf(angle: -.pi/2, axis: [0, 1, 0])
@@ -212,11 +217,19 @@ extension RigLab {
             let result = try capture.temporal(snapshot, renderer: corrected, pose: sample.pose,
                 scaler: candidate, jitter: jitter, epoch: epoch, reset: reset)
             guard let masked = result.masked, plain.inputDigest == result.inputDigest else { throw failure }
+            var clearOutput: RigTrackingCapture.Reconstruction?
+            if let clearHistory, let clearScaler {
+                let other = try capture.temporal(snapshot, renderer: clearHistory, pose: sample.pose,
+                    scaler: clearScaler, jitter: jitter, epoch: epoch, reset: reset)
+                guard other.depth == plain.depth, other.vectors == plain.vectors else { throw failure }
+                clearOutput = other
+            }
             if n < 2 || n >= 17 {
                 func digest<T>(_ values: [T]) -> SHA256.Digest {
                     values.withUnsafeBytes { SHA256.hash(data: $0) }
                 }
-                let hashes = [digest(plain.image), digest(masked), digest(result.image), result.inputDigest]
+                var hashes = [digest(plain.image), digest(masked), digest(result.image), result.inputDigest]
+                if let clearOutput { hashes += [digest(clearOutput.image), clearOutput.inputDigest] }
                 if n < 2 { firstPair.append(hashes) }
                 else if hashes != firstPair[n-17] { throw failure }
             }
@@ -230,13 +243,15 @@ extension RigLab {
             let prefix = "walk-\(motion.tick)-"
             if let unshadowed {
                 let pair = try capture.direct(snapshot, renderer: unshadowed, pose: sample.pose)
-                guard let original = pair.color else { throw failure }
+                guard let original = pair.color, let clearOutput else { throw failure }
                 try shadowReport?.measure(reference: current, view: snapshot.views[0], motion: motion,
                     skin: lab.skin.binding, volume: lab.skin.deformation == .rigidDualQuaternion,
                     turn: turn, offset: offset, control: original, controlDepth: pair.depth, gpu: pair.gpu,
-                    native: image, baseline: plain.image, masked: masked, corrected: result.image)
+                    native: image, baseline: plain.image, masked: masked, corrected: result.image,
+                    unshadowed: clearOutput.image)
                 if captureTick {
-                    try writeWeatherCaptures([(prefix + "unshadowed", displayHDRPixels(original))],
+                    try writeWeatherCaptures([(prefix + "unshadowed", displayHDRPixels(original)),
+                                              (prefix + "unshadowed-baseline", displayHDRPixels(clearOutput.image))],
                         width: RigTrackingReference.width, height: RigTrackingReference.height)
                 }
             }
