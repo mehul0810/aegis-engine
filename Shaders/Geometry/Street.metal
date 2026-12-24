@@ -204,6 +204,42 @@ vertex Varying street_snapshot_vertex_tangent(uint vid [[vertex_id]], uint iid [
     return snapshot_transform(mesh[vid], instances[iid], camera, materialTint, tangents[vid]);
 }
 
+// Repeat the indexed color pass's projection exactly. A precomposed model
+// matrix can round differently and leave holes in an equal-depth motion pass.
+struct SnapshotMotionVertex {
+    float4 position [[position]];
+    float4 previous;
+};
+
+static float4 snapshot_motion_position(uint id, const device Vertex *mesh, const device Vertex *target,
+                                       SnapshotInstance instance, constant Camera &camera) {
+    Vertex v = mesh[id];
+    if (instance.origin.w > 0.f) v.point = mix(v.point, target[id].point, instance.origin.w);
+    return snapshot_transform(v, instance, camera, 1.f, float4(0,0,0,1)).position;
+}
+
+vertex SnapshotMotionVertex street_snapshot_motion_vertex(
+        uint id [[vertex_id]], const device Vertex *mesh [[buffer(0)]],
+        const device Vertex *target [[buffer(1)]], const device Vertex *previous [[buffer(2)]],
+        const device Vertex *previousTarget [[buffer(3)]], constant SnapshotInstance &instance [[buffer(4)]],
+        constant SnapshotInstance &oldInstance [[buffer(5)]], constant Camera &raster [[buffer(6)]],
+        constant Camera &prior [[buffer(7)]]) {
+    return {snapshot_motion_position(id, mesh, target, instance, raster),
+            snapshot_motion_position(id, previous, previousTarget, oldInstance, prior)};
+}
+
+fragment half2 street_snapshot_motion_fragment(SnapshotMotionVertex in [[stage_in]],
+                                               constant float4 &sizeAndJitter [[buffer(0)]]) {
+    // The clear plane never wins the color pass's strict less-than test.
+    if (in.position.z >= 1.f) discard_fragment();
+    // Check exponent bits explicitly under the snapshot library's fast math.
+    if (any((as_type<uint4>(in.previous) & 0x7f800000u) == 0x7f800000u) ||
+        in.previous.w <= 1e-6f) return half2(0);
+    float2 size = sizeAndJitter.xy;
+    float2 oldPixel = (in.previous.xy / in.previous.w * float2(.5f,-.5f) + .5f) * size;
+    return half2(clamp(oldPixel - (in.position.xy - sizeAndJitter.zw), -size, size));
+}
+
 // Only normal-mapped meshes bind the separately validated tangent buffer.
 vertex Varying street_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance_id]],
                                      const device Vertex *mesh [[buffer(0)]],

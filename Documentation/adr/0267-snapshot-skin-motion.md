@@ -92,7 +92,8 @@ must exactly match the corresponding pre-reconstruction HDR input.
 An unsupported scaler reports only direct rendering. For inspection set
 `AEGIS_WEATHER_EVIDENCE_DIR` to a fresh private directory per invocation.
 The lab writes two tone-mapped input PNGs and, when available, two
-1280 × 720 reconstructed PNGs.
+1280 × 720 reconstructed PNGs. [ADR 0268](0268-snapshot-motion-depth.md)
+adds matching native-resolution frames and a motion coverage check.
 
 On M1 Max with macOS 27.0.1, two runs of the same release executable
 produced identical PNGs. Tick 96 showed dark speckles around the face in

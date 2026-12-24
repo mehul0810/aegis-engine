@@ -160,6 +160,17 @@ struct SceneSnapshotInstanceUniform: Equatable, Sendable {
     var scale: SIMD4<Float>
 }
 
+extension SceneSnapshotInstanceUniform {
+    init(pose: SceneRenderPose, local: SIMD3<Float>, blend: Float) {
+        let negativeScaleAxes = (pose.scale.x < 0 ? 1 : 0)
+            + (pose.scale.y < 0 ? 1 : 0)
+            + (pose.scale.z < 0 ? 1 : 0)
+        let tangentHandedness: Float = negativeScaleAxes.isMultiple(of: 2) ? 1 : -1
+        self.init(origin: SIMD4(local, blend), orientation: pose.orientation.xyzw,
+                  scale: SIMD4(pose.scale, tangentHandedness))
+    }
+}
+
 struct SceneSnapshotCameraUniform: Sendable {
     var viewProjection: simd_float4x4
     var eye: SIMD4<Float>
@@ -169,6 +180,16 @@ struct SceneSnapshotCameraUniform: Sendable {
     var directionalLightDirection: SIMD4<Float>
     var directionalLightColorIntensity: SIMD4<Float>
     var textureFootprintScale: SIMD4<Float> = [1, 1, 0, 0]
+
+    func rasterized(jitter: SIMD2<Float>, width: Int, height: Int) -> Self {
+        guard jitter != .zero else { return self }
+        var shift = matrix_identity_float4x4
+        shift.columns.3.x = 2 * jitter.x / Float(width)
+        shift.columns.3.y = -2 * jitter.y / Float(height)
+        var camera = self
+        camera.viewProjection = shift * viewProjection
+        return camera
+    }
 }
 
 /// Completion handlers may release slots on GPU callback queues; all mutable state is lock-protected.
@@ -457,10 +478,6 @@ struct SceneSnapshotSubmissionPlan {
                     }
                 }
 
-                let negativeScaleAxes = (pose.scale.x < 0 ? 1 : 0)
-                    + (pose.scale.y < 0 ? 1 : 0)
-                    + (pose.scale.z < 0 ? 1 : 0)
-                let tangentHandedness: Float = negativeScaleAxes.isMultiple(of: 2) ? 1 : -1
                 let key = SceneLODHistoryKey(instance: instance.identifier, entity: instance.entityIdentifier,
                                              mesh: instance.meshIdentifier)
                 let physicalMeshIdentifier = Self.selectedMeshIdentifier(
@@ -477,11 +494,7 @@ struct SceneSnapshotSubmissionPlan {
                 records.append(Record(
                     instanceIdentifier: instance.identifier,
                     meshIdentifier: physicalMeshIdentifier,
-                    uniform: SceneSnapshotInstanceUniform(
-                        origin: SIMD4(local, instance.vertexBlend),
-                        orientation: pose.orientation.xyzw,
-                        scale: SIMD4(pose.scale, tangentHandedness)
-                    )
+                    uniform: SceneSnapshotInstanceUniform(pose: pose, local: local, blend: instance.vertexBlend)
                 ))
             }
         }

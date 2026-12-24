@@ -2040,18 +2040,37 @@ class DemoArgumentsTest(unittest.TestCase):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
                    "--study", "--fixed", "--snapshot-skin"]
         for flags in ([], ["--volume"]):
-            run = subprocess.run(command + flags, text=True, capture_output=True, timeout=60)
-            self.assertEqual(run.returncode, 0, run.stderr)
-            result = json.loads(run.stdout)
+            with tempfile.TemporaryDirectory() as directory:
+                env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=directory)
+                run = subprocess.run(command + flags, text=True, capture_output=True, timeout=60, env=env)
+                self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+                result = json.loads(run.stdout)
+                expected = {f"rig-{tick}.png": (640, 360) for tick in (72, 96)}
+                if result["temporal"] != "unsupported":
+                    expected.update({f"rig-{tick}-{kind}.png": (1280, 720) for tick in (72, 96)
+                                     for kind in ("native", "resolved")})
+                self.assertEqual(set(expected), set(os.listdir(directory)))
+                for name, size in expected.items():
+                    data = (Path(directory) / name).read_bytes()
+                    self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual(struct.unpack(">II", data[16:24]), size)
             self.assertEqual((result["vertices"], result["joints"]), (2637, 16))
             self.assertTrue(0 < result["rendererBytes"] <= 16 << 20)
             self.assertGreaterEqual(result["changedPixels"], 100)
             if result["temporal"] == "unsupported":
                 self.assertNotIn("nativeParity", result)
+                self.assertNotIn("movingCoverageErrors", result)
+                self.assertEqual(result["faceComparisons"], [])
                 self.assertEqual(result["movingPixels"], [])
                 continue
             self.assertEqual(result["temporal"], "passed")
             self.assertIs(result["nativeParity"], True)
+            self.assertEqual(result["movingCoverageErrors"], 0)
+            faces = result["faceComparisons"]
+            self.assertEqual([face["tick"] for face in faces], [72, 96])
+            for face in faces:
+                self.assertGreaterEqual(face["litPixels"], 200)
+                self.assertEqual(face["darkOutliers"], 0)
             motion = result["movingPixels"]
             self.assertEqual(len(motion), 7)
             self.assertGreaterEqual(motion[1], 20)

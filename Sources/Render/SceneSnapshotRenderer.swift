@@ -79,6 +79,7 @@ public final class SceneSnapshotRenderer {
     fileprivate let residencyLease: ResourceResidencyLease?
     private let meshes: [SceneRenderIdentifier: MeshResources]
     private let skin: SceneSnapshotSkin?
+    private let motion: SceneSnapshotMotion?
     private let continuousBlendSources: Set<SceneRenderIdentifier>
     private let blendSources: Set<SceneRenderIdentifier>
     private let meshIdentifiers: Set<SceneRenderIdentifier>
@@ -313,6 +314,8 @@ public final class SceneSnapshotRenderer {
             }
         }
 
+        // A missing optional motion pipeline must leave direct rendering usable.
+        motion = meshInputs.isEmpty ? nil : SceneSnapshotMotion(device: device, library: library, color: color)
         if budget.allowsGlazing, let library {
             glassPipeline = try SceneRainPipeline(device: device, library: library, format: color, glazing: true)
         } else {
@@ -632,9 +635,8 @@ public final class SceneSnapshotRenderer {
         }
         if sample != nil && sample?.previous == nil { compatible = false }
         var placements = [SceneRenderIdentifier: History.Placement]()
-        var draws = [HDRTemporalUpscalePass.RigidDraw]()
+        var draws = [SceneSnapshotMotion.Draw]()
         var remaining = 2_000_000
-        let stride = MemoryLayout<SnapshotVertex>.stride
         for item in snapshot.instances where item.isVisible(in: view) {
             let id = item.meshIdentifier
             guard let mesh = meshes[id], !mesh.isShell, let triangles = meshTriangleCounts[id],
@@ -644,42 +646,43 @@ public final class SceneSnapshotRenderer {
                   SceneSnapshotSubmissionPlan.validatedScale(pose, local: local) != nil
             else { throw invalid }
             remaining -= triangles * 3
-            var model = simd_float4x4(simd_quatf(vector: pose.orientation.xyzw))
-            model.columns.0 *= pose.scale.x
-            model.columns.1 *= pose.scale.y
-            model.columns.2 *= pose.scale.z
-            model.columns.3 = SIMD4(local, 1)
-            placements[item.identifier] = .init(entity: item.entityIdentifier, mesh: id,
-                                                 model: model, weight: item.vertexBlend)
+            let instance = SceneSnapshotInstanceUniform(pose: pose, local: local, blend: item.vertexBlend)
+            placements[item.identifier] = .init(entity: item.entityIdentifier, mesh: id, instance: instance)
             guard compatible, let old = previous?.placements[item.identifier],
                   old.entity == item.entityIdentifier, let prior = meshes[old.mesh],
                   old.mesh == id || (prior.vertexTarget == id && continuousBlendSources.contains(old.mesh))
                     || (mesh.vertexTarget == old.mesh && continuousBlendSources.contains(id))
             else { compatible = false; continue }
             let animated = sample?.identifier == id ? sample : nil
-            if animated == nil, old.mesh == id, old.weight == item.vertexBlend, simd_equal(old.model, model) { continue }
+            if animated == nil, old.mesh == id, old.instance == instance { continue }
             let vertices = animated?.output.vertices ?? mesh.vertices
             let priorVertices = animated?.previous ?? prior.vertices
-            guard var draw = HDRTemporalUpscalePass.RigidDraw(vertices: vertices,
-                vertexCount: mesh.vertices.length / stride, stride: stride, currentModel: model,
-                previousModel: old.model, indices: mesh.indices, indexCount: triangles * 3)
-            else { throw invalid }
-            draw.pair = .init(target: mesh.vertexTarget.flatMap { meshes[$0]?.vertices } ?? vertices,
-                              previous: priorVertices,
-                              previousTarget: prior.vertexTarget.flatMap { meshes[$0]?.vertices } ?? priorVertices,
-                              weights: [item.vertexBlend, old.weight])
-            draws.append(draw)
+            // Mesh registration checks all indices and blend topology. A skin
+            // generation substitutes positions only, preserving vertex count.
+            guard vertices.length >= mesh.vertices.length, priorVertices.length >= mesh.vertices.length,
+                  triangles * 3 <= mesh.indices.length / MemoryLayout<UInt16>.stride else { throw invalid }
+            draws.append(.init(vertices: vertices,
+                target: mesh.vertexTarget.flatMap { meshes[$0]?.vertices } ?? vertices,
+                previous: priorVertices,
+                previousTarget: prior.vertexTarget.flatMap { meshes[$0]?.vertices } ?? priorVertices,
+                indices: mesh.indices, count: triangles * 3, instance: instance, oldInstance: old.instance))
         }
         compatible = compatible && previous?.placements.count == placements.count
-        let history = History(owner: frameIdentity, frame: snapshot.frameIdentifier, key: key,
+        if !placements.isEmpty && motion == nil { throw SceneSnapshotRendererError.resourceAllocation }
+        let camera = try encodeTemporalInput(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: pass,
+                                             frame: frame, jitter: jitter, sample: sample)
+        let history = History(owner: frameIdentity, frame: snapshot.frameIdentifier, camera: camera, key: key,
                               placements: placements, skinGeneration: sample?.generation)
-        let vp = try encodeTemporalInput(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: pass,
-                                         frame: frame, jitter: jitter, sample: sample)
         let command = try frame.beginEncoding(for: self)
         defer { frame.endEncoding() }
-        guard let output = scaler.encodeSnapshot(history, source: color, depth: depth, viewProjection: vp,
-            reset: !compatible, jitter: jitter, draws: compatible ? draws : [], command: command)
-        else { throw invalid }
+        let output = scaler.encodeSnapshot(history, source: color, depth: depth,
+            reset: !compatible, jitter: jitter, command: command) { target in
+            guard !draws.isEmpty else { return true }
+            guard let previous, let motion else { return false }
+            return motion.encode(draws, current: camera, previous: previous.camera, jitter: jitter,
+                                 depth: depth, motion: target, command: command)
+        }
+        guard let output else { throw invalid }
         return output
     }
 
@@ -689,12 +692,12 @@ public final class SceneSnapshotRenderer {
                                      pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
                                      jitter: SIMD2<Float>) throws -> simd_float4x4 {
         try encodeTemporalInput(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: pass,
-                                frame: frame, jitter: jitter, sample: nil)
+                                frame: frame, jitter: jitter, sample: nil).viewProjection
     }
 
     private func encodeTemporalInput(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                                      pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
-                                     jitter: SIMD2<Float>, sample: SceneSnapshotSkin.Sample?) throws -> simd_float4x4 {
+                                     jitter: SIMD2<Float>, sample: SceneSnapshotSkin.Sample?) throws -> SceneSnapshotCameraUniform {
         _ = try frame.commandBuffer(for: self)
         guard !frame.usesScheduledGraphTextures(in: pass),
               colorPixelFormat == .rgba16Float, pass.depthAttachment.storeAction == .store,
@@ -706,7 +709,7 @@ public final class SceneSnapshotRenderer {
         _ = try encode(snapshot: snapshot,viewIdentifier: viewIdentifier,layerMask: .max,pass: pass,
                        frame: frame,maximumProjectedErrorPixels: nil,cameraFrustumCullingEnabled: false,
                        graphTargets: nil, jitter: jitter, sample: sample)
-        return camera.viewProjection
+        return camera
     }
 
     private func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
@@ -861,13 +864,7 @@ public final class SceneSnapshotRenderer {
             encoder.setFragmentSamplerState(materialTextureSampler, index: 0)
         }
         plan.environment.bind(to: encoder)
-        var camera = plan.camera
-        if jitter != .zero {
-            var shift = matrix_identity_float4x4
-            shift.columns.3.x = 2*jitter.x/Float(color.width)
-            shift.columns.3.y = -2*jitter.y/Float(color.height)
-            camera.viewProjection = shift * camera.viewProjection
-        }
+        var camera = plan.camera.rasterized(jitter: jitter, width: color.width, height: color.height)
         encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
         encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
         func drawSheets(_ layers: ArraySlice<[SIMD4<Float>]>) {

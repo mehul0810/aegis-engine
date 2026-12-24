@@ -11,18 +11,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path("Shaders/Geometry/Street.metal")
-SOURCE_SHA256 = "903f98c9e7005d7348ba40b69dc5ddffa4b997e311fe672d8c56057fa55c6af5"
+SOURCE_SHA256 = "a9aca3da516a74403a034e9e8d882e2f02e3582276fb01a82f0197f8b053f269"
 LIBRARY = "SceneSnapshot.metallib"
 MANIFEST = "SceneSnapshot.json"
 TARGET = "air64-apple-macos14.0"
 LANGUAGE = "metal3.1"
-# These are the functions selected by SceneSnapshotRenderer.makePipeline.
+# Include the snapshot material, weather, glass and motion pipelines.
 FUNCTIONS = {
-    "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_blend", "street_snapshot_vertex_tangent", "street_rain_vertex", "street_glass_vertex"],
+    "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_blend", "street_snapshot_vertex_tangent", "street_rain_vertex", "street_glass_vertex", "street_snapshot_motion_vertex"],
     "fragment": [
         "street_snapshot_fragment", "street_snapshot_fragment_hdr", "street_snapshot_fragment_material",
         "street_snapshot_fragment_textured", "street_snapshot_fragment_textured_hdr",
-        "street_snapshot_fragment_material_textured", "street_snapshot_fragment_material_mapped", "street_rain_fragment", "street_glass_fragment", "street_snapshot_fragment_shell", "street_snapshot_fragment_diffuse_skin",
+        "street_snapshot_fragment_material_textured", "street_snapshot_fragment_material_mapped", "street_rain_fragment", "street_glass_fragment", "street_snapshot_fragment_shell", "street_snapshot_fragment_diffuse_skin", "street_snapshot_motion_fragment",
     ],
 }
 
@@ -43,7 +43,7 @@ def library_manifest(directory):
         raise ValueError(f"invalid Metal library signature: {LIBRARY}")
     contract = {
         "schemaVersion": 1,
-        "shaderABI": 19,
+        "shaderABI": 20,
         "metalTarget": TARGET,
         "language": LANGUAGE,
         "sourceSHA256": SOURCE_SHA256,

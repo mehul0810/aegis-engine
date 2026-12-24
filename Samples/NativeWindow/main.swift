@@ -491,7 +491,7 @@ do {
         if snapshotSkin {
             let report = try RigLab.snapshotMotion(lab)
             print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
-            exit(EXIT_SUCCESS)
+            exit(report.temporal == "rejected" ? EXIT_FAILURE : EXIT_SUCCESS)
         }
         if let photo {
             let data = try RigLab.still(lab, photo)

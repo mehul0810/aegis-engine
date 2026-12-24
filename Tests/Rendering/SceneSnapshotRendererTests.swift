@@ -3103,6 +3103,99 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         try sample(12, 0.25, from: nil, cut: 1)
     }
 
+    func testTemporalSnapshotObliqueSkinCoversVisibleDepth() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Temporal unavailable") }
+        let skin = try stretchingSkin()
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, staticMeshes: [],
+                                                  skinIdentifier: identifier(1), skin: skin)
+        let pose = try XCTUnwrap(skin.skeleton.pose(localTransforms: skin.skeleton.joints.map(\.restLocal)))
+        _ = try obliqueMotion(renderer, pose: pose)
+    }
+
+    func testTemporalSnapshotObliqueMotionInRequiredLibrary() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Temporal unavailable") }
+        guard let path = ProcessInfo.processInfo.environment["AEGIS_TEST_SNAPSHOT_BUNDLE"] else {
+            throw XCTSkip("Set AEGIS_TEST_SNAPSHOT_BUNDLE to a staged snapshot bundle")
+        }
+        let bundle = try XCTUnwrap(Bundle(path: path))
+        let meshes = [SceneRenderMesh(identifier: identifier(1), mesh: makeOffsetQuad(color: [1, 1, 1], xOffset: -1))]
+        let source = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: meshes)
+        let staged = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: meshes,
+                                               requiredShaderLibraryBundle: bundle)
+        XCTAssertEqual(source.shaderLibrarySelection, .source)
+        XCTAssertEqual(staged.shaderLibrarySelection, .bundled)
+        XCTAssertEqual(try obliqueMotion(staged), try obliqueMotion(source))
+    }
+
+    private func obliqueMotion(_ renderer: SceneSnapshotRenderer, pose: Skeleton.Pose? = nil) throws -> Data {
+        let device = renderer.device
+        let scaler = try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
+            outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20)
+        func target(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> any MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 640, height: 360, mipmapped: false)
+            desc.storageMode = .private
+            desc.usage = [.renderTarget, usage]
+            return try XCTUnwrap(device.makeTexture(descriptor: desc))
+        }
+        let depth = try target(.depth32Float, scaler.requiredDepthUsage)
+        let pass = try makePass(color: target(.rgba16Float, scaler.requiredInputUsage), depth: depth)
+        pass.depthAttachment.storeAction = .store
+        let count = 640 * 360
+        let readback = try XCTUnwrap(device.makeBuffer(length: count * 16, options: .storageModeShared))
+        let pitch = simd_quatf(angle: 0.113, axis: [1, 0, 0])
+        let view = makeView(1, orientation: try XCTUnwrap(SceneRenderOrientation(xyzw: pitch.vector)),
+                            aspectRatio: Float(640) / 360)
+        let turn = simd_quatf(angle: 0.71, axis: simd_normalize(SIMD3<Float>(0.3, 1, 0.2)))
+        let rotation = try XCTUnwrap(SceneRenderOrientation(xyzw: turn.vector))
+        for tick in 1...2 {
+            let position = try XCTUnwrap(WorldPosition(meters: [tick == 1 ? 0.25 : 0, 0, -4.7]))
+            let place = try XCTUnwrap(SceneRenderPose(position: position, orientation: rotation, scale: [1.2, 0.9, 1]))
+            let actor = SceneRenderInstance(identifier: identifier(10), entityIdentifier: identifier(11),
+                meshIdentifier: identifier(1), previousPose: place, currentPose: place)
+            let scene = makeSnapshot(frameIdentifier: UInt64(tick), views: [view], instances: [actor])
+            let frame = try renderer.beginFrame()
+            defer { frame.abandon() }
+            let jitter: SIMD2<Float> = [tick == 1 ? -0.25 : 0.25, 0.125]
+            if let pose {
+                _ = try renderer.encodeTemporal(snapshot: scene, viewIdentifier: view.identifier, pass: pass,
+                    frame: frame, scaler: scaler, cameraCutEpoch: 0, skinPose: pose, jitter: jitter)
+            } else {
+                _ = try renderer.encodeTemporal(snapshot: scene, viewIdentifier: view.identifier, pass: pass,
+                    frame: frame, scaler: scaler, cameraCutEpoch: 0, jitter: jitter)
+            }
+            XCTAssertEqual(scaler.lastReset, tick == 1)
+            if tick == 2 {
+                let color = try XCTUnwrap(pass.colorAttachments[0].texture)
+                try frame.withBlitCommandEncoder { blit in
+                    for (texture, offset, stride) in [(depth, 0, 4), (scaler.motion, count * 4, 4), (color, count * 8, 8)] {
+                        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                            sourceSize: MTLSize(width: 640, height: 360, depth: 1), to: readback, destinationOffset: offset,
+                            destinationBytesPerRow: 640 * stride, destinationBytesPerImage: count * stride)
+                    }
+                }
+            }
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed)
+        }
+        // Camera pitch leaves the actor's horizontal travel parallel to the image plane.
+        // Recover distance from the actual raster depth, independent of the velocity pass.
+        let focalLength = Float(180) / tan(Float.pi / 6)
+        var covered = 0, wrong = 0
+        for i in 0..<count {
+            let z = readback.contents().load(fromByteOffset: i * 4, as: Float.self)
+            let motion = SIMD2<Float>(readback.contents().load(fromByteOffset: (count + i) * 4, as: SIMD2<Float16>.self))
+            let dx = z < 1 ? 0.25 * focalLength * (1 - 0.999 * z) / 0.1 : 0
+            if z < 1 { covered += 1 }
+            if !(abs(motion.x - dx) <= 0.05 && abs(motion.y) <= 0.05) { wrong += 1 }
+        }
+        XCTAssertGreaterThan(covered, 5000)
+        XCTAssertEqual(wrong, 0)
+        return Data(bytes: readback.contents(), count: count * 16)
+    }
+
     func testTemporalSnapshotVertexMotionAndRecovery() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Temporal unavailable") }
