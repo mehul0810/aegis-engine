@@ -20,6 +20,8 @@ public final class HDRTemporalUpscalePass {
     private let pipeline: any MTLComputePipelineState
     private let output: any MTLTexture
     /// Read-only diagnostic access. Blit on the encoding command before reuse.
+    /// Object motion points offscreen when the prior surface was depth-clipped.
+    /// Treat that as missing history. Camera-only motion is computed separately.
     public let motion: any MTLTexture
     private let rigidPipeline: any MTLRenderPipelineState
 
@@ -412,8 +414,10 @@ public final class HDRTemporalUpscalePass {
         float z = depth.read(uint2(v.position.xy));
         // Allow small rounding differences between depth and velocity shaders.
         if (!isfinite(z) || z >= 1.f || abs(v.position.z-z) > 4.77e-7f) discard_fragment();
-        if (!all(isfinite(v.oldClip)) || v.oldClip.w <= 1e-6f) return half2(0);
         float2 size = float2(depth.get_width(),depth.get_height());
+        // Match the indexed snapshot convention for missing object history.
+        if (!all(isfinite(v.oldClip)) || v.oldClip.w <= 1e-6f || v.oldClip.z < 0.f || v.oldClip.z >= v.oldClip.w)
+            return half2(v.position.x < size.x * 0.5f ? -size.x : size.x, 0.f);
         float2 oldPixel = (v.oldClip.xy/v.oldClip.w*float2(.5,-.5)+.5)*size;
         return half2(clamp(oldPixel - (v.position.xy-jitter),-size,size));
     }

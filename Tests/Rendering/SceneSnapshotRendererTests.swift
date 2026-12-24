@@ -2912,6 +2912,100 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try row(5, 2, 0.4), Array(repeating: 0, count: 640))
     }
 
+    func testTemporalSnapshotRejectsClippedPriorSurfacesWithoutResettingView() throws {
+        guard #available(macOS 14.4, *), let device = MTLCreateSystemDefaultDevice(),
+              MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Depth reactivity unavailable") }
+        let skin = try stretchingSkin()
+        let wall = SceneRenderMesh(identifier: identifier(2), mesh: makeQuad(color: [1, 0, 0]))
+        let animated = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
+            staticMeshes: [wall], skinIdentifier: identifier(1), skin: skin)
+        let meshes = [wall, SceneRenderMesh(identifier: identifier(1), mesh: skin.mesh)]
+        let rigid = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: meshes)
+        try checkClipRejection(animated, skin: skin)
+        try checkClipRejection(rigid)
+        if let path = ProcessInfo.processInfo.environment["AEGIS_TEST_SNAPSHOT_BUNDLE"] {
+            let staged = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: meshes,
+                requiredShaderLibraryBundle: XCTUnwrap(Bundle(path: path)))
+            try checkClipRejection(staged)
+        }
+    }
+
+    private func checkClipRejection(_ renderer: SceneSnapshotRenderer, skin: SkinBinding? = nil) throws {
+        let device = renderer.device
+        let scaler = try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
+            outputWidth: 1280, outputHeight: 720, depthReactivity: true, maximumTextureBytes: 10 << 20)
+        let mask = try XCTUnwrap(scaler.depthReactiveMask)
+        func target(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> any MTLTexture {
+            let info = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 640, height: 360, mipmapped: false)
+            info.storageMode = .private
+            info.usage = [.renderTarget, usage]
+            return try XCTUnwrap(device.makeTexture(descriptor: info))
+        }
+        let pass = try makePass(color: target(.rgba16Float, scaler.requiredInputUsage),
+                                depth: target(.depth32Float, scaler.requiredDepthUsage))
+        pass.depthAttachment.storeAction = .store
+        let buffer = try XCTUnwrap(device.makeBuffer(length: 640 * 4 + 768, options: .storageModeShared))
+        let view = makeView(1, aspectRatio: Float(640) / 360)
+        // The wall is within the camera depth tolerance of the arriving object.
+        let wall = makeInstance(11, mesh: 2, x: 0, mask: 1, scale: .init(repeating: 2), z: -5.01)
+        let previousDepths = [1.0, -0.05, -101, -0.11]
+        for step in 0..<(previousDepths.count * 3) {
+            let priorZ = previousDepths[step / 3]
+            let arrival = step % 3 == 1
+            let z = step % 3 == 0 ? priorZ : -5
+            let actor = makeInstance(10, mesh: 1, x: 0, mask: 1, z: skin == nil ? z : -5)
+            let snapshot = makeSnapshot(frameIdentifier: UInt64(step+1), views: [view], instances: [wall, actor])
+            let frame = try renderer.beginFrame()
+            defer { frame.abandon() }
+            let jitter: SIMD2<Float> = arrival ? [0.5, 0.5] : [-0.5, -0.5]
+            if let skin {
+                let root = try XCTUnwrap(Skeleton.Transform(translation: [0, 0, Float(z+5)]))
+                let pose = try XCTUnwrap(skin.skeleton.pose(localTransforms: [root, XCTUnwrap(Skeleton.Transform())]))
+                _ = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
+                    frame: frame, scaler: scaler, cameraCutEpoch: 0, skinPose: pose, jitter: jitter)
+            } else {
+                _ = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
+                    frame: frame, scaler: scaler, cameraCutEpoch: 0, jitter: jitter)
+            }
+            XCTAssertEqual(scaler.lastReset, step == 0)
+            try frame.withBlitCommandEncoder { blit in
+                for (image, offset, stride) in [(scaler.motion, 0, 640 * 4), (mask, 640 * 4, 768)] {
+                    blit.copy(from: image, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 180, z: 0),
+                        sourceSize: MTLSize(width: 640, height: 1, depth: 1), to: buffer, destinationOffset: offset,
+                        destinationBytesPerRow: stride, destinationBytesPerImage: stride)
+                }
+            }
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed)
+            if z != -5 { continue }
+            let flags = buffer.contents().advanced(by: 640 * 4).assumingMemoryBound(to: UInt8.self)
+            let motion = buffer.contents().assumingMemoryBound(to: SIMD2<Float16>.self)
+            // The valid near quad filled the prior screen, uncovering this
+            // wall sample. All three clipped cases leave the wall unchanged.
+            let wasVisible = arrival && priorZ == -0.11
+            XCTAssertEqual(flags[220], wasVisible ? 255 : 0, "step \(step)")
+            for x in [300, 320, 340] {
+                let v = SIMD2<Float>(motion[x])
+                if wasVisible {
+                    // The center was just inside the near plane. Preserve its
+                    // real projection even though axial travel rejects depth.
+                    XCTAssertEqual(flags[x], 255)
+                    if x == 320 { XCTAssertLessThanOrEqual(simd_length(v), 0.05) }
+                } else if arrival {
+                    XCTAssertEqual(flags[x], 255, "step \(step), x \(x)")
+                    let previousX = Float(x) + 0.5 - jitter.x + v.x - 0.5
+                    XCTAssertTrue(previousX < 0 || previousX >= 640)
+                    XCTAssertLessThanOrEqual(abs(v.x), 640)
+                    XCTAssertEqual(v.y, 0)
+                } else {
+                    XCTAssertEqual(flags[x], 0)
+                    XCTAssertLessThanOrEqual(simd_length(v), 0.05)
+                }
+            }
+        }
+    }
+
     private func stretchingSkin() throws -> SkinBinding {
         let rest = try XCTUnwrap(Skeleton.Transform())
         let rig = try XCTUnwrap(Skeleton(id: 81, joints: [

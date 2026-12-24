@@ -59,8 +59,8 @@ enum SceneSnapshotShaderLibraryLoader {
     static let metalTarget = "air64-apple-macos14.0"
     static let language = "metal3.1"
     // Update these pins alongside the offline builder when shader sources or its Metal toolchain change.
-    static let sourceSHA256 = "a9aca3da516a74403a034e9e8d882e2f02e3582276fb01a82f0197f8b053f269"
-    static let librarySHA256 = "b9ef2bb8f5755533eb4e4f5970f539a21829dbfb6006f0af4901d1a899ce8273"
+    static let sourceSHA256 = "4c33f6ffd45a6c940619177e0f5542d154ce4218b862cf1931c5c2d5ac667ea4"
+    static let librarySHA256 = "7f1f02c4637c1617f4c288c8bd22cb88745ea7be3dd4011b98a3acaab3ad9029"
     static let requiredFunctions = [
         "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_blend", "street_snapshot_vertex_tangent", "street_rain_vertex", "street_glass_vertex", "street_snapshot_motion_vertex"],
         "fragment": [

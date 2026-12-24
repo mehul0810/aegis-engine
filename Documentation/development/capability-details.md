@@ -72,7 +72,7 @@ The local lab checks one receiver per update. The caller separates connected reg
 
 Level 3 scope only. MetalFX on a nine-frame lateral jitter path at 1024 by 576 with cut reset, spatial comparison and native recovery.
 
-The generic sample API does not rasterize a skinned motion buffer. The mixed temporal benchmarks verify GPU color against a CPU reference and report offscreen cost. The native temporal lab restarts jitter when its predecessor has not completed successfully and remains limited to the explicit rigid sample path. The mixed MetalFX reveal quality gate was rejected on both synthetic fixtures. The Metal 4 spatial pass is not yet wired into the main renderer or native presentation path. Production history and interactive MetalFX remain open.
+The experimental generic snapshot path supports [one opaque skinned mesh](../adr/0267-snapshot-skin-motion.md) and [depth-matched object motion](../adr/0268-snapshot-motion-depth.md). This does not extend the qualified scope. The mixed temporal benchmarks verify GPU color against a CPU reference and report offscreen cost. The native temporal lab restarts jitter when its predecessor has not completed successfully and remains limited to the explicit rigid sample path. The mixed MetalFX reveal quality gate was rejected on both synthetic fixtures. The Metal 4 spatial pass is not yet wired into the main renderer or native presentation path. Production history and interactive MetalFX remain open.
 
 ## generic_world_streaming
 

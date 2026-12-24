@@ -232,10 +232,13 @@ fragment half2 street_snapshot_motion_fragment(SnapshotMotionVertex in [[stage_i
                                                constant float4 &sizeAndJitter [[buffer(0)]]) {
     // The clear plane never wins the color pass's strict less-than test.
     if (in.position.z >= 1.f) discard_fragment();
+    float2 size = sizeAndJitter.xy;
+    // A clipped point has no prior sample. Point beyond the nearer edge,
+    // even after jitter, so a similar-depth wall cannot supply history.
     // Check exponent bits explicitly under the snapshot library's fast math.
     if (any((as_type<uint4>(in.previous) & 0x7f800000u) == 0x7f800000u) ||
-        in.previous.w <= 1e-6f) return half2(0);
-    float2 size = sizeAndJitter.xy;
+        in.previous.w <= 1e-6f || in.previous.z < 0.f || in.previous.z >= in.previous.w)
+        return half2(in.position.x < size.x * 0.5f ? -size.x : size.x, 0.f);
     float2 oldPixel = (in.previous.xy / in.previous.w * float2(.5f,-.5f) + .5f) * size;
     return half2(clamp(oldPixel - (in.position.xy - sizeAndJitter.zw), -size, size));
 }

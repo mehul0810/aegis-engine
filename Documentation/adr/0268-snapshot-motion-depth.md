@@ -19,7 +19,29 @@ camera jitter as the color pass. Load the original depth attachment.
 Use an equal-depth test with writes disabled. Leave camera motion intact
 where the object is hidden. Reproject with the last completed unjittered
 camera, pose and vertex streams. The velocity remains previous minus
-current in input pixels. Apply it before depth reactivity and scaling.
+current in input pixels for valid samples. Apply it before depth reactivity and scaling.
+
+### When the previous point was clipped
+
+An arriving object can be within the 0.0002 projected depth tolerance
+of a wall. Zero velocity would then admit the wall as object history.
+Both the indexed and caller-supplied motion fragments now send that
+lookup offscreen when the previous clip coordinates are nonfinite,
+W is at most 10⁻⁶, or Z lies outside [0,W). The far boundary cannot
+win a strict depth test against the clear value. The horizontal offset
+is the input width rounded to half precision, directed toward the
+nearer edge. This lets the depth mask reject individual samples after
+jitter without clearing unrelated history or allocating another target.
+Camera-only motion is unchanged. MetalFX owns the final use of its inputs.
+
+Run `testTemporalSnapshotRejectsClippedPriorSurfacesWithoutResettingView`
+with the bundle below. It brings the same quad to 5 m from behind
+the eye, from 5 cm and from 101 m, with a wall at 5.01 m. Each arrival
+must reject its prior samples, preserve unchanged wall pixels and reuse
+stationary history on the next frame. A control at 11 cm checks valid
+projection and newly uncovered wall pixels. Rebuild both optional
+artifacts together. ABI 20 bindings are unchanged, but the updated
+source and library digests reject stale pairs.
 
 Changing compiler settings alone increased incorrect samples on the
 oblique control. Widening the depth tolerance risks applying motion
