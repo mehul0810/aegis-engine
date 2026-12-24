@@ -22,10 +22,26 @@ package final class SkinDeformationPass {
         case invalidBudget, invalidSlot, slotBusy, wrongCommand, invalidPose
     }
 
+    private enum Submission {
+        case direct(any MTLCommandBuffer)
+        case snapshot(SceneSnapshotFrame.Observation)
+
+        var busy: Bool {
+            let status: MTLCommandBufferStatus
+            switch self {
+            case .direct(let command): status = command.status
+            case .snapshot(let frame):
+                if frame.wasAbandoned { return false }
+                status = frame.status
+            }
+            return status != .completed && status != .error
+        }
+    }
+
     private struct Slot {
         let palette: any MTLBuffer
         let output: Output
-        var command: (any MTLCommandBuffer)?
+        var submission: Submission?
     }
 
     // Matches the native submission ring. Each slot owns a palette and both output buffers.
@@ -135,18 +151,32 @@ package final class SkinDeformationPass {
     /// Release a slot only when its command was never submitted.
     package func abandonUnsubmitted(_ command: any MTLCommandBuffer) {
         guard command.status == .notEnqueued else { return }
-        for index in slots.indices where slots[index].command === command {
-            slots[index].command = nil
+        for index in slots.indices {
+            if case .direct(let owner) = slots[index].submission, owner === command {
+                slots[index].submission = nil
+            }
         }
     }
 
     package func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer) throws -> Output {
+        try encode(pose: pose, slot: slot, command: command, owner: .direct(command)) { _ in true }
+    }
+
+    // The frame owns the retaining command. Keeping it here too would
+    // keep discarded target generations alive after explicit abandonment.
+    func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer,
+                frame: SceneSnapshotFrame.Observation, accepts: ([simd_float4x4]) -> Bool) throws -> Output {
+        try encode(pose: pose, slot: slot, command: command, owner: .snapshot(frame), accepts: accepts)
+    }
+
+    private func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer,
+                        owner: Submission, accepts: ([simd_float4x4]) -> Bool) throws -> Output {
         guard grid.accepts(command) else { throw Rejection.wrongCommand }
         guard slots.indices.contains(slot) else { throw Rejection.invalidSlot }
-        if let previous = slots[slot].command, previous.status != .completed, previous.status != .error {
-            throw Rejection.slotBusy
+        guard slots[slot].submission?.busy != true else { throw Rejection.slotBusy }
+        guard let palette = deformation.palette(skin: skin, pose: pose), accepts(palette) else {
+            throw Rejection.invalidPose
         }
-        guard let palette = deformation.palette(skin: skin, pose: pose) else { throw Rejection.invalidPose }
         guard let encoder = command.makeComputeCommandEncoder() else { throw RenderError.resources }
         let buffers = slots[slot]
         palette.withUnsafeBytes { bytes in
@@ -160,7 +190,7 @@ package final class SkinDeformationPass {
         let count = skin.mesh.vertices.count
         grid.dispatch(encoder, group: MTLSize(width: min(count, pipeline.threadExecutionWidth), height: 1, depth: 1))
         encoder.endEncoding()
-        slots[slot].command = command
+        slots[slot].submission = owner
         return buffers.output
     }
 }

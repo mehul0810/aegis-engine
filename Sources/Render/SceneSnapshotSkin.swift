@@ -1,0 +1,92 @@
+import AegisCore
+import Metal
+import simd
+
+/// A single pose stream on the snapshot renderer's serial encoding thread.
+/// A temporal scaler can keep the identity of a generation, never a borrowed slot.
+final class SceneSnapshotSkin {
+    final class Generation {}
+
+    struct Sample {
+        let identifier: SceneRenderIdentifier
+        let generation: Generation
+        let output: SkinDeformationPass.Output
+        let previous: (any MTLBuffer)?
+    }
+
+    private struct Submission {
+        let generation: Generation
+        let slot: Int
+        let vertices: any MTLBuffer
+        let frame: SceneSnapshotFrame.Observation
+    }
+
+    let identifier: SceneRenderIdentifier
+    private let pass: SkinDeformationPass
+    private let extent: SIMD3<Float>
+    private let deformation: StreetMeshSkin.Deformation
+    private var last: Submission?
+    var logicalBytes: Int { pass.logicalBufferBytes }
+
+    init(identifier: SceneRenderIdentifier, binding: SkinBinding, deformation: StreetMeshSkin.Deformation,
+         queue: any MTLCommandQueue, budgetBytes: Int, ledger: ResourceResidencyBudget?) throws {
+        guard binding.mesh.vertices.count <= 4096, binding.skeleton.joints.count <= 256 else {
+            throw SceneSnapshotRendererError.invalidBudget
+        }
+        self.identifier = identifier
+        self.deformation = deformation
+        extent = binding.mesh.vertices.reduce(.zero) { simd_max($0, simd_abs($1.position)) }
+        do {
+            pass = try SkinDeformationPass(skin: binding, queue: queue, framesInFlight: 2,
+                budgetBytes: budgetBytes, deformation: deformation, sharedBudget: ledger)
+        } catch SkinDeformationPass.Rejection.invalidBudget {
+            throw SceneSnapshotRendererError.invalidBudget
+        } catch SkinDeformationPass.Rejection.invalidPose {
+            throw SceneSnapshotRendererError.invalidPose
+        }
+    }
+
+    // Keep the posed points within the snapshot scale validator's mesh-local
+    // ±1024 m assumption. Leave a metre for floating-point rounding.
+    private func fitsMeshBounds(_ palette: [simd_float4x4]) -> Bool {
+        switch deformation {
+        case .linear:
+            // Convex combinations of transformed points stay in the same box.
+            return palette.allSatisfy { matrix in
+                let a = simd_abs(matrix.columns.0) * extent.x + simd_abs(matrix.columns.1) * extent.y
+                let b = simd_abs(matrix.columns.2) * extent.z + simd_abs(matrix.columns.3)
+                return simd_reduce_max(a + b) <= 1023
+            }
+        case .rigidDualQuaternion:
+            // The dominant influence bounds the real part's norm below by
+            // 1/4. Translation is twice the normalized dual part at most.
+            let radius = simd_length(extent)
+            return palette.allSatisfy { radius + 8 * simd_length($0.columns.1) <= 1023 }
+        }
+    }
+
+    func encode(_ pose: Skeleton.Pose, previous: Generation?, frame: SceneSnapshotFrame,
+                command: any MTLCommandBuffer) throws -> Sample {
+        // The current draw reads BOTH slots. Even the older slot must stay
+        // untouched until that draw completes or its owner abandons it.
+        var prior: (any MTLBuffer)?
+        if let last, !last.frame.wasAbandoned {
+            let status = last.frame.status
+            guard status == .completed || status == .error else {
+                throw SceneSnapshotRendererError.frameResourcesBusy
+            }
+            if status == .completed, previous === last.generation { prior = last.vertices }
+        }
+        let slot = last?.slot == 0 ? 1 : 0
+        let output: SkinDeformationPass.Output
+        do {
+            output = try pass.encode(pose: pose, slot: slot, command: command,
+                                     frame: frame.observation, accepts: fitsMeshBounds)
+        } catch SkinDeformationPass.Rejection.invalidPose {
+            throw SceneSnapshotRendererError.invalidPose
+        }
+        let generation = Generation()
+        last = Submission(generation: generation, slot: slot, vertices: output.vertices, frame: frame.observation)
+        return Sample(identifier: identifier, generation: generation, output: output, previous: prior)
+    }
+}

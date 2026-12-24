@@ -2036,6 +2036,28 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLess(sum(c["meanRGB"]), sum(a["meanRGB"]))
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_snapshot_skin_on_fixed_study(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
+                   "--study", "--fixed", "--snapshot-skin"]
+        for flags in ([], ["--volume"]):
+            run = subprocess.run(command + flags, text=True, capture_output=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            result = json.loads(run.stdout)
+            self.assertEqual((result["vertices"], result["joints"]), (2637, 16))
+            self.assertTrue(0 < result["rendererBytes"] <= 16 << 20)
+            self.assertGreaterEqual(result["changedPixels"], 100)
+            if result["temporal"] == "unsupported":
+                self.assertNotIn("nativeParity", result)
+                self.assertEqual(result["movingPixels"], [])
+                continue
+            self.assertEqual(result["temporal"], "passed")
+            self.assertIs(result["nativeParity"], True)
+            motion = result["movingPixels"]
+            self.assertEqual(len(motion), 7)
+            self.assertGreaterEqual(motion[1], 20)
+            self.assertEqual(motion, [0, motion[1], 0, 0, motion[1], 0, motion[1]])
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_vertex_history_keeps_current_only_output(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--lighting",
                    "overcast", "--curb", "--study", "--performance", "--phonemes", "--secondary", "--volume"]
@@ -2116,6 +2138,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--portrait"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--curb"],
                  ["--rig-clip-check", "--locomotion", "--history"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--snapshot-skin"],
+                 ["--rig-lab", "--locomotion", "--course", "level", "--study", "--fixed", "--snapshot-skin"],
                  ["--rig-clip-check", "--locomotion", "--weight-shift"],
                  ["--rig-clip-check", "--locomotion", "--course", "stairs", "--double-support"],
                  ["--rig-clip-check", "--locomotion", "--course", "stairs", "--weight-shift", "--weight-shift"],

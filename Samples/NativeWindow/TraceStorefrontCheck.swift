@@ -132,14 +132,18 @@ func verifyTracedStorefront() throws {
 }
 
 func traceDisplay(_ image: SceneTraceRenderer.Result, filmic: Bool = true) -> Data {
+    displayHDRPixels(image.pixels, filmic: filmic)
+}
+
+func displayHDRPixels(_ pixels: [SIMD4<Float16>], filmic: Bool = true) -> Data {
     func encode(_ value: Float16) -> UInt8 {
         let x = Float(value)
         let y = filmic ? min(1, x * (2.51*x + 0.03) / (x * (2.43*x + 0.59) + 0.14)) : min(1,x)
         let srgb = y <= 0.0031308 ? 12.92*y : 1.055*pow(y, 1/2.4) - 0.055
         return UInt8(clamping: Int((255*srgb).rounded()))
     }
-    var bytes = Data(capacity: image.pixels.count * 4)
-    for p in image.pixels {
+    var bytes = Data(capacity: pixels.count * 4)
+    for p in pixels {
         bytes.append(encode(p.z))
         bytes.append(encode(p.y))
         bytes.append(encode(p.x))

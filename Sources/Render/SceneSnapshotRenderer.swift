@@ -3,11 +3,7 @@ import Foundation
 import Metal
 import simd
 
-private struct SnapshotVertex {
-    let point: SIMD4<Float>
-    let normal: SIMD4<Float>
-    let texcoord: SIMD4<Float>
-}
+private typealias SnapshotVertex = SkinDeformationPass.Vertex
 
 private struct SnapshotMaterialPipelineKey: Hashable {
     let kind: SceneMesh.MaterialVariantV1
@@ -31,7 +27,7 @@ public final class SceneSnapshotRenderer {
     public let colorPixelFormat: MTLPixelFormat
     /// The selected shader-library path, or nil when the renderer has no meshes.
     public let shaderLibrarySelection: SceneSnapshotShaderLibrarySelection?
-    /// Planned vertex, index, texture-mip and three-frame transform bytes.
+    /// Planned vertex, index, texture-mip, optional skin and three-frame transform bytes.
     /// Driver metadata and pipeline-state allocations are not included.
     public let logicalResourceByteCount: Int
 
@@ -82,6 +78,7 @@ public final class SceneSnapshotRenderer {
     private let budget: SceneSnapshotRendererBudget
     fileprivate let residencyLease: ResourceResidencyLease?
     private let meshes: [SceneRenderIdentifier: MeshResources]
+    private let skin: SceneSnapshotSkin?
     private let continuousBlendSources: Set<SceneRenderIdentifier>
     private let blendSources: Set<SceneRenderIdentifier>
     private let meshIdentifiers: Set<SceneRenderIdentifier>
@@ -127,6 +124,25 @@ public final class SceneSnapshotRenderer {
                       sharedBudget: sharedBudget, requireArtifact: false)
     }
 
+    /// Opt into a single animated mesh alongside static geometry. The binding supplies
+    /// the mesh and its topology. Use a pose-bearing encode for the selected view.
+    /// This path compiles shader source and admits at most 4096 vertices and 256 joints.
+    public convenience init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+                            color: MTLPixelFormat, staticMeshes: [SceneRenderMesh],
+                            skinIdentifier: SceneRenderIdentifier, skin: SkinBinding,
+                            deformation: StreetMeshSkin.Deformation = .linear,
+                            budget: SceneSnapshotRendererBudget = .standard,
+                            sharedBudget: ResourceResidencyBudget? = nil) throws {
+        guard staticMeshes.count < budget.maximumMeshes,
+              !staticMeshes.contains(where: { $0.vertexTarget == skinIdentifier }) else {
+            throw SceneSnapshotRendererError.invalidBudget
+        }
+        let mesh = SceneRenderMesh(identifier: skinIdentifier, mesh: skin.mesh)
+        try self.init(device: device, color: color, meshes: staticMeshes + [mesh], budget: budget,
+                      sharedBudget: sharedBudget, requireArtifact: false,
+                      animation: (skinIdentifier, skin, deformation))
+    }
+
     /// For packaged scenes. A nonempty scene requires the verified Metal library.
     /// Missing or invalid artifacts fail setup without compiling shader source.
     public convenience init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
@@ -147,7 +163,8 @@ public final class SceneSnapshotRenderer {
                 lodGroups lodGroupInputs: [SceneRenderLODGroup] = [],
                 shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source,
                 shaderLibraryBundle: Bundle? = nil,
-                sharedBudget: ResourceResidencyBudget?, requireArtifact: Bool) throws {
+                sharedBudget: ResourceResidencyBudget?, requireArtifact: Bool,
+                animation: (SceneRenderIdentifier, SkinBinding, StreetMeshSkin.Deformation)? = nil) throws {
         guard let device else { throw SceneSnapshotRendererError.unavailable }
         guard [.bgra8Unorm_srgb, .rgba8Unorm_srgb, .rgba16Float].contains(color),
               MemoryLayout<SnapshotVertex>.stride == 48,
@@ -237,7 +254,13 @@ public final class SceneSnapshotRenderer {
         colorPixelFormat = color
         self.budget = budget
         lodGroups = resolvedLODGroups
-        logicalResourceByteCount = plannedBytes
+        if let (id, binding, deformation) = animation {
+            skin = try SceneSnapshotSkin(identifier: id, binding: binding, deformation: deformation, queue: queue,
+                budgetBytes: budget.maximumResourceBytes - plannedBytes, ledger: sharedBudget)
+        } else {
+            skin = nil
+        }
+        logicalResourceByteCount = plannedBytes + (skin?.logicalBytes ?? 0)
         // Material equality can visit texture bytes. Bound that work by admission first.
         continuousBlendSources = sources.filter { id in
             guard let input = table[id], let next = input.vertexTarget, let target = table[next] else { return false }
@@ -526,6 +549,38 @@ public final class SceneSnapshotRenderer {
                           cameraIndex: cameraIndex, graphTargets: nil)
     }
 
+    /// Serial, full-detail fallback for one visible skinned instance. This also
+    /// breaks continuity with the previous temporal submission.
+    @discardableResult
+    public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                       pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
+                       skinPose: Skeleton.Pose) throws -> SceneSnapshotRenderStatistics {
+        guard !frame.usesScheduledGraphTextures(in: pass),
+              let view = snapshot.views.first(where: { $0.identifier == viewIdentifier }) else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
+        let sample = try deform(snapshot, in: view, pose: skinPose, previous: nil, frame: frame)
+        return try encode(snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: .max, pass: pass,
+                          frame: frame, maximumProjectedErrorPixels: nil, cameraFrustumCullingEnabled: false,
+                          graphTargets: nil, sample: sample)
+    }
+
+    private func deform(_ snapshot: RenderSceneSnapshot, in view: SceneRenderView, pose: Skeleton.Pose,
+                        previous: SceneSnapshotSkin.Generation?, frame: SceneSnapshotFrame) throws -> SceneSnapshotSkin.Sample {
+        guard let skin, snapshot.instances.count <= budget.maximumInstances else {
+            throw SceneSnapshotRendererError.invalidBudget
+        }
+        var found = false
+        for instance in snapshot.instances where instance.meshIdentifier == skin.identifier && instance.isVisible(in: view) {
+            guard !found, instance.vertexBlend == 0 else { throw SceneSnapshotRendererError.invalidPose }
+            found = true
+        }
+        guard found else { throw SceneSnapshotRendererError.invalidPose }
+        let command = try frame.beginEncoding(for: self)
+        defer { frame.endEncoding() }
+        return try skin.encode(pose, previous: previous, frame: frame, command: command)
+    }
+
     /// Serial, full-detail opaque snapshots. Use a dedicated nonreactive scaler,
     /// store both targets, and consume the result on this frame before submitting.
     /// Wait for completion before reuse. Recreate the scaler after abandoning a frame.
@@ -534,6 +589,25 @@ public final class SceneSnapshotRenderer {
                                pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
                                scaler: HDRTemporalUpscalePass, cameraCutEpoch: UInt64,
                                jitter: SIMD2<Float> = .zero, reset: Bool = false) throws -> any MTLTexture {
+        try temporal(snapshot, viewIdentifier: viewIdentifier, pass: pass, frame: frame, scaler: scaler,
+                     cameraCutEpoch: cameraCutEpoch, jitter: jitter, reset: reset, pose: nil)
+    }
+
+    /// Deform once on this frame's queue. Color, depth and velocity use the same
+    /// result. Submit and wait before reusing this renderer's pose stream.
+    public func encodeTemporal(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                               pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
+                               scaler: HDRTemporalUpscalePass, cameraCutEpoch: UInt64,
+                               skinPose: Skeleton.Pose, jitter: SIMD2<Float> = .zero,
+                               reset: Bool = false) throws -> any MTLTexture {
+        try temporal(snapshot, viewIdentifier: viewIdentifier, pass: pass, frame: frame, scaler: scaler,
+                     cameraCutEpoch: cameraCutEpoch, jitter: jitter, reset: reset, pose: skinPose)
+    }
+
+    private func temporal(_ snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                          pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
+                          scaler: HDRTemporalUpscalePass, cameraCutEpoch: UInt64,
+                          jitter: SIMD2<Float>, reset: Bool, pose: Skeleton.Pose?) throws -> any MTLTexture {
         typealias History = HDRTemporalUpscalePass.SnapshotHistory
         let previous = scaler.takeSnapshotHistory()
         let invalid = SceneSnapshotRendererError.invalidRenderTarget
@@ -553,6 +627,10 @@ public final class SceneSnapshotRenderer {
         var compatible = !reset && previous?.owner === frameIdentity &&
             snapshot.frameIdentifier > 0 && previous?.frame == snapshot.frameIdentifier - 1 &&
             TemporalHistoryContract.frameDecision(previous: previous?.key, current: key) == .framesCompatible
+        let sample = try pose.map {
+            try deform(snapshot, in: view, pose: $0, previous: compatible ? previous?.skinGeneration : nil, frame: frame)
+        }
+        if sample != nil && sample?.previous == nil { compatible = false }
         var placements = [SceneRenderIdentifier: History.Placement]()
         var draws = [HDRTemporalUpscalePass.RigidDraw]()
         var remaining = 2_000_000
@@ -578,21 +656,25 @@ public final class SceneSnapshotRenderer {
                   old.mesh == id || (prior.vertexTarget == id && continuousBlendSources.contains(old.mesh))
                     || (mesh.vertexTarget == old.mesh && continuousBlendSources.contains(id))
             else { compatible = false; continue }
-            if old.mesh == id, old.weight == item.vertexBlend, simd_equal(old.model, model) { continue }
-            guard var draw = HDRTemporalUpscalePass.RigidDraw(vertices: mesh.vertices,
+            let animated = sample?.identifier == id ? sample : nil
+            if animated == nil, old.mesh == id, old.weight == item.vertexBlend, simd_equal(old.model, model) { continue }
+            let vertices = animated?.output.vertices ?? mesh.vertices
+            let priorVertices = animated?.previous ?? prior.vertices
+            guard var draw = HDRTemporalUpscalePass.RigidDraw(vertices: vertices,
                 vertexCount: mesh.vertices.length / stride, stride: stride, currentModel: model,
                 previousModel: old.model, indices: mesh.indices, indexCount: triangles * 3)
             else { throw invalid }
-            draw.pair = .init(target: mesh.vertexTarget.flatMap { meshes[$0]?.vertices } ?? mesh.vertices,
-                              previous: prior.vertices,
-                              previousTarget: prior.vertexTarget.flatMap { meshes[$0]?.vertices } ?? prior.vertices,
+            draw.pair = .init(target: mesh.vertexTarget.flatMap { meshes[$0]?.vertices } ?? vertices,
+                              previous: priorVertices,
+                              previousTarget: prior.vertexTarget.flatMap { meshes[$0]?.vertices } ?? priorVertices,
                               weights: [item.vertexBlend, old.weight])
             draws.append(draw)
         }
         compatible = compatible && previous?.placements.count == placements.count
-        let history = History(owner: frameIdentity, frame: snapshot.frameIdentifier, key: key, placements: placements)
+        let history = History(owner: frameIdentity, frame: snapshot.frameIdentifier, key: key,
+                              placements: placements, skinGeneration: sample?.generation)
         let vp = try encodeTemporalInput(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: pass,
-                                         frame: frame, jitter: jitter)
+                                         frame: frame, jitter: jitter, sample: sample)
         let command = try frame.beginEncoding(for: self)
         defer { frame.endEncoding() }
         guard let output = scaler.encodeSnapshot(history, source: color, depth: depth, viewProjection: vp,
@@ -606,6 +688,13 @@ public final class SceneSnapshotRenderer {
     package func encodeTemporalInput(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                                      pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
                                      jitter: SIMD2<Float>) throws -> simd_float4x4 {
+        try encodeTemporalInput(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: pass,
+                                frame: frame, jitter: jitter, sample: nil)
+    }
+
+    private func encodeTemporalInput(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                                     pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
+                                     jitter: SIMD2<Float>, sample: SceneSnapshotSkin.Sample?) throws -> simd_float4x4 {
         _ = try frame.commandBuffer(for: self)
         guard !frame.usesScheduledGraphTextures(in: pass),
               colorPixelFormat == .rgba16Float, pass.depthAttachment.storeAction == .store,
@@ -616,7 +705,7 @@ public final class SceneSnapshotRenderer {
         else { throw SceneSnapshotRendererError.invalidRenderTarget }
         _ = try encode(snapshot: snapshot,viewIdentifier: viewIdentifier,layerMask: .max,pass: pass,
                        frame: frame,maximumProjectedErrorPixels: nil,cameraFrustumCullingEnabled: false,
-                       graphTargets: nil, jitter: jitter)
+                       graphTargets: nil, jitter: jitter, sample: sample)
         return camera.viewProjection
     }
 
@@ -626,7 +715,8 @@ public final class SceneSnapshotRenderer {
                         maximumProjectedErrorPixels: Float?,
                         cameraFrustumCullingEnabled: Bool,
                         cameraIndex: SceneSnapshotCameraIndex? = nil,
-                        graphTargets: SceneSnapshotRenderTargetSet?, jitter: SIMD2<Float> = .zero) throws -> SceneSnapshotRenderStatistics {
+                        graphTargets: SceneSnapshotRenderTargetSet?, jitter: SIMD2<Float> = .zero,
+                        sample: SceneSnapshotSkin.Sample? = nil) throws -> SceneSnapshotRenderStatistics {
         let command = try frame.beginEncoding(for: self)
         defer { frame.endEncoding() }
         guard snapshot.instances.count <= budget.maximumInstances else {
@@ -706,6 +796,9 @@ public final class SceneSnapshotRenderer {
             glassCount += sheet.openingFraction > 0 ? 2 : 1
         }
         var preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
+            if group.meshIdentifier == skin?.identifier && sample == nil {
+                throw SceneSnapshotRendererError.invalidPose
+            }
             guard let mesh = meshes[group.meshIdentifier],
                   mesh.submeshes.allSatisfy({ mesh.materials[$0.material] != nil }) else {
                 throw SceneSnapshotRendererError.unresolvedMesh(group.meshIdentifier.rawValue)
@@ -792,12 +885,13 @@ public final class SceneSnapshotRenderer {
         }
         for (group, mesh) in preparedGroups {
             if mesh.isShell { drawSheets(sheets.prefix(beforeShell)) }
-            encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
+            let deformed = group.meshIdentifier == sample?.identifier ? sample?.output : nil
+            encoder.setVertexBuffer(deformed?.vertices ?? mesh.vertices, offset: 0, index: 0)
             encoder.setVertexBuffer(frameBuffer, offset: 0, index: 1)
             if let target = mesh.vertexTarget {
                 encoder.setVertexBuffer(meshes[target]!.vertices, offset: 0, index: 3)
             } else if let tangents = mesh.tangents {
-                encoder.setVertexBuffer(tangents, offset: 0, index: 3)
+                encoder.setVertexBuffer(deformed?.tangents ?? tangents, offset: 0, index: 3)
             }
 
             for submesh in mesh.submeshes {

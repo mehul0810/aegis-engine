@@ -40,6 +40,7 @@ public final class HDRTemporalUpscalePass {
         let frame: UInt64
         let key: TemporalHistoryFrameKey
         let placements: [SceneRenderIdentifier: Placement]
+        let skinGeneration: SceneSnapshotSkin.Generation?
     }
     private var snapshotHistory: SnapshotHistory?
 
