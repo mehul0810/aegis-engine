@@ -1094,10 +1094,14 @@ Compare two samples in the same coordinate frame with
 `candidate.landmarkErrors(from: reference)`. Both must use the same landmark
 IDs and meanings. Missing or extra IDs return nil. Results in ascending ID
 order measure point distance in metres and directed axis angle in radians.
-Twist around an axis requires another reference. The diagnostic walk export
+Twist around an axis requires another reference. Use `sampleWithSegments(_:)`
+for the individual masses and posed centres in skeleton space, sorted by
+joint ID. Opposing errors can cancel in the aggregate centre of mass.
+The diagnostic walk export
 checks 17 uniformly spaced poses including both endpoints against the authored
-take before writing a V2 pack. Both limits are 0.00001 in their respective
-units. This checks round-trip fidelity, not anatomical accuracy.
+take before writing a V2 pack. Joint IDs and masses must match exactly.
+Landmark points and segment centres must agree within 0.00001 metres and
+axis directions within 0.00001 radians. This checks round-trip fidelity, not anatomical accuracy.
 
 Keep the profile and skeleton together. The application must give a new ID
 to a changed ordered rig and verify any measurement catalog and rights.

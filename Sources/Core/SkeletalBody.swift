@@ -184,6 +184,28 @@ public struct SkeletalBody: Sendable {
     /// Evaluate once and reuse the same globals for motion and contact checks.
     /// Rebind to changed proportions instead of inferring mass from scale.
     public func sample(_ pose: Skeleton.Pose) -> Sample? {
+        sample(pose) { _, _ in }
+    }
+
+    public struct PosedSegment: Equatable, Sendable {
+        public let jointID: UInt32
+        public let kilograms: Double
+        public let centerMetres: SIMD3<Double>
+    }
+
+    /// Opt-in diagnostic for comparing individual segments, even when opposite
+    /// errors cancel in the aggregate centre. Ordered by joint ID, in skeleton space.
+    public func sampleWithSegments(_ pose: Skeleton.Pose) -> (sample: Sample, segments: [PosedSegment])? {
+        var segments: [PosedSegment] = []
+        segments.reserveCapacity(masses.count)
+        let result = sample(pose) { segment, center in
+            segments.append(.init(jointID: segment.jointID, kilograms: segment.kilograms, centerMetres: center))
+        }
+        guard let result else { return nil }
+        return (result, segments)
+    }
+
+    private func sample(_ pose: Skeleton.Pose, observe: (Segment, SIMD3<Double>) -> Void) -> Sample? {
         guard pose.skeletonID == skeleton.id, pose.locals.count == skeleton.joints.count,
               pose.locals.allSatisfy({ $0.scale == SIMD3(repeating: 1) }),
               accepts(limits, pose),
@@ -192,7 +214,9 @@ public struct SkeletalBody: Sendable {
         for (index, segment) in masses {
             let p = Self.transform(globals[index], segment.localCenter, 1)
             guard Self.finite(p) else { return nil }
-            center += SIMD3<Double>(p) * (segment.kilograms / kilograms)
+            let position = SIMD3<Double>(p)
+            observe(segment, position)
+            center += position * (segment.kilograms / kilograms)
         }
         var frames = [UInt32: Frame](minimumCapacity: markers.count)
         for (index, marker) in markers {

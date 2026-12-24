@@ -55,11 +55,15 @@ final class RigPlayback {
             // Compare both endpoints and 15 interior poses before publishing any bytes.
             for step in 0...16 {
                 let time = clip.durationSeconds * Double(step) / 16
-                guard let sourcePose = clip.sample(at: time), let reference = body.sample(sourcePose),
-                      let cookedPose = cooked.clip.sample(at: time), let sample = cooked.body?.sample(cookedPose),
-                      let errors = sample.landmarkErrors(from: reference),
+                guard let sourcePose = clip.sample(at: time), let reference = body.sampleWithSegments(sourcePose),
+                      let cookedPose = cooked.clip.sample(at: time), let sample = cooked.body?.sampleWithSegments(cookedPose),
+                      sample.segments.elementsEqual(reference.segments, by: { a, b in
+                          a.jointID == b.jointID && a.kilograms == b.kilograms &&
+                              simd_distance(a.centerMetres, b.centerMetres) <= 1e-5
+                      }),
+                      let errors = sample.sample.landmarkErrors(from: reference.sample),
                       errors.allSatisfy({ $0.distanceMetres <= 1e-5 && $0.axisAngleRadians <= 1e-5 })
-                else { throw RenderError.badCommand("Walk landmark round trip failed at sample \(step)") }
+                else { throw RenderError.badCommand("Walk body round trip failed at sample \(step)") }
             }
             return bytes
         }

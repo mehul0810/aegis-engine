@@ -18,6 +18,30 @@ final class SkeletalBodyTests: XCTestCase {
 
     typealias Limit = SkeletalBody.JointLimit
 
+    func testSegmentSamplesExposeCompensatingCenterErrors() throws {
+        let skeleton = try rig()
+        func profile(_ offset: Float) throws -> SkeletalBody {
+            try XCTUnwrap(SkeletalBody(version: 1, skeletonID: skeleton.id, skeleton: skeleton,
+                source: .authored, kilograms: 4, segments: [
+                    .init(jointID: 40, kilograms: 3, localCenter: [offset,0,0]),
+                    .init(jointID: 20, kilograms: 1, localCenter: [1 - 3 * offset,0,0])
+                ], landmarks: [point], jointLimits: []))
+        }
+        let baseline = try profile(0)
+        let reference = try XCTUnwrap(baseline.sampleWithSegments(skeleton.restPose))
+        let candidate = try XCTUnwrap(profile(0.125).sampleWithSegments(skeleton.restPose))
+        XCTAssertEqual(reference.sample.centerOfMass, candidate.sample.centerOfMass)
+        XCTAssertEqual(candidate.segments.map(\.jointID), [20, 40])
+        XCTAssertEqual(candidate.segments.map(\.kilograms), [1, 3])
+        XCTAssertEqual(candidate.segments.map(\.centerMetres), [[3.625,2,0], [1.125,2,0]])
+        XCTAssertNil(try baseline.sampleWithSegments(rig(8).restPose))
+        let rotation = simd_quatf(angle: .pi / 2, axis: [0,0,1])
+        var locals = skeleton.restPose.locals
+        locals[0] = try XCTUnwrap(.init(translation: [1,2,0], rotationXYZW: rotation.vector))
+        let posed = try XCTUnwrap(baseline.sampleWithSegments(XCTUnwrap(skeleton.pose(localTransforms: locals))))
+        XCTAssertLessThan(simd_distance(posed.segments[0].centerMetres, [1,5,0]), 1e-5)
+    }
+
     func testLandmarkErrorsRequireCompleteIDsAndMeasureDirectedAxes() throws {
         let skeleton = try rig()
         func sample(_ points: [SkeletalBody.Landmark]) throws -> SkeletalBody.Sample {
