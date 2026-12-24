@@ -599,6 +599,9 @@ enum LivingWorldCheck {
         let remap = try after.transfer(entity: 1, from: west.region, to: east.region,
                                        cell: to, observationSpace: page.region)
         guard remap == [5: 2] else { throw Failure.state }
+        let previousTimeline = WorldStatePage.ActivityTimeline()
+        guard let destination = after.pages[east.region] else { throw Failure.state }
+        let pending = try protected ? previousTimeline.capture(for: 1, in: destination) : nil
         var report = "1 region transfer"
         if ["--record-transfer", "--restore-transfer", "--record-protected-transfer", "--restore-protected-transfer"]
             .contains(arguments.first ?? "") {
@@ -654,7 +657,20 @@ enum LivingWorldCheck {
               arrival.deltas[7]?.value == 1, arrival.deltas[1]?.value == 5,
               try arrival.advance(to: tick + 1, maximumEvents: 1, apply: { event, _ in event.value }),
               arrival.deltas[1]?.value == 7, arrival.pending.isEmpty else { throw Failure.state }
-        try arrival.finishActivity(resumed, relationship: 2)
+        if let pending {
+            // A restored task can be identical to one from the discarded timeline.
+            let current = WorldStatePage.ActivityTimeline()
+            let unchanged = arrival
+            do {
+                try current.finish(pending, in: &arrival, relationship: 99)
+                throw Failure.state
+            } catch WorldStatePage.Failure.invalid {}
+            guard arrival == unchanged else { throw Failure.state }
+            let fresh = try current.capture(for: 1, in: arrival)
+            try current.finish(fresh, in: &arrival, relationship: 2)
+        } else {
+            try arrival.finishActivity(resumed, relationship: 2)
+        }
         guard arrival.actorStates[1]?.relationships[target] == 2 else { throw Failure.state }
         return (try WorldStateGroup([origin, arrival]), report)
     }

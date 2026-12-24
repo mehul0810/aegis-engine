@@ -44,3 +44,20 @@ Exercise legacy and V5 round trips, malformed and truncated input, maximum
 page and group capacity, generation exhaustion, saved transfer and return,
 and the opt-in living-world CLI. These checks are functional evidence, not
 independent game or physical presentation qualification.
+
+## Callbacks after rollback
+
+A restored page can contain an identical protected token. For asynchronous
+work, keep a single `WorldStatePage.ActivityTimeline` with the active world.
+Capture a callback before scheduling work. On successful restore, rollback
+or branching, install a fresh timeline with the new pages before accepting
+callbacks. Keep the old timeline on failed restore. Pass only the callback
+to a worker. On the simulation thread call `advance` or `finish` through the
+current timeline, using the new callback returned by a successful advance.
+
+Object identity rejects a callback from the discarded timeline even when
+every saved byte matches. Each callback retains one empty owner and one
+activity value. The game bounds outstanding work and must still cancel it.
+Neither raw activity operations nor dispatch through the old owner provide
+this protection. The check is local to the process. It adds no persistent
+fields and cannot deduplicate external effects across process restarts.

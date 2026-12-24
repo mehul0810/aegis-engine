@@ -50,6 +50,36 @@ public struct WorldStatePage: Equatable, Sendable {
         public let transferGeneration: UInt64?
     }
 
+    /// Create one owner for each live timeline, replacing it on restore or rollback.
+    /// Dispatch through the current owner, never an owner retained by a worker.
+    /// Tokens are process-local and do not retain the page or its checkpoint.
+    public final class ActivityTimeline: Sendable {
+        public struct Callback: Sendable {
+            fileprivate let owner: ActivityTimeline
+            fileprivate let activity: Activity
+        }
+
+        public init() {}
+
+        /// Only transfer-protected activities invalidate callbacks across a round trip.
+        public func capture(for actor: UInt64, in page: WorldStatePage) throws -> Callback {
+            guard let activity = page.actorStates[actor]?.activity, activity.transferGeneration != nil
+            else { throw Failure.invalid }
+            return Callback(owner: self, activity: activity)
+        }
+
+        public func advance(_ callback: Callback, in page: inout WorldStatePage) throws -> Callback {
+            guard callback.owner === self else { throw Failure.invalid }
+            return Callback(owner: self, activity: try page.advanceActivity(callback.activity))
+        }
+
+        public func finish(_ callback: Callback, in page: inout WorldStatePage,
+                           relationship: Int64? = nil) throws {
+            guard callback.owner === self else { throw Failure.invalid }
+            try page.finishActivity(callback.activity, relationship: relationship)
+        }
+    }
+
     public struct ActorState: Equatable, Sendable {
         public fileprivate(set) var lastActivityID: UInt64
         public fileprivate(set) var activity: Activity?

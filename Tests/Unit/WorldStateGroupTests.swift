@@ -108,6 +108,33 @@ final class WorldStateGroupTests: XCTestCase {
         }
     }
 
+    func testActivityCallbackCannotReviveWhenRestoringIdenticalBytes() throws {
+        try withStore { store, _ in
+            var page = WorldStatePage(region: 1, tick: 5)
+            try page.set(entity: 9, cell: 1, value: 0)
+            let original = WorldStatePage.ActivityTimeline()
+            XCTAssertThrowsError(try original.capture(for: 9, in: page))
+            let legacy = try page.beginActivity(for: 9, id: 1, goal: 1, target: 8)
+            XCTAssertThrowsError(try original.capture(for: 9, in: page))
+            try page.finishActivity(legacy)
+            try page.beginTransferProtectedActivity(for: 9, id: 2, goal: 1, target: 8)
+            let old = try original.capture(for: 9, in: page)
+            try page.save(to: store)
+            var restored = try XCTUnwrap(WorldStatePage.load(from: store, region: 1))
+            XCTAssertEqual(restored.encoded(), page.encoded())
+            let current = WorldStatePage.ActivityTimeline()
+            XCTAssertThrowsError(try current.advance(old, in: &restored))
+            XCTAssertThrowsError(try current.finish(old, in: &restored, relationship: 99))
+            XCTAssertEqual(restored, page)
+            let first = try current.capture(for: 9, in: restored)
+            let next = try current.advance(first, in: &restored)
+            XCTAssertThrowsError(try current.finish(first, in: &restored, relationship: 99))
+            try current.finish(next, in: &restored, relationship: 7)
+            XCTAssertThrowsError(try current.finish(next, in: &restored, relationship: 99))
+            XCTAssertEqual(restored.actorStates[9]?.relationships, [8: 7])
+        }
+    }
+
     func testLegacyActivityStillRequiresCallbackCancellation() throws {
         var a = WorldStatePage(region: 1, tick: 0)
         try a.set(entity: 1, cell: 1, value: 0)
