@@ -3,6 +3,7 @@ import AegisCore
 import AegisMetal
 import AegisPlatform
 import CryptoKit
+import Darwin
 import Dispatch
 import Foundation
 import Metal
@@ -371,25 +372,109 @@ final class SectorRoute {
         return try scene(adaptivePrefetch: adaptivePrefetch).replayingForWindowProbe(Array(repeating: step, count: 32), capture: capture)
     }
 
+    private static func replayDigest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func replayPackDigests() throws -> [String] {
+        try (0...2).map { sector in
+            guard let url = try packURL(for: sector) else { throw RenderError.resources }
+            return replayDigest(try StaticMeshPack.readData(from: url, maximumBytes: StaticMeshPack.maximumBytes))
+        }
+    }
+
+    static func runNativeReplay(revision: String, toolchain: String, directory: URL, attended: Bool) throws {
+        typealias Capture = NativeFrameDiagnosticCaptureSession
+        struct Plan: Encodable {
+            let mode, commit, toolchain, binarySHA256, buildID: String
+            let displayID: UInt32
+            let hardwareReportSHA256, routeSHA256, workloadSHA256: String
+            let packSHA256: [String]
+        }
+        let target = Capture.Target(targetFPS: SectorRouteReplayTrace.framesPerSecond, outputMode: .native,
+                                    internalWidth: 1920, internalHeight: 1080, outputWidth: 1920, outputHeight: 1080)
+        let display = try NativeStreetApp.preflightReplayWindow(target: target, frameRate: .sixty)
+        let hardware = NativeHardwareReport()
+        guard let screen = hardware.display, screen.displayID == display, hardware.gpu != nil,
+              let binary = Bundle.main.executableURL else { throw RenderError.resources }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let hardwareBytes = try encoder.encode(hardware)
+        let trace = try SectorRouteReplayTrace()
+        let packs = try replayPackDigests()
+        let build = "streamed-sector-native-sdr-readback-v1"
+        let settings: [String: Any] = [
+            "contentVersion": build, "renderMode": "native", "targetFPS": target.targetFPS,
+            "internalWidth": target.internalWidth, "internalHeight": target.internalHeight,
+            "outputWidth": target.outputWidth, "outputHeight": target.outputHeight,
+            "qualityOptions": ["sectorPackSHA256": packs, "directSDRReadback": "every-frame"],
+            "reconstructionSettings": NSNull()
+        ]
+        let workload = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
+        let plan = Plan(mode: attended ? "attended" : "prepare", commit: revision, toolchain: toolchain,
+                        binarySHA256: replayDigest(try Data(contentsOf: binary, options: .mappedIfSafe)),
+                        buildID: build, displayID: display, hardwareReportSHA256: replayDigest(hardwareBytes),
+                        routeSHA256: trace.sha256, workloadSHA256: replayDigest(workload), packSHA256: packs)
+        guard mkdir(directory.path, 0o700) == 0 else {
+            throw RenderError.badCommand("Replay requires a new directory under a writable private parent")
+        }
+        try workload.write(to: directory.appendingPathComponent("settings.json"), options: .withoutOverwriting)
+        try hardwareBytes.write(to: directory.appendingPathComponent("hardware-report.json"), options: .withoutOverwriting)
+        try trace.routeJSON.write(to: directory.appendingPathComponent("route.json"), options: .withoutOverwriting)
+        try encoder.encode(plan).write(to: directory.appendingPathComponent("plan.json"), options: .withoutOverwriting)
+        guard attended else {
+            print("Prepared native replay inputs. No frames presented.")
+            return
+        }
+        let metadata = Capture.Metadata(evidenceScope: .physical, hostProfile: .currentDevice,
+            source: .init(commit: revision, buildID: build, binarySHA256: plan.binarySHA256, toolchain: toolchain),
+            hardwareReportSHA256: plan.hardwareReportSHA256, routeSHA256: plan.routeSHA256,
+            workloadSHA256: plan.workloadSHA256, target: target)
+        let outcome = try captureStreamedReplay(metadata: metadata, frameRate: .sixty,
+            drainTimeout: .seconds(5), samplingReplayResources: true, captureAllDirectSDRFrames: true,
+            expectedDisplay: screen)
+        let report: Capture.Report
+        switch outcome {
+        case .complete(let value), .incomplete(.some(let value)): report = value
+        case .incomplete(nil): throw RenderError.badCommand("Replay interrupted or timed out before finalization")
+        }
+        print("Replay frames=\(report.renderedFrames) callbacks=\(report.callbacksReceived) "
+              + "missingPixels=\(report.missingPixelDigests) resources=\(report.resourceSampleCount) "
+              + "breaks=\(report.segmentBreaks) invalidTimestamps=\(report.invalidTimestamps)")
+        try report.writeCapture(in: directory, runName: "capture")
+        guard case .complete = outcome, report.captureEvidenceComplete,
+              report.resourceWindowCovered == true, try replayPackDigests() == packs else {
+            throw RenderError.badCommand("Incomplete replay. Inspect the retained diagnostics.")
+        }
+        print("Native replay ledger saved. Independent evaluation required.")
+    }
+
     static func captureStreamedReplay(
         metadata: NativeFrameDiagnosticCaptureSession.Metadata,
         frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval,
         observingDirectSDRFrame: UInt64? = nil, samplingReplayResources: Bool = false,
-        captureAllDirectSDRFrames: Bool = false
-    ) async throws -> NativeReplayCaptureCloseout {
+        captureAllDirectSDRFrames: Bool = false, expectedDisplay: NativeHardwareReport.Display
+    ) throws -> NativeReplayCaptureCloseout {
         guard frameRate.rawValue == SectorRouteReplayTrace.framesPerSecond,
               metadata.target.targetFPS == frameRate.rawValue
         else { throw RenderError.badCommand("The bundled SectorRoute replay requires a 60 FPS target") }
         let trace = try SectorRouteReplayTrace()
         try trace.validate(expectedSHA256: metadata.routeSHA256)
         let route = try asyncRoute(streamedGeometry: true)
-        try await route.prepareAsync()
+        // Enter the AppKit loop synchronously from startup. As in the interactive
+        // probe, the boot tile is installed and the route owns subsequent loads.
         return try NativeStreetApp.captureReplayWindow(layout: Self.layout, title: "AEGIS · Streamed sector capture",
                                                        scene: route.scene(), replayInputs: trace.inputs, metadata: metadata,
                                                        frameRate: frameRate, drainTimeout: drainTimeout,
                                                        observingDirectSDRFrame: observingDirectSDRFrame,
                                                        samplingReplayResources: samplingReplayResources,
-                                                       captureAllDirectSDRFrames: captureAllDirectSDRFrames)
+                                                       captureAllDirectSDRFrames: captureAllDirectSDRFrames,
+                                                       expectedDisplay: expectedDisplay,
+                                                       acceptsReplayInput: { route.acceptsReplayInput($0) })
+    }
+
+    private func acceptsReplayInput(_ input: NativeStreetSceneInput) -> Bool {
+        (!input.action || complete) && (!input.reset || (!complete && sector == 0))
     }
 
     /// Keep the queue, encoder and reusable targets on one actor across pacing suspensions.
@@ -455,23 +540,17 @@ final class SectorRoute {
         guard let device = MTLCreateSystemDefaultDevice(), let binary = Bundle.main.executableURL,
               let plan = OffscreenFramePlan(width: side, height: side, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 1024 * 1024) else { throw RenderError.resources }
-        func digest(_ data: Data) -> String {
-            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        }
         let json = JSONEncoder()
         json.outputFormatting = [.sortedKeys]
         let hardware = try json.encode(NativeHardwareReport(device: device, screen: nil))
-        let packs = try (0...2).map { sector in
-            guard let url = try packURL(for: sector) else { throw RenderError.resources }
-            return digest(try Data(contentsOf: url))
-        }
+        let packs = try replayPackDigests()
         let build = paced ? "streamed-sector-paced-serial-sdr-v1" : "streamed-sector-serial-sdr-v1"
         let metadata = Capture.Metadata(
             evidenceScope: .synthetic, hostProfile: .synthetic,
             source: .init(commit: revision, buildID: build,
-                          binarySHA256: digest(try Data(contentsOf: binary, options: .mappedIfSafe)), toolchain: toolchain),
-            hardwareReportSHA256: digest(hardware), routeSHA256: trace.sha256,
-            workloadSHA256: digest(Data(([build, String(side)] + packs).joined(separator: "\n").utf8)),
+                          binarySHA256: replayDigest(try Data(contentsOf: binary, options: .mappedIfSafe)), toolchain: toolchain),
+            hardwareReportSHA256: replayDigest(hardware), routeSHA256: trace.sha256,
+            workloadSHA256: replayDigest(Data(([build, String(side)] + packs).joined(separator: "\n").utf8)),
             target: .init(targetFPS: SectorRouteReplayTrace.framesPerSecond, outputMode: .native,
                           internalWidth: side, internalHeight: side, outputWidth: side, outputHeight: side))
         let route = try asyncRoute(streamedGeometry: true)
@@ -501,8 +580,7 @@ final class SectorRoute {
                     let start = CACurrentMediaTime()
                     let input = replay.advanceFrame(liveInput: .init(elapsedSeconds: 0), meshStream: output.stream).frame
                     guard case let .explicit(_, step) = input, step == UInt64(tick + 1),
-                          !trace.inputs[tick].action || route.complete,
-                          !trace.inputs[tick].reset || (!route.complete && route.sector == 0)
+                          route.acceptsReplayInput(trace.inputs[tick])
                     else { throw RenderError.badCommand("Streamed replay diverged at input \(tick + 1)") }
                     guard let capture else { return }
                     guard try output.submit(input, retaining: replay.activeSector, start: start, capture: capture)

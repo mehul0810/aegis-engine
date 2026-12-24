@@ -288,6 +288,47 @@ window stays hidden and paused. It requests no drawable and reports zero
 presented frames. The output is a geometry check only. Keep the physical
 capture protocol and its hardware report separate.
 
+### Attended streamed-sector diagnostic
+
+Use a clean checkout and its own release build. Source revision and toolchain
+are caller declarations. The recorder hashes the running binary and bundled
+sector packs. Both modes require a new output directory in a trusted private
+parent. Preparation checks the hidden window and writes inputs only.
+
+```sh
+swift build -c release -j 2
+demo=.build/release/aegis-demo
+root=$(mktemp -d)
+revision=$(git rev-parse HEAD)
+toolchain=$(swift --version | head -n 1)
+"$demo" --streamed-sector-replay-capture "$revision" "$toolchain" "$root/prepared" --prepare
+python3 Scripts/report-physical-mac-captures.py --preflight-current-device "$root/prepared/hardware-report.json" 1920 1080 60
+```
+
+When ready to give the app focus for four minutes, keep the window fully
+visible. Use a separate process with an outer timeout to bound a stalled
+window loop. Escape or Command-W interrupts the run.
+
+```sh
+python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], check=True, timeout=270)' \
+  "$demo" --streamed-sector-replay-capture "$revision" "$toolchain" "$root/run" --attended
+```
+
+Each invocation writes its own plan.json, hardware-report.json, route.json
+and canonical settings.json. The native run checks the display identity and
+mode at launch and requests every measured SDR digest and resource sampling.
+It checks each scripted action and reset after simulation. Missing an objective
+or reset breaks the ledger even if held frames present. Closeout allows five
+seconds for draining. Inspect the exit status and diagnostics together.
+A nonzero exit can leave only the inputs or a partial diagnostic record.
+A finalized ledger is saved under `capture/capture-events.jsonl` when available.
+Pass it to the producer above with a fresh destination. Never combine inputs
+from separate invocations.
+
+This is a fixed native 1920 × 1080 current-device diagnostic with readback
+overhead. It does not retain representative PNGs, verify visual quality,
+measure interactive input delay or constitute a three-run physical bundle.
+
 Full replay windows derive their content size in points from the requested
 native pixels and screen scale. The direct SDR path rejects reconstructed
 targets and mismatched cadences. The borderless window accepts Escape

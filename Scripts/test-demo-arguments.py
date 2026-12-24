@@ -994,6 +994,46 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertLessEqual(steps[3]["distanceMeters"], 8.011)
         self.assertEqual(steps[-1], steps[0])
 
+    @unittest.skipUnless(os.environ.get("AEGIS_TEST_REPLAY_DISPLAY") == "1", "requires a compatible active display")
+    def test_streamed_replay_preparation_never_presents_or_replaces(self):
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        toolchain = subprocess.check_output(["swift", "--version"], text=True).splitlines()[0]
+        trace = subprocess.check_output([DEMO, "--streamed-sector-replay-trace"], timeout=5)
+        fixtures = Path(__file__).resolve().parents[1] / "Samples" / "NativeWindow" / "SectorFixtures"
+        packs = [sha256((fixtures / f"sector-{i}.mesh.json").read_bytes()).hexdigest() for i in range(3)]
+        with tempfile.TemporaryDirectory() as parent:
+            dest = Path(parent) / "prepared"
+            args = [DEMO, "--streamed-sector-replay-capture", revision, toolchain, dest, "--prepare"]
+            def prepare():
+                subprocess.run(args, capture_output=True, check=True, timeout=15)
+                self.assertEqual({p.name for p in dest.iterdir()}, {"hardware-report.json", "route.json", "plan.json", "settings.json"})
+                plan = json.loads((dest / "plan.json").read_bytes())
+                hardware = (dest / "hardware-report.json").read_bytes()
+                self.assertEqual(plan["displayID"], json.loads(hardware)["display"]["displayID"])
+                self.assertEqual(plan["hardwareReportSHA256"], sha256(hardware).hexdigest())
+                self.assertEqual(plan["routeSHA256"], sha256(trace).hexdigest())
+                self.assertEqual((dest / "route.json").read_bytes(), trace)
+                self.assertEqual(plan["binarySHA256"], sha256(DEMO.read_bytes()).hexdigest())
+                self.assertEqual((plan["commit"], plan["toolchain"]), (revision, toolchain))
+                self.assertEqual(plan["packSHA256"], packs)
+                self.assertEqual(plan["buildID"], "streamed-sector-native-sdr-readback-v1")
+                settings = {"contentVersion": plan["buildID"], "targetFPS": 60, "renderMode": "native",
+                            "internalWidth": 1920, "internalHeight": 1080, "outputWidth": 1920, "outputHeight": 1080,
+                            "qualityOptions": {"sectorPackSHA256": packs, "directSDRReadback": "every-frame"},
+                            "reconstructionSettings": None}
+                workload = json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()
+                self.assertEqual((dest / "settings.json").read_bytes(), workload)
+                self.assertEqual(plan["workloadSHA256"], sha256(workload).hexdigest())
+                self.assertEqual(plan["mode"], "prepare")
+            prepare()
+            before = {p.name: p.read_bytes() for p in dest.iterdir()}
+            refused = subprocess.run(args, capture_output=True, timeout=10)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()}, before)
+            dest = Path(parent) / "retry"
+            args[-2] = dest
+            prepare()
+
     def test_streamed_sector_replay_trace_covers_warmup_and_measurement(self):
         command = [str(DEMO), "--streamed-sector-replay-trace"]
         route_bytes = subprocess.run(command, check=True, capture_output=True, timeout=5).stdout
@@ -2188,6 +2228,11 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--streamed-sector-route-report", "--async-prefetch", "--feedback"],
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
                  ["--streamed-sector-route-report", "--goal-pack"],
+                 ["--streamed-sector-replay-capture"],
+                 ["--streamed-sector-replay-capture", "a" * 40, "swift", "out"],
+                 ["--streamed-sector-replay-capture", "a" * 40, "swift", "out", "--preview"],
+                 ["--streamed-sector-replay-capture", "HEAD", "swift", "out", "--prepare"],
+                 ["--streamed-sector-replay-capture", "a" * 40, "", "out", "--prepare"],
                  ["--streamed-sector-replay-preflight", "--window-smoke"],
                  ["--streamed-sector-replay-check"], ["--streamed-sector-replay-check", "HEAD", "swift"],
                  ["--streamed-sector-replay-check", "a" * 40, "swift", "--window-smoke"],

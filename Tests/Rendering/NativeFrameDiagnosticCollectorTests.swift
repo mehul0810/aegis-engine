@@ -2116,6 +2116,25 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testReplayHoldsCannotConcealRejectedRouteActionsOrResets() throws {
+        let inputs = [NativeStreetSceneInput(elapsedSeconds: 0, action: true),
+                      NativeStreetSceneInput(elapsedSeconds: 0, reset: true), .init(elapsedSeconds: 0)]
+        for rejected in [nil, inputs[0], inputs[1]] {
+            let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+            let scene = try replayWindowTestScene().replayingForWindowProbe(inputs, capture: capture,
+                acceptsReplayInput: { $0 != rejected })
+            let replay = NativeStreetSceneSession(scene: scene)
+            for step in 1...inputs.count {
+                let result = replay.advanceFrame(liveInput: .init(elapsedSeconds: 0))
+                XCTAssertEqual(result.frame.routeFrameID, UInt64(step))
+                XCTAssertEqual(result.result, .unchanged)
+            }
+            let report = try XCTUnwrap(finalizedReport(capture.finish()))
+            XCTAssertEqual(report.segmentBreaks, rejected == nil ? 0 : 1)
+        }
+    }
+
+    @MainActor
     func testFullReplayWindowRejectsMissingInputsBeforeLaunch() throws {
         XCTAssertThrowsError(try NativeStreetApp.captureReplayWindow(
             layout: .testStreet, title: "Empty capture fixture", scene: replayWindowTestScene(), replayInputs: [],

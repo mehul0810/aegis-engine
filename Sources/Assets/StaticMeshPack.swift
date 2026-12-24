@@ -96,7 +96,7 @@ public enum StaticMeshPack {
         return try budget.admit(estimate, to: .decodePeak)
     }
 
-    static func readData(from url: URL, maximumBytes: Int) throws -> Data {
+    package static func readData(from url: URL, maximumBytes: Int) throws -> Data {
         guard (1...maximumInputBytes).contains(maximumBytes) else { throw StaticMeshPackError.tooLarge }
         guard url.isFileURL else { throw StaticMeshPackError.malformed }
         let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in

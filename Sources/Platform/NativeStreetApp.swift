@@ -1346,7 +1346,8 @@ extension NativeStreetApp {
         replayInputs: [NativeStreetSceneInput], metadata: NativeFrameDiagnosticCaptureSession.Metadata,
         frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval,
         observingDirectSDRFrame: UInt64? = nil, samplingReplayResources: Bool = false,
-        captureAllDirectSDRFrames: Bool = false
+        captureAllDirectSDRFrames: Bool = false, expectedDisplay: NativeHardwareReport.Display? = nil,
+        acceptsReplayInput: (@MainActor @Sendable (NativeStreetSceneInput) -> Bool)? = nil
     ) throws -> NativeReplayCaptureCloseout {
         guard !replayInputs.isEmpty else { throw RenderError.badCommand("A replay capture requires scripted inputs") }
         guard replayInputs.count == Int(NativeFrameDiagnosticCollector.measuredWindowEnd) * frameRate.rawValue,
@@ -1358,11 +1359,15 @@ extension NativeStreetApp {
             throw RenderError.badCommand("Observed frame must be in the replay trace")
         }
         let binding = try NativeReplayWindow(target: metadata.target, rate: frameRate, screen: NSScreen.main)
+        if let expectedDisplay, !binding.matches(expectedDisplay) {
+            throw RenderError.badCommand("Replay display changed after hardware inspection")
+        }
         let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime(),
                                                               observingDirectSDRFrame: observingDirectSDRFrame,
                                                               samplingReplayResources: samplingReplayResources,
                                                               captureAllDirectSDRFrames: captureAllDirectSDRFrames)
-        let replay = try scene.replayingForWindowProbe(replayInputs, capture: capture)
+        let replay = try scene.replayingForWindowProbe(replayInputs, capture: capture,
+                                                         acceptsReplayInput: acceptsReplayInput)
         let app = NSApplication.shared
         guard !app.isRunning else { throw RenderError.badCommand("Replay capture requires a standalone AppKit loop") }
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: nil,
