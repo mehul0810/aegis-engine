@@ -931,8 +931,18 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// The return value reports admitted helpers, not measured CPU participation.
     @discardableResult
     public func step(seconds: Float, sharedWorkerLimit: Int) throws -> Int {
+        try step(seconds: seconds, sharedWorkerLimit: sharedWorkerLimit,
+                 scratchBudgetBytes: Self.rigidStepScratchBoundBytes)
+    }
+
+    /// Apply the scheduler's worker ceiling and scratch grant in one admission.
+    /// A refusal consumes neither the optional impulse nor a simulation tick.
+    @discardableResult
+    public func step(seconds: Float, sharedWorkerLimit: Int, scratchBudgetBytes: Int,
+                     applyingImpulse impulse: (body: PhysicsBody, value: SIMD3<Float>)? = nil) throws -> Int {
         guard sharedWorkerLimit >= 0 else { throw PhysicsError.invalidInput }
-        return try step(seconds: seconds, workerLimit: min(sharedWorkerLimit, scheduling.currentLimit), impulse: nil)
+        return try step(seconds: seconds, workerLimit: min(sharedWorkerLimit, scheduling.currentLimit),
+                        impulse: impulse, scratchBudgetBytes: scratchBudgetBytes)
     }
 
     func step(seconds: Float, workerLimit: Int) throws {

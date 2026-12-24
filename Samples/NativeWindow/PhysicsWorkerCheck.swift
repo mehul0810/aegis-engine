@@ -169,10 +169,11 @@ extension InteractionSimulation {
                         pressure: decision.plan.streamingPressureDecision(atMonotonicTimeNanoseconds: tick))
                     guard runtime.jobMetrics?.runningJobCount == 4 else { throw Failure.verificationFailed }
                 }
+                let grant = PhysicsWorld.rigidStepScratchBoundBytes
                 let job = try runtime.submitPhysicsStep(decision: decision, maximumWorkers: 4,
-                    estimatedMemoryBytes: PhysicsWorld.rigidStepScratchBoundBytes,
+                    estimatedMemoryBytes: grant,
                     now: { tick == 181 ? tick + 1 : tick }) { limit in
-                    (limit, try world.step(seconds: 1 / 240, sharedWorkerLimit: limit))
+                    (limit, try world.step(seconds: 1 / 240, sharedWorkerLimit: limit, scratchBudgetBytes: grant))
                 }
                 let (limit, admitted) = try await job.value()
                 let held = (61...120).contains(tick) || (181...183).contains(tick)

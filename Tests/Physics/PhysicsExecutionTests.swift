@@ -35,6 +35,33 @@ final class PhysicsExecutionTests: XCTestCase {
         XCTAssertEqual(try world.drainContactEvents().events.map(\.step), [2])
     }
 
+    func testSharedWorkerAndScratchAdmissionIsAtomic() throws {
+        let grant = PhysicsWorld.rigidStepScratchBoundBytes
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero,
+                                     scheduling: .adaptive(maxWorkers: 2, minimumActiveBodies: 1))
+        try world.enableContactEvents()
+        _ = try world.createBox(position: .zero, halfExtent: [2, 2, 2], motion: .queryOnly)
+        let body = try world.createSphere(position: .zero, radius: 0.25, motion: .dynamic)
+        let kick = (body, SIMD3<Float>(1, 0, 0))
+        for (limit, bytes, expected) in [(-1, grant, PhysicsError.invalidInput),
+                                         (0, -1, .invalidInput), (2, grant - 1, .capacityReached)] {
+            XCTAssertThrowsError(try world.step(seconds: 0.01, sharedWorkerLimit: limit,
+                                                 scratchBudgetBytes: bytes, applyingImpulse: kick)) {
+                XCTAssertEqual($0 as? PhysicsError, expected)
+            }
+            XCTAssertEqual(try world.velocity(at: .zero, of: body), .zero)
+            XCTAssertTrue(try world.drainContactEvents().events.isEmpty)
+            XCTAssertEqual(world.peakScratchBytes, 0)
+        }
+        XCTAssertEqual(try world.step(seconds: 0.01, sharedWorkerLimit: 0,
+                                      scratchBudgetBytes: grant, applyingImpulse: kick), 0)
+        XCTAssertEqual(try world.transform(of: body).position.x, 0.01, accuracy: 0.0001)
+        XCTAssertEqual(try world.drainContactEvents().events.map(\.step), [1])
+        XCTAssertLessThanOrEqual(try world.step(seconds: 0.01, sharedWorkerLimit: .max,
+                                                scratchBudgetBytes: grant), 2)
+        XCTAssertEqual(try world.drainContactEvents().events.map(\.step), [2])
+    }
+
     func testRigidBoundWithConnectedGridAndMaximumJoints() throws {
         let grant = PhysicsWorld.rigidStepScratchBoundBytes
         for policy in [PhysicsScheduling.serial, .adaptive(maxWorkers: 4, minimumActiveBodies: 2)] {
