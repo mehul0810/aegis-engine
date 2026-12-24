@@ -66,6 +66,17 @@ def fixture():
     }
 
 
+def check_output_label(result, destination):
+    data = destination.read_bytes()
+    if data[:8] in (b"AEGISMSH", b"AEGMSHBN"):
+        kind = "AEGIS mesh" if data[:8] == b"AEGISMSH" else "legacy binary"
+        label = f"{kind} v{int.from_bytes(data[8:10], 'little')}"
+    else:
+        label = f"V{json.loads(data)['version']} JSON"
+    if not result.stdout.strip().endswith(f"→ {len(data)} {label} bytes."):
+        raise SystemExit(f"compiler report disagrees with {destination.name}: {result.stdout}")
+
+
 def invoke(executable, source, destination, *, binary=False, direct_binary=False):
     flag = "--compile-static-glb" if source.suffix == ".glb" else "--compile-static-gltf"
     if direct_binary:
@@ -73,7 +84,10 @@ def invoke(executable, source, destination, *, binary=False, direct_binary=False
     command = [str(executable), flag, str(source), str(destination)]
     if binary:
         command.append("--binary")
-    return subprocess.run(command, capture_output=True, text=True, check=False)
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=20)
+    if result.returncode == 0:
+        check_output_label(result, destination)
+    return result
 
 
 def check_layered_paint(executable, root):
@@ -258,6 +272,14 @@ def main():
             raise SystemExit(f"valid GLB fixture failed: {result.stdout}{result.stderr}")
         if glb_output.read_bytes() != outputs[0].read_bytes():
             raise SystemExit("GLB and JSON glTF did not compile to identical legacy V6 bytes")
+
+        converted = root / "converted.agmesh"
+        result = subprocess.run([executable, "--convert-static-mesh-json", glb_output, converted],
+                                capture_output=True, text=True, timeout=20, check=True)
+        check_output_label(result, converted)
+        direct = root / "direct.agmesh"
+        if invoke(executable, source, direct, direct_binary=True).returncode or direct.read_bytes() != converted.read_bytes():
+            raise SystemExit("legacy JSON conversion changed sectioned mesh output")
 
         check_layered_paint(executable, root)
         emissive_document = fixture()
