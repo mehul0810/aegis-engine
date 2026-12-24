@@ -1405,6 +1405,25 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotEqual(portrait, capture(20, "--portrait"))
         self.assertEqual(portrait, capture(0, "--portrait"))
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_study_portrait_replays_after_light_and_expression_changes(self):
+        def portrait(light, tick, yaw):
+            command = [DEMO, "--rig-clip-check", "--locomotion", "--course", "level", "--lighting", light,
+                       "--photo", str(tick), str(yaw), "0", "0.85", "--curb", "--study", "--portrait",
+                       "--performance", "--phonemes", "--volume", "--diffusion"]
+            run = subprocess.run(command, capture_output=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout[:8], bytes.fromhex("89504e470d0a1a0a"))
+            self.assertEqual(struct.unpack(">II", run.stdout[16:24]), (640, 360))
+            return sha256(run.stdout).digest()
+
+        neutral = portrait("overcast", 80, 0)
+        self.assertNotEqual(neutral, portrait("overcast", 84, 0))
+        self.assertNotEqual(portrait("overcast", 334, 35), portrait("overcast", 334, -35))
+        reach = {portrait(light, 370, 0) for light in ("overcast", "interior", "rain")}
+        self.assertEqual(len(reach), 3)
+        self.assertEqual(neutral, portrait("overcast", 80, 0))
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -1904,6 +1923,8 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(report["residentSkinBytes"], 2 * report["logicalSkinBytes"])
             self.assertEqual(report["peakSkinBytes"], report["residentSkinBytes"] + 88 * report["vertices"])
         self.assertEqual(detail["materialCount"], 13)
+        self.assertEqual(detail["vertices"], 2637)
+        self.assertLessEqual(detail["tableBytes"], 1 << 20)
         self.assertLessEqual(detail["indices"], 12288)
         self.assertLessEqual(detail["submeshCount"], 64)
         self.assertNotEqual(detail["surfaces"], base["surfaces"])
@@ -2221,6 +2242,7 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(near["poseSHA256"], slow["poseSHA256"])
         self.assertEqual([near["neighborPoses"],far["neighborPoses"]], [7,3])
         self.assertGreater(near["tableBytes"], far["tableBytes"])
+        self.assertLessEqual(near["tableBytes"], 8 << 20)
         for run in (near,far,slow):
             self.assertGreaterEqual(run["closest"], 0.56)
             self.assertLess(run["unresponsive"], 0.55)

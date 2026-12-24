@@ -422,8 +422,24 @@ has four fingers and an opposed thumb on each rigid hand. Palm landmarks
 remain the reach contract. The [optional grip study](#rotating-handle-and-finger-contact)
 articulates the four right fingers on the level course.
 
-The study paints complexion, roughness and tangent-space microdetail,
-with separate iris, sclera, lid edge, mouth and enamel surfaces. Clearcoat
+The study places more of the same 32 head columns across the nose and
+eye sockets. The pigment map follows that angle. Lids sample the socket
+in bind space and move with the blink. Only the face uses regional
+roughness. Hands and ears share the fine normal detail with a separate
+roughness map. The ears have concentric relief and the hair uses an
+opaque crown and nine overlapping locks. The jacket has a mapped front
+seam and fabric normals. The sleeve tops and the surrounding jacket
+band follow the chest. The mesh builder requires the top rings to sit
+at least 1 mm inside the band at their height. This check covers the
+two open sleeve ends. It cannot guarantee a sealed collar or eliminate
+clipping through every pose.
+
+The ordinary study has 2,637 vertices, 11,730 indices and 13 materials.
+Check its single-mesh table against 1 MiB and the nearby observer
+fixture against the existing 8 MiB limit. These are logical registration
+estimates. The default walk export uses the original plain figure.
+
+The iris, sclera, lid edge, mouth and enamel use separate surfaces. Clearcoat
 approximates the wet interfaces. The shared opaque pass has no corneal
 refraction, tissue subsurface transport or transparent strand rendering.
 These original proportions and surface controls are diagnostic targets,
@@ -441,6 +457,14 @@ the jaw at tick 334 from the front and sides. For example, use a new
 output file for each view.
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --photo 334 35 0 0.8 --study --portrait --performance --phonemes --diffusion > speech.png
+    python3 -B Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal -k test_study_portrait
+
+For matched portraits, keep the level course, `--curb`, `--study`,
+`--portrait`, `--performance`, `--phonemes`, `--volume` and `--diffusion`.
+Use pitch 0 and scale 0.85. Compare tick 370 at yaw 0, −35 and 45
+degrees. Repeat yaw 0 under overcast, interior and rain lighting. The
+CLI regression checks changes and repeatability. Judge the shapes and
+surface response separately in the saved views.
 
 The orbital contour, lid edges, brow taper and lip shapes belong to the
 lab mesh. The blink pixel check below covers the tracked frontal view.

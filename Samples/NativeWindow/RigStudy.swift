@@ -13,37 +13,63 @@ struct RigStudy {
         var finish: (V, Float, Float) {
             switch self {
             case .flap: ([0.43,0.086,0.014], 0.77, 0)
-            case .skin, .face: ([0.49,0.228,0.135], 1, 0)
-            case .hair: ([0.033,0.017,0.012], 0.69, 0)
-            case .lip: ([0.33,0.10,0.081], 0.47, 0.10)
-            case .sclera: ([0.38,0.32,0.28], 0.30, 0.65)
+            case .skin: ([0.308,0.129,0.083], 1, 0)
+            case .face: ([0.47,0.214,0.138], 1, 0)
+            case .hair: ([0.062,0.041,0.032], 0.72, 0)
+            case .lip: ([0.24,0.086,0.070], 0.54, 0.05)
+            case .sclera: ([0.266,0.233,0.215], 0.34, 0.42)
             case .iris: ([1,1,1], 0.25, 0.95)
-            case .tear: ([0.62,0.252,0.183], 0.32, 0.75)
+            case .tear: ([0.244,0.088,0.066], 0.38, 0.55)
             case .mouth: ([0.043,0.006,0.007], 0.72, 0)
-            case .enamel: ([0.64,0.54,0.42], 0.36, 0.22)
+            case .enamel: ([0.36,0.30,0.23], 0.36, 0.22)
             }
         }
     }
 
-    // The UV rows match the distribution of the head profile below. Paint
-    // the eye sockets, beard shadow, cheeks and nose in texture space.
+    // Concentrate the existing rings and texels on the face. The profile
+    // and pigment map must share this angle, including at the rear seam.
+    private static func azimuth(_ u: Float) -> Float {
+        let angle = (u-0.5)*2*Float.pi
+        return angle - 0.53*sin(angle)
+    }
+
+    // Deterministic surface variation, independent of the simulation seed.
+    private static func grain(_ x: Int, _ y: Int) -> Float {
+        var n = UInt32(x) &* 0x1f123bb5 &+ UInt32(y) &* 0x05491333
+        n = (n ^ (n >> 16)) &* 0x7feb352d
+        n = (n ^ (n >> 15)) &* 0x846ca68b
+        return Float((n ^ (n >> 16)) & 65535) / 65535
+    }
+
     private static func complexion() throws -> SceneMesh.BaseColor {
         var pixels = [UInt8]()
+        pixels.reserveCapacity(256 * 128 * 4)
         for j in 0..<128 {
             for i in 0..<256 {
-                let u = abs(Float(i) + 0.5 - 128)
+                let theta = azimuth((Float(i)+0.5)/256)
+                let u = abs(theta) * 40
                 let v = (Float(j) + 0.5) * 14 / 128
                 func oval(_ x: Float, _ y: Float, _ w: Float, _ h: Float) -> Float {
-                    exp(-pow((u-x)/w,2) - pow((v-y)/h,2))
+                    let a = (u-x)/w, b = (v-y)/h
+                    return exp(-a*a-b*b)
                 }
-                let socket = oval(16,8.2,12,1)
-                let flush = oval(23,6.6,14,1.35) + oval(0,5.4,5,1)
-                let beard = oval(8,1,31,3)
-                let crease = oval(7,4.8,3,0.6) + oval(14,2.65,3,0.45)
-                let grain = Float((i*31+j*17+i*j*23)%11)
-                let luma = 244 - 56*socket - 70*crease - 48*beard + grain
+                let pore = grain(i,j)
+                let socket = oval(17,8.15,11,0.85) + 0.38*oval(17,7.55,9,0.25)
+                let flush = oval(24,6.6,12,1.1) + oval(0,5.7,6,0.85)
+                let fold = oval(8+2.5*(5-v),4,1.25,1.2) + oval(0,2.21,7,0.26)
+                let jaw = RigMotion.ease((3.7 + 0.066*u - v + 0.65*pore)/2.4)
+                let beard = min(1, jaw + 0.88*oval(5,3.9,7,0.63) + oval(45,6.6,6,2.5))
+                let spots: Float = pore > 0.96 ? 24*flush : 0
+                var luma = 239 + 12*(pore-0.5) + 3*sin(theta*23+v) - spots
+                luma -= 65*socket + 27*fold + 49*oval(6,5.2,2.5,0.42)
+                luma -= beard*(38+48*pore) + 28*oval(16,9,12,0.34)
+                // Follow the temples down to the ears beneath the longer crown.
+                let edge = 10.75 - 2.35*RigMotion.ease((u-28)/22) - 2.25*RigMotion.ease((u-50)/25)
+                let fade = RigMotion.ease((v-edge+0.2*pore)/1.05)
+                luma *= 1 - (0.64-0.13*pore)*max(fade,0.56*oval(46,8.5,5,1.35))
                 func code(_ x: Float) -> UInt8 { UInt8(max(0,min(255,x))) }
-                pixels += [code(luma + 7*flush), code(luma - 19*flush), code(luma - 14*flush + 12*beard), 255]
+                pixels += [code(luma + 6*flush), code(luma - 17*flush + 9*beard),
+                           code(luma - 11*flush + 17*beard), 255]
             }
         }
         guard let map = SceneMesh.BaseColor(width: 256, height: 128, rgba: pixels) else { throw RenderError.resources }
@@ -51,33 +77,48 @@ struct RigStudy {
     }
 
     static func materials(secondary: Bool) throws -> [SceneMesh.Material] {
-        var pores = [UInt8](), roughness = [UInt8](), iris = [UInt8]()
+        var pores = [UInt8](), skinFinish = [UInt8](), faceFinish = [UInt8]()
+        var iris = [UInt8](), fibers = [UInt8]()
         for y in 0..<64 {
             for x in 0..<64 {
-                let noise = (x * 73 + y * 317 + x * y * 43) % 37
-                pores += [UInt8(110 + noise), UInt8(110 + (noise * 11 + y) % 37), 253, 255]
-                roughness += [255, UInt8(115 + noise), 0, 255]
+                let noise = grain(x,y)
+                pores += [UInt8(106 + 43*noise), UInt8(106 + 43*grain(y+3,x)), 252, 255]
+                let tZone = abs(x-32) <= 2 && (22...50).contains(y)
+                let socket = (3...10).contains(abs(x-32)) && (33...42).contains(y)
+                let base: Float = socket ? 147 : (tZone ? 103 : 121)
+                faceFinish += [255, UInt8(base + 24*noise), 0, 255]
+                skinFinish += [255, UInt8(121 + 24*noise), 0, 255]
+                let strandX = x + Int(2 + 1.7*sin(Float(y)*0.092))
+                let fiber = UInt8(133 + 94*grain(strandX,1) + 24*noise)
+                fibers += [fiber,fiber,fiber,255]
                 let u = (Float(x) - 31.5) / 32, v = (Float(y) - 31.5) / 32
                 let radius = sqrt(u*u + v*v)
-                let strand = Int(12 * sin(atan2(v,u) * 37))
-                if radius < 0.39 { iris += [22,17,14,255] }
-                else if radius > 1 { iris += [165,153,144,255] }
-                else if radius > 0.89 { iris += [44,31,21,255] }
-                else { iris += [UInt8(110 + strand),UInt8(68 + strand),35,255] }
+                let strand = Int(10 * sin(atan2(v,u) * 37) + 14*noise)
+                if radius < 0.46 { iris += [16,11,9,255] }
+                else if radius > 0.86 { iris += [37,28,22,255] }
+                else { iris += [UInt8(54 + strand),UInt8(41 + strand),30,255] }
             }
         }
         guard let normal = SceneMesh.LinearTexture(width: 64, height: 64, rgba: pores),
-              let data = SceneMesh.LinearTexture(width: 64, height: 64, rgba: roughness),
-              let eye = SceneMesh.BaseColor(width: 64, height: 64, rgba: iris) else { throw RenderError.resources }
+              let faceData = SceneMesh.LinearTexture(width: 64, height: 64, rgba: faceFinish),
+              let skinData = SceneMesh.LinearTexture(width: 64, height: 64, rgba: skinFinish),
+              let eye = SceneMesh.BaseColor(width: 64, height: 64, rgba: iris),
+              let hair = SceneMesh.BaseColor(width: 64, height: 64, rgba: fibers) else { throw RenderError.resources }
         return try Surface.allCases.filter { $0 != .flap || secondary }.map { surface in
             let (color, rough, coat) = surface.finish
-            let skin = surface == .skin || surface == .face
-            let tint = try surface == .face ? complexion() : (surface == .iris ? eye : nil)
+            let data: SceneMesh.LinearTexture? = surface == .face ? faceData : (surface == .skin ? skinData : nil)
+            let tint: SceneMesh.BaseColor?
+            switch surface {
+            case .face: tint = try complexion()
+            case .iris: tint = eye
+            case .hair: tint = hair
+            default: tint = nil
+            }
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: rough),
                   let material = SceneMesh.Material(handle: .init(rawValue: surface.rawValue), linearColor: color,
                     baseColor: tint, metallicRoughness: factors,
-                    metallicRoughnessMap: skin ? data : nil, normalMap: skin ? normal : nil,
-                    normalScale: skin ? 0.22 : 1, emissiveFactor: .zero,
+                    metallicRoughnessMap: data, normalMap: data == nil ? nil : normal,
+                    normalScale: data == nil ? 1 : 0.22, emissiveFactor: .zero,
                     clearcoatFactor: coat, clearcoatRoughnessFactor: coat > 0 ? 0.17 : 0)
             else { throw RenderError.resources }
             return material
@@ -118,8 +159,16 @@ struct RigStudy {
                     let tilt = V(0,-0.65,0)
                     normal = unit(normal + (tilt - tangent*simd_dot(tilt,tangent)))
                 }
-                vertices.append(.init(position: point(t,v) + V(0,lift,0), normal: normal,
-                                      uv: [u,v], tangent: SIMD4(tangent,1)))
+                let p = point(t,v)
+                var uv = SIMD2(u,v)
+                if surface == .face && control == .lid {
+                    // Sample the adjacent socket in bind space so the tint
+                    // travels with the closing eyelid.
+                    uv.x = 0.5 + 4.05*p.x
+                    uv.y = (8 + (p.y-1.619)/0.017)/14
+                }
+                vertices.append(.init(position: p + V(0,lift,0), normal: normal,
+                                      uv: uv, tangent: SIMD4(tangent,1)))
                 var joint = bone.rawValue, parent = bone.rawValue
                 var amount: Float = 1
                 if let control, performance {
@@ -167,7 +216,7 @@ struct RigStudy {
         }
     }
 
-    // The grip fixture joins open profiles on a single rigid bone. For a
+    // Sleeves and the grip fixture join open profiles on a single rigid bone. For a
     // horizontal rim inside a convex band, test every vertex against the
     // outward planes of the surrounding strip once, before uploading it.
     static func checkRim(_ rim: Range<Int>, inside strip: Range<Int>,
@@ -185,11 +234,11 @@ struct RigStudy {
             for j in rim {
                 let p = vertices[j].position
                 guard p.y == y, simd_dot(normal,p-a) <= -0.001 else {
-                    throw RenderError.badCommand("Exposed grip seam")
+                    throw RenderError.badCommand("Exposed study seam")
                 }
             }
         }
-        guard faces >= 6 else { throw RenderError.badCommand("Missing grip seam support") }
+        guard faces >= 6 else { throw RenderError.badCommand("Missing study seam support") }
     }
 
     private mutating func grippingHand(_ grip: RigGrip) throws {
@@ -291,14 +340,14 @@ struct RigStudy {
     mutating func head() throws {
         // Chin, lower lip, nasal bridge, orbital rim and cranial vault.
         let profile: [(Float, Float, Float, Float)] = [
-            (1.50,0.036,0.054,0.039), (1.514,0.051,0.068,0.038),
-            (1.534,0.065,0.085,0.021), (1.552,0.070,0.094,0.013),
-            (1.563,0.074,0.095,0.011), (1.576,0.078,0.098,0.010),
-            (1.585,0.080,0.101,0.007), (1.602,0.082,0.103,0.004),
-            (1.62,0.081,0.099,0.002), (1.637,0.081,0.106,0.003),
-            (1.652,0.083,0.107,0.002), (1.682,0.083,0.107,0),
-            (1.715,0.075,0.098,-0.004), (1.736,0.056,0.078,-0.01),
-            (1.75,0.019,0.029,-0.01)
+            (1.502,0.028,0.054,0.040), (1.517,0.047,0.069,0.039),
+            (1.533,0.061,0.083,0.020), (1.548,0.065,0.093,0.012),
+            (1.563,0.067,0.096,0.010), (1.574,0.069,0.097,0.009),
+            (1.584,0.072,0.100,0.006), (1.603,0.076,0.103,0.003),
+            (1.619,0.076,0.097,0.003), (1.636,0.076,0.104,0.003),
+            (1.652,0.078,0.106,0.001), (1.682,0.080,0.105,-0.002),
+            (1.715,0.067,0.087,-0.004), (1.736,0.045,0.059,-0.01),
+            (1.75,0.013,0.022,-0.01)
         ]
         try patch(.face, .head, 32, profile.count-1, closed: true) { u, v in
             let f = v * Float(profile.count-1)
@@ -306,43 +355,61 @@ struct RigStudy {
             let a = profile[i], b = profile[i+1]
             let t = f - Float(i)
             let y = a.0 + t*(b.0-a.0)
-            let theta = (u-0.5)*2*Float.pi
+            let theta = Self.azimuth(u)
             let x = sin(theta)*(a.1+t*(b.1-a.1))
             var z = cos(theta)*(a.2+t*(b.2-a.2)) + a.3+t*(b.3-a.3)
             if cos(theta) > 0 {
-                let width: Float = abs(y-1.577) < 0.012 ? 0.019 : 0.014
-                let tip = 0.017 * exp(-pow((y-1.582)/0.013,2))
-                let bridge = 0.014 * exp(-pow((y-1.602)/0.032,2))
-                z += (tip+bridge) * exp(-pow(x/width,2))
-                z += 0.008 * exp(-pow((abs(x)-0.042)/0.023,2) - pow((y-1.594)/0.019,2))
-                // Support the eye and brow patches in oblique views. The
-                // centre of each socket stays behind the open sclera.
-                let orbit = exp(-pow((abs(x)-0.043)/0.031,2))
-                z += orbit * 0.008 * exp(-pow((y-1.620)/0.016,2))
+                // Split the bridge, tip and alar wings. Keep the cheek and
+                // brow ridge proud of the orbital floor in three-quarter view.
+                func bump(_ center: Float, _ level: Float, _ width: Float, _ height: Float) -> Float {
+                    let dx = (abs(x)-center)/width, dy = (y-level)/height
+                    return exp(-dx*dx - dy*dy)
+                }
+                z += 0.015*bump(0,1.603,0.011,0.029) + 0.014*bump(0,1.582,0.012,0.012)
+                z += 0.010*bump(0.012,1.577,0.008,0.010)
+                z += 0.010*bump(0.041,1.600,0.021,0.019)
+                z += 0.010*bump(0.046,1.621,0.024,0.020)
+                z += 0.006*bump(0.030,1.635,0.027,0.010)
+                z += 0.002*bump(0.011,1.558,0.011,0.015)
+                z += 0.004*bump(0.037,1.533,0.020,0.014)
             }
             return [x,y,z]
         }
         for side: Float in [-1,1] {
             try patch(.skin, .head, 8, 3, closed: true) { u,v in
-                let r = 0.45 + 0.55*sin(.pi*v)
-                return [side*0.08 + r*0.015*sin(2*Float.pi*u),1.569+v*0.061,0.014+r*0.019*cos(2*Float.pi*u)]
+                // Concentric rings from the concha over the helix, with
+                // the inner and outer rims embedded in the side of the head.
+                let a = 2*Float.pi*u
+                let r = 0.13 + v
+                let h = r*cos(a)
+                let projection = 0.065 + 0.020*sin(.pi*v) + 0.011*(v-0.5)
+                let z = 0.013 - 0.006*h - side*0.015*r*sin(a)*(1+0.18*h)
+                return [side*(projection + 0.006*h - 0.002*cos(2*a)),1.603+0.032*h,z]
             }
         }
         try patch(.hair, .head, 22, 5, closed: true) { u,v in
             let a = 2*Float.pi*u
-            let edge = 1.608 + 0.07*cos(a) - 0.009*sin(2*a) + 0.004*sin(5*a)
-            let y = edge + (1.765-edge)*v
-            let r = sqrt(max(0.009,1-pow(max(0,y-1.659)/0.106,2)))
-            return [0.092*r*sin(a),y,0.119*r*cos(a)-0.005]
+            let front = max(0,cos(a))
+            let temple = exp(-pow((front-0.55)/0.17,2))
+            let edge = 1.637 + 0.043*cos(a) + 0.006*temple - 0.003*sin(3*a)
+            let y = edge + (1.761-edge)*sin(1.52*v)
+            let r = sqrt(max(0.003,1-pow(max(0,y-1.657)/0.105,2)))
+            let sweep = 0.002*sin(.pi*v)
+            let width = 0.079 + 0.010*sin(.pi*v)
+            return [width*r*sin(a)+sweep,y,(0.109+0.009*sin(.pi*v))*r*cos(a)-0.004]
         }
         // Overlapping tapered locks break up the part and the front edge.
         for i in 0..<9 {
-            let x = Float(i-4)*0.016
+            let x = Float(i-4)*0.014
             try patch(.hair, .head, 3, 3, panel: .fringe, weight: { _,v in 1-v }) { u,v in
-                let offset = (x + (u-0.5)*(0.014+0.010*v))*(1-0.27*v) + 0.010*v
-                let y = 1.668 + 0.011*sin(Float(i)*0.8) + 0.056*v - 0.003*cos(.pi*u)
-                let arch = (offset/0.095)*(offset/0.095) + pow(max(0,y-1.659)/0.106,2)
-                let z = 0.121*sqrt(max(0.05,1-arch)) - 0.006 + 0.002*sin(.pi*u)
+                let arc = sin(.pi*v)
+                let direction: Float = i < 2 ? -1 : 1
+                let strand = (u-0.5)*(0.011+0.026*arc+0.003*v)
+                let offset = (x+strand)*(1-0.56*v) + direction*0.020*arc
+                let root = 1.674 + 0.0035*sin(Float(i)*1.7) - 0.003*pow(x/0.056,2)
+                let y = root + 0.071*v + 0.001*u*(1-v)
+                let arch = pow((offset-0.002*arc)/0.089,2) + pow((y-1.657)/0.107,2)
+                let z = 0.120*sqrt(max(0.03,1-arch)) - 0.017 + 0.011*arc + 0.004*sin(.pi*u)*arc
                 return [offset,y,z]
             }
         }
@@ -352,26 +419,28 @@ struct RigStudy {
     private mutating func features() throws {
         for side: Float in [-1,1] {
             try patch(.mouth, .head, 2, 1) { u,v in
-                let x = 0.008*(u-0.5)
-                return [0.008*side+x,1.574+0.0036*v-0.001*pow(2*u-1,2),0.124 - side*x*0.73]
+                let t = 2*u-1
+                let y = 1.574 + 0.00048*side*t + 0.0036*(v-0.5)*(1-0.31*t*t)
+                return [0.009*side+0.004*t,y,0.1205-0.0025*side*t+0.0029*v-0.001*t*t]
             }
             let cx: Float = side*0.0315
             func eye(_ u: Float, _ v: Float) -> V {
                 let t = 2*u-1
                 let x = cx + 0.015*t
                 // Close down the canthi without collapsing the end triangles.
-                let aperture = 1 - 0.62*t*t
-                let y = 1.619 + side*0.0012*t + 0.0105*(v-0.46)*aperture
-                let z = 0.106 - 0.006*side*t - 0.003*t*t - 0.005*(v-0.5)*(v-0.5)
+                let aperture = 1 - 0.60*t*t
+                let y = 1.619 + side*0.0012*t + 0.011*(v-0.46)*aperture
+                let z = 0.104 - 0.006*side*t - 0.004*t*t - 0.004*(v-0.5)*(v-0.5)
                 return [x,y,z]
             }
             try patch(.sclera, .head, 5, 2, point: eye)
             try patch(.iris, .head, 3, 2, control: .gaze) { u,v in
                 let t = 2*u-1, s = 2*v-1
-                return [cx+0.006*t,1.619+0.0053*s,0.108-0.0021*side*t-0.00052*(s*s+t*t)]
+                let x = t*sqrt(1-0.34*s*s), y = s*sqrt(1-0.34*t*t)
+                return [cx+0.0061*x,1.6197+0.0051*y,0.106-0.0023*side*x-0.0019*(x*x+y*y)]
             }
             try patch(.tear, .head, 5, 1) { u,v in
-                let rim = 1 - 0.24*pow(2*u-1,2)
+                let rim = 1 - 0.25*pow(2*u-1,2)
                 return eye(u,0) + V(0,0.0025*(v-1)*rim,0.0004)
             }
             func lid(_ u: Float, _ v: Float) -> V {
@@ -379,10 +448,10 @@ struct RigStudy {
                 // the outermost strip turns back into the orbital rim.
                 let t = 2*u-1
                 let end = max(0, 3*abs(t)-2)
-                let depth = 0.007 - 0.004*v - 0.015*end
-                return eye(u,1) + V(0.006*t,0.012*v,depth-0.0024*t*side)
+                let depth = 0.005 - 0.0055*v*v - 0.012*end
+                return eye(u,1) + V(0.004*t,0.010*v-0.0006-0.0011*t*t,depth-0.0015*t*side)
             }
-            try patch(.skin, .head, 6, 2, control: .lid, weight: { _,v in 1-v }) { u,v in
+            try patch(.face, .head, 6, 2, control: .lid, weight: { _,v in 1-v }) { u,v in
                 // Clear the highest iris point throughout the closed lid,
                 // including the off-centre gaze at the second blink.
                 lid(u,v)
@@ -395,32 +464,32 @@ struct RigStudy {
                 if u < 0.25 { anchor = u*2/3 }
                 else if u > 0.75 { anchor = 1-(1-u)*2/3 }
                 else { anchor = 0.5+(u-0.5)*4/3 }
-                return lid(anchor,0) + V(0,0.0022*(v-0.5),0.0004)
+                return lid(anchor,0) + V(0,0.0015*(v-0.5),0.0004)
             }
             try patch(.hair, .head, 6, 1, control: .brow) { u,v in
                 let t = 2*u-1
-                let thickness = 0.005*(1-0.36*t*t-0.30*side*t)
-                let curve = 1.639 + 0.003*side*t - 0.006*t*t
-                return [cx + 0.022*t,curve + thickness*v,0.106 - 0.009*side*t-0.003*t*t]
+                let thickness = 0.0045*(1-0.45*t*t-0.22*side*t)
+                let curve = 1.632 + 0.0008*side + 0.0023*side*t - 0.004*t*t
+                return [cx + 0.025*t,curve + thickness*v,0.109 - 0.009*side*t-0.006*t*t]
             }
         }
         try patch(.mouth, .head, 6, 1, control: .lower, weight: { u,v in (1-v)*(1-pow(2*u-1,2)) }) { u,v in
             let t = 2*u-1
-            return [0.048*(u-0.5),1.548+0.006*(v-0.5)*(1-0.74*t*t),0.109-0.004*t*t]
+            return [0.048*(u-0.5),1.547+0.004*(v-0.5)*(1-0.58*t*t),0.108-0.006*t*t]
         }
         try patch(.enamel, .head, 4, 1) { u,v in
-            [0.034*(u-0.5),1.549+0.003*v,0.110-0.002*pow(2*u-1,2)]
+            [0.034*(u-0.5),1.547+0.003*v,0.1085-0.004*pow(2*u-1,2)]
         }
         for sign: Float in [-1,1] {
             try patch(.lip, .head, 8, 2, control: sign < 0 ? .lower : .upper,
                       weight: { u,_ in 1-pow(2*u-1,2) }) { u,v in
                 let t = 2*u-1
-                let taper = 1 - 0.58*t*t
+                let taper = 1 - 0.78*t*t
                 let bow: Float = sign > 0 ? 0.0018*exp(-pow((abs(t)-0.26)/0.19,2)) : 0
-                let height = sign > 0 ? 0.005+bow : 0.007
+                let height = sign > 0 ? 0.004+bow : 0.0065
                 let edge = sign > 0 ? v : 1-v
-                let y = 1.548 + sign*(0.00045+edge*height)*taper
-                let z = 0.114-0.009*t*t-0.002*pow(2*v-1,2)
+                let y = 1.548 + sign*(0.0001+edge*height)*taper - 0.001*t*t
+                let z = 0.1135-0.010*t*t-0.003*pow(2*v-1,2)
                 return [0.025*t,y,z]
             }
         }

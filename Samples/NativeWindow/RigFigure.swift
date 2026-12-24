@@ -11,32 +11,58 @@ enum RigFigure {
         let y, rx, rz, z: Float
         let bone: Bone
         let weight: Float
-        init(_ y: Float, _ rx: Float, _ rz: Float, _ bone: Bone, _ z: Float = 0, _ weight: Float = 1) {
+        let centerX: Float?
+        init(_ y: Float, _ rx: Float, _ rz: Float, _ bone: Bone, _ z: Float = 0, _ weight: Float = 1,
+             centerX: Float? = nil) {
             self.y = y; self.rx = rx; self.rz = rz; self.bone = bone; self.z = z; self.weight = weight
+            self.centerX = centerX
         }
     }
 
     // Paint storm panels, a narrow light band and a less rough taped
     // seam in the jacket UVs. Colour is sRGB. Surface data is linear.
-    private static func jacket(wetness: Float) throws -> SceneMesh.Material {
-        var color = [UInt8](), data = [UInt8]()
+    private static func jacket(wetness: Float, study: Bool) throws -> SceneMesh.Material {
+        var color = [UInt8](), data = [UInt8](), weave = [UInt8]()
         for y in 0..<64 {
             for x in 0..<96 {
                 let band = (42...44).contains(y)
                 let seam = (23...24).contains(x) || (71...72).contains(x)
                 let panel = y > 53 || y < 4 || ((x < 5 || x > 90) && y < 41)
-                if seam { color += [43,53,62,255] }
+                if study {
+                    // The positive Z seam is the centre front. Small ripples
+                    // follow the taped yoke and the gathered lower panel.
+                    let front = (22...25).contains(x)
+                    let stitch = (y == 53 || y == 46 || y == 40) && x.isMultiple(of: 2)
+                    let thread = (x + y*2) % 3
+                    let ripple = sin(0.27*Float(x) + 0.45*Float(y))
+                    let wrinkle = sin(0.75*Float(y) + 2*ripple)
+                    let fold = wrinkle * (y < 22 || y > 45 ? 1 : 0.26)
+                    let tone = Int(6*fold) + thread*2 - 2
+                    let dye: SIMD3<Int>
+                    if seam { dye = [37,44,48] }
+                    else if front { dye = y.isMultiple(of: 2) ? [88,87,81] : [62,66,68] }
+                    else if stitch { dye = [106,108,96] }
+                    else if band { dye = [184,189,177] }
+                    else if panel { dye = [54,65,71] }
+                    else { dye = [183,87,42] }
+                    color += [UInt8(dye.x+tone),UInt8(dye.y+tone),UInt8(dye.z+tone),255]
+                    let ridge = front ? (x < 24 ? -54 : 54) : (thread-1)*14
+                    weave += [UInt8(128+ridge),UInt8(128+Int(44*fold)),246,255]
+                } else if seam { color += [43,53,62,255] }
                 else if band { color += [209,216,203,255] }
                 else if panel { color += [49,62,72,255] }
                 else { color += [209,96,39,255] }
                 data += [255, band ? 92 : (seam ? 125 : 203), 0, 255]
             }
         }
-        guard let base = SceneMesh.BaseColor(width: 96, height: 64, rgba: color),
+        let normal = study ? SceneMesh.LinearTexture(width: 96, height: 64, rgba: weave) : nil
+        guard !study || normal != nil,
+              let base = SceneMesh.BaseColor(width: 96, height: 64, rgba: color),
               let surface = SceneMesh.LinearTexture(width: 96, height: 64, rgba: data),
               let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 1),
               let fabric = SceneMesh.Material(handle: .init(rawValue: 0), linearColor: [1,1,1], baseColor: base,
                                                metallicRoughness: factors, metallicRoughnessMap: surface,
+                                               normalMap: normal, normalScale: study ? 0.52 : 1,
                                                emissiveFactor: .zero, clearcoatFactor: wetness*0.78,
                                                clearcoatRoughnessFactor: wetness > 0 ? 0.2 : 0)
         else { throw RenderError.resources }
@@ -77,14 +103,18 @@ enum RigFigure {
                     let theta = Float(j % sides) * 2 * .pi / Float(sides)
                     let c = cos(theta), s = sin(theta)
                     func point(_ r: Ring) -> V {
-                        let center = r.y == rings[0].y ? (firstX ?? x) : x
+                        let center = r.centerX ?? (r.y == rings[0].y ? (firstX ?? x) : x)
                         return [center + r.rx*c, height(r.y), r.z + r.rz*s]
                     }
                     let tangent = unit(V(-ring.rx*s, 0, ring.rz*c))
                     let up = point(rings[min(i+1, rings.count-1)]) - point(rings[max(i-1,0)])
                     let normal = unit(simd_cross(up, tangent))
                     let v = (ring.y - rings[0].y) / (rings[rings.count - 1].y - rings[0].y)
-                    let uv = SIMD2(Float(j) / Float(sides), v)
+                    var uv = SIMD2(Float(j) / Float(sides), v)
+                    if study && material == 0 && x != 0 {
+                        // Keep the jacket zipper off the two sleeves.
+                        uv.x = 0.34 + 0.54*uv.x
+                    }
                     vertices.append(.init(position: point(ring), normal: normal, uv: uv, tangent: SIMD4(tangent, -1)))
                     influences.append(row)
                     if i > 0 && j < sides {
@@ -105,13 +135,19 @@ enum RigFigure {
             .init(1.15,0.162,0.117,.chest,0,0.52), .init(1.31,0.205,0.132,.chest,0.008),
             .init(1.405,0.222,0.114,.chest), .init(1.465,0.148,0.087,.chest), .init(1.483,0.068,0.067,.chest)
         ])
+        let jacketIndices = 0..<indices.count
         try section(0, 1, [.init(0.82,0.154,0.101,.hips), .init(0.843,0.166,0.116,.hips),
                            .init(0.89,0.174,0.118,.hips)])
-        try section(0, 1, [.init(1.44,0.109,0.093,.chest), .init(1.503,0.097,0.083,.chest),
-                           .init(1.514,0.066,0.066,.chest)])
         if study {
-            try section(0, 2, [.init(1.46,0.055,0.05,.head), .init(1.536,0.054,0.059,.head,0.01)])
+            // Tuck the chest-bound collar inside the neck at rest. The neck
+            // blends from chest to head and can flex inside the collar.
+            try section(0, 1, [.init(1.44,0.105,0.091,.chest), .init(1.494,0.086,0.076,.chest),
+                               .init(1.502,0.047,0.043,.chest)])
+            try section(0, 2, [
+                .init(1.46,0.067,0.064,.chest), .init(1.551,0.052,0.063,.head,-0.008)])
         } else {
+            try section(0, 1, [.init(1.44,0.109,0.093,.chest), .init(1.503,0.097,0.083,.chest),
+                               .init(1.514,0.066,0.066,.chest)])
             try section(0, 2, [.init(1.46,0.055,0.05,.head), .init(1.514,0.059,0.063,.head,0.013),
                                .init(1.538,0.072,0.093,.head,0.026), .init(1.624,0.094,0.11,.head,0.014),
                                .init(1.693,0.086,0.101,.head), .init(1.738,0.057,0.067,.head),
@@ -145,13 +181,25 @@ enum RigFigure {
             let sleeveStart = vertices.count
             let sleeveSides = gripping ? 14 : 16
             let sleeveIndex = indices.count
+            // Sweep the sleeve over the deltoid into a chest-bound seam.
+            // The open top ring stays inside the rigid upper jacket.
+            let shoulder: [Ring] = study ? [
+                .init(1.381,0.077,0.085,arm,0,0.82,centerX: side*0.224),
+                .init(1.425,0.064,0.071,arm,0,0.32,centerX: side*0.195),
+                .init(1.447,0.020,0.024,.chest,centerX: side*0.126)
+            ] : [
+                .init(1.399,0.076,0.081,arm), .init(1.454,0.056,0.055,arm,0,0.58),
+                .init(1.47,0.015,0.012,arm,0,0.3)
+            ]
             try section(side*0.246, 0, [
                 sleeve, .init(1.025,0.058,0.059,elbow),
                 .init(1.075,0.055,0.055,elbow,0,0.94), .init(1.122,0.056,0.059,elbow,0,0.5),
-                .init(1.166,0.058,0.059,elbow,0,0.08), .init(1.33,0.074,0.08,arm),
-                .init(1.399,0.076,0.081,arm), .init(1.454,0.056,0.055,arm,0,0.58),
-                .init(1.47,0.015,0.012,arm,0,0.3)
-            ], sides: sleeveSides, firstX: gripping ? 0.259 : nil)
+                .init(1.166,0.058,0.059,elbow,0,0.08), .init(1.33,0.074,0.08,arm)
+            ] + shoulder, sides: sleeveSides, firstX: gripping ? 0.259 : nil)
+            if study {
+                let top = (vertices.count-sleeveSides-1)..<vertices.count
+                try RigStudy.checkRim(top, inside: jacketIndices, vertices: vertices, indices: indices)
+            }
             if gripping {
                 let cuffIndex = indices.count
                 let cuffSides = 10
@@ -186,8 +234,9 @@ enum RigFigure {
             groups = detail.groups
             influences = detail.influences
         }
-        let colors: [V] = [[0.045,0.082,0.13], [0.62,0.58,0.47], [0.035,0.038,0.05]]
-        var materials = try [jacket(wetness: wetness)] + colors.enumerated().map { i, color -> SceneMesh.Material in
+        let colors: [V] = [study ? [0.036,0.053,0.066] : [0.045,0.082,0.13],
+                           study ? RigStudy.Surface.skin.finish.0 : [0.62,0.58,0.47], [0.035,0.038,0.05]]
+        var materials = try [jacket(wetness: wetness, study: study)] + colors.enumerated().map { i, color -> SceneMesh.Material in
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: [0.83,0.38,0.49][i]),
                   let m = SceneMesh.Material(handle: .init(rawValue: UInt16(i+1)), linearColor: color, metallicRoughness: factors)
             else { throw RenderError.resources }
