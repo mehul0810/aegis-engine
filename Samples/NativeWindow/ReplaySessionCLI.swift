@@ -17,6 +17,7 @@ enum ReplaySessionCLI {
         var state: ReplaySession.Report?
         var image: ReplaySession.Report?
         var profile: ReplayCaptureProfile.Report?
+        var changedPixels: [String: Int]?
     }
 
     private static func read(_ url: URL, limit: Int) throws -> Data {
@@ -70,13 +71,15 @@ enum ReplaySessionCLI {
             let gameplay = options.contains("--gameplay")
             let preview = options.contains("--preview")
             let visual = preview || options.contains("--offscreen")
+            let verify = options.contains("--verify-visuals")
             let profile = options.contains("--profile")
             let limited = options.contains("--limit-capture")
             let changeImage = options.contains("--change-image")
             let changeState = options.contains("--change-state")
             guard pilot || options.count == arguments.count - 2,
                   options.isSubset(of: ["--preview", "--offscreen", "--change-image", "--change-state",
-                                        "--gameplay", "--profile", "--limit-capture"]),
+                                        "--gameplay", "--profile", "--limit-capture", "--verify-visuals"]),
+                  !verify || (!record && gameplay && options.contains("--offscreen")),
                   !profile || (!record && !changeImage && !changeState && options.contains("--offscreen")),
                   !limited || (record && options.contains("--offscreen")),
                   !(preview && (gameplay || options.contains("--offscreen"))), !(changeState && changeImage),
@@ -116,7 +119,7 @@ enum ReplaySessionCLI {
                 let render: @MainActor () async throws -> Void = {
                     captureResult = try await capture(ticks: ticks, state: state, preview: preview,
                                                       change: changeImage, trace: trace, expected: expected,
-                                                      profile: profile, limited: limited)
+                                                      profile: profile, limited: limited, verify: verify)
                 }
                 if preview { try ContinuityRoute.withApplication(preview: true, operation: render) }
                 else { try await render() }
@@ -141,6 +144,7 @@ enum ReplaySessionCLI {
                 result.image = try ReplaySession(timeline: timeline, checkpoints:
                     reference.filter { $0.subsystem.hasPrefix("visual.") }).compare(actual: captureResult.images)
                 result.profile = captureResult.profile
+                if comparison?.first == nil { result.changedPixels = captureResult.changedPixels }
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -168,11 +172,12 @@ enum ReplaySessionCLI {
         var images: [ReplayStateCheckpoint] = []
         var presented = 0
         var profile: ReplayCaptureProfile.Report?
+        var changedPixels: [String: Int]?
     }
 
     private static func capture(ticks: [UInt32], state: ReplayRouteState, preview: Bool,
                                 change: Bool, trace: NativePresentedSession?,
-                                expected: ReplaySession?, profile: Bool, limited: Bool) async throws -> Capture {
+                                expected: ReplaySession?, profile: Bool, limited: Bool, verify: Bool) async throws -> Capture {
         let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration:
             EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2))
         try runtime.start()
@@ -183,8 +188,10 @@ enum ReplaySessionCLI {
             let residency = RouteResidency()
             ledger = residency.ledger
             try await residency.load(runtime: runtime, observeSystem: preview)
+            var meshes = try SnapshotLabScene.makeMeshes()
+            if !state.scenes.isEmpty { try await ReplayScene.prepare(&meshes, assets: residency, runtime: runtime) }
             let route = try ContinuityRoute(visible: preview, preview: true, runtime: runtime,
-                lane: ContinuityRoute.lane(ContinuityRoute.base), meshes: SnapshotLabScene.makeMeshes(), assets: residency)
+                lane: ContinuityRoute.lane(ContinuityRoute.base), meshes: meshes, assets: residency)
             defer {
                 failure = route.presentationFailure
                 route.window?.close()
@@ -197,16 +204,21 @@ enum ReplaySessionCLI {
             }
             let deadline = ContinuousClock.now + .seconds(40)
             let scratch = preview ? nil : try ReplayReadback(route: route)
+            if verify, let scratch { result.changedPixels = try await ReplayScene.verify(state.scenes, route: route, scratch: scratch) }
             var stamps: [Double] = []
             func render(_ probe: ReplayCaptureProfile? = nil) async throws -> [ReplayStateCheckpoint] {
                 var images = [ReplayStateCheckpoint]()
                 for tick in ticks {
                     try Task.checkCancellation()
-                    guard ContinuousClock.now < deadline, !limited || images.isEmpty,
-                          let point = ContinuityRoute.base.offset(by: state.positions[Int(tick) - 1])
-                    else { throw Failure.capture }
-                    let scene = try route.scene(Int(tick), position: point, origin: ContinuityRoute.base,
-                                                cut: change && tick == 4)
+                    guard ContinuousClock.now < deadline, !limited || images.isEmpty else { throw Failure.capture }
+                    let index = Int(tick) - 1
+                    let scene: RenderSceneSnapshot
+                    if let initial = state.scenes.first {
+                        scene = try state.scenes[index].snapshot(tick: Int(tick), cut: change && tick == 4, initial: initial)
+                    } else {
+                        guard let point = ContinuityRoute.base.offset(by: state.positions[index]) else { throw Failure.capture }
+                        scene = try route.scene(Int(tick), position: point, origin: ContinuityRoute.base, cut: change && tick == 4)
+                    }
                     let pixels = try await route.draw(scene, display: preview, replay: scratch, probe: probe)
                     if probe?.capture == false {
                         guard pixels.isEmpty else { throw Failure.capture }

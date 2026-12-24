@@ -194,9 +194,18 @@ stores the pedestrian's horizontal position and sense, box X, objective
 flag, box Y/Z and resident sector ID under `ai`, `movement`, `objective`,
 `physics` and `streaming`. The single-sector window admits the corresponding
 mesh with a validated manifest and releases it on eviction or teardown.
-This checks synchronous residency. The renderer tracks the physical box
-translation against the standard replay backdrop. It does not render the
-pedestrian decision, streamed mesh change or objective flag.
+The gameplay view uses the articulated lab pedestrian, the full box pose
+and a beacon that changes from amber to green on completion. The synchronous
+CPU window selects one active sector. The GPU table holds both small meshes
+to keep capture timing independent of asset loading.
+
+Add `--verify-visuals` to an offscreen gameplay check to compare the same
+frame with one input changed. Require more than 100 changed pixels in the
+expected half of the image for each control. Restore each frame exactly.
+Hold box height at its initial value at tick 14 and X at tick 30. At tick
+60 freeze the pedestrian, swap the active tile material in place and
+reverse the beacon separately. For the beacon count green-to-amber pixels.
+These controls operate on lab textures and do not read the desktop.
 
 The combined report keeps its original ordering. For an image replay,
 `state` and `image` report the first difference in each stream independently.

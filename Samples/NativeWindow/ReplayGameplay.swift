@@ -9,6 +9,7 @@ struct ReplayRouteState {
     private enum Action: Sendable { case right, axis, launch }
     private enum Failure: Error { case invalidRoute }
     private(set) var checkpoints: [ReplayStateCheckpoint] = []
+    private(set) var scenes = [ReplayScene]()
     private(set) var positions: [SIMD3<Double>] = []
 
     static func gameplayTimeline(engineID: [UInt8], assetID: [UInt8]) throws -> ReplayTimeline {
@@ -80,7 +81,11 @@ struct ReplayRouteState {
                 .init(tick: tick, subsystem: "physics", value: Int64(bitPattern: physics)),
                 .init(tick: tick, subsystem: "streaming", value: Int64(active.manifest.sectorID))
             ])
-            positions.append(point)
+            guard let local = active.manifest.origin.relative(to: ContinuityRoute.base, maximumAxisOffsetMeters: 32)
+            else { throw Failure.invalidRoute }
+            scenes.append(.init(box: simulation.pose, pedestrian: simulation.pedestrianPosition,
+                walking: simulation.pedestrianWalking, yaw: simulation.pedestrianYaw,
+                sector: active.manifest.sectorID, origin: local, reached: reached))
         }
         try window.reconcile([]) { _ in throw Failure.invalidRoute }
         guard ledger.snapshot.liveLeaseCount == 0, window.residentCount == 0 else { throw Failure.invalidRoute }
