@@ -99,6 +99,12 @@ It checks GPU submissions retire and renderer owners release after closing. It
 reports Metal and process memory samples without treating them as an exact
 resource census or proof of sustained thermal stability.
 
+Both modes finish with one additional window outside the measured close cycles.
+It requests Quit twice through the delegate and intercepts the AppKit reply
+to keep XCTest alive. Admission must close immediately and exactly one approval
+must follow frame retirement within five seconds. This checks the delegate
+while the window is live. It does not test process exit or prove presentation.
+
 A visible close exposed an over-release in AppKit teardown. The street and
 snapshot hosts now keep ARC ownership of the window after close and release
 their strong references during session cleanup. The opt-in visible test

@@ -832,7 +832,8 @@ final class NativeStreetLifecycleTests: XCTestCase {
         var sampleAfterWarmup: MetalMemorySample?
         var finalSample: MetalMemorySample?
 
-        for index in 0..<(warmups + measured) {
+        for index in 0...(warmups + measured) {
+            let quitting = index == warmups + measured
             let title = "AEGIS lifecycle diagnostic \(index)"
             let host = Application(layout: .testStreet, title: title, presentation: nil,
                                    decoration: nil, pointLight: nil, startupDevice: device)
@@ -857,7 +858,7 @@ final class NativeStreetLifecycleTests: XCTestCase {
                     view.draw()
                 }
                 XCTAssertGreaterThan(tracker.metrics.submittedCount, before)
-                if sustained && index >= warmups {
+                if sustained && index >= warmups && !quitting {
                     let end = ContinuousClock.now + .seconds(5)
                     while ContinuousClock.now < end {
                         try await Task.sleep(for: .milliseconds(33))
@@ -866,13 +867,31 @@ final class NativeStreetLifecycleTests: XCTestCase {
                     XCTAssertGreaterThan(tracker.metrics.submittedCount - before, 30)
                 }
             }
-            // The close callback and explicit stop follow the public host lifecycle.
-            window.close()
-            host.stopSession()
+            // Exercise Quit on the last live window without terminating XCTest.
+            var replies: [Bool] = []
+            if quitting {
+                host.terminationReply = { approved in
+                    XCTAssertEqual(tracker.metrics.pendingCount, 0)
+                    XCTAssertEqual(tracker.metrics.submittedCount, tracker.metrics.retiredCount)
+                    replies.append(approved)
+                }
+                XCTAssertEqual(host.applicationShouldTerminate(app), .terminateLater)
+                XCTAssertEqual(host.applicationShouldTerminate(app), .terminateLater)
+                XCTAssertTrue(replies.isEmpty)
+                XCTAssertNil(tracker.reserve())
+            } else {
+                window.close()
+                host.stopSession()
+            }
             XCTAssertTrue(tracker.metrics.isClosed)
             let deadline = ContinuousClock.now + .seconds(5)
-            while (tracker.metrics.pendingCount > 0 || renderer != nil) && ContinuousClock.now < deadline {
+            while (tracker.metrics.pendingCount > 0 || renderer != nil || (quitting && replies.isEmpty))
+                && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
+            }
+            if quitting {
+                XCTAssertEqual(replies, [true])
+                XCTAssertEqual(host.applicationShouldTerminate(app), .terminateNow)
             }
             let result = tracker.metrics
             XCTAssertEqual(result.pendingCount, 0)
@@ -880,6 +899,7 @@ final class NativeStreetLifecycleTests: XCTestCase {
             XCTAssertEqual(result.failedCommitCount, 0)
             XCTAssertNil(renderer)
             XCTAssertFalse(window.isVisible)
+            if quitting { continue }
             if index >= warmups {
                 submitted += result.submittedCount
                 retired += result.retiredCount
