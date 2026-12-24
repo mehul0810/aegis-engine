@@ -150,7 +150,7 @@ class WorkflowPolicy:
             self.rejection(f"{key} must use a simple, single-line plain scalar")
 
     def events(self, key: str, value: str) -> None:
-        if key not in {"push", "pull_request"}:
+        if key != "pull_request":
             self.rejection(f"unsupported workflow event {key}")
         self.block_header(key, value)
 

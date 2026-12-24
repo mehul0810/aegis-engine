@@ -13,7 +13,6 @@ REVISION = "a" * 40
 INVENTORY = f"| `actions/checkout` | `{REVISION}` |"
 WORKFLOW = f"""name: Verify
 on:
-  push:
   pull_request:
 permissions:
   contents: read
@@ -51,6 +50,12 @@ class SecurityPolicyTests(unittest.TestCase):
         inventory = (root / "Documentation/security/quality-gates.md").read_text(encoding="utf-8")
         workflow = (root / ".github/workflows/verify.yml").read_bytes().decode("utf-8")
         self.assertGreaterEqual(self.validate(workflow, inventory), 1)
+
+    def test_only_pull_requests_trigger_verification(self):
+        for events in ("  push:", "  push:\n  pull_request:", "  pull_request:\n  push:",
+                       "  pull_request_target:", "  workflow_dispatch:"):
+            with self.subTest(events=events), self.assertRaisesRegex(SystemExit, "unsupported workflow event"):
+                self.validate(WORKFLOW.replace("  pull_request:", events))
 
     def test_named_and_direct_checkout_steps_and_comments(self):
         self.assertEqual(self.validate(), 1)
@@ -98,11 +103,10 @@ class SecurityPolicyTests(unittest.TestCase):
 
     def test_rejects_layouts_outside_the_supported_contract(self):
         cases = [
-            WORKFLOW.replace("on:\n  push:\n  pull_request:", "on: [push, pull_request]"),
+            WORKFLOW.replace("on:\n  pull_request:", "on: [pull_request]"),
             WORKFLOW.replace("permissions:", "'permissions':", 1),
             WORKFLOW.replace("  contents: read", "   contents: read"),
             WORKFLOW.replace("    timeout-minutes: 15", "    timeout-minutes: 15\n    timeout-minutes: 15"),
-            WORKFLOW.replace("  push:", "  workflow_dispatch:"),
             WORKFLOW.replace("    timeout-minutes: 15", "    strategy: {}"),
             WORKFLOW.replace("  verify:\n", "  verify: &job\n"),
             WORKFLOW.replace("      - run: python3 Scripts/test.py", "      - run: 'python3 Scripts/test.py'"),

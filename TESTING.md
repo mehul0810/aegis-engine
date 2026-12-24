@@ -1,8 +1,10 @@
 # Testing
 
-## Verification on pushes and pull requests
+## Pull request verification
 
-GitHub Actions runs one job on Ubuntu 24.04. Run the same checks locally
+GitHub Actions runs one Ubuntu 24.04 job when a pull request opens,
+reopens or receives new commits. A push alone does not start a run.
+Run the same checks locally
 with `bash Scripts/verify-portable.sh`. They require Python 3, Bash, Git
 and SwiftPM 6 for package manifest inspection. They cover repository and
 dependency policy, versioning, ownership, pins, qualification reports and

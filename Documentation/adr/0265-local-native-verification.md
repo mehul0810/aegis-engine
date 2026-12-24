@@ -13,8 +13,10 @@ policy, manifest inspection and portable regression fixtures can run on Linux.
 
 ## Decision
 
-Use one [Ubuntu job](../../.github/workflows/verify.yml) for pushes and
-pull requests. Restrict every job to the reviewed Ubuntu 24.04 image.
+Run one [Ubuntu job](../../.github/workflows/verify.yml) on pull requests
+only. Updating an open pull request no longer starts a second run on push.
+Direct pushes without a pull request rely on local verification.
+Restrict every job to the reviewed Ubuntu 24.04 image.
 Keep the existing checkout SHA, read-only permissions, disabled credential
 persistence and workflow syntax restrictions.
 
