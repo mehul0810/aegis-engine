@@ -1274,6 +1274,7 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
         rendered[frame_id] = {"elapsedSeconds": elapsed, "cpuMs": cpu, "gpuMs": gpu_time,
                               "internalPixelSha256": internal_sha, "outputPixelSha256": output_sha,
                               "internalTierId": row.get("internal_tier_id") if adaptive_capture else None,
+                              "transitionReason": reason if adaptive_capture else None,
                               "outputMode": row.get("output_mode") if adaptive_capture else output_mode,
                               "reconstructionMethod": row.get("reconstruction_method")
                                   if adaptive_capture else reconstruction_method,
@@ -1430,16 +1431,34 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
     tier_measurements: dict[str, Any] | None = None
     if adaptive_capture:
         tier_measurements = {}
+        usage = _required_object(frame_ledger["evidence"].get("tierUsage"), "tierUsage")
+        _require_keys(usage, {tier["id"] for tier in adaptive_policy["internalTiers"]}, "tierUsage")
         presented_fresh_frame_ids = presented_frame_set
         for tier in adaptive_policy["internalTiers"]:
             tier_id = tier["id"]
             tier_frames = [frame for frame in rendered.values() if frame["internalTierId"] == tier_id]
             tier_presented = [frame_id for frame_id in presented_fresh_frame_ids
                               if rendered[frame_id]["internalTierId"] == tier_id]
+            # Recompute from validated rows. The initial tier is not a transition.
+            label = f"tierUsage.{tier_id}"
+            reported = _required_object(usage[tier_id], label)
+            expected = {
+                "renderedFrames": len(tier_frames),
+                "distinctPresentedFrames": len(tier_presented),
+                "transitionsIntoTier": sum(frame["transitionReason"] is not None
+                                           and frame["transitionReason"] != "initial" for frame in tier_frames),
+            }
+            _require_keys(reported, set(expected) | {"presentedFreshFrameFPS"}, label)
+            for key, count in expected.items():
+                if _required_int(reported[key], f"{label}.{key}") != count:
+                    raise BundleError(f"{label}.{key} does not match frame ledger")
+            fps = len(tier_presented) / cadence_measurement_seconds
+            if _required_number(reported["presentedFreshFrameFPS"], f"{label}.presentedFreshFrameFPS") != fps:
+                raise BundleError(f"{label}.presentedFreshFrameFPS does not match frame ledger")
             tier_measurements[tier_id] = {
                 "renderedFrames": len(tier_frames),
                 "distinctPresentedFrames": len(tier_presented),
-                "freshPresentationFPSContribution": len(tier_presented) / cadence_measurement_seconds,
+                "freshPresentationFPSContribution": fps,
                 "timingMs": {
                     "renderCPU": _distribution([frame["cpuMs"] for frame in tier_frames]) if tier_frames else None,
                     "renderGPU": _distribution([frame["gpuMs"] for frame in tier_frames]) if tier_frames else None,

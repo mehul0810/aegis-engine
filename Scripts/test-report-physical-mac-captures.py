@@ -1792,6 +1792,25 @@ class PhysicalMacReportTests(unittest.TestCase):
             with self.assertRaisesRegex(reporter.MissingEvidenceError, "one post-completion visual sample"):
                 reporter.build_report(bundle)
 
+    def test_adaptive_report_reconciles_producer_tier_usage(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle)
+            path = bundle / "run-01/frame-ledger/producer-evidence.json"
+            evidence = json.loads(path.read_bytes())
+            tier = evidence["tierUsage"]["balanced_1920x1080"]
+            for field, invalid in (("renderedFrames", 2), ("distinctPresentedFrames", True),
+                                   ("presentedFreshFrameFPS", 60.0), ("transitionsIntoTier", 0)):
+                with self.subTest(field=field):
+                    original = tier[field]
+                    tier[field] = invalid
+                    path.write_text(json.dumps(evidence), encoding="utf-8")
+                    with self.assertRaisesRegex(reporter.BundleError, "tierUsage"):
+                        reporter.build_report(bundle)
+                    tier[field] = original
+            path.write_text(json.dumps(evidence), encoding="utf-8")
+            reporter.build_report(bundle)
+
     def test_adaptive_visual_sample_extent_is_bound_to_its_frame(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
             bundle = make_bundle(Path(directory))
