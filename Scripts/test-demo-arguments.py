@@ -629,7 +629,8 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual([(r["mode"], int(r["round"]), int(r["admitted"])) for r in data[107:]],
                              [("selected", i, selected) for i in range(15)])
             if scene == "stack":
-                self.assertIn(f"ceiling 4/0/4, selected {selected}, zero leases", result.stderr)
+                self.assertIn(f"Shared physics: 220 ticks, 4 sector loads, ceiling 4/0/4, selected {selected}, zero leases", result.stderr)
+        self.assertIn("Shared character physics: 220 ticks, 4 sector loads, ceiling 4/0/4, selected 4, zero leases", result.stderr)
 
     def test_snapshot_interaction_vehicle_restart(self):
         with tempfile.TemporaryDirectory() as directory:

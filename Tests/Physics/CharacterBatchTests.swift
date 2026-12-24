@@ -10,6 +10,54 @@ final class CharacterBatchTests: XCTestCase {
         PhysicsCharacterInput(character: actor, horizontalVelocity: [speed, 0, 0], headingRadians: 1)
     }
 
+    func testCombinedGrantsRefuseBeforeMovementAndRetryOnce() throws {
+        let grant = PhysicsWorld.characterStepScratchBoundBytes
+        for batch in [false, true] {
+            func run(retrying: Bool) throws -> [PhysicsCharacterState] {
+                let world = try PhysicsWorld(maxBodies: 2, scheduling: retrying
+                    ? .adaptive(maxWorkers: 2, minimumActiveBodies: 1) : .serial)
+                try world.enableContactEvents()
+                _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [5, 0.5, 5], motion: .stationary)
+                let ball = try world.createSphere(position: [0, 0.49, 3], radius: 0.5, motion: .dynamic)
+                let first = try actor(world, x: -1), second = try actor(world, x: 1)
+                func states() throws -> [PhysicsCharacterState] {
+                    try [world.characterState(of: first), world.characterState(of: second)]
+                }
+                func advance(_ limit: Int, _ bytes: Int) throws -> Int {
+                    if batch {
+                        return try world.step(seconds: 1 / 60, moving: [input(second, -1), input(first, 1)],
+                                              sharedWorkerLimit: limit, scratchBudgetBytes: bytes)
+                    }
+                    return try world.step(seconds: 1 / 60, moving: first, horizontalVelocity: [1, 0, 0],
+                                          headingRadians: 1, sharedWorkerLimit: limit, scratchBudgetBytes: bytes)
+                }
+                let initial = try states()
+                let original = try world.transform(of: ball)
+                if retrying {
+                    for (limit, bytes, error) in [(-1, grant, PhysicsError.invalidInput),
+                                                  (0, -1, .invalidInput), (2, grant - 1, .capacityReached)] {
+                        XCTAssertThrowsError(try advance(limit, bytes)) { XCTAssertEqual($0 as? PhysicsError, error) }
+                        XCTAssertEqual(try states(), initial)
+                        XCTAssertEqual(try world.transform(of: ball), original)
+                        XCTAssertEqual(world.peakScratchBytes, 0)
+                        XCTAssertTrue(try world.drainContactEvents().events.isEmpty)
+                    }
+                }
+                var result = [PhysicsCharacterState]()
+                for (index, limit) in [0, Int.max, 0].enumerated() {
+                    let admitted = try advance(limit, grant)
+                    XCTAssertEqual(admitted, world.lastStepWorkerCount)
+                    XCTAssertLessThanOrEqual(admitted, retrying ? min(limit, 2) : 0)
+                    XCTAssertEqual(try world.drainContactEvents().events.map(\.step), [UInt64(index + 1)])
+                    result += try states()
+                }
+                XCTAssertNotEqual(result[0], initial[0])
+                return result
+            }
+            XCTAssertEqual(try run(retrying: true), try run(retrying: false))
+        }
+    }
+
     func testReversedInputsMatchCreationOrderAndSingleRigidStep() throws {
         func replay(batch: Bool) throws -> [PhysicsCharacterState] {
             let world = try PhysicsWorld(maxBodies: 2)
