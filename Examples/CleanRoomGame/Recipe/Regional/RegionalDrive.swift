@@ -33,12 +33,6 @@ enum RegionalDrive {
         var gait: CourierMotion.Gait? = nil
     }
 
-    static func validSlot(_ name: String) -> Bool {
-        (1...48).contains(name.utf8.count) && name.utf8.allSatisfy {
-            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
-        }
-    }
-
     static func boundary() throws -> Int {
         guard let url = Bundle.module.url(forResource: "handoff", withExtension: "txt")
         else { throw Failure.resources }
@@ -263,6 +257,10 @@ enum RegionalDrive {
     @MainActor static func main() {
         do {
             let args = Array(CommandLine.arguments.dropFirst())
+            #if AUTHORED_VEHICLE
+            let vehicle = try authoredVehicle.get()
+            if args == ["--inspect-vehicle"] { try vehicle.inspect(); return }
+            #endif
             if args == ["--play"] { try play(); return }
             if args.count == 2 && args[0] == "--play-resume" { try play(resuming: args[1]); return }
             if args.count == 3 && args[0] == "--play-save" { try play(resuming: args[1], saving: args[2]); return }

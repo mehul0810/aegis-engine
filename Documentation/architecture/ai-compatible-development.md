@@ -10,7 +10,7 @@ AEGIS is a repository that AI coding tools can inspect and change directly. The 
 
 - [`AGENTS.md`](../../AGENTS.md) is the canonical engineering instruction file. Tool-specific shims should stay small and point to it.
 - [The capability index](../development/capability-index.json) is the machine-readable inventory of implemented, partial, research-only, missing, and unverified capabilities. Each entry links to repo evidence and names its limits.
-- SwiftPM is the build system. Current entry points are `swift test`, `swift build -c release`, `swift run -c release aegis-demo`, and `swift run -c release aegis-benchmark` with the arguments documented in [`README.md`](../../README.md). There is no unified `aegis` CLI or general game-scaffolding command. [`create-clean-room-game.py`](../../Scripts/create-clean-room-game.py) generates one bounded, headless driving recipe; it can use the checked-in exact pin or an explicitly supplied full AEGIS commit SHA.
+- SwiftPM is the build system. Current entry points are `swift test`, `swift build -c release`, `swift run -c release aegis-demo`, and `swift run -c release aegis-benchmark` with the arguments documented in [`README.md`](../../README.md). There is no unified `aegis` CLI or general game-scaffolding command. [`create-clean-room-game.py`](../../Scripts/create-clean-room-game.py) generates two versions of one driving recipe. Both accept the checked-in exact pin or an explicitly supplied full AEGIS commit SHA.
 - Keep consumer game rules and private content in the game repository. Integrate an exact reviewed AEGIS revision rather than tracking a moving branch.
 - [`Examples/CleanRoomGame`](../../Examples/CleanRoomGame/README.md) is a headless external-package check pinned to one exact AEGIS revision. CI verifies SwiftPM's parsed remote pin, runs with the lockfile enforced, and separately builds the route against the candidate checkout. The candidate package also compiles a separate [`SceneDocumentConsumer`](../../Examples/SceneDocumentConsumer/scene-v1.json) that loads versioned JSON, resolves game-owned IDs through `AegisAssets`, creates `SceneSnapshotRenderer`, submits the selected view, and checks same-frame pixels when Metal is available. These are experimental contracts, not a stable general game SDK or graphics-quality result.
 
@@ -47,7 +47,10 @@ generate the project, launch the drive and verify a changed destination.
 The authoring tool, template, controls and dependencies are trusted inputs.
 Version 1 selects a marker position. Version 2 also selects a regional
 handoff position and supports inspection, checkpointing, fresh-process
-resume and durable completion on the same fixed-input drive. Neither version accepts source code.
+resume and durable completion on the same fixed-input drive. An optional
+[vehicle digest](../development/clean-room-recipe.md#replace-the-regional-vehicle)
+binds a local cooked mesh without changing the route or checkpoint format.
+Neither version accepts source code.
 The [local packaging command](../development/clean-room-recipe.md#package-a-generated-game-locally)
 verifies a pristine project, rebuilds its trusted inputs, and tests the
 relocated executable headlessly after removing the build tree. Version 2

@@ -1,0 +1,60 @@
+import AegisAssets
+import AegisCore
+import AegisMetal
+import CryptoKit
+import Darwin
+import Foundation
+
+extension RegionalDrive {
+    // One immutable CPU mesh for this process. Each renderer owns its own upload.
+    static let authoredVehicle: Result<Vehicle, Failure> = {
+        do { return .success(try Vehicle()) }
+        catch { return .failure(.resources) }
+    }()
+
+    struct Vehicle: Sendable {
+        static let digest = "@VEHICLE_SHA256@"
+        let mesh: SceneMesh
+        let sourceBytes: Int
+
+        init() throws {
+            guard let root = Bundle.module.resourceURL else { throw Failure.resources }
+            let fd = open(root.appendingPathComponent("vehicle.mesh").path,
+                          O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { throw Failure.resources }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? file.close() }
+            var info = stat()
+            let limit = 768 * 1024
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_size > 0, info.st_size <= limit,
+                  let data = try file.read(upToCount: limit + 1), data.count == info.st_size,
+                  SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == Self.digest
+            else { throw Failure.resources }
+            let model = try StaticMeshPack.decode(data)
+            // This route uses a fixed collision proxy. Cosmetic edits cannot enlarge it.
+            guard model.logicalByteCount <= 2 * 1024 * 1024, model.vertices.allSatisfy({
+                let p = $0.position
+                return (-0.05...2.5).contains(p.y) && p.x * p.x + p.z * p.z <= 2.35 * 2.35
+            }) else { throw Failure.resources }
+            mesh = model
+            sourceBytes = data.count
+        }
+
+        func inspect() throws {
+            let (table, _) = try RegionalDrive.actorSetup(slots: 1)
+            struct Report: Encodable {
+                let sha256: String
+                let sourceBytes, logicalBytes, tableBytes, tableBudgetBytes: Int
+                let vertices, triangles, materials, submeshes: Int
+            }
+            let report = Report(sha256: Self.digest, sourceBytes: sourceBytes, logicalBytes: mesh.logicalByteCount,
+                                tableBytes: table.estimatedLogicalBytes, tableBudgetBytes: table.logicalByteBudget,
+                                vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
+                                materials: mesh.materials.count, submeshes: mesh.submeshes.count)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+        }
+    }
+}

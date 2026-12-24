@@ -9,8 +9,13 @@ extension RegionalDrive {
         let car = SceneMeshResourceTable.Handle(rawValue: 1)
         let person = SceneMeshResourceTable.Handle(rawValue: 2)
         let binding = try courier()
-        guard let table = try SceneMeshResourceTable([
-            .init(handle: car, mesh: coupe()), .init(handle: person, mesh: binding.mesh)
+        #if AUTHORED_VEHICLE
+        let vehicle = try authoredVehicle.get().mesh
+        #else
+        let vehicle = try coupe()
+        #endif
+        guard let table = SceneMeshResourceTable([
+            .init(handle: car, mesh: vehicle), .init(handle: person, mesh: binding.mesh)
         ], shareMaterialPipelines: true)?.bindingStreetActors(vehicle: car, pedestrian: person)
         else { throw Failure.resources }
         return (table, StreetMeshSkin(handle: person, binding: binding, framesInFlight: slots, budgetBytes: 1024 * 1024))

@@ -79,6 +79,23 @@ def smoke(executable, spec, cwd):
 STAGES = ("approach", "driving", "handoff", "delivered")
 
 
+def inspect_vehicle(executable, cwd, digest):
+    raw = run_phase("vehicle registration", [executable, "--inspect-vehicle"], cwd=cwd,
+                    env={"PATH": os.defpath}, timeout=5, capture_stdout=True, max_stdout_bytes=4096)
+    limits = {"sourceBytes": 768 * 1024, "logicalBytes": 2 * 1024 * 1024,
+              "tableBytes": 8 * 1024 * 1024, "tableBudgetBytes": 8 * 1024 * 1024,
+              "vertices": 4096, "triangles": 4096, "materials": 16, "submeshes": 64}
+    try:
+        report = json.loads(raw, object_pairs_hook=unique_fields)
+        require(type(report) is dict and report.keys() == limits.keys() | {"sha256"}
+                and report["sha256"] == digest and report["tableBytes"] <= report["tableBudgetBytes"]
+                and all(type(report[key]) is int and 0 < report[key] <= limit for key, limit in limits.items()),
+                "invalid_vehicle_report")
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("package.invalid_vehicle_report") from None
+    return report
+
+
 def validate_render_report(raw, control):
     """Check the packaged consumer's fixed route, reset and stride contract."""
     require(len(raw) <= 4096, "oversized_render_report")
@@ -163,6 +180,8 @@ def package(project, output, spec, receipt, *, with_previews=False):
     bundle = ("RegionalDrive" if regional else "AuthoredDrive") + "_CleanRoomGame.bundle"
     bundles = (bundle, ASSETS, METAL) if regional else (bundle, ASSETS)
     names = ["scene.json", "mesh-9.json"] + (["handoff.txt"] if regional else [])
+    if "vehicleSHA256" in spec:
+        names.append("vehicle.mesh")
     expected = dict(ASSET_FILES)
     for name in names:
         expected[f"{bundle}/{name}"] = receipt["filesSHA256"][f"Sources/{PRODUCT}/{name}"]
@@ -213,6 +232,8 @@ def package(project, output, spec, receipt, *, with_previews=False):
         with tempfile.TemporaryDirectory(dir=output.parent) as runtime:
             result = smoke(executable.resolve(), spec, runtime)
             extra = {}
+            if "vehicleSHA256" in spec:
+                extra["vehicle"] = inspect_vehicle(executable.resolve(), runtime, spec["vehicleSHA256"])
             if with_previews:
                 extra["previews"] = capture_previews(executable.resolve(), runtime, output / "previews", result)
         return {"schemaVersion": 1, "scope": "local_headless_app",

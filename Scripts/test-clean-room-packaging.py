@@ -100,6 +100,26 @@ def render_check(binary, cwd, control, previews):
     print(json.dumps({"offscreenPixelsSHA256": hashes, "strideCheck": gait}))
 
 
+def check_vehicle_package(app, output, receipt, regional):
+    [mesh] = (app / "Contents/Resources").rglob("vehicle.mesh")
+    original = mesh.read_bytes()
+    report = regional("--inspect-vehicle")
+    check(report == receipt["vehicle"] and report["sha256"] == hashlib.sha256(original).hexdigest()
+          and report["sourceBytes"] == len(original) and report["vertices"] == 3
+          and report["triangles"] == 1, "Incorrect packaged vehicle inventory")
+    # Substitute a different, still valid mesh. Parsing alone must not authorize a save.
+    other = json.loads(original)
+    other["linearColor"] = [1, 0, 0]
+    mesh.write_bytes(json.dumps(other).encode())
+    denied = subprocess.run([app / "Contents/MacOS/CleanRoomGame", "--save", "Denied"],
+                            cwd=output, env={"PATH": os.defpath}, timeout=5, capture_output=True)
+    check(denied.returncode == 1 and not denied.stdout
+          and json.loads(denied.stderr) == {"status": "failed", "code": "resources"}
+          and not (output / "Denied").exists(), "Changed vehicle reached save creation")
+    mesh.write_bytes(original)
+    check(regional("--inspect-vehicle") == report, "Vehicle restoration failed")
+
+
 def exercise(root, cli, spec, require_metal, engine_revision=None):
     def invoke(*args, error=None):
         command = [sys.executable, "-B", CREATE, "Project", "--scene-cli", cli,
@@ -169,6 +189,11 @@ def exercise(root, cli, spec, require_metal, engine_revision=None):
             result = subprocess.run([binary, *args], cwd=output, env={"PATH": os.defpath},
                                     timeout=5, capture_output=True, check=True)
             return json.loads(result.stdout)
+        if "vehicleSHA256" in spec:
+            check_vehicle_package(moved, output, receipt, regional)
+            subprocess.run(verify, check=True, timeout=10)
+        else:
+            check("vehicle" not in receipt, "Default vehicle unexpectedly changed")
         saved = regional("--save", "Trip")
         slot = output / "Trip"
         before = {path.name: path.read_bytes() for path in slot.iterdir()}
@@ -246,9 +271,17 @@ if __name__ == "__main__":
     parser.add_argument("scene_cli", type=Path)
     parser.add_argument("--require-metal", action="store_true")
     parser.add_argument("--regional-revision", help="Run the regional package checks alone at this reviewed SHA")
+    parser.add_argument("--vehicle-fixture", action="store_true",
+                        help="Run the regional package checks with a diagnostic mesh and a substitution test")
     args = parser.parse_args()
     regional = dict(schemaVersion=2, goalZMeters=-20, handoffZMeters=-4)
-    recipes = [regional] if args.regional_revision is not None else [dict(schemaVersion=1, goalZMeters=-12), regional]
+    recipes = [regional]
+    if not args.vehicle_fixture and args.regional_revision is None:
+        recipes.insert(0, dict(schemaVersion=1, goalZMeters=-12))
     for recipe in recipes:
         with tempfile.TemporaryDirectory(prefix="AEGIS package ", dir="/private/tmp") as work:
+            if args.vehicle_fixture:
+                data = (CREATE.parents[1] / "Examples/SceneDocumentConsumer/mesh-9.json").read_bytes()
+                (Path(work) / "vehicle.mesh").write_bytes(data)
+                recipe["vehicleSHA256"] = hashlib.sha256(data).hexdigest()
             exercise(Path(work), args.scene_cli.resolve(), recipe, args.require_metal, args.regional_revision)

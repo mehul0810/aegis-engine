@@ -370,6 +370,50 @@ def regional_route(root, cli, generate):
                       "scope": report["scope"], "routeCombinations": 70, "status": "passed", "result": full}))
 
 
+def check_vehicle(root, generate, regional_brief):
+    path = root / "vehicle.mesh"
+    spec = json.loads(regional_brief)
+    def brief(data):
+        return json.dumps(dict(spec, vehicleSHA256=hashlib.sha256(data).hexdigest()))
+
+    # Exceed the normal 16 KiB template bound on this resource alone.
+    data = (CREATE.parents[1] / "Examples/SceneDocumentConsumer/mesh-9.json").read_bytes() + b" " * 16384
+    for bad in (False, None, "a" * 63, "A" * 64, "../vehicle.mesh"):
+        generate("Custom", json.dumps(dict(spec, vehicleSHA256=bad)), "recipe.vehicleSHA256")
+    generate("Custom", json.dumps(dict(schemaVersion=1, goalZMeters=-20, vehicleSHA256="a"*64)), "recipe.")
+    rejected = "vehicle.expected_single_regular_file"
+    generate("Custom", brief(data), rejected)
+    source = root / "Unrelated"
+    source.write_bytes(data)
+    path.symlink_to(source)
+    generate("Custom", brief(data), rejected)
+    path.unlink()
+    os.link(source, path)
+    generate("Custom", brief(data), rejected)
+    path.unlink()
+    os.mkfifo(path)
+    generate("Custom", brief(data), rejected)
+    path.unlink()
+    require(source.read_bytes() == data, "External input changed")
+    path.write_bytes(b"x" * (768 * 1024 + 1))
+    generate("Custom", brief(data), rejected)
+    path.write_bytes(b"{}")
+    generate("Custom", brief(data), "vehicle.sha256_mismatch")
+    generate("Custom", brief(b"{}"), "vehicle.invalid_pack")
+    require(not (root / "Custom").exists(), "Invalid vehicle published a project")
+    path.write_bytes(data)
+    created = generate("Custom", brief(data))
+    require(created == generate("CustomAgain", brief(data)), "Vehicle generation drifted")
+    require(created["filesSHA256"]["Sources/CleanRoomGame/vehicle.mesh"] == hashlib.sha256(data).hexdigest(),
+            "Wrong vehicle inventory")
+    copy = root / "Custom/Sources/CleanRoomGame/vehicle.mesh"
+    copy.write_bytes(data[:-1])
+    generate("Custom", brief(data), "verification.changed_file", verify=True)
+    copy.write_bytes(data)
+    require(generate("Custom", brief(data), verify=True) == dict(created, status="verified"),
+            "Vehicle verification did not recover")
+
+
 def run(root, cli):
     check_template_lock(root)
     check_template_lock(root, regional=True)
@@ -410,6 +454,7 @@ def run(root, cli):
                  engine_revision=revision)
     require(not (root / "InvalidRevision").exists(), "Invalid engine revision created a project")
     regional_brief = (BRIEF.parent / "Regional/drive.json").read_text()
+    check_vehicle(root, generate, regional_brief)
     regional_current = generate("RegionalCurrent", regional_brief, engine_revision=current_revision)
     require(regional_current["pins"]["aegis-engine"] == current_revision
             and generate("RegionalCurrent", regional_brief, verify=True,

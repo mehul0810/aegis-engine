@@ -88,8 +88,9 @@ a local or uncommitted source tree is not included by the generated package.
 ## Save and resume a regional delivery
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
-same goal range and 512-byte limit. Both versions reject extra or duplicate
-keys. Version 2 pins AEGIS to `d554379039a222f4429949230b4bb9e9de28da8e`
+same goal range and 512-byte limit. It also accepts an optional
+[`vehicleSHA256`](#replace-the-regional-vehicle). Both versions reject unknown
+or duplicate keys. Version 2 pins AEGIS to `d554379039a222f4429949230b4bb9e9de28da8e`
 with the same Jolt revision as version 1. From the engine root run
 
 ```sh
@@ -291,6 +292,62 @@ a scene result, and reuse the slot after completion. While driving use
 the ordinary scene encoder. The same deformed vertices feed directional
 shadows and colour. This path does not produce skinned motion history.
 
+### Replace the regional vehicle
+
+To replace the coupe without editing Swift, cook one original or licensed
+rigid vehicle with the [static mesh compiler](static-mesh.md). Keep its
+source and rights record in the game. Use metres, +Y up, −Z forward and a
+ground-centred pivot. The route keeps its original collision proxy,
+controls and checkpoints. The mesh changes appearance only.
+
+From the engine root, set `VEHICLE_GLTF` to the absolute path of the input
+in the supported glTF subset. The following example requires Metal for the
+four offscreen previews.
+
+```sh
+(
+set -eu
+engine="$PWD"
+swift build -c release -j 2 --product aegis-scene
+swift build -c release -j 2 --product aegis-benchmark
+bin="$(swift build -c release --show-bin-path)"
+cd "$(mktemp -d)"
+"$bin/aegis-benchmark" --compile-static-gltf "$VEHICLE_GLTF" vehicle.mesh
+digest="$(shasum -a 256 vehicle.mesh | cut -d ' ' -f 1)"
+spec="$(printf '{"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4,"vehicleSHA256":"%s"}' "$digest")"
+generate_van_project() {
+    python3 -B "$engine/Scripts/create-clean-room-game.py" Van --recipe "$spec" \
+        --scene-cli "$bin/aegis-scene" --engine-revision e7cfbecc15c0f1d88ca3f868956a3fe30dfd57e8 "$@"
+}
+generate_van_project
+generate_van_project --verify
+generate_van_project --package Review --with-previews
+game="$PWD/Review/CleanRoomGame.app/Contents/MacOS/CleanRoomGame"
+"$game" --inspect-vehicle
+"$game" --save Trip
+"$game" --resume Trip
+echo "$PWD/Review"
+)
+```
+
+Keep the same regular, single-link `vehicle.mesh` in the working directory
+for generation, verification and packaging. The brief accepts only its
+64-character lowercase SHA-256. The generator checks 1–786,432 bytes,
+the digest and the decoded mesh through `aegis-scene validate` using
+`Van/vehicle-scene.json` and mesh ID 10. The separate goal keeps ID 9.
+The vehicle may use up to 2 MiB of logical mesh data. The pack format's
+own vertex, material and index limits also apply.
+
+`--verify` checks reproducibility. The generated executable checks fit on
+every launch, including before it creates a save. Each vertex must be within
+2.35 m of the Y axis and between −0.05 and 2.5 m high. `--inspect-vehicle`
+checks registration with the courier under an 8 MiB logical table budget.
+Packaging requires this check and records the digest, counts and logical
+sizes in `receipt.json` under `vehicle`. These counts exclude GPU allocations.
+If launch reports `resources`, check the mesh dimensions and digest, then
+recook and regenerate in a new directory. A missing or changed required
+resource fails closed. Omitting the field from a fresh brief keeps the coupe.
+
 ### Inspect the four stages and two stride samples
 
 To inspect the same four stages without opening a window, use a fresh
@@ -382,6 +439,9 @@ source project and any real saves.
 ## Verify before the first build
 
 Run `--verify` with the original recipe, trusted checkout and scene CLI.
+Keep the generator revision alongside the engine pin. For projects from
+older templates, use their original generator or regenerate in a fresh
+directory before comparing them.
 The generator stages a fresh copy in the trusted parent directory and
 compares every file, including the manifest, lock and receipt. It does
 not run SwiftPM or execute files from the project. Success returns
@@ -562,6 +622,9 @@ PNG output after the second move. Default packaging verifies the pinned
 shader set without requiring GPU access.
 To repeat the regional checks alone with the newer reviewed shader set,
 append `--regional-revision e7cfbecc15c0f1d88ca3f868956a3fe30dfd57e8`.
+Use `--vehicle-fixture` for a separate regional run that registers a
+diagnostic triangle, rejects a substituted pack before saving and verifies
+recovery after restoration.
 
 Native presentation, general game generation, packaged distribution, independent
 agent qualification and production hardware tiers remain open.

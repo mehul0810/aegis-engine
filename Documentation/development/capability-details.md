@@ -156,7 +156,7 @@ Only the short CPU history strip feeds the snapshot output. The registered-mesh 
 
 Repository instructions support direct coding-agent work with shell, SwiftPM and Git. A pinned scene sample and candidate fixture demonstrate bounded programmatic consumer paths. The headless scene tool validates static instance edits and undo with catalog material variants. The macOS recipe generator uses that CLI to populate a standalone SwiftPM package with exact engine and physics pins. A validated scene marker changes a headless driving objective and its arrival tick. The regression checks reproducibility, refusal to overwrite and recovery from corrupted content.
 
-Only one engine-owned driving example and one integer objective are supported. It requires a trusted checkout and scene tool. Visible play, arbitrary game generation, distribution and independent-agent production qualification remain open.
+The [driving recipe](clean-room-recipe.md) supports one engine-owned route with a configurable goal. Its regional version adds a handoff, save and resume, an optional hash-bound rigid vehicle, keyboard play and offscreen previews. The generator requires a trusted checkout and scene tool. Visible presentation, arbitrary game generation, distribution and independent-agent production qualification remain open.
 
 ## hardware_adaptive_quality
 

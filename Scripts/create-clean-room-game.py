@@ -29,6 +29,8 @@ RECIPE_LOCK_SHA256 = "e10369959d80708c30ea233e323aebca41bb7f329d42b0a041de03457b
 REGIONAL_LOCK_SHA256 = "f71b4d0010549c8e5b857cbcd565c757d74cfa8070ff4b0edb747996829060ca"
 ENGINE_REVISION = re.compile(r"[a-f0-9]{40}", re.ASCII)
 JOLT_REVISION = "31563d34c249147beadee0eb61994dc3b65b57bf"
+VEHICLE = SOURCES / "vehicle.mesh"
+VEHICLE_BYTES = 768 * 1024
 
 
 def recipe(raw):
@@ -44,6 +46,11 @@ def recipe(raw):
     version = spec.get("schemaVersion") if isinstance(spec, dict) else None
     keys = {"schemaVersion", "goalZMeters"}
     if type(version) is int and version == 2:
+        if "vehicleSHA256" in spec:
+            digest = spec["vehicleSHA256"]
+            if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+                raise ValueError("recipe.vehicleSHA256_expected_lowercase_hex")
+            keys.add("vehicleSHA256")
         if spec.keys() != keys | {"handoffZMeters"}:
             raise ValueError("recipe.expected_schemaVersion_2_goalZMeters_and_handoffZMeters")
     elif type(version) is not int or version != 1 or spec.keys() != keys:
@@ -59,11 +66,11 @@ def json_bytes(value):
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def read_file(path, maximum=16384, *, directory=None):
+def read_file(path, maximum=16384, *, directory=None, single_link=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or (directory is not None and info.st_nlink != 1):
+        if not stat.S_ISREG(info.st_mode) or ((directory is not None or single_link) and info.st_nlink != 1):
             raise ValueError("template.expected_regular_file" if directory is None
                              else "verification.unreadable_or_unsafe_entry")
         data = source.read(maximum + 1)
@@ -115,11 +122,15 @@ def checked_pins(root, *, regional=False, expected_engine_revision=None):
     raise ValueError("template.invalid_resolved_pins")
 
 
-def retarget_engine_revision(root, revision, *, regional=False):
+def configure_package(root, revision, *, regional, vehicle):
+    # Validate the checked-in template before creating a derived lockfile.
+    pins = checked_pins(root, regional=regional)
+    if revision is None and not vehicle:
+        return pins
+    if revision is None:
+        revision = pins["aegis-engine"]
     if ENGINE_REVISION.fullmatch(revision) is None:
         raise ValueError("engine_revision.expected_full_lowercase_sha")
-    # Validate the checked-in template before creating a derived lockfile.
-    checked_pins(root, regional=regional)
     manifest_path = root / "Package.swift"
     manifest = read_file(manifest_path)
     updated, count = re.subn(rb'(revision: ")[a-f0-9]{40}(")',
@@ -127,6 +138,12 @@ def retarget_engine_revision(root, revision, *, regional=False):
                              manifest)
     if count != 1:
         raise ValueError("template.expected_single_engine_pin")
+    if vehicle:
+        anchor = b'.copy("handoff.txt")]'
+        if updated.count(anchor) != 1:
+            raise ValueError("template.expected_regional_resources")
+        updated = updated.replace(anchor, b'.copy("handoff.txt"), .copy("vehicle.mesh")],\n'
+                                          b'            swiftSettings: [.define("AUTHORED_VEHICLE")]')
     lock_path = root / "Package.resolved"
     lock = json.loads(read_file(lock_path))
     for pin in lock["pins"]:
@@ -139,6 +156,45 @@ def retarget_engine_revision(root, revision, *, regional=False):
     manifest_path.write_bytes(updated)
     lock_path.write_bytes((json.dumps(lock, indent=2) + "\n").encode("utf-8"))
     return checked_pins(root, regional=regional, expected_engine_revision=revision)
+
+
+def stage_vehicle(root, digest, cli, base):
+    # Use one fixed leaf and a single read. Validate the exact bytes that ship.
+    try:
+        data = read_file(VEHICLE.name, VEHICLE_BYTES, single_link=True)
+    except (OSError, ValueError):
+        raise ValueError("vehicle.expected_single_regular_file_1_to_786432_bytes") from None
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != digest:
+        raise ValueError("vehicle.sha256_mismatch")
+    (root / VEHICLE).write_bytes(data)
+    scene = json.loads(base)
+    scene["instances"][0].update(meshIdentifier=10, positionMeters=[ORIGIN, 0, ORIGIN - 6])
+    scene_path = root / "vehicle-scene.json"
+    scene_path.write_bytes(json_bytes(scene))
+    try:
+        raw = run_phase("vehicle validation", [cli, "validate", scene_path, "--assets", root / "assets.json",
+                        "--format", "json"], timeout=5, capture_stdout=True, max_stdout_bytes=4096,
+                        stdin_target=subprocess.DEVNULL, stderr_target=subprocess.DEVNULL, quiet=True)
+        report = json.loads(raw)
+        assets = report["assets"]
+        if not (report["status"] == "valid" and report["command"] == "validate"
+                and isinstance(assets, list) and len(assets) == 1
+                and type(assets[0]["identifier"]) is int and assets[0]["identifier"] == 10
+                and type(report["sourceByteCount"]) is int and report["sourceByteCount"] == len(data)
+                and type(report["logicalByteCount"]) is int and 0 < report["logicalByteCount"] <= 2 * 1024 * 1024):
+            raise ValueError
+    except (PhaseError, ValueError, KeyError, TypeError, RecursionError):
+        raise ValueError("vehicle.invalid_pack_or_logical_budget") from None
+    # The only substitution is the locally computed fixed-width hexadecimal hash.
+    loader = read_file(TEMPLATE / "Regional/Vehicle.swift.in")
+    if loader.count(b"@VEHICLE_SHA256@") != 1:
+        raise ValueError("template.expected_vehicle_digest")
+    (root / SOURCES / "Vehicle.swift").write_bytes(loader.replace(b"@VEHICLE_SHA256@", actual.encode("ascii")))
+
+
+def project_limit(relative):
+    return VEHICLE_BYTES if relative == VEHICLE else 16384
 
 
 def publish(staged, name):
@@ -165,8 +221,10 @@ def verify_project(name, staged):
                         raise ValueError("verification.unexpected_entry")
                     if source.is_dir():
                         compare(fd, entry.name, source)
-                    elif read_file(entry.name, directory=fd) != read_file(source):
-                        raise ValueError("verification.changed_file")
+                    else:
+                        limit = project_limit(source.relative_to(staged))
+                        if read_file(entry.name, limit, directory=fd) != read_file(source, limit):
+                            raise ValueError("verification.changed_file")
             if remaining:
                 raise ValueError("verification.missing_entry")
         finally:
@@ -203,10 +261,15 @@ def create(name, spec, cli, *, verify=False, package_output=None, with_previews=
         manifest = {"schemaVersion": 1, "assets": [
             {"meshIdentifier": 9, "path": str(SOURCES / "mesh-9.json")}
         ]}
+        vehicle = "vehicleSHA256" in spec
+        if vehicle:
+            manifest["assets"].append({"meshIdentifier": 10, "path": str(VEHICLE)})
         (root / "assets.json").write_bytes(json_bytes(manifest))
         (root / "drive.json").write_bytes(json_bytes(spec))
         (sources / "mesh-9.json").write_bytes(read_file(SCENE / "mesh-9.json", 4096))
         base = read_file(SCENE / "scene-v1.json", 4096)
+        if vehicle:
+            stage_vehicle(root, spec["vehicleSHA256"], cli, base)
         (parent / "base.json").write_bytes(base)
         position = [ORIGIN, 0, ORIGIN + spec["goalZMeters"]]
         # edit-v1 validates the catalog and both the source and resulting snapshot.
@@ -240,10 +303,12 @@ def create(name, spec, cli, *, verify=False, package_output=None, with_previews=
         (sources / "RouteGoal.swift").write_bytes(read_file(TEMPLATE / "RouteGoal.swift"))
         for leaf in ("Package.swift", "Package.resolved"):
             (root / leaf).write_bytes(read_file(template / (leaf + ".in")))
-        pins = (retarget_engine_revision(root, engine_revision, regional=regional)
-                if engine_revision is not None else checked_pins(root, regional=regional))
-        hashes = {str(file.relative_to(root)): hashlib.sha256(read_file(file)).hexdigest()
-                  for file in root.rglob("*") if file.is_file()}
+        pins = configure_package(root, engine_revision, regional=regional, vehicle=vehicle)
+        hashes = {}
+        for file in root.rglob("*"):
+            if file.is_file():
+                relative = file.relative_to(root)
+                hashes[str(relative)] = hashlib.sha256(read_file(file, project_limit(relative))).hexdigest()
         receipt = {"schemaVersion": 1, "scope": "engine_owned_regional_drive" if regional else "engine_owned_headless_drive",
                    "pins": pins, "filesSHA256": hashes}
         (root / "provenance.json").write_bytes(json_bytes(receipt))
@@ -265,7 +330,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", help="New project name in this directory, e.g. Drive")
     parser.add_argument("--recipe", required=True, help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20} '
-                        'or {"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4} for save/resume')
+                        'or {"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4} for save/resume. '
+                        'Optional v2 vehicleSHA256 binds vehicle.mesh in the current directory.')
     parser.add_argument("--scene-cli", type=Path, required=True, help="Trusted built aegis-scene executable")
     parser.add_argument(
         "--engine-revision",
