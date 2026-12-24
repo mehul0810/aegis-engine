@@ -335,6 +335,37 @@ final class WorldStatePageTests: XCTestCase {
         }
     }
 
+    func testDormantReplanIsAtomicAndOnlyReplacementCanFinish() throws {
+        try withStore { store, _ in
+            var page = WorldStatePage(region: 9, tick: 1)
+            try page.set(entity: 1, cell: 2, value: 0)
+            let prior = try page.beginActivity(for: 1, id: 1, goal: 2, target: 8)
+            try page.finishActivity(prior, relationship: -3)
+            try page.beginTransferProtectedActivity(for: 1, id: 2, goal: 2, target: 8)
+            let owner = WorldStatePage.ActivityTimeline()
+            let old = try owner.advance(owner.capture(for: 1, in: page), in: &page)
+            try page.save(to: store)
+            var restored = try XCTUnwrap(WorldStatePage.load(from: store, region: 9))
+            let active = WorldStatePage.ActivityTimeline()
+            let current = try active.capture(for: 1, in: restored)
+            for (callback, id, goal) in [(old, UInt64(3), UInt64(1)), (current, 2, 1), (current, 3, 0)] {
+                XCTAssertThrowsError(try active.replan(callback, in: &restored, id: id, goal: goal, target: 10))
+                XCTAssertEqual(restored.encoded(), page.encoded())
+            }
+            let replacement = try active.replan(current, in: &restored, id: 3, goal: 1, target: 10)
+            XCTAssertEqual(restored.actorStates[1]?.activity?.step, 0)
+            XCTAssertEqual(restored.actorStates[1]?.activity?.transferGeneration, 0)
+            XCTAssertThrowsError(try active.finish(current, in: &restored, relationship: 99))
+            XCTAssertEqual(restored.actorStates[1]?.relationships, [8: -3])
+            try active.finish(replacement, in: &restored, relationship: 7)
+            XCTAssertThrowsError(try active.finish(replacement, in: &restored, relationship: 99))
+            try restored.save(to: store)
+            let reopened = try XCTUnwrap(WorldStatePage.load(from: store, region: 9))
+            XCTAssertEqual(reopened.actorStates[1]?.relationships, [8: -3, 10: 7])
+            XCTAssertNil(reopened.actorStates[1]?.activity)
+        }
+    }
+
     func testActivityProgressAndRelationshipCommitOnceAcrossRestart() throws {
         try withStore { store, _ in
             var page = try fixture()

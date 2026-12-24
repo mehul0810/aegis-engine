@@ -61,3 +61,10 @@ activity value. The game bounds outstanding work and must still cancel it.
 Neither raw activity operations nor dispatch through the old owner provide
 this protection. The check is local to the process. It adds no persistent
 fields and cannot deduplicate external effects across process restarts.
+
+If the game invalidates a target, call `replan(_:in:id:goal:target:)` on
+the current timeline. The new ID must exceed the actor's last ID. A stale
+callback or invalid replacement leaves the old activity and relationships
+intact. Success cancels without changing relationships and starts a protected
+activity at step zero. Only its new callback may advance or finish that task.
+The game still owns target selection, observation rules and save publication.

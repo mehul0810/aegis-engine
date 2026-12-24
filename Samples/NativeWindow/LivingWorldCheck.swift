@@ -667,6 +667,17 @@ enum LivingWorldCheck {
             } catch WorldStatePage.Failure.invalid {}
             guard arrival == unchanged else { throw Failure.state }
             let fresh = try current.capture(for: 1, in: arrival)
+            // Compare a missing-target branch without altering the recorded route.
+            var diverted = arrival
+            let replacement = try current.replan(fresh, in: &diverted, id: 3, goal: Response.resolved, target: 7)
+            do {
+                try current.finish(fresh, in: &diverted, relationship: 99)
+                throw Failure.state
+            } catch WorldStatePage.Failure.invalid {}
+            try current.finish(replacement, in: &diverted, relationship: 2)
+            guard diverted.actorStates[1]?.relationships[target] == 1,
+                  diverted.actorStates[1]?.relationships[7] == 2,
+                  diverted.actorStates[1]?.activity == nil else { throw Failure.state }
             try current.finish(fresh, in: &arrival, relationship: 2)
         } else {
             try arrival.finishActivity(resumed, relationship: 2)

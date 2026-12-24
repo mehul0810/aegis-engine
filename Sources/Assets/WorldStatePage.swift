@@ -73,6 +73,18 @@ public struct WorldStatePage: Equatable, Sendable {
             return Callback(owner: self, activity: try page.advanceActivity(callback.activity))
         }
 
+        /// The game chooses a replacement when its target disappears. Cancel
+        /// without a relationship effect and publish the new task atomically.
+        public func replan(_ callback: Callback, in page: inout WorldStatePage,
+                           id: UInt64, goal: UInt64, target: UInt64) throws -> Callback {
+            var staged = page
+            try finish(callback, in: &staged)
+            let next = try staged.beginTransferProtectedActivity(for: callback.activity.actor,
+                                                                 id: id, goal: goal, target: target)
+            page = staged
+            return Callback(owner: self, activity: next)
+        }
+
         public func finish(_ callback: Callback, in page: inout WorldStatePage,
                            relationship: Int64? = nil) throws {
             guard callback.owner === self else { throw Failure.invalid }
