@@ -707,6 +707,18 @@ corrected reconstruction verdicts pass. Jitter, spatial filtering near
 edges and history reuse can all affect this ratio. It cannot attribute
 an error to a specific internal MetalFX operation.
 
+For a control, reset one additional ordinary scaler (9 MiB texture
+limit) before every draw, alternating the two direct renderers. Use
+the same jitter and require identical depth and HDR input bytes to
+each corresponding history. Verify the scaler reset, exactly zero
+motion vectors and byte-identical output at startup and the
+cut. Compare `walk-*-reset.png` with `walk-*-unshadowed-reset.png`.
+The same observations, signal and threshold yield `resetResidual`,
+`resetRatio` and `resetVerdict`. This tests whether the error can
+occur without prior frames. Reset also clears motion and can change
+the reconstruction filter. Do not subtract the control from the
+ordinary result or use it to override a rejection.
+
 ### One nearby observer
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --study --performance --volume --social

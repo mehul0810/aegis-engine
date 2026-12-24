@@ -2099,6 +2099,8 @@ class DemoArgumentsTest(unittest.TestCase):
                 if shadow:
                     names.update(f"walk-{tick}-unshadowed{suffix}.png" for tick in (72, 80, 88)
                                  for suffix in ("", "-baseline"))
+                    names.update(f"walk-{tick}-{prefix}reset.png" for tick in (72, 80, 88)
+                                 for prefix in ("", "unshadowed-"))
                 self.assertEqual(set(os.listdir(directory)), names)
                 for name in names:
                     data = (Path(directory) / name).read_bytes()
@@ -2117,18 +2119,25 @@ class DemoArgumentsTest(unittest.TestCase):
                     plain = [(Path(directory) / f"walk-{i}-unshadowed-baseline.png").read_bytes() for i in (72, 80, 88)]
                     self.assertEqual(plain, controls[volume][2])
                     self.assertTrue(all(a != b for a, b in zip(plain, temporal)))
+                    for prefix, history in (("", temporal), ("unshadowed-", plain)):
+                        frames = [(Path(directory) / f"walk-{i}-{prefix}reset.png").read_bytes()
+                                  for i in (72, 80, 88)]
+                        self.assertEqual(frames[0], history[0])
+                        self.assertTrue(all(a != b for a, b in zip(frames[1:], history[1:])))
                     newly_lit = report["newlyLit"]
                     self.assertEqual(len(newly_lit["counts"]), 16)
                     self.assertTrue(all(0 <= n <= 32768 for n in newly_lit["counts"]))
                     total = sum(newly_lit["counts"])
                     self.assertTrue(0.01999 * total <= newly_lit["signal"] <= total)
-                    self.assertTrue(0 <= newly_lit["residual"] <= total)
-                    if newly_lit["signal"] > 0:
-                        self.assertAlmostEqual(newly_lit["ratio"], newly_lit["residual"] / newly_lit["signal"])
-                    if min(newly_lit["counts"]) < 10 or total < 500:
-                        self.assertEqual(newly_lit["verdict"], "inconclusive")
-                    else:
-                        self.assertEqual(newly_lit["verdict"], "passed" if newly_lit["ratio"] <= 0.20 else "rejected")
+                    for residual, ratio, verdict in (("residual", "ratio", "verdict"),
+                                                      ("resetResidual", "resetRatio", "resetVerdict")):
+                        self.assertTrue(0 <= newly_lit[residual] <= total)
+                        if newly_lit["signal"] > 0:
+                            self.assertAlmostEqual(newly_lit[ratio], newly_lit[residual] / newly_lit["signal"])
+                        if min(newly_lit["counts"]) < 10 or total < 500:
+                            self.assertEqual(newly_lit[verdict], "inconclusive")
+                        else:
+                            self.assertEqual(newly_lit[verdict], "passed" if newly_lit[ratio] <= 0.20 else "rejected")
                     for key in ("shadowPixels", "contactPixels", "intersectionOverUnion", "unshadowedGPUms"):
                         self.assertEqual(len(report[key]), 17)
                     self.assertGreaterEqual(min(report["shadowPixels"]), 500)

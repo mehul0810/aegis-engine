@@ -80,18 +80,21 @@ private struct RigTrackingCapture {
         let vectors: [SIMD2<Float16>]
         let depth: [Float]
         let inputDigest: SHA256.Digest
+        let rasterDigest: SHA256.Digest
         let moving: Int
         let gpu: Double
     }
 
     func temporal(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRenderer, pose: Skeleton.Pose,
-                  scaler: HDRTemporalUpscalePass, jitter: SIMD2<Float>, epoch: UInt64, reset: Bool) throws
+                  scaler: HDRTemporalUpscalePass, jitter: SIMD2<Float>, epoch: UInt64, reset: Bool,
+                  currentOnly: Bool = false) throws
         -> Reconstruction {
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         let output = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
-            pass: input, frame: frame, scaler: scaler, cameraCutEpoch: epoch, skinPose: pose, jitter: jitter)
-        guard scaler.lastReset == reset, let depth = input.depthAttachment.texture,
+            pass: input, frame: frame, scaler: scaler, cameraCutEpoch: epoch, skinPose: pose, jitter: jitter,
+            reset: currentOnly)
+        guard scaler.lastReset == (reset || currentOnly), let depth = input.depthAttachment.texture,
               let color = input.colorAttachments[0].texture else { throw SnapshotLabSceneError.invalidFixture }
         try copy(output, offset: 0, stride: 8, frame: frame)
         if let raw = scaler.uncorrectedOutput {
@@ -108,15 +111,18 @@ private struct RigTrackingCapture {
         for i in 0..<(Self.count / 4) {
             let magnitude = simd_length(SIMD2<Float>(velocity[i]))
             guard magnitude.isFinite, (0...1).contains(z[i]) else { throw SnapshotLabSceneError.invalidFixture }
+            if currentOnly && velocity[i] != .zero { throw SnapshotLabSceneError.invalidFixture }
             if magnitude > 0.05 { moving += 1 }
         }
-        guard reset ? moving == 0 : moving >= 20 else { throw SnapshotLabSceneError.invalidFixture }
+        guard (reset || currentOnly) ? moving == 0 : moving >= 20 else { throw SnapshotLabSceneError.invalidFixture }
         let vectors = Array(UnsafeBufferPointer(start: velocity, count: Self.count / 4))
         let masked = try scaler.uncorrectedOutput.map { _ in try pixels(offset: Self.count * 8) }
         let samples = Array(UnsafeBufferPointer(start: z, count: Self.count / 4))
         let digest = SHA256.hash(data: UnsafeRawBufferPointer(start: start, count: Self.count * 4))
+        // Reset clears motion. Compare just the packed depth and HDR input planes.
+        let raster = SHA256.hash(data: UnsafeRawBufferPointer(start: z, count: Self.count * 3))
         return try Reconstruction(image: pixels(), masked: masked, vectors: vectors, depth: samples,
-                                  inputDigest: digest, moving: moving, gpu: duration)
+                                  inputDigest: digest, rasterDigest: raster, moving: moving, gpu: duration)
     }
 }
 
@@ -164,6 +170,10 @@ extension RigLab {
         // unshadowed renderer and an ordinary scaler identical to the baseline.
         let clearHistory = shadow ? try renderer(false) : nil
         let clearScaler = shadow ? try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
+            outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20) : nil
+        // Only the direct renderers can be reused without disturbing a history.
+        // Both controls explicitly discard the shared scaler's preceding frame.
+        let resetScaler = shadow ? try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
             outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20) : nil
         var shadowReport = shadow ? RigShadowReference() : nil
         // Rotate the entire level walk and follow camera to travel parallel to the shop.
@@ -233,6 +243,24 @@ extension RigLab {
                 if n < 2 { firstPair.append(hashes) }
                 else if hashes != firstPair[n-17] { throw failure }
             }
+            var currentPair: RigShadowReference.ResetPair?
+            if let resetScaler, let unshadowed, let clearOutput {
+                func current(_ renderer: SceneSnapshotRenderer, matching history: RigTrackingCapture.Reconstruction)
+                    throws -> [RigTrackingReference.Pixel] {
+                    let output = try capture.temporal(snapshot, renderer: renderer, pose: sample.pose,
+                        scaler: resetScaler, jitter: jitter, epoch: epoch, reset: reset, currentOnly: true)
+                    guard output.rasterDigest == history.rasterDigest else { throw failure }
+                    if reset {
+                        let identical = output.image.withUnsafeBytes { actual in
+                            history.image.withUnsafeBytes { actual.elementsEqual($0) }
+                        }
+                        guard identical else { throw failure }
+                    }
+                    return output.image
+                }
+                currentPair = try .init(shadowed: current(reference, matching: plain),
+                                        clear: current(unshadowed, matching: clearOutput))
+            }
             moving.append(result.moving)
             guard n < 17 else { continue }
             let empty = try capture.direct(scene(nil), renderer: reference, pose: nil)
@@ -243,15 +271,17 @@ extension RigLab {
             let prefix = "walk-\(motion.tick)-"
             if let unshadowed {
                 let pair = try capture.direct(snapshot, renderer: unshadowed, pose: sample.pose)
-                guard let original = pair.color, let clearOutput else { throw failure }
+                guard let original = pair.color, let clearOutput, let currentPair else { throw failure }
                 try shadowReport?.measure(reference: current, view: snapshot.views[0], motion: motion,
                     skin: lab.skin.binding, volume: lab.skin.deformation == .rigidDualQuaternion,
                     turn: turn, offset: offset, control: original, controlDepth: pair.depth, gpu: pair.gpu,
                     native: image, baseline: plain.image, masked: masked, corrected: result.image,
-                    unshadowed: clearOutput.image)
+                    unshadowed: clearOutput.image, resetPair: currentPair)
                 if captureTick {
                     try writeWeatherCaptures([(prefix + "unshadowed", displayHDRPixels(original)),
-                                              (prefix + "unshadowed-baseline", displayHDRPixels(clearOutput.image))],
+                                              (prefix + "unshadowed-baseline", displayHDRPixels(clearOutput.image)),
+                                              (prefix + "reset", displayHDRPixels(currentPair.shadowed)),
+                                              (prefix + "unshadowed-reset", displayHDRPixels(currentPair.clear))],
                         width: RigTrackingReference.width, height: RigTrackingReference.height)
                 }
             }
