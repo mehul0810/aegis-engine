@@ -280,12 +280,27 @@ derives the input sequence from the bundled streamed sector fixture and checks
 the 60 FPS target and route SHA-256 before preparing the scene or opening a
 window. It passes the validated inputs and capture metadata to
 `NativeStreetApp.captureReplayWindow`.
-That entry point creates the capture clock and session, owns the window loop,
+Before an attended run, use
+`aegis-demo --streamed-sector-replay-preflight` to exercise the same window
+placement at native 1920 × 1080 and 60 Hz. It checks the active display,
+backing pixels, requested cadence and MetalKit drawable size while the
+window stays hidden and paused. It requests no drawable and reports zero
+presented frames. The output is a geometry check only. Keep the physical
+capture protocol and its hardware report separate.
+
+Full replay windows derive their content size in points from the requested
+native pixels and screen scale. The direct SDR path rejects reconstructed
+targets and mismatched cadences. The borderless window accepts Escape
+or Command-W to cancel. A changed display binding or full occlusion
+interrupts capture. Inspect for partial obstruction separately. Ordinary interactive windows and the
+short probe retain their original size.
+
+The capture entry point creates the capture clock and session, owns the window loop,
 and returns the route-end closeout. Closing the window or requesting quit
 before closeout interrupts the run and returns incomplete evidence. A late
-closeout cannot replace that result. Minimizing the replay window while
-admission is open records a segment break. Pending callbacks still drain,
-but even a full set of presentation timestamps leaves that run incomplete.
+closeout cannot replace that result. Interruption can return without
+a finalized report. A segment break during a completed run keeps the
+evidence incomplete even if all presentation callbacks arrive.
 During the measured window, a MetalKit drawable-size notification that differs
 from the declared output in pixels also records a segment break. This covers
 backing-scale changes that alter the pixel extent, even when the drawable
