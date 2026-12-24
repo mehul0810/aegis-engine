@@ -305,7 +305,8 @@ class DemoArgumentsTest(unittest.TestCase):
             check("--restore-return", 1)  # Never promote an unpublished staging file.
 
     def replay_process(self, code, *args):
-        result = subprocess.run([DEMO, *args], capture_output=True, text=True, timeout=20)
+        result = subprocess.run([DEMO, *args], capture_output=True, text=True,
+                                timeout=55 if "--profile" in args else 20)
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
         report = json.loads(result.stdout)
         self.assertEqual(report["schemaVersion"], 1)
@@ -349,6 +350,62 @@ class DemoArgumentsTest(unittest.TestCase):
             path.write_bytes(original)
             self.assertEqual(self.replay_process(0, *check), match)
 
+    def test_gameplay_replay_all_subsystems_and_transient_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "session"
+            other = Path(folder) / "repeat"
+            check = ("--replay-check", path, "--gameplay")
+            for destination in (path, other):
+                self.replay_process(0, "--replay-record", destination, "--gameplay")
+            original = path.read_bytes()
+            self.assertEqual(original, other.read_bytes())
+            self.assertLessEqual(len(original), 2 << 20)
+            data = json.loads(original[8:-32])
+            self.assertEqual([f["lastTick"] for f in data["frames"]], [1, *range(3, 61)])
+            names = ["ai", "movement", "objective", "physics", "streaming"]
+            points = data["checkpoints"]
+            self.assertEqual([(p["tick"], p["subsystem"]) for p in points],
+                             [(t, name) for t in range(1, 61) for name in names])
+            for name in names:
+                values = [p["value"] for p in points if p["subsystem"] == name]
+                self.assertGreater(len(set(values)), 1)
+                if name in ("objective", "streaming"):
+                    self.assertEqual((values[0], values[-1]), (0, 1))
+            match = self.replay_process(0, *check)
+            self.assertEqual(match["comparison"]["actualCount"], 300)
+            self.assertEqual(match["presentedFrames"], 0)
+            missed = self.replay_process(2, *check, "--change-state")["comparison"]
+            self.assertEqual(missed["first"], dict(tick=2, subsystem="ai", kind="stateChanged"))
+            self.assertEqual(missed["frame"], 2)
+            self.replay_process(1, "--replay-check", path)
+            for invalid in (("--profile",), ("--limit-capture",), ("--gameplay",), ("--preview",)):
+                self.assertEqual(self.replay_process(1, *check, *invalid)["reason"], "arguments")
+            self.replay_process(1, "--replay-record", other, "--gameplay", "--change-state")
+
+            # Preserve the canonical Swift encoding of elapsed times and the checksum.
+            def rewrite(rows):
+                payload = json.dumps(rows, separators=(",", ":"), sort_keys=True).encode()
+                begin = original.index(b'[')
+                end = original.index(b']', begin) + 1
+                body = original[:begin] + payload + original[end:-32]
+                path.write_bytes(body + sha256(body).digest())
+
+            rewrite(points)
+            self.assertEqual(path.read_bytes(), original)
+            for i, name in enumerate(names):
+                changed = deepcopy(points)
+                changed[5 + i]["value"] ^= 1  # Transient fault at the first catch-up tick.
+                changed[-1]["value"] ^= 1
+                rewrite(changed)
+                result = self.replay_process(2, *check)["comparison"]
+                self.assertEqual(result["first"], dict(tick=2, subsystem=name, kind="stateChanged"))
+                self.assertEqual(result["frame"], 2)
+            for bad in (points[1:], points[:1] + points, [points[1], points[0], *points[2:]]):
+                rewrite(bad)
+                self.replay_process(1, *check)
+            path.write_bytes(original)
+            self.assertEqual(self.replay_process(0, *check), match)
+
     @unittest.skipUnless(WITH_METAL, "requires Metal readback")
     def test_checkpoint_replay_visual_control(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -372,6 +429,59 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(set(Path(folder).iterdir()), {path, sentinel})
             self.assertEqual(self.replay_process(0, *check), match)
 
+
+    @unittest.skipUnless(WITH_METAL, "requires Metal readback")
+    def test_gameplay_visual_divergence_and_capture_cost(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "game"
+            record = ("--replay-record", path, "--gameplay", "--offscreen")
+            check = ("--replay-check", path, "--gameplay", "--offscreen")
+            self.assertEqual(self.replay_process(1, *record, "--limit-capture")["reason"], "capture")
+            self.assertFalse(path.exists())
+            self.replay_process(0, *record)
+            original = path.read_bytes()
+            match = self.replay_process(0, *check)
+            self.assertEqual(match["state"]["actualCount"], 300)
+            self.assertEqual(match["image"]["actualCount"], 59 * 4)
+            self.assertEqual(match["comparison"]["actualCount"], 536)
+            self.assertEqual(match["presentedFrames"], 0)
+            self.assertNotIn("profile", match)
+            missed = self.replay_process(2, *check, "--change-state")
+            self.assertEqual(missed["state"]["first"]["tick"], 2)
+            self.assertEqual(missed["image"]["first"]["tick"], 3)
+            self.assertEqual((missed["state"]["frame"], missed["image"]["frame"]), (2, 2))
+            camera = self.replay_process(2, *check, "--change-image")
+            self.assertEqual(camera["state"]["status"], "matched")
+            self.assertEqual((camera["image"]["first"]["tick"], camera["image"]["frame"]), (4, 3))
+
+            # An intermediate checkpoint can diverge without altering the rendered end of the frame.
+            point = json.loads(original[8:-32])["checkpoints"]
+            transient = next(p for p in point if p["tick"] == 2 and p["subsystem"] == "movement")
+            def encode(row):
+                return json.dumps(row, separators=(",", ":"), sort_keys=True).encode()
+            modified = original[:-32].replace(encode(transient), encode(dict(transient, value=0)), 1)
+            self.assertNotEqual(modified, original[:-32])
+            path.write_bytes(modified + sha256(modified).digest())
+            fault = self.replay_process(2, *check, "--profile")
+            self.assertEqual(fault["state"]["first"]["tick"], 2)
+            self.assertEqual(fault["image"]["status"], "matched")
+            self.assertNotIn("profile", fault)
+            path.write_bytes(original)
+            report = self.replay_process(0, *check, "--profile")
+            self.assertEqual(report["presentedFrames"], 0)
+            profile = report.pop("profile")
+            self.assertEqual(report, match)
+            self.assertTrue(640 * 360 * 4 <= profile["sharedReadbackBytes"] <= 1 << 20)
+            for name, count in (("off", 0), ("on", 236)):
+                arm = profile[name]
+                self.assertEqual((arm["frames"], arm["images"], arm["droppedImages"]), (236, count, 0))
+                self.assertLessEqual(arm["metalGrowthBytes"], 1 << 20)
+                for key in ("sampledFootprintBytes", "sampledMetalBytes", "processCPUPerFrameMS",
+                            "wallPerFrameMS", "submitP95MS", "gpuP95MS"):
+                    self.assertGreater(arm[key], 0)
+                    self.assertTrue(math.isfinite(arm[key]))
+            self.assertEqual(self.replay_process(0, *check), match)
+            self.assertEqual(path.read_bytes(), original)
 
     def test_replay_resource_join_rejects_missed_crossed_and_late_readings(self):
         frames = [dict(frameId=i + 1, routeFrameId=f"route-{3601 + i}", elapsedSeconds=60 + offset,
