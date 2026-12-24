@@ -10,7 +10,7 @@ AEGIS is a repository that AI coding tools can inspect and change directly. The 
 
 - [`AGENTS.md`](../../AGENTS.md) is the canonical engineering instruction file. Tool-specific shims should stay small and point to it.
 - [The capability index](../development/capability-index.json) is the machine-readable inventory of implemented, partial, research-only, missing, and unverified capabilities. Each entry links to repo evidence and names its limits.
-- SwiftPM is the build system. Current entry points are `swift test`, `swift build -c release`, `swift run -c release aegis-demo`, and `swift run -c release aegis-benchmark` with the arguments documented in [`README.md`](../../README.md). There is no unified `aegis` CLI, project generator, or general game-scaffolding command.
+- SwiftPM is the build system. Current entry points are `swift test`, `swift build -c release`, `swift run -c release aegis-demo`, and `swift run -c release aegis-benchmark` with the arguments documented in [`README.md`](../../README.md). There is no unified `aegis` CLI or general game-scaffolding command. [`create-clean-room-game.py`](../../Scripts/create-clean-room-game.py) generates one bounded, headless driving recipe; it can use the checked-in exact pin or an explicitly supplied full AEGIS commit SHA.
 - Keep consumer game rules and private content in the game repository. Integrate an exact reviewed AEGIS revision rather than tracking a moving branch.
 - [`Examples/CleanRoomGame`](../../Examples/CleanRoomGame/README.md) is a headless external-package check pinned to one exact AEGIS revision. CI verifies SwiftPM's parsed remote pin, runs with the lockfile enforced, and separately builds the route against the candidate checkout. The candidate package also compiles a separate [`SceneDocumentConsumer`](../../Examples/SceneDocumentConsumer/scene-v1.json) that loads versioned JSON, resolves game-owned IDs through `AegisAssets`, creates `SceneSnapshotRenderer`, submits the selected view, and checks same-frame pixels when Metal is available. These are experimental contracts, not a stable general game SDK or graphics-quality result.
 
@@ -64,9 +64,11 @@ same-frame GPU readback when Metal is available. The
 [pinned scene sample](../../Samples/PinnedScene/README.md) exercises remote
 SwiftPM resolution, inspection and the public native host.
 
-These are engine-owned examples. A general project generator, stable SDK,
+These are engine-owned examples. General project scaffolding, stable SDK,
 independent game iteration and reproducible distribution remain open. The
-next exercise needs game-owned updates, visible presentation and resize,
-a material and residency workflow, and an independent developer or agent
-working from a clean, reviewed pin. Use the [capability registry](../development/capability-index.json)
-to check the scope of each subsystem.
+current generator creates a fixed-route headless example and does not accept
+game source code. The next exercise needs game-owned updates, visible
+presentation and resize, a material and residency workflow, and an independent
+developer or agent working from a clean, reviewed pin. Use the
+[capability registry](../development/capability-index.json) to check the
+scope of each subsystem.

@@ -374,8 +374,10 @@ def run(root, cli):
     check_template_lock(root)
     check_template_lock(root, regional=True)
 
-    def generate(name, spec, failure=None, tool=cli, verify=False):
+    def generate(name, spec, failure=None, tool=cli, verify=False, engine_revision=None):
         command = [sys.executable, CREATE, name, "--scene-cli", tool, "--recipe", spec]
+        if engine_revision is not None:
+            command += ["--engine-revision", engine_revision]
         if verify:
             command.append("--verify")
         child = subprocess.run(command,
@@ -390,6 +392,40 @@ def run(root, cli):
         return report
 
     brief = BRIEF.read_text()
+    current_revision = "a" * 40
+    current_a = generate("CurrentA", brief, engine_revision=current_revision)
+    current_b = generate("CurrentB", brief, engine_revision=current_revision)
+    require(current_a == current_b and current_a["pins"]["aegis-engine"] == current_revision,
+            "Explicit engine revision changed the generated pin")
+    require(generate("CurrentA", brief, verify=True, engine_revision=current_revision)
+            == dict(current_a, status="verified"), "Explicit engine revision failed clean verification")
+    current_a_files = {path.relative_to(root / "CurrentA"): path.read_bytes()
+                       for path in (root / "CurrentA").rglob("*") if path.is_file()}
+    current_b_files = {path.relative_to(root / "CurrentB"): path.read_bytes()
+                       for path in (root / "CurrentB").rglob("*") if path.is_file()}
+    require(current_a_files == current_b_files,
+            "Identical explicit engine revision did not create byte-identical projects")
+    for revision in ("a" * 39, "A" * 40, "main", "../" + "a" * 40):
+        generate("InvalidRevision", brief, "engine_revision.expected_full_lowercase_sha",
+                 engine_revision=revision)
+    require(not (root / "InvalidRevision").exists(), "Invalid engine revision created a project")
+    regional_brief = (BRIEF.parent / "Regional/drive.json").read_text()
+    regional_current = generate("RegionalCurrent", regional_brief, engine_revision=current_revision)
+    require(regional_current["pins"]["aegis-engine"] == current_revision
+            and generate("RegionalCurrent", regional_brief, verify=True,
+                         engine_revision=current_revision) == dict(regional_current, status="verified"),
+            "Explicit engine revision failed regional generation or verification")
+    rejected = subprocess.run(
+        [sys.executable, CREATE, "RegionalCurrent", "--scene-cli", cli, "--recipe", regional_brief,
+         "--engine-revision", current_revision, "--package", "UnknownBuild"],
+        cwd=root, capture_output=True, timeout=10)
+    require(rejected.returncode == 1 and json.loads(rejected.stdout) ==
+            {"status": "failed", "code": "package.unreviewed_regional_revision"}
+            and not (root / "UnknownBuild").exists() and not (root / "RegionalCurrent/.build").exists(),
+            "Unknown regional pin reached packaging")
+    generate("RegionalCurrent", regional_brief, "verification.changed_file", verify=True,
+             engine_revision="b" * 40)
+
     project = root / "Drive"
     started = time.monotonic()
     report = generate("Drive", brief)

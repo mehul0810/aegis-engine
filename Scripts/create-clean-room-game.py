@@ -27,6 +27,8 @@ ORIGIN = 1_000_000_000_000
 # Refresh only with a reviewed recipe update and a real resolved build.
 RECIPE_LOCK_SHA256 = "e10369959d80708c30ea233e323aebca41bb7f329d42b0a041de03457bc237d1"
 REGIONAL_LOCK_SHA256 = "f71b4d0010549c8e5b857cbcd565c757d74cfa8070ff4b0edb747996829060ca"
+ENGINE_REVISION = re.compile(r"[a-f0-9]{40}", re.ASCII)
+JOLT_REVISION = "31563d34c249147beadee0eb61994dc3b65b57bf"
 
 
 def recipe(raw):
@@ -70,22 +72,73 @@ def read_file(path, maximum=16384, *, directory=None):
     return data
 
 
-def checked_pins(root, *, regional=False):
+def checked_pins(root, *, regional=False, expected_engine_revision=None):
     manifest = read_file(root / "Package.swift")
     raw = read_file(root / "Package.resolved")
-    if hashlib.sha256(raw).hexdigest() != (REGIONAL_LOCK_SHA256 if regional else RECIPE_LOCK_SHA256):
+    if expected_engine_revision is not None and ENGINE_REVISION.fullmatch(expected_engine_revision) is None:
+        raise ValueError("engine_revision.expected_full_lowercase_sha")
+    if expected_engine_revision is None and hashlib.sha256(raw).hexdigest() != (
+            REGIONAL_LOCK_SHA256 if regional else RECIPE_LOCK_SHA256):
         raise ValueError("template.unreviewed_lock")
-    lock = json.loads(raw)
     try:
-        pins = {pin["identity"]: pin["state"]["revision"] for pin in lock["pins"]}
-        if (lock["version"] == 3 and lock["originHash"] == hashlib.sha256(manifest).hexdigest()
-                and len(lock["pins"]) == 2 and set(pins) == {"aegis-engine", "joltphysics"}
-                and all(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha) for sha in pins.values())
-                and f'revision: "{pins["aegis-engine"]}"'.encode() in manifest):
+        lock = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("template.invalid_resolved_pins") from error
+    try:
+        if set(lock) != {"originHash", "pins", "version"} or lock["version"] != 3:
+            raise ValueError
+        if not isinstance(lock["pins"], list) or len(lock["pins"]) != 2:
+            raise ValueError
+        pins = {}
+        locations = {
+            "aegis-engine": "https://github.com/mehul0810/aegis-engine.git",
+            "joltphysics": "https://github.com/untoldengine/JoltPhysics.git",
+        }
+        for pin in lock["pins"]:
+            if (set(pin) != {"identity", "kind", "location", "state"}
+                    or pin["kind"] != "remoteSourceControl"
+                    or pin["location"] != locations.get(pin["identity"])
+                    or set(pin["state"]) != {"revision"}
+                    or pin["identity"] in pins):
+                raise ValueError
+            pins[pin["identity"]] = pin["state"]["revision"]
+        if (set(pins) == {"aegis-engine", "joltphysics"}
+                and pins["joltphysics"] == JOLT_REVISION
+                and all(isinstance(sha, str) and ENGINE_REVISION.fullmatch(sha) for sha in pins.values())
+                and lock["originHash"] == hashlib.sha256(manifest).hexdigest()
+                and manifest.count(f'revision: "{pins["aegis-engine"]}"'.encode()) == 1
+                and (expected_engine_revision is None
+                     or pins["aegis-engine"] == expected_engine_revision)):
             return pins
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, ValueError):
         pass
     raise ValueError("template.invalid_resolved_pins")
+
+
+def retarget_engine_revision(root, revision, *, regional=False):
+    if ENGINE_REVISION.fullmatch(revision) is None:
+        raise ValueError("engine_revision.expected_full_lowercase_sha")
+    # Validate the checked-in template before creating a derived lockfile.
+    checked_pins(root, regional=regional)
+    manifest_path = root / "Package.swift"
+    manifest = read_file(manifest_path)
+    updated, count = re.subn(rb'(revision: ")[a-f0-9]{40}(")',
+                             lambda match: match.group(1) + revision.encode("ascii") + match.group(2),
+                             manifest)
+    if count != 1:
+        raise ValueError("template.expected_single_engine_pin")
+    lock_path = root / "Package.resolved"
+    lock = json.loads(read_file(lock_path))
+    for pin in lock["pins"]:
+        if pin["identity"] == "aegis-engine":
+            pin["state"]["revision"] = revision
+            break
+    else:
+        raise ValueError("template.invalid_resolved_pins")
+    lock["originHash"] = hashlib.sha256(updated).hexdigest()
+    manifest_path.write_bytes(updated)
+    lock_path.write_bytes((json.dumps(lock, indent=2) + "\n").encode("utf-8"))
+    return checked_pins(root, regional=regional, expected_engine_revision=revision)
 
 
 def publish(staged, name):
@@ -125,7 +178,10 @@ def verify_project(name, staged):
         raise ValueError("verification.unreadable_or_unsafe_entry") from None
 
 
-def create(name, spec, cli, *, verify=False, package_output=None, with_previews=False):
+def create(name, spec, cli, *, verify=False, package_output=None, with_previews=False,
+           engine_revision=None):
+    if engine_revision is not None and ENGINE_REVISION.fullmatch(engine_revision) is None:
+        raise ValueError("engine_revision.expected_full_lowercase_sha")
     if with_previews and (package_output is None or spec["schemaVersion"] != 2):
         raise ValueError("previews.require_regional_package")
     if sys.platform != "darwin":
@@ -184,7 +240,8 @@ def create(name, spec, cli, *, verify=False, package_output=None, with_previews=
         (sources / "RouteGoal.swift").write_bytes(read_file(TEMPLATE / "RouteGoal.swift"))
         for leaf in ("Package.swift", "Package.resolved"):
             (root / leaf).write_bytes(read_file(template / (leaf + ".in")))
-        pins = checked_pins(root, regional=regional)
+        pins = (retarget_engine_revision(root, engine_revision, regional=regional)
+                if engine_revision is not None else checked_pins(root, regional=regional))
         hashes = {str(file.relative_to(root)): hashlib.sha256(read_file(file)).hexdigest()
                   for file in root.rglob("*") if file.is_file()}
         receipt = {"schemaVersion": 1, "scope": "engine_owned_regional_drive" if regional else "engine_owned_headless_drive",
@@ -210,6 +267,10 @@ def main():
     parser.add_argument("--recipe", required=True, help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20} '
                         'or {"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4} for save/resume')
     parser.add_argument("--scene-cli", type=Path, required=True, help="Trusted built aegis-scene executable")
+    parser.add_argument(
+        "--engine-revision",
+        help="Pin to a full lowercase AEGIS commit SHA; remote reachability is not checked",
+    )
     parser.add_argument("--with-previews", action="store_true",
                         help="For --package with recipe 2, check Metal playback and export four offscreen PNGs.")
     mode = parser.add_mutually_exclusive_group()
@@ -220,7 +281,8 @@ def main():
     args = parser.parse_args()
     try:
         result = create(args.destination, recipe(args.recipe), args.scene_cli.resolve(),
-                        verify=args.verify, package_output=args.package, with_previews=args.with_previews)
+                        verify=args.verify, package_output=args.package, with_previews=args.with_previews,
+                        engine_revision=args.engine_revision)
     except FileExistsError:
         code = "destination.exists_choose_an_unused_name"
     except subprocess.TimeoutExpired:

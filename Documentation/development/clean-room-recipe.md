@@ -51,6 +51,40 @@ for 360 steps. The JSON result reports the first arrival, driving state and
 goal. Both drives should finish all 417 steps, and the closer goal should
 have a smaller `arrivalStep`.
 
+By default, generated packages use the exact engine and Jolt revisions in the
+checked-in recipe template. To target another already published AEGIS commit,
+pass its full lowercase SHA. The generator rewrites only the AEGIS manifest
+and lock pins and recalculates SwiftPM's `originHash`; it rejects branches,
+short SHAs and other input. It validates the lock structure but does not check
+that a supplied commit is reachable from the public remote. Confirm the
+revision is published before asking SwiftPM to resolve it.
+
+Run this example from the engine root.
+
+```sh
+(
+set -eu
+engine="$PWD"
+swift build -c release -j 2 --product aegis-scene
+cli="$(swift build -c release --show-bin-path)/aegis-scene"
+work="$(mktemp -d)"
+cd "$work"
+revision="$(git -C "$engine" rev-parse HEAD)"
+spec="$(cat "$engine/Examples/CleanRoomGame/Recipe/drive.json")"
+python3 "$engine/Scripts/create-clean-room-game.py" PinnedDrive \
+  --scene-cli "$cli" --recipe "$spec" --engine-revision "$revision"
+python3 "$engine/Scripts/create-clean-room-game.py" PinnedDrive --verify \
+  --scene-cli "$cli" --recipe "$spec" --engine-revision "$revision"
+swift build --package-path PinnedDrive -c release -j 2 \
+  --force-resolved-versions --product CleanRoomGame
+PinnedDrive/.build/release/CleanRoomGame
+)
+```
+
+The example uses the checked-out commit. For a publishable independent
+consumer, use a reviewed commit already available from the configured remote;
+a local or uncommitted source tree is not included by the generated package.
+
 ## Save and resume a regional delivery
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
@@ -371,6 +405,15 @@ from the same recipe in a fresh directory. The command never executes a
 submitted manifest. It compares the whole tree to trusted regeneration
 and compiles only the regenerated copy.
 
+If you supplied `--engine-revision`, repeat the same option and SHA for
+`--verify` and `--package`. Regional packaging checks the engine revision
+against [the reviewed shader inventories](../../Scripts/clean_room_package.py)
+before building. It supports the default regional pin and
+`e7cfbecc15c0f1d88ca3f868956a3fe30dfd57e8`. For
+`package.unreviewed_regional_revision`, regenerate with a supported pin or
+review the new revision's shader changes before adding its inventory.
+The packager checks the actual checkout and shader bytes after the build.
+
 From the engine root, the following example creates the regional app and
 runs its command-line entry point. Use the version 1 recipe instead for
 the original uninterrupted drive.
@@ -517,6 +560,8 @@ append `--require-metal` to exercise the regional preview package,
 reject swapped stages and independently verify stride-cycle readback and
 PNG output after the second move. Default packaging verifies the pinned
 shader set without requiring GPU access.
+To repeat the regional checks alone with the newer reviewed shader set,
+append `--regional-revision e7cfbecc15c0f1d88ca3f868956a3fe30dfd57e8`.
 
 Native presentation, general game generation, packaged distribution, independent
 agent qualification and production hardware tiers remain open.

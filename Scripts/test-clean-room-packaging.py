@@ -100,10 +100,12 @@ def render_check(binary, cwd, control, previews):
     print(json.dumps({"offscreenPixelsSHA256": hashes, "strideCheck": gait}))
 
 
-def exercise(root, cli, spec, require_metal):
+def exercise(root, cli, spec, require_metal, engine_revision=None):
     def invoke(*args, error=None):
         command = [sys.executable, "-B", CREATE, "Project", "--scene-cli", cli,
                    "--recipe", json.dumps(spec), *args]
+        if engine_revision is not None:
+            command.extend(["--engine-revision", engine_revision])
         # Let each of the six render subprocesses and the PNG reader enforce
         # its own deadline and clean up its process group before the outer cap.
         timeout = 800 if "--with-previews" in args else 540
@@ -120,6 +122,8 @@ def exercise(root, cli, spec, require_metal):
         invoke("--package", "Build", "--with-previews", error="previews.require_regional_package")
     created = invoke()
     check(created.pop("status") == "created", "Project generation failed")
+    if engine_revision is not None:
+        check(created["pins"]["aegis-engine"] == engine_revision, "Requested pin was ignored")
     project = root / "Project"
     output = root / "Build"
     invoke("--package", "../Escape", error="destination.")
@@ -241,8 +245,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene_cli", type=Path)
     parser.add_argument("--require-metal", action="store_true")
+    parser.add_argument("--regional-revision", help="Run the regional package checks alone at this reviewed SHA")
     args = parser.parse_args()
-    for recipe in (dict(schemaVersion=1, goalZMeters=-12),
-                   dict(schemaVersion=2, goalZMeters=-20, handoffZMeters=-4)):
+    regional = dict(schemaVersion=2, goalZMeters=-20, handoffZMeters=-4)
+    recipes = [regional] if args.regional_revision is not None else [dict(schemaVersion=1, goalZMeters=-12), regional]
+    for recipe in recipes:
         with tempfile.TemporaryDirectory(prefix="AEGIS package ", dir="/private/tmp") as work:
-            exercise(Path(work), args.scene_cli.resolve(), recipe, args.require_metal)
+            exercise(Path(work), args.scene_cli.resolve(), recipe, args.require_metal, args.regional_revision)
