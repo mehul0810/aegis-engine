@@ -639,6 +639,44 @@ They exclude CPU analysis and do not measure presentation or comparative
 renderer speed. This exercise cannot establish production character
 quality, general ghosting control or qualification on another device.
 
+### Posed shadow comparison
+
+Add `--skin-shadow` to the storefront walk. Use fresh directories.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/linear" "$work/volume"
+demo=.build/release/aegis-demo
+AEGIS_WEATHER_EVIDENCE_DIR="$work/linear" "$demo" --rig-clip-check --locomotion --course level --study --storefront --snapshot-skin --skin-shadow
+AEGIS_WEATHER_EVIDENCE_DIR="$work/volume" "$demo" --rig-clip-check --locomotion --course level --study --storefront --snapshot-skin --skin-shadow --volume
+```
+
+All three renderers use the [posed directional map](../adr/0269-snapshot-skin-shadow.md).
+A fourth renderer with the same 32 MiB limit supplies the direct unshadowed
+control. Compare each `walk-*-native.png` with its `walk-*-unshadowed.png`.
+The test uses the linear HDR values before tone mapping. All 17 native
+depth images must match the corresponding controls exactly, as must the
+character colors at samples closer than the empty scene. Count other
+pixels where any channel falls by more than 0.01. Reject brightening
+over 0.001 in any channel.
+
+Use the independent CPU skin calculation from the rig replay. Project each
+triangle along the view sun onto the authored y=0 pavement and then through
+the unjittered camera. Test pixel centers within the projected triangles,
+excluding the visible character. Limit the sum of triangle bounding boxes
+to four image areas per frame. Require at least 500 darkened pixels and
+at least 0.90 intersection over union with the projected mask each frame.
+Intersect camera rays with the pavement. At least ten darkened samples
+must fall within 20 cm of the posed stance ankle in three dimensions.
+
+The `shadow` report gives per-frame counts and overlap. Its `shadowError`
+compares the three reconstructions at currently darkened pixels across
+all 17 ticks. It cannot assess trails on newly lit pavement. For matched
+command times compare `nativeGPUms` with `shadow.unshadowedGPUms` after
+dropping the latter's first entry. Both then cover ticks 73 through 88.
+The captures use one flat receiver and a diagnostic figure. They leave
+photorealism, unrestricted shadow coverage and display performance open.
+
 ### One nearby observer
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --study --performance --volume --social

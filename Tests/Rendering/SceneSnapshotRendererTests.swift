@@ -3020,6 +3020,123 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         return try XCTUnwrap(SkinBinding(skeleton: rig, mesh: mesh, influences: influences))
     }
 
+    func testSnapshotSkinShadowFollowsThePosedSilhouette() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let skin = try stretchingSkin()
+        let light = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [-1,0,1],
+            linearColor: [1,1,1], intensity: 3))
+        let view = makeView(1, directionalLight: light)
+        let wall = makeInstance(1, mesh: 1, x: 0, mask: 1, scale: [3,3,1])
+        let actor = makeInstance(2, mesh: 2, x: 0, mask: 1, z: -4)
+        let shadow = try XCTUnwrap(SceneSnapshotSkinShadow(radiusMeters: 2))
+        let white = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1, rgba: [255,255,255,255]))
+        let map = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [0,255,0,255]))
+        let size = 256
+        let pass = makePass(color: try XCTUnwrap(makeTarget(device: device, format: .rgba16Float, size: size)),
+                            depth: try XCTUnwrap(makeTarget(device: device, format: .depth32Float, size: size)))
+        let readback = try XCTUnwrap(device.makeBuffer(length: size * 8, options: .storageModeShared))
+        let rest = skin.skeleton.restPose
+        let extensionPose = try XCTUnwrap(skin.skeleton.pose(localTransforms: [
+            rest.locals[0], try XCTUnwrap(Skeleton.Transform(translation: [0.5,0,0]))
+        ]))
+        for mesh in [makeQuad(color: [1,1,1]), makeTexturedQuad(baseColor: white, scalarFactors: true),
+                     makeTexturedQuad(baseColor: white, metallicRoughnessMap: map)] {
+            let meshes = [SceneRenderMesh(identifier: identifier(1), mesh: mesh)]
+            let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, staticMeshes: meshes,
+                skinIdentifier: identifier(2), skin: skin, skinShadow: shadow)
+            func row(_ pose: Skeleton.Pose?, _ camera: SceneRenderView) throws -> [SIMD4<Float16>] {
+                let frame = try renderer.beginFrame()
+                let snapshot = makeSnapshot(views: [camera], instances: pose == nil ? [wall] : [actor, wall])
+                let stats: SceneSnapshotRenderStatistics
+                if let pose {
+                    stats = try renderer.encode(snapshot: snapshot, viewIdentifier: camera.identifier,
+                                                pass: pass, frame: frame, skinPose: pose)
+                } else {
+                    stats = try renderer.encode(snapshot: snapshot, viewIdentifier: camera.identifier, pass: pass, frame: frame)
+                }
+                let expected = pose == nil ? 1 : (camera.directionalLight == nil ? 2 : 3)
+                XCTAssertEqual(stats.drawCalls, expected)
+                XCTAssertEqual(stats.submittedTriangles, expected * 2)
+                try frame.withBlitCommandEncoder {
+                    $0.copy(from: pass.colorAttachments[0].texture!, sourceSlice: 0, sourceLevel: 0,
+                            sourceOrigin: MTLOrigin(x: 0, y: size/2, z: 0), sourceSize: MTLSize(width: size, height: 1, depth: 1),
+                            to: readback, destinationOffset: 0, destinationBytesPerRow: size*8, destinationBytesPerImage: size*8)
+                }
+                try frame.submit()
+                try frame.waitUntilCompleted()
+                XCTAssertEqual(frame.status, .completed)
+                let pixels = readback.contents().assumingMemoryBound(to: SIMD4<Float16>.self)
+                return Array(UnsafeBufferPointer(start: pixels, count: size))
+            }
+            let clear = try row(nil, view)
+            let first = try row(rest, view)
+            let extended = try row(extensionPose, view)
+            // At z=-5 the sun shifts the z=-4 silhouette 1 m to the right.
+            // Pixel 199 sees x=1.61, 227 sees x=2.24, outside even the stretched actor.
+            XCTAssertLessThan(Float(first[199].x), Float(clear[199].x) - 0.02)
+            XCTAssertEqual(first[227], clear[227])
+            XCTAssertLessThan(Float(extended[227].x), Float(clear[227].x) - 0.02)
+            XCTAssertEqual(extended[28], clear[28])
+            XCTAssertEqual(try row(extensionPose, view), extended)
+            XCTAssertEqual(try row(nil, view), clear)
+            XCTAssertEqual(try row(rest, makeView(1))[227], try row(nil, makeView(1))[227])
+            let up = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [0,1,0],
+                linearColor: [1,1,1], intensity: 3))
+            XCTAssertTrue(try row(rest, makeView(1, directionalLight: up)).allSatisfy { $0.x.isFinite })
+            XCTAssertEqual(try row(rest, view), first)
+        }
+    }
+
+    func testSnapshotSkinShadowAdmissionAndRelease() throws {
+        XCTAssertNil(SceneSnapshotSkinShadow(radiusMeters: .nan))
+        XCTAssertNil(SceneSnapshotSkinShadow(radiusMeters: 8.01))
+        XCTAssertNil(SceneSnapshotSkinShadow(radiusMeters: 1, centerOffsetMeters: [0,.infinity,0]))
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let skin = try stretchingSkin()
+        let shadow = try XCTUnwrap(SceneSnapshotSkinShadow(radiusMeters: 2))
+        let bytes = 4 * 48 + 12 + 3 * 48 + 4 * 88 + 2 * (4 * 64 + 2 * 64) + 1_048_576
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 512,
+            maximumResidentEstimatedBytes: bytes, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: bytes + 512, maximumTotalLogicalBytes: bytes + 512, maximumLiveLeaseCount: 3)))
+        func make(_ limit: Int, textures: Int = 1) throws -> SceneSnapshotRenderer {
+            let budget = try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 1, maximumInstances: 1,
+                maximumResourceBytes: limit, maximumTextures: textures, maximumDrawCalls: 1))
+            return try SceneSnapshotRenderer(device: device, color: .rgba16Float, staticMeshes: [],
+                skinIdentifier: identifier(1), skin: skin, skinShadow: shadow, budget: budget, sharedBudget: ledger)
+        }
+        XCTAssertThrowsError(try make(bytes - 1))
+        XCTAssertThrowsError(try make(bytes, textures: 0)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .tooManyTextures(actual: 1, limit: 0))
+        }
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 0)
+        try autoreleasepool {
+            let renderer = try make(bytes)
+            XCTAssertEqual(renderer.logicalResourceByteCount, bytes)
+            XCTAssertEqual(ledger.snapshot.resident.estimatedByteCount, bytes)
+            let pass = makePass(color: try XCTUnwrap(makeTarget(device: device, format: .rgba16Float, size: 64)),
+                                depth: try XCTUnwrap(makeTarget(device: device, format: .depth32Float, size: 64)))
+            let light = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [-1,0,1],
+                linearColor: [1,1,1], intensity: 1))
+            func draw(_ frame: SceneSnapshotFrame, _ view: SceneRenderView) throws {
+                let scene = makeSnapshot(views: [view], instances: [makeInstance(1, mesh: 1, x: 0, mask: 1)])
+                try renderer.encode(snapshot: scene, viewIdentifier: view.identifier, pass: pass,
+                                    frame: frame, skinPose: skin.skeleton.restPose)
+            }
+            let denied = try renderer.beginFrame()
+            XCTAssertThrowsError(try draw(denied, makeView(1, directionalLight: light))) {
+                XCTAssertEqual($0 as? SceneSnapshotRendererError, .tooManyDrawCalls(actual: 2, limit: 1))
+            }
+            denied.abandon()
+            let retry = try renderer.beginFrame()
+            try draw(retry, makeView(1))
+            try retry.submit()
+            try retry.waitUntilCompleted()
+            XCTAssertEqual(retry.status, .completed)
+        }
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 0)
+    }
+
     func testSnapshotSkinBudgetAndUnsubmittedFrameRecovery() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let skin = try stretchingSkin()

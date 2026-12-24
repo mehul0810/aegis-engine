@@ -2080,7 +2080,10 @@ class DemoArgumentsTest(unittest.TestCase):
     def test_snapshot_skin_tracks_storefront_reveals(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
                    "--study", "--storefront", "--snapshot-skin"]
-        for flags in ([], ["--volume"]):
+        controls = {}
+        for flags in ([], ["--volume"], ["--skin-shadow"], ["--skin-shadow", "--volume"]):
+            shadow = "--skin-shadow" in flags
+            volume = "--volume" in flags
             with tempfile.TemporaryDirectory() as directory:
                 env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=directory)
                 run = subprocess.run(command + flags, text=True, capture_output=True, timeout=120, env=env)
@@ -2093,6 +2096,8 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertEqual(result["temporal"], "measured")
                 names = {f"walk-{tick}-{kind}.png" for tick in (72, 80, 88)
                          for kind in ("native", "baseline", "masked", "corrected")}
+                if shadow:
+                    names.update(f"walk-{tick}-unshadowed.png" for tick in (72, 80, 88))
                 self.assertEqual(set(os.listdir(directory)), names)
                 for name in names:
                     data = (Path(directory) / name).read_bytes()
@@ -2100,6 +2105,25 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertEqual(struct.unpack(">II", data[16:24]), (1280, 720))
                 self.assertEqual(len({(Path(directory) / f"walk-{i}-native.png").read_bytes()
                                       for i in (72, 80, 88)}), 3)
+                native = [(Path(directory) / f"walk-{i}-native.png").read_bytes() for i in (72, 80, 88)]
+                if shadow:
+                    original = [(Path(directory) / f"walk-{i}-unshadowed.png").read_bytes() for i in (72, 80, 88)]
+                    self.assertEqual(original, controls[volume][0])
+                    self.assertTrue(all(a != b for a, b in zip(original, native)))
+                    self.assertEqual(result["rendererBytes"] - controls[volume][1], 1 << 20)
+                    report = result["shadow"]
+                    for key in ("shadowPixels", "contactPixels", "intersectionOverUnion", "unshadowedGPUms"):
+                        self.assertEqual(len(report[key]), 17)
+                    self.assertGreaterEqual(min(report["shadowPixels"]), 500)
+                    self.assertGreaterEqual(min(report["contactPixels"]), 10)
+                    self.assertTrue(all(0.9 <= score <= 1 for score in report["intersectionOverUnion"]))
+                    self.assertTrue(all(math.isfinite(t) and t > 0 for t in report["unshadowedGPUms"]))
+                    self.assertEqual(report["shadowError"]["samples"], sum(report["shadowPixels"]))
+                    for kind in ("baseline", "masked", "corrected"):
+                        self.assertTrue(0 <= report["shadowError"][kind] <= 1)
+                else:
+                    self.assertNotIn("shadow", result)
+                    controls[volume] = native, result["rendererBytes"]
             self.assertTrue(0 < result["rendererBytes"] <= 32 << 20)
             self.assertAlmostEqual(result["cameraMeters"], 0.18, delta=0.0001)
             motion = result["movingPixels"]
@@ -2214,6 +2238,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--history"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--snapshot-skin"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--storefront"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--fixed", "--snapshot-skin", "--skin-shadow"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--skin-shadow"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--storefront", "--fixed", "--snapshot-skin"],
                  ["--rig-clip-check", "--locomotion", "--course", "ramp", "--study", "--storefront", "--snapshot-skin"],
                  ["--rig-lab", "--locomotion", "--course", "level", "--study", "--storefront", "--snapshot-skin"],

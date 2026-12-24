@@ -7,7 +7,7 @@ private typealias SnapshotVertex = SkinDeformationPass.Vertex
 
 private struct SnapshotMaterialPipelineKey: Hashable {
     let kind: SceneMesh.MaterialVariantV1
-    enum Response { case standard, skin, glazing }
+    enum Response { case standard, skin, glazing, receiver }
     let response: Response
     let tangentInput: Bool
     let blendsVertices: Bool
@@ -27,7 +27,7 @@ public final class SceneSnapshotRenderer {
     public let colorPixelFormat: MTLPixelFormat
     /// The selected shader-library path, or nil when the renderer has no meshes.
     public let shaderLibrarySelection: SceneSnapshotShaderLibrarySelection?
-    /// Planned vertex, index, texture-mip, optional skin and three-frame transform bytes.
+    /// Planned geometry, texture-mip, optional skin, shadow and three-frame transform bytes.
     /// Driver metadata and pipeline-state allocations are not included.
     public let logicalResourceByteCount: Int
 
@@ -40,6 +40,7 @@ public final class SceneSnapshotRenderer {
         let factors: SceneMesh.MetallicRoughness?
         let mapped: Bool
         let pipeline: any MTLRenderPipelineState
+        let receiver: (any MTLRenderPipelineState)?
         let baseColor: (any MTLTexture)?
         let metallicRoughness: (any MTLTexture)?
         let normalMap: (any MTLTexture)?
@@ -79,6 +80,7 @@ public final class SceneSnapshotRenderer {
     fileprivate let residencyLease: ResourceResidencyLease?
     private let meshes: [SceneRenderIdentifier: MeshResources]
     private let skin: SceneSnapshotSkin?
+    private let skinShadow: SceneSnapshotSkinShadowPass?
     private let motion: SceneSnapshotMotion?
     private let continuousBlendSources: Set<SceneRenderIdentifier>
     private let blendSources: Set<SceneRenderIdentifier>
@@ -134,6 +136,19 @@ public final class SceneSnapshotRenderer {
                             deformation: StreetMeshSkin.Deformation = .linear,
                             budget: SceneSnapshotRendererBudget = .standard,
                             sharedBudget: ResourceResidencyBudget? = nil) throws {
+        try self.init(device: device, color: color, staticMeshes: staticMeshes, skinIdentifier: skinIdentifier,
+                      skin: skin, deformation: deformation, skinShadow: nil, budget: budget, sharedBudget: sharedBudget)
+    }
+
+    /// Opt into one posed directional caster. Only other standard metallic-roughness
+    /// surfaces receive its shadow. Without an explicit sun the original pipelines run.
+    public convenience init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+                            color: MTLPixelFormat, staticMeshes: [SceneRenderMesh],
+                            skinIdentifier: SceneRenderIdentifier, skin: SkinBinding,
+                            deformation: StreetMeshSkin.Deformation = .linear,
+                            skinShadow: SceneSnapshotSkinShadow?,
+                            budget: SceneSnapshotRendererBudget = .standard,
+                            sharedBudget: ResourceResidencyBudget? = nil) throws {
         guard staticMeshes.count < budget.maximumMeshes,
               !staticMeshes.contains(where: { $0.vertexTarget == skinIdentifier }) else {
             throw SceneSnapshotRendererError.invalidBudget
@@ -141,7 +156,7 @@ public final class SceneSnapshotRenderer {
         let mesh = SceneRenderMesh(identifier: skinIdentifier, mesh: skin.mesh)
         try self.init(device: device, color: color, meshes: staticMeshes + [mesh], budget: budget,
                       sharedBudget: sharedBudget, requireArtifact: false,
-                      animation: (skinIdentifier, skin, deformation))
+                      animation: (skinIdentifier, skin, deformation), shadow: skinShadow)
     }
 
     /// For packaged scenes. A nonempty scene requires the verified Metal library.
@@ -165,7 +180,8 @@ public final class SceneSnapshotRenderer {
                 shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source,
                 shaderLibraryBundle: Bundle? = nil,
                 sharedBudget: ResourceResidencyBudget?, requireArtifact: Bool,
-                animation: (SceneRenderIdentifier, SkinBinding, StreetMeshSkin.Deformation)? = nil) throws {
+                animation: (SceneRenderIdentifier, SkinBinding, StreetMeshSkin.Deformation)? = nil,
+                shadow: SceneSnapshotSkinShadow? = nil) throws {
         guard let device else { throw SceneSnapshotRendererError.unavailable }
         guard [.bgra8Unorm_srgb, .rgba8Unorm_srgb, .rgba16Float].contains(color),
               MemoryLayout<SnapshotVertex>.stride == 48,
@@ -228,12 +244,17 @@ public final class SceneSnapshotRenderer {
             throw SceneSnapshotRendererError.invalidLODConfiguration
         }
 
-        guard let textureCount = Self.textureObjectCount(meshInputs),
-              textureCount <= budget.maximumTextures else {
-            let required = Self.textureObjectCount(meshInputs) ?? Int.max
-            throw SceneSnapshotRendererError.tooManyTextures(actual: required, limit: budget.maximumTextures)
+        let shadowTextures = shadow == nil ? 0 : 1
+        let textures = Self.textureObjectCount(meshInputs).map { $0 + shadowTextures } ?? Int.max
+        guard textures <= budget.maximumTextures else {
+            throw SceneSnapshotRendererError.tooManyTextures(actual: textures, limit: budget.maximumTextures)
         }
         let plannedBytes = try Self.admittedLogicalResourceBytes(meshInputs, budget: budget)
+            + shadowTextures * SceneSnapshotSkinShadow.logicalTextureBytes
+        guard plannedBytes <= budget.maximumResourceBytes else {
+            throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
+                                                                    limit: budget.maximumResourceBytes)
+        }
         let frameBufferBytes = budget.maximumInstances * MemoryLayout<SceneSnapshotInstanceUniform>.stride
         guard frameBufferBytes <= device.maxBufferLength else {
             throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
@@ -316,6 +337,11 @@ public final class SceneSnapshotRenderer {
 
         // A missing optional motion pipeline must leave direct rendering usable.
         motion = meshInputs.isEmpty ? nil : SceneSnapshotMotion(device: device, library: library, color: color)
+        if let shadow, let library {
+            skinShadow = try SceneSnapshotSkinShadowPass(device: device, library: library, coverage: shadow)
+        } else {
+            skinShadow = nil
+        }
         if budget.allowsGlazing, let library {
             glassPipeline = try SceneRainPipeline(device: device, library: library, format: color, glazing: true)
         } else {
@@ -328,6 +354,15 @@ public final class SceneSnapshotRenderer {
         }
         var statistics = SceneMeshPipelineStatistics()
         var pipelines: [SnapshotMaterialPipelineKey: any MTLRenderPipelineState] = [:]
+        func pipeline(_ key: SnapshotMaterialPipelineKey) throws -> any MTLRenderPipelineState {
+            statistics.requests += 1
+            if let cached = pipelines[key] { return cached }
+            guard let library else { throw SceneSnapshotRendererError.resourceAllocation }
+            let created = try Self.makePipeline(device: device, library: library, color: color, key: key)
+            pipelines[key] = created
+            statistics.creations += 1
+            return created
+        }
         var resourcesByIdentifier: [SceneRenderIdentifier: MeshResources] = [:]
         resourcesByIdentifier.reserveCapacity(meshInputs.count)
 
@@ -404,21 +439,20 @@ public final class SceneSnapshotRenderer {
                 let factors = material.resolvedMetallicRoughness
                 let kind = material.variantV1
                 let mapped = kind == .mapped
-                statistics.requests += 1
                 let response: SnapshotMaterialPipelineKey.Response
                 switch meshInput.surface {
                 case .skin(let profile) where profile.material == material.handle: response = .skin
                 case .glazing: response = .glazing
                 default: response = .standard
                 }
-                let key = SnapshotMaterialPipelineKey(kind: kind, response: response, tangentInput: hasTangents,
-                                                      blendsVertices: meshInput.vertexTarget != nil)
-                if pipelines[key] == nil {
-                    guard let library else { throw SceneSnapshotRendererError.resourceAllocation }
-                    pipelines[key] = try Self.makePipeline(device: device, library: library,
-                                                           color: color, key: key)
-                    statistics.creations += 1
+                func key(_ mode: SnapshotMaterialPipelineKey.Response) -> SnapshotMaterialPipelineKey {
+                    .init(kind: kind, response: mode, tangentInput: hasTangents,
+                          blendsVertices: meshInput.vertexTarget != nil)
                 }
+                let standard = try pipeline(key(response))
+                let receives = shadow != nil && meshInput.identifier != animation?.0 && response == .standard
+                    && kind != .legacy && kind != .legacyTextured
+                let receiver = receives ? try pipeline(key(.receiver)) : nil
 
                 let baseTexture: (any MTLTexture)?
                 if let image = material.baseColor {
@@ -455,7 +489,7 @@ public final class SceneSnapshotRenderer {
 
                 materialResources[material.handle] = MaterialResources(
                     tint: SIMD4(material.linearColor, 1), factors: factors,
-                    mapped: mapped, pipeline: pipelines[key]!, baseColor: baseTexture,
+                    mapped: mapped, pipeline: standard, receiver: receiver, baseColor: baseTexture,
                     metallicRoughness: metallicRoughnessTexture, normalMap: normalTexture,
                     hasNormalMap: material.normalMap != nil, normalScale: material.normalScale,
                     emissiveFactor: material.emissiveFactor,
@@ -830,6 +864,22 @@ public final class SceneSnapshotRenderer {
             preparedGroups.append(shell)
         }
 
+        var receiver: SceneSnapshotSkinShadowPass.Receiver?
+        var shadowTriangles = 0
+        if let skinShadow, let sample, let light = plan.view.directionalLight, light.intensity > 0 {
+            guard draws < budget.maximumDrawCalls else {
+                throw SceneSnapshotRendererError.tooManyDrawCalls(actual: draws + 1, limit: budget.maximumDrawCalls)
+            }
+            guard let (group, mesh) = preparedGroups.first(where: { $0.0.meshIdentifier == sample.identifier }),
+                  group.instanceRange.count == 1, let triangles = meshTriangleCounts[sample.identifier] else {
+                throw SceneSnapshotRendererError.invalidPose
+            }
+            receiver = try skinShadow.encode(command: command, depthState: depthState, camera: plan.camera,
+                light: light, instance: plan.instances[group.instanceRange.lowerBound],
+                vertices: sample.output.vertices, indices: mesh.indices, indexCount: triangles * 3)
+            draws += 1
+            shadowTriangles = triangles
+        }
         var frameBuffer: (any MTLBuffer)?
         var acquiredFrameSlot: Int?
         if !plan.instances.isEmpty {
@@ -864,6 +914,7 @@ public final class SceneSnapshotRenderer {
             encoder.setFragmentSamplerState(materialTextureSampler, index: 0)
         }
         plan.environment.bind(to: encoder)
+        receiver?.bind(to: encoder)
         var camera = plan.camera.rasterized(jitter: jitter, width: color.width, height: color.height)
         encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
         encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
@@ -893,7 +944,7 @@ public final class SceneSnapshotRenderer {
 
             for submesh in mesh.submeshes {
                 let material = mesh.materials[submesh.material]!
-                encoder.setRenderPipelineState(material.pipeline)
+                encoder.setRenderPipelineState(receiver == nil ? material.pipeline : material.receiver ?? material.pipeline)
                 var tint = material.tint
                 encoder.setVertexBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
                 var emissiveFactor = material.emissiveFactor
@@ -942,7 +993,7 @@ public final class SceneSnapshotRenderer {
                                              submittedLocalLights: plan.environment.lightCount,
                                              drawCalls: draws,
                                              usedCameraIndex: plan.usedCameraIndex,
-                                             submittedTriangles: plan.groups.reduce(2 * (glassCount + (precipitation?.count ?? 0))) { total, group in
+                                             submittedTriangles: plan.groups.reduce(shadowTriangles + 2 * (glassCount + (precipitation?.count ?? 0))) { total, group in
                                                  total + meshTriangleCounts[group.meshIdentifier, default: 0]
                                                      * group.instanceRange.count
                                              })
@@ -1131,11 +1182,13 @@ public final class SceneSnapshotRenderer {
             fragmentName = color == .rgba16Float
                 ? "street_snapshot_fragment_textured_hdr" : "street_snapshot_fragment_textured"
         case .metallicRoughness:
-            fragmentName = key.response == .glazing ? "street_snapshot_fragment_shell" : "street_snapshot_fragment_material"
+            fragmentName = key.response == .receiver ? "street_snapshot_receiver_material"
+                : key.response == .glazing ? "street_snapshot_fragment_shell" : "street_snapshot_fragment_material"
         case .metallicRoughnessTextured:
-            fragmentName = key.response == .skin ? "street_snapshot_fragment_diffuse_skin" : "street_snapshot_fragment_material_textured"
+            fragmentName = key.response == .receiver ? "street_snapshot_receiver_textured"
+                : key.response == .skin ? "street_snapshot_fragment_diffuse_skin" : "street_snapshot_fragment_material_textured"
         case .mapped:
-            fragmentName = "street_snapshot_fragment_material_mapped"
+            fragmentName = key.response == .receiver ? "street_snapshot_receiver_mapped" : "street_snapshot_fragment_material_mapped"
         }
         guard let vertex = library.makeFunction(name: vertexName),
               let fragment = library.makeFunction(name: fragmentName) else {

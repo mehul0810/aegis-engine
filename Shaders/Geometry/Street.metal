@@ -2234,6 +2234,69 @@ fragment float4 street_snapshot_fragment_material_mapped(
                         float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer, &gradients);
 }
 
+// Only the current posed mesh writes this map. Do not attenuate the
+// receiver's local lights, indirect terms, emission or alpha.
+static float posed_visibility(float3 world, constant float4x4 &projection,
+                              constant float4 &parameters, depth2d<float> map) {
+    float3 p = shadow_position(world, projection);
+    float2 uv = shadow_uv(p);
+    if (any(uv < 0.f) || any(uv > 1.f) || p.z < 0.f || p.z > 1.f) return 1.f;
+    constexpr sampler depth(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler compare(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
+    float reference = p.z - parameters.x;
+    // Tight contact and a bounded widening for distant blockers. Four
+    // bilinear comparisons regardless of map coverage or mesh complexity.
+    float gap = max(0.f, reference - map.sample(depth, uv)) / parameters.y;
+    float offset = min(1.5f, gap * 0.005f / parameters.z) * parameters.w;
+    float2 d = float2(offset, offset);
+    float2 e = float2(offset, -offset);
+    return 0.25f * (map.sample_compare(compare, uv + d, reference)
+                  + map.sample_compare(compare, uv - d, reference)
+                  + map.sample_compare(compare, uv + e, reference)
+                  + map.sample_compare(compare, uv - e, reference));
+}
+
+fragment float4 street_snapshot_receiver_material(
+        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], constant float4 *environment [[buffer(2)]],
+        constant float4x4 &projection [[buffer(3)]], constant float4 &parameters [[buffer(4)]],
+        depth2d<float> map [[texture(3)]], constant float4 &emissiveFactor [[buffer(7)]],
+        constant float2 &clearcoatLayer [[buffer(8)]]) {
+    return shade_material_normal(in, camera, factors, float3(1), normalize(in.normal),
+                                 posed_visibility(in.world, projection, parameters, map),
+                                 float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer);
+}
+
+fragment float4 street_snapshot_receiver_textured(
+        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], constant float4 *environment [[buffer(2)]],
+        constant float4x4 &projection [[buffer(3)]], constant float4 &parameters [[buffer(4)]],
+        depth2d<float> map [[texture(3)]], texture2d<float> baseColor [[texture(0)]],
+        sampler materialSampler [[sampler(0)]], constant float4 &emissiveFactor [[buffer(7)]],
+        constant float2 &clearcoatLayer [[buffer(8)]]) {
+    Varying in = surface.center();
+    float4 gradients = surface.gradients();
+    float3 albedo = sample_mapped(baseColor, materialSampler, in.uv, &gradients).rgb;
+    return shade_material_normal(in, camera, factors, albedo, normalize(in.normal),
+                                 posed_visibility(in.world, projection, parameters, map),
+                                 float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer);
+}
+
+fragment float4 street_snapshot_receiver_mapped(
+        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *environment [[buffer(2)]], constant float4 &factors [[buffer(1)]],
+        constant float4x4 &projection [[buffer(3)]], constant float4 &parameters [[buffer(4)]],
+        depth2d<float> map [[texture(3)]], texture2d<float> baseColor [[texture(0)]],
+        texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
+        sampler materialSampler [[sampler(0)]], constant float4 &emissiveFactor [[buffer(7)]],
+        constant float2 &clearcoatLayer [[buffer(8)]]) {
+    Varying in = surface.center();
+    float4 gradients = surface.gradients();
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, materialSampler,
+                        posed_visibility(in.world, projection, parameters, map), float3(0), float3(0),
+                        false, environment, emissiveFactor.xyz, clearcoatLayer, &gradients);
+}
+
 // Filter coverage instead of normal direction, and shade the discrete
 // distribution in linear light. Only the explicit opt-in pipeline calls this.
 fragment float4 street_fragment_material_normal_distribution(

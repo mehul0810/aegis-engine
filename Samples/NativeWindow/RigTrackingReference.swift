@@ -12,6 +12,21 @@ struct RigTrackingReference {
     let camera: SceneCameraPose
     let depth, empty: [Float]
 
+    static func linearRGB(_ pixel: Pixel) -> SIMD3<Float> {
+        SIMD3(Float(pixel.x), Float(pixel.y), Float(pixel.z))
+    }
+
+    static func error(_ native: Pixel, _ baseline: Pixel, _ masked: Pixel, _ corrected: Pixel) -> SIMD3<Double> {
+        func rgb(_ p: Pixel) -> SIMD3<Float> {
+            let positive = simd_max(linearRGB(p), .zero)
+            return positive / (1 + positive)
+        }
+        let reference = rgb(native)
+        return SIMD3<Double>(Double(simd_reduce_add(abs(rgb(baseline) - reference))),
+            Double(simd_reduce_add(abs(rgb(masked) - reference))),
+            Double(simd_reduce_add(abs(rgb(corrected) - reference)))) / 3
+    }
+
     func verifyHorizon(_ color: SIMD3<Float>, native: [Pixel], outputs: [[Pixel]]) throws {
         func error(_ sample: Pixel) -> Float {
             let rgb = SIMD3<Float>(Float(sample.x), Float(sample.y), Float(sample.z))
@@ -120,18 +135,11 @@ struct RigTrackingReference {
         guard animated > 20 else { throw SnapshotLabSceneError.invalidFixture }
         comparison.actorMotionCounts.append(animated)
         let priorActor = comparison.actor.samples, priorExposed = comparison.revealed.samples
-        func rgb(_ p: Pixel) -> SIMD3<Float> {
-            let positive = simd_max(SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z)), .zero)
-            return positive / (1 + positive)
-        }
         func different(_ a: Pixel, _ b: Pixel) -> Bool { a.x != b.x || a.y != b.y || a.z != b.z }
         for i in 0..<Self.count {
             if different(baseline[i], masked[i]) { comparison.maskedChanges += 1 }
             if different(masked[i], corrected[i]) { comparison.correctedChanges += 1 }
-            let reference = rgb(native[i])
-            let error = SIMD3<Double>(Double(simd_reduce_add(abs(rgb(baseline[i]) - reference))),
-                Double(simd_reduce_add(abs(rgb(masked[i]) - reference))),
-                Double(simd_reduce_add(abs(rgb(corrected[i]) - reference)))) / 3
+            let error = Self.error(native[i], baseline[i], masked[i], corrected[i])
             comparison.image.include(error)
             if depth[i] + Float.ulpOfOne/2 < empty[i] {
                 comparison.actor.include(error)

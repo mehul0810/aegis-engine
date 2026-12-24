@@ -357,6 +357,35 @@ struct RigMeasurements: Encodable {
         frames += 1
     }
 
+    static func referencePoint(_ position: SIMD3<Float>, row: SkinBinding.Influences,
+                               palette: [simd_float4x4], volume: Bool) throws -> SIMD4<Float> {
+        var expected = SIMD4<Float>.zero
+        if volume {
+            // Double-precision reference from the ordinary affine palette.
+            var real = SIMD4<Double>.zero, dual = SIMD4<Double>.zero
+            let weight = simd_reduce_max(row.weights)
+            guard let lane = (0..<4).first(where: { row.weights[$0] == weight }) else { throw RenderError.resources }
+            let pivot = simd_quatf(palette[Int(row.jointIndices[lane])]).vector
+            for k in 0..<4 where row.weights[k] > 0 {
+                let m = palette[Int(row.jointIndices[k])]
+                let q = simd_quatd(vector: SIMD4<Double>(simd_quatf(m).vector)).normalized
+                let t = m.columns.3
+                let signed = simd_dot(q.vector, SIMD4<Double>(pivot)) < 0 ? -row.weights[k] : row.weights[k]
+                let offset = simd_quatd(real: 0, imag: SIMD3<Double>(SIMD3(t.x,t.y,t.z)))
+                real += Double(signed) * q.vector
+                dual += Double(signed) * (offset * q).vector / 2
+            }
+            let rotation = simd_quatd(vector: real).normalized
+            let offset = (simd_quatd(vector: dual) * rotation.inverse).imag * (2 / simd_length(real))
+            expected = SIMD4(SIMD3<Float>(rotation.act(SIMD3<Double>(position)) + offset), 1)
+        } else {
+            for k in 0..<4 {
+                expected += (palette[Int(row.jointIndices[k])] * SIMD4(position, 1)) * row.weights[k]
+            }
+        }
+        return expected
+    }
+
     mutating func compare(_ output: SkinDeformationPass.Output, skin: SkinBinding, pose: Skeleton.Pose) throws {
         guard let palette = skin.palette(for: pose) else { throw RenderError.resources }
         let vertices = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
@@ -377,30 +406,7 @@ struct RigMeasurements: Encodable {
                     flapClearance = min(flapClearance ?? gap, gap)
                 }
             }
-            var expected = SIMD4<Float>.zero
-            if volume {
-                // Double-precision reference from the ordinary affine palette.
-                var real = SIMD4<Double>.zero, dual = SIMD4<Double>.zero
-                let weight = simd_reduce_max(row.weights)
-                guard let lane = (0..<4).first(where: { row.weights[$0] == weight }) else { throw RenderError.resources }
-                let pivot = simd_quatf(palette[Int(row.jointIndices[lane])]).vector
-                for k in 0..<4 where row.weights[k] > 0 {
-                    let m = palette[Int(row.jointIndices[k])]
-                    let q = simd_quatd(vector: SIMD4<Double>(simd_quatf(m).vector)).normalized
-                    let t = m.columns.3
-                    let signed = simd_dot(q.vector, SIMD4<Double>(pivot)) < 0 ? -row.weights[k] : row.weights[k]
-                    let offset = simd_quatd(real: 0, imag: SIMD3<Double>(SIMD3(t.x,t.y,t.z)))
-                    real += Double(signed) * q.vector
-                    dual += Double(signed) * (offset * q).vector / 2
-                }
-                let rotation = simd_quatd(vector: real).normalized
-                let offset = (simd_quatd(vector: dual) * rotation.inverse).imag * (2 / simd_length(real))
-                expected = SIMD4(SIMD3<Float>(rotation.act(SIMD3<Double>(rest.position)) + offset), 1)
-            } else {
-                for k in 0..<4 {
-                    expected += (palette[Int(row.jointIndices[k])] * SIMD4(rest.position, 1)) * row.weights[k]
-                }
-            }
+            let expected = try Self.referencePoint(rest.position, row: row, palette: palette, volume: volume)
             let error = simd_distance(expected, vertices[i].point)
             let n = vertices[i].normal, t = tangents[i]
             let tangent = V(t.x,t.y,t.z)

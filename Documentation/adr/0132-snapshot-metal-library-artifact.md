@@ -376,3 +376,15 @@ shader for opaque snapshots. ABI 20 requires `street_snapshot_motion_vertex`
 and `street_snapshot_motion_fragment`. Rebuild the library and sidecar as a
 pair. Older artifacts use source fallback when permitted. Required-library
 mode rejects them. The macOS 14 target and the public Swift API are unchanged.
+
+### ABI 21 posed shadow receivers
+
+[ADR 0269](0269-snapshot-skin-shadow.md) adds
+`street_snapshot_receiver_material`, `street_snapshot_receiver_textured`
+and `street_snapshot_receiver_mapped`. They extend the corresponding
+standard PBR bindings with a light matrix at fragment buffer 3, parameters
+at buffer 4 and a depth map at texture 3. Existing fragment bindings are
+unchanged. The skin initializer still compiles from source. The shared
+library inventory includes the new functions. Rebuild the optional
+macOS 14 library and sidecar together. Required-library mode rejects
+older pairs. The opt-in fallback mode can use the bundled source.

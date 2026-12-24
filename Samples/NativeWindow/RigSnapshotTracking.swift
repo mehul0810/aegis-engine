@@ -6,7 +6,7 @@ import Metal
 import MetalFX
 import simd
 
-/// Offscreen only. Three separate renderers keep the direct reference and
+/// Offscreen only. Separate renderers keep the direct references and
 /// the two temporal histories independent. Reuse targets after each wait.
 @MainActor
 private struct RigTrackingCapture {
@@ -128,11 +128,12 @@ extension RigLab {
         let rendererBytes: Int
         let cameraMeters: Double
         let comparison: RigTrackingReference.Comparison
+        let shadow: RigShadowReference?
         let movingPixels: [Int]
         let nativeGPUms, baselineGPUms, correctedGPUms: [Double]
     }
 
-    static func snapshotTracking(_ lab: RigPlayback) throws -> TrackingReport? {
+    static func snapshotTracking(_ lab: RigPlayback, shadow: Bool) throws -> TrackingReport? {
         let failure = SnapshotLabSceneError.invalidFixture
         guard let device = MTLCreateSystemDefaultDevice() else { throw failure }
         guard #available(macOS 14.4, *), MTLFXTemporalScalerDescriptor.supportsDevice(device) else { return nil }
@@ -150,11 +151,16 @@ extension RigLab {
                   maximumResourceBytes: 32 << 20, maximumTextures: 96, maximumDrawCalls: 512),
               let sky = SnapshotLabScene.weatherAtmosphere(0, waterFilm: false)
         else { throw failure }
-        func renderer() throws -> SceneSnapshotRenderer {
+        guard let coverage = SceneSnapshotSkinShadow(radiusMeters: 2, centerOffsetMeters: [0,0.9,0])
+        else { throw failure }
+        func renderer(_ enabled: Bool) throws -> SceneSnapshotRenderer {
             try SceneSnapshotRenderer(device: device, color: .rgba16Float, staticMeshes: storefront,
-                skinIdentifier: id, skin: lab.skin.binding, deformation: lab.skin.deformation, budget: limits)
+                skinIdentifier: id, skin: lab.skin.binding, deformation: lab.skin.deformation,
+                skinShadow: enabled ? coverage : nil, budget: limits)
         }
-        let reference = try renderer(), control = try renderer(), corrected = try renderer()
+        let reference = try renderer(shadow), control = try renderer(shadow), corrected = try renderer(shadow)
+        let unshadowed = shadow ? try renderer(false) : nil
+        var shadowReport = shadow ? RigShadowReference() : nil
         // Rotate the entire level walk and follow camera to travel parallel to the shop.
         let turn = simd_quatf(angle: -.pi/2, axis: [0, 1, 0])
         let offset = SIMD3<Float>(1, 0, 0)
@@ -220,6 +226,20 @@ extension RigLab {
             let direct = try capture.direct(snapshot, renderer: reference, pose: sample.pose)
             guard let image = direct.color else { throw failure }
             let current = RigTrackingReference(camera: camera, depth: direct.depth, empty: empty.depth)
+            let captureTick = n == 0 || n == 8 || n == 16
+            let prefix = "walk-\(motion.tick)-"
+            if let unshadowed {
+                let pair = try capture.direct(snapshot, renderer: unshadowed, pose: sample.pose)
+                guard let original = pair.color else { throw failure }
+                try shadowReport?.measure(reference: current, view: snapshot.views[0], motion: motion,
+                    skin: lab.skin.binding, volume: lab.skin.deformation == .rigidDualQuaternion,
+                    turn: turn, offset: offset, control: original, controlDepth: pair.depth, gpu: pair.gpu,
+                    native: image, baseline: plain.image, masked: masked, corrected: result.image)
+                if captureTick {
+                    try writeWeatherCaptures([(prefix + "unshadowed", displayHDRPixels(original))],
+                        width: RigTrackingReference.width, height: RigTrackingReference.height)
+                }
+            }
             try current.verifyHorizon(atmosphere.linearHazeColor, native: image, outputs: [plain.image, masked, result.image])
             if let previous {
                 let step = simd_distance(eye.meters, previous.camera.position.meters)
@@ -232,8 +252,7 @@ extension RigLab {
                 controlTimes.append(plain.gpu)
                 correctedTimes.append(result.gpu)
             }
-            if n == 0 || n == 8 || n == 16 {
-                let prefix = "walk-\(motion.tick)-"
+            if captureTick {
                 try writeWeatherCaptures([("native", image), ("baseline", plain.image), ("masked", masked),
                     ("corrected", result.image)].map { (prefix + $0.0, displayHDRPixels($0.1)) },
                     width: RigTrackingReference.width, height: RigTrackingReference.height)
@@ -243,7 +262,7 @@ extension RigLab {
         guard distance >= 0.15, comparison.actorCounts.count == 16 else { throw failure }
         return TrackingReport(temporal: "measured", masked: comparison.verdict(corrected: false),
             corrected: comparison.verdict(corrected: true), rendererBytes: reference.logicalResourceByteCount,
-            cameraMeters: distance, comparison: comparison, movingPixels: moving,
+            cameraMeters: distance, comparison: comparison, shadow: shadowReport, movingPixels: moving,
             nativeGPUms: nativeTimes, baselineGPUms: controlTimes, correctedGPUms: correctedTimes)
     }
 }
