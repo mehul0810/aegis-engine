@@ -162,7 +162,7 @@ struct RigStudy {
     private mutating func patch(_ surface: Surface, _ bone: Bone, _ w: Int, _ h: Int,
                                 closed: Bool = false, tip: V? = nil, control: RigExpression? = nil,
                                 panel: RigSecondary.Joint? = nil,
-                                weight: (Float, Float) -> Float = { _,_ in 1 }, point: (Float, Float) -> V) throws {
+                                weight: (Float, Float) -> Float = { _,_ in 1 }, point: (Float, Float) throws -> V) throws {
         let start = indices.count, offset = vertices.count
         guard (1...48).contains(w), (1...32).contains(h), groups.count < SceneMesh.submeshLimit,
               (w+1)*(h+1) <= SceneMesh.vertexLimit - offset, w*h*6 <= SceneMesh.indexLimit - start
@@ -174,16 +174,16 @@ struct RigStudy {
                 let u = Float(i) / Float(w)
                 let t: Float = closed && i == w ? 0 : u
                 let du: Float = 0.5 / Float(w), dv: Float = 0.5 / Float(h)
-                let a = point(closed ? t-du : max(0,t-du), v)
-                let b = point(closed ? t+du : min(1,t+du), v)
+                let a = try point(closed ? t-du : max(0,t-du), v)
+                let b = try point(closed ? t+du : min(1,t+du), v)
                 let tangent = unit(b - a)
-                let up = point(t, min(1,v+dv)) - point(t, max(0,v-dv))
+                let up = try point(t, min(1,v+dv)) - point(t, max(0,v-dv))
                 var normal = unit(simd_cross(tangent, up))
                 if j == 0, tip != nil {
                     let tilt = V(0,-0.65,0)
                     normal = unit(normal + (tilt - tangent*simd_dot(tilt,tangent)))
                 }
-                let p = point(t,v)
+                let p = try point(t,v)
                 var uv = SIMD2(u,v)
                 if surface == .face && control == .lid {
                     // Sample the adjacent socket in bind space so the tint
@@ -379,7 +379,8 @@ struct RigStudy {
             (1.715,0.067,0.087,-0.004), (1.736,0.045,0.059,-0.01),
             (1.75,0.013,0.022,-0.01)
         ]
-        try patch(.face, .head, 32, profile.count-1, closed: true) { u, v in
+        let faceStart = indices.count, columns = 32
+        try patch(.face, .head, columns, profile.count-1, closed: true) { u, v in
             let f = v * Float(profile.count-1)
             let i = min(profile.count-2,Int(f))
             let a = profile[i], b = profile[i+1]
@@ -407,6 +408,11 @@ struct RigStudy {
                 z -= 0.002*bump(0.036,1.57,0.015,0.013)
             }
             return [x,y,z]
+        }
+        // Keep just the two strips above the eye centres in head space.
+        let strip = columns * 6
+        let forehead = indices[(faceStart+8*strip)..<(faceStart+10*strip)].map {
+            vertices[Int($0)].position - V(0,lift,0)
         }
         for side: Float in [-1,1] {
             try patch(.skin, .head, 8, 3, closed: true) { u,v in
@@ -448,10 +454,52 @@ struct RigStudy {
                 return [offset,y,z]
             }
         }
-        try features()
+        try features(forehead: forehead, ridge: profile[9].0)
     }
 
-    private mutating func features() throws {
+    // Project onto the frontmost triangle of the authored head from +Z.
+    // Only evaluated when constructing the study, including tangent samples.
+    private static func foreheadDepth(_ triangles: [V], x: Float, y: Float) throws -> Float {
+        var depth = -Float.infinity
+        for i in stride(from: 0, to: triangles.count, by: 3) {
+            let a = triangles[i], b = triangles[i+1] - a, c = triangles[i+2] - a
+            let det = b.x*c.y - b.y*c.x
+            guard det > 1e-10 else { continue }
+            let u = ((x-a.x)*c.y - (y-a.y)*c.x)/det
+            let v = (b.x*(y-a.y) - b.y*(x-a.x))/det
+            if u >= 0, v >= 0, u+v <= 1 { depth = max(depth, a.z + u*b.z + v*c.z) }
+        }
+        guard depth.isFinite else { throw RenderError.badCommand("Missing study brow support") }
+        return depth
+    }
+
+    // The 3 mm lift can cross the ridge between its endpoints.
+    private static func browSupport(_ forehead: [V], ridge: Float, x: Float, y: Float) throws -> ClosedRange<Float> {
+        let rest = try foreheadDepth(forehead, x: x, y: y)
+        let raised = try foreheadDepth(forehead, x: x, y: y+0.003)
+        let peak = ridge > y && ridge < y+0.003 ? try foreheadDepth(forehead, x: x, y: ridge) : rest
+        return min(rest,raised,peak)...max(rest,raised,peak)
+    }
+
+    // A strip can cut into the head between perfectly supported vertices.
+    // Sample its triangles at quarter intervals, including the diagonal.
+    private func checkBrow(from start: Int, forehead: [V], ridge: Float) throws {
+        for i in stride(from: start, to: indices.count, by: 3) {
+            let a = vertices[Int(indices[i])].position - V(0,lift,0)
+            let b = vertices[Int(indices[i+1])].position - V(0,lift,0)
+            let c = vertices[Int(indices[i+2])].position - V(0,lift,0)
+            for j in 0...4 {
+                for k in 0...(4-j) {
+                    let p = a + (b-a)*(Float(j)/4) + (c-a)*(Float(k)/4)
+                    let support = try Self.browSupport(forehead, ridge: ridge, x: p.x, y: p.y)
+                    guard p.z > support.upperBound, p.z - support.lowerBound <= 0.0025
+                    else { throw RenderError.badCommand("Invalid study brow clearance") }
+                }
+            }
+        }
+    }
+
+    private mutating func features(forehead: [V], ridge: Float) throws {
         for side: Float in [-1,1] {
             try patch(.mouth, .head, 2, 1) { u,v in
                 let t = 2*u-1
@@ -503,12 +551,21 @@ struct RigStudy {
             try patch(.hair, .head, 4, 1, control: .lid, weight: { u,_ in blink(lashAnchor(u)) }) { u,v in
                 lid(lashAnchor(u),0) + V(0,0.00165*(v-0.55),0.0014)
             }
-            try patch(.hair, .head, 6, 1, control: .brow) { u,v in
-                let t = 2*u-1
+            // Follow the spacing of the forehead columns from nose to temple.
+            let anchors: [Float] = [0.009,0.0145,0.022,0.0305,0.039,0.048,0.056]
+            let start = indices.count
+            try patch(.hair, .head, anchors.count-1, 1, control: .brow) { u,v in
+                let f = (side > 0 ? u : 1-u) * Float(anchors.count-1)
+                let i = min(Int(f),anchors.count-2)
+                let x = side * (anchors[i] + (anchors[i+1]-anchors[i])*(f-Float(i)))
+                let t = (x-cx)/0.025
                 let thickness = 0.0046*(1-0.52*t*t-0.21*side*t)
-                let curve = 1.632 + 0.0007*side + 0.0019*side*t - 0.0036*t*t
-                return [cx + 0.025*t,curve + thickness*v,0.109 - 0.009*side*t-0.006*t*t]
+                let curve = 1.6305 + 0.0004*side + 0.0019*side*t - 0.0036*t*t
+                let y = curve + thickness*v
+                let support = try Self.browSupport(forehead, ridge: ridge, x: x, y: y)
+                return [x,y,support.upperBound + 0.0008]
             }
+            try checkBrow(from: start, forehead: forehead, ridge: ridge)
         }
         try patch(.mouth, .head, 6, 1, control: .lower, weight: { u,v in (1-v)*(1-pow(2*u-1,2)) }) { u,v in
             let t = 2*u-1

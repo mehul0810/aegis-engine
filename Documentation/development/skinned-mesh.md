@@ -437,7 +437,12 @@ The nose and eye sockets use a larger share of the 32 head columns.
 The 320 × 144 pigment map follows the same angle and adds eye folds,
 stubble and variation along the hairline. The eyelids sample the socket
 in bind space. The lashes follow the lid anchors, with less travel at
-the corners. The sclera darkens near the corners and upper lid. The
+the corners. At mesh construction the brow follows the triangulated
+forehead. Each brow triangle is sampled at quarter intervals at rest,
+at the take's 3 mm lift and where the path crosses the ridge. Missing
+support, intersection or a depth gap over 2.5 mm at any sample rejects
+the study. These samples do not bound every point between keys.
+The sclera darkens near the corners and upper lid. The
 face has regional roughness. Hands and ears share the fine normal detail
 with a separate roughness map. Directional texture detail breaks up
 highlights on an opaque crown and nine overlapping locks. The jacket has
