@@ -5,6 +5,11 @@ It does not certify a release. Record engine, game, lockfile, app, profile,
 OS, GPU and display identities before the pilot. Keep the same build and
 frozen thresholds for the pilot and all three measured sessions.
 
+For new runtime release evidence, [prepare a frozen candidate](../adr/0266-bound-runtime-evidence.md)
+before capture. Write its header before the lap rows and supply both
+`--candidate-sha256` and `--session` to the evaluator. The headerless
+command below remains available for a diagnostic pilot or legacy trace.
+
 A consumer records one JSON line per complete drained lap. Use one-based
 contiguous `lap`, `timestamps` in presented seconds, `residentBytes` at drain
 and `gpuBytes` from the device at that same boundary. Require positive

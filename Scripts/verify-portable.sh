@@ -33,6 +33,7 @@ python3 Scripts/test-report-physical-mac-captures.py
 python3 Scripts/test-physical-mac-frame-ledger.py
 python3 Scripts/test-parser-corpus-runner.py
 python3 Scripts/test-validation-lab.py
+python3 Scripts/test-evaluate-presented-session.py
 python3 Scripts/test-qualification-report.py
 python3 Scripts/test-courtyard-quality.py
 python3 Scripts/test-shadow-image-reference.py --self-test

@@ -48,22 +48,50 @@ class AuditMismatch(ValueError):
     """A well-formed candidate does not match the supplied evidence."""
 
 
-def audit_runtime(entry, dossier_bytes, profile_path, sessions, *, tier, engine, consumer_revision,
-                  package, hardware, reviewed, profile_digest):
-    """Re-evaluate one tier's traces; supplied identities are not authenticated."""
-    for value, length in ((engine, 40), (consumer_revision, 40), (package, 64),
-                          (hardware, 64), (reviewed, 64), (profile_digest, 64)):
+def match(condition, reason):
+    if not condition:
+        raise AuditMismatch(reason)
+
+
+def runtime_identity(entry, tier, engine, consumer_revision, package, hardware):
+    for value, length in ((engine, 40), (consumer_revision, 40), (package, 64), (hardware, 64)):
         require(isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value), "digest")
-    require(isinstance(tier, str) and 0 < len(tier) <= 128 and len(sessions) == 3, "tier and sessions")
-    require(all(type(rss) is int and 0 < rss <= 2**63 - 1 for _, rss in sessions), "rss")
-
-    def match(condition, reason):
-        if not condition:
-            raise AuditMismatch(reason)
-
+    require(isinstance(tier, str) and 0 < len(tier) <= 128, "tier")
     q = entry["qualification"]
     match(entry["maturityLevel"] >= 3 and q["workload"]["kind"] == "runtime", "runtime-qualification")
     match((q["engineRevision"], q["consumer"]["revision"]) == (engine, consumer_revision), "pins")
+    match(tier in q["requiredTiers"], "tier")
+    match(any(r["tier"] == tier and r["hardwareReport"]["sha256"] == hardware
+              for r in q["tierResults"]), "hardware")
+    return q
+
+
+def prepare_runtime(entry, profile_path, frozen_at, *, tier, engine, consumer_revision, package, hardware):
+    """Derive the candidate before any control or presentation trace is collected."""
+    q = runtime_identity(entry, tier, engine, consumer_revision, package, hardware)
+    require(VALIDATOR["_parse_qualification_utc_timestamp"](frozen_at), "freeze")
+    profile, profile_digest = PRESENTED["read_profile"](profile_path)
+    limits = dict(frozenAtUTC=frozen_at, **{key: profile[key] for key in
+                                           ("p99FrameMS", "peakResidentBytes", "growthBytes")})
+    require(type(limits["peakResidentBytes"]) is int and limits["p99FrameMS"] >= 0.000001
+            and max(limits["peakResidentBytes"], limits["growthBytes"]) <= VALIDATOR["MAX_QUALIFICATION_INTEGER"],
+            "limits")
+    candidate = VALIDATOR["runtime_candidate"](
+        VALIDATOR["_canonical_sha256"](q), package, tier,
+        dict(hardwareSHA256=hardware, profileSHA256=profile_digest, limits=limits))
+    return dict(schemaVersion=1, status="prepared", capability=entry["id"], candidate=candidate,
+                candidateSHA256=VALIDATOR["_canonical_sha256"](candidate), promotion=False)
+
+
+def audit_runtime(entry, dossier_bytes, profile_path, sessions, *, tier, engine, consumer_revision,
+                  package, hardware, reviewed, profile_digest, require_bound=False):
+    """Re-evaluate one tier's traces; supplied identities are not authenticated."""
+    q = runtime_identity(entry, tier, engine, consumer_revision, package, hardware)
+    for value in (reviewed, profile_digest):
+        require(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value), "digest")
+    require(len(sessions) == 3, "sessions")
+    require(all(type(rss) is int and 0 < rss <= 2**63 - 1 for _, rss in sessions), "rss")
+
     dossier = VALIDATOR["_decode_document"](dossier_bytes)
     require(type(dossier) is dict, "dossier")
     dossier_digest = VALIDATOR["_canonical_sha256"](dossier)
@@ -81,15 +109,20 @@ def audit_runtime(entry, dossier_bytes, profile_path, sessions, *, tier, engine,
         VALIDATOR["_validate_release"](dict(entry, releaseSHA256=dossier_digest),
                                        Path(directory), "candidate", errors)
         match(not errors, "dossier-contract")
-    match(tier in q["requiredTiers"], "tier")
     selected = dossier["tiers"][tier]
-    match(selected["hardwareSHA256"] == hardware, "hardware")
-    profile_bytes = read(profile_path, 4096)
-    match(digest(profile_bytes) == profile_digest, "profile")
-    profile = parse(profile_bytes)
+    bound = dossier["schemaVersion"] == VALIDATOR["RUNTIME_BOUND_VERSION"]
+    match(bound or not require_bound, "unbound-runtime-receipts")
+    if bound:
+        match(selected["profileSHA256"] == profile_digest, "bound-profile")
     limits = selected["limits"]
-    match(all(type(profile.get(k)) in (int, float) and profile.get(k) == limits[k]
-              for k in ("p99FrameMS", "peakResidentBytes", "growthBytes")), "limits")
+    if bound:
+        frozen = prepare_runtime(entry, profile_path, limits["frozenAtUTC"], tier=tier, engine=engine,
+                                 consumer_revision=consumer_revision, package=package, hardware=hardware)
+        match(frozen["candidateSHA256"] == selected["sessions"][0]["candidateSHA256"], "frozen-candidate")
+    else:
+        profile, actual_digest = PRESENTED["read_profile"](profile_path)
+        match(actual_digest == profile_digest, "profile")
+        match(all(profile[k] == limits[k] for k in ("p99FrameMS", "peakResidentBytes", "growthBytes")), "limits")
     qualified = VALIDATOR["_parse_qualification_utc_timestamp"](q["review"]["reviewedAtUTC"])
     outputs = []
     for index, ((trace, rss), recorded, duration) in enumerate(zip(
@@ -97,9 +130,12 @@ def audit_runtime(entry, dossier_bytes, profile_path, sessions, *, tier, engine,
         start = VALIDATOR["_parse_qualification_utc_timestamp"](recorded["startUTC"])
         end = VALIDATOR["_parse_qualification_utc_timestamp"](recorded["endUTC"])
         match(start >= qualified, "session-before-qualification")
-        result = PRESENTED["evaluate"](profile_path, Path(trace), duration, rss)
+        binding = dict(candidate=recorded["candidateSHA256"], session=index + 1) if bound else {}
+        result = PRESENTED["evaluate"](profile_path, Path(trace), duration, rss, **binding)
         match(result["profileSHA256"] == profile_digest, "profile")
         match(result["captureSHA256"] == recorded["captureSHA256"], "capture")
+        if bound:
+            match(result["frameTimesSHA256"] == recorded["frameTimesSHA256"], "frame-times")
         match(not result["failed"], "budget")
         match((end - start).total_seconds() >= result["seconds"], "duration")
         match(all(result[key] == recorded[key] for key in
@@ -107,11 +143,14 @@ def audit_runtime(entry, dossier_bytes, profile_path, sessions, *, tier, engine,
         outputs.append(dict(session=index + 1, captureSHA256=result["captureSHA256"],
                             seconds=result["seconds"], fps=result["fps"]))
     return dict(schemaVersion=1, status="consistent", capability=entry["id"], tier=tier,
+                dossierVersion=dossier["schemaVersion"],
+                candidateSHA256=selected["sessions"][0]["candidateSHA256"] if bound else None,
                 dossierSHA256=dossier_digest, profileSHA256=profile_digest, sessions=outputs,
                 unverified=["package-identity", "hardware-identity", "utc-provenance",
                             "workload-identity", "profile-freeze", "presented-frame-origin",
                             "trace-completeness", "process-completion",
-                            "maximum-rss-source", "independent-review"],
+                            "maximum-rss-source", "independent-review", "control-artifacts"]
+                           + ([] if bound else ["candidate-binding"]),
                 promotion=False)
 
 
@@ -189,8 +228,8 @@ def report(data, engine, binary, game=None, benchmark=None):
 
 def inventory(document, engine=None, consumer_revision=None, *, expanded_evidence=None):
     """A matching receipt identifies a tested scope. Never infer dependency or HEAD coverage."""
-    packages = {}
-    require(not VALIDATOR["validate_document"](document, release_packages=packages,
+    packages, versions = {}, {}
+    require(not VALIDATOR["validate_document"](document, release_packages=packages, release_versions=versions,
                                                expanded_evidence=expanded_evidence), "registry contract")
     pins = (engine, consumer_revision)
     if pins != (None, None):
@@ -202,7 +241,8 @@ def inventory(document, engine=None, consumer_revision=None, *, expanded_evidenc
         row = dict(id=entry["id"], level=level, receipt="absent",
                    lowerLevelDependencies=[d for d in entry["dependencies"] if levels[d] < 3])
         if level == 4:
-            row.update(releaseSHA256=entry["releaseSHA256"], packageSHA256=packages[entry["id"]])
+            row.update(releaseSHA256=entry["releaseSHA256"], packageSHA256=packages[entry["id"]],
+                       dossierVersion=versions[entry["id"]])
             qualification = entry["qualification"]
             if qualification["workload"]["kind"] == "offline_tool":
                 row["offlineHostSHA256"] = VALIDATOR["_canonical_sha256"](
@@ -343,6 +383,8 @@ def release_preflight(report, requested):
             gaps.append("missing-offline-release-dossier" if offline else "missing-release-dossier")
         else:
             gaps.extend(shared_gaps)
+            if row.get("dossierVersion") == 1:
+                gaps.append("unbound-runtime-receipts")
         if row["lowerLevelDependencies"]:
             gaps.append("dependency-below-level-three")
         result.append(dict(id=name, gaps=gaps))
@@ -357,24 +399,35 @@ class ReportParser(argparse.ArgumentParser):
 
 def main():
     parser = ReportParser(allow_abbrev=False, description=__doc__,
-                          epilog="Use --inventory [--engine SHA --consumer SHA] or --roadmap [--changed PATH] [--table].")
-    if sys.argv[1:2] == ["--audit-runtime"]:
-        parser.add_argument("--audit-runtime", required=True, metavar="CAPABILITY")
-        for option in ("tier", "engine", "consumer", "package-sha256", "hardware-sha256",
-                       "reviewed-sha256", "profile-sha256", "dossier", "profile"):
+                          epilog="Modes: --inventory, --roadmap, --runtime-candidate or --audit-runtime. "
+                                 "Use --runtime-candidate ID --help or --audit-runtime ID --help for runtime arguments.")
+    if sys.argv[1:2] in (["--runtime-candidate"], ["--audit-runtime"]):
+        prepare = sys.argv[1] == "--runtime-candidate"
+        parser.add_argument(sys.argv[1], dest="capability", required=True, metavar="CAPABILITY")
+        for option in ("tier", "engine", "consumer", "package-sha256", "hardware-sha256", "profile"):
             parser.add_argument("--" + option, required=True)
-        parser.add_argument("--session", nargs=2, action="append", required=True, metavar=("TRACE", "MAX_RSS"))
+        if prepare:
+            parser.add_argument("--frozen-at", required=True, metavar="UTC")
+        else:
+            for option in ("reviewed-sha256", "profile-sha256", "dossier"):
+                parser.add_argument("--" + option, required=True)
+            parser.add_argument("--require-bound", action="store_true", help="Reject legacy runtime v1 receipts")
+            parser.add_argument("--session", nargs=2, action="append", required=True, metavar=("TRACE", "MAX_RSS"))
         args = parser.parse_args()
         try:
             document, error = VALIDATOR["load_registry"]()
             require(error is None and not VALIDATOR["validate_document"](document), "registry")
-            matches = [item for item in document["capabilities"] if item["id"] == args.audit_runtime]
+            matches = [item for item in document["capabilities"] if item["id"] == args.capability]
             require(len(matches) == 1, "capability")
-            sessions = [(path, int(rss)) for path, rss in args.session]
-            result = audit_runtime(matches[0], read(args.dossier), Path(args.profile), sessions,
-                                   tier=args.tier, engine=args.engine, consumer_revision=args.consumer,
-                                   package=args.package_sha256, hardware=args.hardware_sha256,
-                                   reviewed=args.reviewed_sha256, profile_digest=args.profile_sha256)
+            identity = dict(tier=args.tier, engine=args.engine, consumer_revision=args.consumer,
+                            package=args.package_sha256, hardware=args.hardware_sha256)
+            if prepare:
+                result = prepare_runtime(matches[0], Path(args.profile), args.frozen_at, **identity)
+            else:
+                sessions = [(path, int(rss)) for path, rss in args.session]
+                result = audit_runtime(matches[0], read(args.dossier), Path(args.profile), sessions,
+                                       reviewed=args.reviewed_sha256, profile_digest=args.profile_sha256,
+                                       require_bound=args.require_bound, **identity)
             print(LAB["encode"](result).decode())
             return 0
         except AuditMismatch as error:

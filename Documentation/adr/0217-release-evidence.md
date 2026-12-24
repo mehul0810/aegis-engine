@@ -8,6 +8,10 @@ contract. Neither a CI result nor a diagnostic preview authorizes release.
 
 ## Runtime workloads
 
+For new runtime reviews use [ADR 0266](0266-bound-runtime-evidence.md).
+It extends the following v1 fields and ties the receipts and raw traces
+to one frozen candidate per tier.
+
 `releaseSHA256` identifies a regular JSON file at
 `Documentation/development/release-evidence/<digest>.json` under the same
 size, depth and parsing limits as the registry. Use canonical JSON SHA-256 as
@@ -107,13 +111,14 @@ optional trace consistency check reuses the release validator and presented
 session evaluator:
 
 ```sh
-python3 Scripts/qualification-report.py --audit-runtime CAPABILITY --tier TIER \
+python3 Scripts/qualification-report.py --audit-runtime CAPABILITY --require-bound --tier TIER \
   --engine ENGINE_SHA --consumer CONSUMER_SHA --package-sha256 PACKAGE_SHA256 \
   --hardware-sha256 HARDWARE_SHA256 --reviewed-sha256 DOSSIER_SHA256 \
   --profile-sha256 PROFILE_SHA256 --dossier DOSSIER --profile PROFILE \
   --session TRACE_1 MAX_RSS_1 --session TRACE_2 MAX_RSS_2 --session TRACE_3 MAX_RSS_3
 ```
 
+Omit `--require-bound` only for legacy v1 inspection.
 Supply the canonical dossier digest and the raw profile digest separately from
 the candidate files. The check compares the exact qualification pins, tier,
 package, profile limits, trace digests and reported measurements. It evaluates
