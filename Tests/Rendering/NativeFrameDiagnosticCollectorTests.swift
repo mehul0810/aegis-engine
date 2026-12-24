@@ -1931,13 +1931,16 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     @MainActor
     func testTimedNativeReplayWaitsForRouteEndBeforeDrainingAndReportsCaptureStatus() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
-        enum LastPresentation { case presented, resizedBetweenFrames, minimizedWhilePending, dropped, pending }
-        let cases: [LastPresentation] = [.presented, .resizedBetweenFrames, .minimizedWhilePending, .dropped, .pending]
+        enum LastPresentation { case presented, unconsumedSchedule, resizedBetweenFrames, minimizedWhilePending, dropped, pending }
+        let cases: [LastPresentation] = [.presented, .unconsumedSchedule, .resizedBetweenFrames, .minimizedWhilePending, .dropped, .pending]
         let fixture = try replayWindowTestScene()
 
         for lastPresentation in cases {
             let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
-            let scene = try fixture.replayingForWindowProbe([.init(elapsedSeconds: 1.0 / 60)], capture: capture)
+            // Valid callbacks at both ends must not certify an unplayed 240-second trace.
+            let count = lastPresentation == .unconsumedSchedule ? 7_200 : 1
+            let inputs = Array(repeating: NativeStreetSceneInput(elapsedSeconds: 1.0 / 60), count: count)
+            let scene = try fixture.replayingForWindowProbe(inputs, capture: capture)
             XCTAssertThrowsError(try NativeStreetApp.probeWindow(layout: .testStreet, title: "Full capture fixture",
                                                                  explicitScene: scene)) { error in
                 guard case .badCommand(let message)? = error as? RenderError else {
@@ -2000,7 +2003,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                     host.stopSession()
                     XCTAssertNotNil(renderer, "A reentrant stop must leave the renderer alive during the drain")
                     switch lastPresentation {
-                    case .presented, .resizedBetweenFrames, .minimizedWhilePending:
+                    case .presented, .unconsumedSchedule, .resizedBetweenFrames, .minimizedWhilePending:
                         XCTAssertEqual(ownedSession.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken),
                                        .recorded)
                     case .dropped:
@@ -2016,7 +2019,8 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(loopStops, 1)
             switch (lastPresentation, run.result) {
-            case (.presented, .complete(let report)?), (.resizedBetweenFrames, .incomplete(let report?)?),
+            case (.presented, .complete(let report)?), (.unconsumedSchedule, .incomplete(let report?)?),
+                 (.resizedBetweenFrames, .incomplete(let report?)?),
                  (.minimizedWhilePending, .incomplete(let report?)?):
                 let interrupted = lastPresentation != .presented
                 XCTAssertEqual(report.captureEvidenceComplete, !interrupted)
@@ -2042,6 +2046,57 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             default:
                 XCTFail("Unexpected replay closeout result for \(lastPresentation)")
             }
+        }
+    }
+
+    @MainActor
+    func testSubmissionCrossingWarmupChecksActualAdmittedRouteID() throws {
+        for step: UInt64 in [3_600, 3_601] {
+            let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(targetFPS: 60),
+                                                                    routeStartHostTime: 5_000)
+            let schedule = try XCTUnwrap(capture.makeReplayDrawDiagnostics(inputCount: 14_400))
+            var registered = false
+            _ = capture.submitReplayFrame(routeFrameID: step, cpuStartSeconds: 5_059.999,
+                drawableSize: .init(width: 1920, height: 1080), schedule: schedule,
+                now: { 5_060.001 }, register: { frame in
+                    registered = true
+                    return capture.registerFreshCallbacks(for: frame, installGPU: {}, installPresentation: {})
+                }, commit: { 5_060.001 })
+            XCTAssertTrue(registered)
+            let report = try XCTUnwrap(finalizedReport(capture.finish()))
+            XCTAssertEqual(report.renderedFrames, 1)
+            XCTAssertEqual(report.segmentBreaks, step == 3_600 ? 1 : 0)
+        }
+    }
+
+    func testFullReplayRequiresTheMeasuredInputSequence() throws {
+        for rate in [30, 60, 120] {
+            let count = 240 * rate
+            var clean = try XCTUnwrap(NativeReplayDrawDiagnostics(routeStartHostTime: 1,
+                stepsPerSecond: rate, inputCount: count))
+            var skipped = clean, untagged = clean
+            let missing = 120 * rate
+            for step in 1...count {
+                let now = 1 + (Double(step) - 0.5) / Double(rate)
+                clean.recordDraw(atHostTime: now, consumedSteps: step, submittedTaggedFrame: true)
+                skipped.recordDraw(atHostTime: now, consumedSteps: step == missing ? step - 1 : step,
+                                   submittedTaggedFrame: true)
+                untagged.recordDraw(atHostTime: now, consumedSteps: step, submittedTaggedFrame: step != missing)
+                if step == count - 1 { XCTAssertFalse(clean.submittedSchedule) }
+            }
+            XCTAssertTrue(clean.submittedSchedule)
+            // An early first admission and a late final submission preserve
+            // the total frame count while shifting the entire measured route.
+            let first = UInt64(60 * rate + 1)
+            let last = UInt64(180 * rate)
+            XCTAssertTrue(clean.accepts(frameID: 1, routeFrameID: first))
+            XCTAssertTrue(clean.accepts(frameID: last, routeFrameID: UInt64(count)))
+            XCTAssertFalse(clean.accepts(frameID: 1, routeFrameID: first - 1))
+            XCTAssertFalse(clean.accepts(frameID: last, routeFrameID: UInt64(count - 1)))
+            XCTAssertFalse(clean.accepts(frameID: .max, routeFrameID: first))
+            XCTAssertEqual(clean.expectedMeasuredSteps, rate * 180)
+            XCTAssertFalse(skipped.submittedSchedule)
+            XCTAssertFalse(untagged.submittedSchedule)
         }
     }
 

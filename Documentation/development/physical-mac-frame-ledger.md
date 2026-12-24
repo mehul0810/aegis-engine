@@ -422,7 +422,13 @@ reports how many steps were consumed and the peak lead and lag at measured
 draw starts. The reference assigns step 1 to route time zero and caps the
 expected step at the last planned input. The diagnostic counts draws that
 did not submit a tagged frame separately from submitted presentation requests
-without a recorded callback. These are advisory counts and add no ledger events.
+without a recorded callback. Lead and lag remain advisory. A full fixed-schedule replay requires one
+input per nominal tick and each measured step in order with a tagged
+submission. The route ID at admission must also match the measured frame
+index even when submission crosses the warmup boundary. An unfinished schedule or missing tag records a segment break
+before drain. Closeout also checks the number of committed frames against
+the planned measured count. A complete callback ledger alone cannot
+establish that the scripted route finished.
 An irregular synthetic draw schedule exercises both lead and lag. The
 shadow comparison uses the same 60 Hz input trace for all policies, including
 an action, reset, and second action during the stall. One draw repeats a

@@ -455,7 +455,8 @@ private final class Driver: NSObject, MTKViewDelegate {
         if outcome == .scene, let diagnosticCapture, let captureCPUStart {
             let size = NativeFrameDiagnosticCaptureSession.Dimensions(width: frame.output.width, height: frame.output.height)
             commitStartedAt = diagnosticCapture.submitReplayFrame(routeFrameID: input.routeFrameID,
-                cpuStartSeconds: captureCPUStart, drawableSize: size, now: CACurrentMediaTime,
+                cpuStartSeconds: captureCPUStart, drawableSize: size, schedule: replayDrawDiagnostics,
+                now: CACurrentMediaTime,
                 register: { diagnosticCapture.observe(drawable, commandBuffer: command, frame: $0) }, commit: commitFrame)
         } else {
             commitStartedAt = commitFrame()
@@ -897,6 +898,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         drainingReplayCapture = true
         driver.closeFrameAdmission()
+        let schedule = driver.replayDrawDiagnostics
+        // Preserve the interruption in the ledger before closing record admission.
+        if schedule?.submittedSchedule == false { capture.recordSegmentBreak() }
         capture.closeReplayAdmission()
         view?.isPaused = true
         defer {
@@ -905,7 +909,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let drained = await drain(capture, .now() + drainTimeout)
-        if let timing = driver.replayDrawDiagnostics {
+        if let timing = schedule {
             let missingCallbacks: String
             if case .finalized(let report)? = drained {
                 missingCallbacks = String(report.missingPresentationCallbacks)
@@ -918,6 +922,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   + "missingPresentationCallbacks=\(missingCallbacks)")
         }
         guard case .finalized(let report)? = drained else { return .incomplete(nil) }
+        if let schedule, !schedule.submittedSchedule || report.renderedFrames != schedule.expectedMeasuredSteps {
+            return .incomplete(report)
+        }
         return report.captureEvidenceComplete ? .complete(report) : .incomplete(report)
     }
 
@@ -1304,6 +1311,10 @@ extension NativeStreetApp {
         captureAllDirectSDRFrames: Bool = false
     ) throws -> NativeReplayCaptureCloseout {
         guard !replayInputs.isEmpty else { throw RenderError.badCommand("A replay capture requires scripted inputs") }
+        guard replayInputs.count == Int(NativeFrameDiagnosticCollector.measuredWindowEnd) * frameRate.rawValue,
+              metadata.target.targetFPS == frameRate.rawValue else {
+            throw RenderError.badCommand("Full replay requires one input per scheduled tick")
+        }
         if case .never = drainTimeout { throw RenderError.badCommand("A replay capture requires a finite drain deadline") }
         if let step = observingDirectSDRFrame, step > UInt64(replayInputs.count) {
             throw RenderError.badCommand("Observed frame must be in the replay trace")
