@@ -90,6 +90,36 @@ The workload fingerprint is the stable scene ID plus SHA-256 of the included can
 
 `cpu_ms` measures host wall time from the start of per-frame render work through command-buffer commit; it excludes GPU completion waits and presentation. `gpu_ms` measures the submitted Metal command buffer's GPU start-to-end duration. Offscreen timings use the same definitions but remain a separate data lane. Pixel digests cover decoded RGBA8 channel bytes in top-to-bottom row order, with no row padding, color transform, or alpha premultiplication; they do not hash PNG encoding, compression, or metadata.
 
+## Prepare a fixed native current-device replay
+
+For a fixed direct SDR diagnostic, stage a private copy of one finished run
+under `run-01`, `run-02` or `run-03`. Place the original `capture-events.jsonl`,
+`resource-samples.csv`, `resource-binding.json` and `pixels` directory directly
+at the run root, alongside the exact hardware report, settings and route.
+Keep the originals. Run the frame-ledger producer on this event stream into
+a new `frame-ledger` directory there.
+
+Use the same `run-input.json` fields listed below. Supply the actual route
+start in UTC, physical model and verified source cleanliness. Never infer
+these from file dates or a successful process exit. Stop writers first.
+
+```sh
+python3 Scripts/report-physical-mac-captures.py --prepare-current-device-run "$CAPTURES/run-01"
+```
+
+This command requires a physical v1 `current_device` ledger, one fresh
+presentation per measured tick in order and no skipped route steps.
+Frame 1 corresponds to `route-3601` at 60 Hz. The settings must bind
+`qualityOptions.sampleFrameID` and `qualityOptions.sampleRouteFrameID`.
+For frame 180 at 60 Hz the expected route step is 3780 and the two files
+are `pixels/visual-samples/fixed-180.internal.png` and
+`pixels/visual-samples/fixed-180.output.png`. The command verifies the
+resource binding, requires identical internal and output hashes on every
+frame of the shared SDR surface, checks both decoded images against the selected frame,
+and derives the counts and image paths. It creates a new `run.json` only
+after validation. Preparation leaves performance unverified. Other v1
+recorders can continue supplying their own full manifests.
+
 ## Prepare an adaptive run
 
 For a v2 adaptive capture, use a private, caller-owned directory named

@@ -1001,7 +1001,27 @@ CAPTURE_COUNT_KEYS = {"acceptedSubmissions", "callbacksReceived", "callbacksMiss
                       "renderedFrames", "offscreenSamples"}
 
 
-def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] | None = None) -> dict[str, Any]:
+def _fixed_pixel_evidence(options: dict[str, Any], frame_digests: dict[int, str],
+                          target_fps: int, presentations: list[int]) -> dict[str, Any]:
+    """Match the direct SDR recorder's one fresh submission per scripted tick."""
+    count = MEASURED_SECONDS * target_fps
+    if len(frame_digests) != count or len(presentations) != count:
+        raise BundleError("fixed replay requires one measured submission and presentation per tick")
+    warmup = WARMUP_SECONDS * target_fps
+    for ordinal, presented in enumerate(presentations, 1):
+        expected = hashlib.sha256(f"route-{warmup + ordinal}".encode()).hexdigest()
+        if presented != ordinal or frame_digests.get(ordinal) != expected:
+            raise BundleError(f"fixed replay frame {ordinal} does not match its scheduled route step")
+    frame = _required_int(options.get("sampleFrameID"), "qualityOptions.sampleFrameID", 1)
+    step = _required_int(options.get("sampleRouteFrameID"), "qualityOptions.sampleRouteFrameID", 1)
+    if frame > count or step != warmup + frame:
+        raise BundleError("fixed replay sample does not match the selected route step")
+    stem = f"pixels/visual-samples/fixed-{frame}"
+    return {"frameId": frame, "internalPNG": f"{stem}.internal.png", "outputPNG": f"{stem}.output.png"}
+
+
+def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] | None = None,
+                  prepare_current_device: bool = False) -> dict[str, Any]:
     preparing = draft is not None
     manifest = draft if preparing else _read_json(_safe_file(run_root, "run.json", "run.json", MAX_JSON_BYTES))
     manifest_keys = {"schemaVersion", "runId", "runIndex", "capturedAtUTC", "hostProfile", "machine",
@@ -1159,7 +1179,10 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
         raise BundleError("current_device requires a physical v1 frame ledger")
     adaptive_capture = frame_ledger is not None and frame_ledger["schemaVersion"] == ADAPTIVE_SCHEMA_VERSION
     if preparing:
-        if not adaptive_capture:
+        if prepare_current_device:
+            if not current_device:
+                raise BundleError("current-device preparation requires a physical current_device v1 ledger")
+        elif not adaptive_capture:
             raise BundleError("manifest preparation requires a v2 adaptive frame ledger")
         events = _safe_file(run_root, "capture-events.jsonl", "capture-events.jsonl", 64 * 1024 * 1024)
         if _sha256(events) != frame_ledger["evidence"]["inputSha256"]:
@@ -1270,6 +1293,8 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
                 raise BundleError("rendered frame dimensions changed during the measured capture")
             internal_sha = _validate_sha(row.get("internal_pixel_sha256"), "rendered internal_pixel_sha256")
             output_sha = _validate_sha(row.get("output_pixel_sha256"), "rendered output_pixel_sha256")
+            if prepare_current_device and internal_sha != output_sha:
+                raise BundleError(f"fixed direct SDR frame {frame_id} must use the same surface for both images")
         dimensions = widths
         rendered[frame_id] = {"elapsedSeconds": elapsed, "cpuMs": cpu, "gpuMs": gpu_time,
                               "internalPixelSha256": internal_sha, "outputPixelSha256": output_sha,
@@ -1387,7 +1412,12 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
     if resource_times[0] > window_start + 1 or resource_times[-1] < window_end - 1:
         raise MissingEvidenceError("resource samples must cover the measured capture from start through finish")
 
-    if preparing:
+    if preparing and prepare_current_device:
+        if resource_digest is None:
+            raise MissingEvidenceError("fixed replay preparation requires resource-binding.json")
+        manifest["pixelEvidence"] = _fixed_pixel_evidence(quality_options, frame_digests, target_fps,
+                                                         presented_frame_ids)
+    elif preparing:
         if not visual_samples:
             raise MissingEvidenceError("manifest preparation requires a presented visual sample")
         first = min(visual_samples, key=lambda sample: sample["frameId"])
@@ -1420,7 +1450,8 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
             expected_sha = key_frame[f"{kind}PixelSha256"]
             if image_sha != expected_sha or image_size != expected_size:
                 raise BundleError(f"{kind} pixel artifact hash or dimensions do not match frame {key_frame_id}")
-            pixel_results[kind] = {"path": str(pixel_path.relative_to(run_root)), "pixelSha256": image_sha,
+            pixel_results[kind] = {"path": str(pixel_path.relative_to(run_root.resolve(strict=True))),
+                                   "pixelSha256": image_sha,
                                    "width": image_size[0], "height": image_size[1]}
 
     target_budget_ms = 1000.0 / target_fps
@@ -2010,7 +2041,7 @@ def _invalid_profile_qualification(error: BundleError) -> dict[str, Any]:
             "reason": str(error), "runs": []}
 
 
-def prepare_adaptive_run(run_root: Path) -> dict[str, Any]:
+def prepare_run(run_root: Path, *, current_device: bool) -> dict[str, Any]:
     """Derive only ledger-owned fields in a private, quiescent run directory."""
     if run_root.name not in RUN_NAMES or run_root.is_symlink() or not run_root.is_dir():
         raise BundleError("expected a regular run-01, run-02 or run-03 directory")
@@ -2018,7 +2049,7 @@ def prepare_adaptive_run(run_root: Path) -> dict[str, Any]:
     if destination.exists() or destination.is_symlink():
         raise BundleError("run.json already exists")
     draft = _read_json(_safe_file(run_root, "run-input.json", "run-input.json", MAX_JSON_BYTES))
-    run = _validate_run(run_root, run_root.name, draft=draft)
+    run = _validate_run(run_root, run_root.name, draft=draft, prepare_current_device=current_device)
     encoded = (json.dumps(draft, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
                           allow_nan=False) + "\n").encode("utf-8")
     if len(encoded) > MAX_JSON_BYTES:
@@ -2033,7 +2064,11 @@ def prepare_adaptive_run(run_root: Path) -> dict[str, Any]:
     return {"status": "manifest_prepared", "runIndex": draft["runIndex"],
             "manifestSha256": hashlib.sha256(encoded).hexdigest(),
             "renderedFrames": run["captureEvidence"]["renderedFrames"],
-            "visualSamples": len(run["visualSamples"]), "performanceTargets": "unverified"}
+            "visualSamples": 1 if current_device else len(run["visualSamples"]), "performanceTargets": "unverified"}
+
+
+def prepare_adaptive_run(run_root: Path) -> dict[str, Any]:
+    return prepare_run(run_root, current_device=False)
 
 
 def build_report(bundle: Path) -> dict[str, Any]:
@@ -2125,6 +2160,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("bundle", type=Path, nargs="?", help="directory containing run-01, run-02, and run-03")
+    source.add_argument("--prepare-current-device-run", type=Path, metavar="RUN_DIR",
+                        help="prepare run.json for one fixed native current_device replay with a physical v1 ledger")
     source.add_argument("--prepare-adaptive-run", type=Path, metavar="RUN_DIR",
                         help="validate one adaptive run and create run.json from run-input.json and its v2 ledger")
     source.add_argument("--preflight-m1-max-4k60", type=Path, metavar="HARDWARE_JSON",
@@ -2135,19 +2172,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", type=Path,
                         help="optional versioned frozen qualification profile; without it, emit diagnostic-only evidence")
     args = parser.parse_args(argv)
-    if args.prepare_adaptive_run is not None:
+    preparing = args.prepare_current_device_run or args.prepare_adaptive_run
+    if preparing is not None:
+        current_device = args.prepare_current_device_run is not None
+        mode = "Current-device" if current_device else "Adaptive"
         if args.profile is not None or args.output is not None:
             parser.error("manifest preparation cannot be combined with --profile or --output")
         try:
-            result = prepare_adaptive_run(args.prepare_adaptive_run)
+            result = prepare_run(preparing, current_device=current_device)
         except MissingEvidenceError as error:
-            print(f"Adaptive run incomplete: {error}", file=sys.stderr)
+            print(f"{mode} run incomplete: {error}", file=sys.stderr)
             return 3
         except BundleError as error:
-            print(f"Adaptive run rejected: {error}", file=sys.stderr)
+            print(f"{mode} run rejected: {error}", file=sys.stderr)
             return 2
         except OSError as error:
-            print(f"Adaptive run I/O failure (errno {error.errno}). Inspect inputs and destination.", file=sys.stderr)
+            print(f"{mode} run I/O failure (errno {error.errno}). Inspect inputs and destination.", file=sys.stderr)
             return 2
         print(json.dumps(result, sort_keys=True))
         return 0
