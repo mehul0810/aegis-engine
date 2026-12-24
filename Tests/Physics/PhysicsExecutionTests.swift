@@ -42,6 +42,7 @@ final class PhysicsExecutionTests: XCTestCase {
             try world.enableContactEvents(capacity: 1024)
             // Four neighbours per interior sphere, 480 adjacent pairs. Each
             // joint connects non-overlapping bodies two grid spacings apart.
+            var grid: [PhysicsBody] = []
             let spacing: Float = 0.499
             for row in 0..<16 {
                 var bodies: [PhysicsBody] = []
@@ -49,6 +50,7 @@ final class PhysicsExecutionTests: XCTestCase {
                     let p: SIMD3<Float> = [Float(column) * spacing, Float(row) * spacing, 0]
                     bodies.append(try world.createSphere(position: p, radius: 0.25, motion: .dynamic))
                 }
+                grid.append(contentsOf: bodies)
                 for i in stride(from: 0, to: 16, by: 4) {
                     let anchor: SIMD3<Float> = [Float(i + 1) * spacing, Float(row) * spacing, 0]
                     _ = try world.createJoint(bodies[i], bodies[i + 2], anchor: anchor,
@@ -56,6 +58,13 @@ final class PhysicsExecutionTests: XCTestCase {
                         swingRadians: 0.6, twistMinimum: -0.3, twistMaximum: 0.3)
                 }
             }
+            let before = try grid.map { try world.transform(of: $0) }
+            XCTAssertThrowsError(try world.step(seconds: 1 / 60, scratchBudgetBytes: grant - 1)) {
+                XCTAssertEqual($0 as? PhysicsError, .capacityReached)
+            }
+            XCTAssertEqual(try grid.map { try world.transform(of: $0) }, before)
+            XCTAssertTrue(try world.drainContactEvents().events.isEmpty)
+            XCTAssertEqual(world.peakScratchBytes, 0)
             // Hold the admitted worker count fixed for this comparison. The
             // sweep below exercises live scheduling with an explicit grant.
             let admittedWorkers = world.reservedWorkers
@@ -63,6 +72,7 @@ final class PhysicsExecutionTests: XCTestCase {
             let batch = try world.drainContactEvents()
             XCTAssertEqual(batch.discardedCount, 0)
             XCTAssertEqual(batch.events.filter { $0.phase == .began }.count, 480)
+            XCTAssertTrue(batch.events.allSatisfy { $0.step == 1 })
             XCTAssertEqual(world.lastStepWorkerCount, admittedWorkers)
             XCTAssertGreaterThan(world.peakScratchBytes, 0)
             XCTAssertLessThanOrEqual(world.peakScratchBytes, grant)
