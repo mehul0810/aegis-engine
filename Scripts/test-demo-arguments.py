@@ -337,6 +337,12 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(changed["frame"], 2)
             self.replay_process(1, *check, "--change-image")
             self.replay_process(1, *check, "--offscreen")
+            for args in ((*record, "--preview"), (*check, "--offscreen"), (*check, "--change-state")):
+                failure = self.replay_process(1, *args, "--pilot", "a" * 64, folder)
+                self.assertEqual(failure["reason"], "arguments")
+            failure = self.replay_process(1, *check, "--preview", "--pilot", "a" * 64, folder)
+            self.assertEqual(failure["reason"], "invalidRecordingOrIO")  # Headless has no pixel reference.
+            self.assertEqual(list(Path(folder).iterdir()), [path])
             for bad in (original[:-1], b"x" + original[1:], bytes(2 * 1024 * 1024 + 1)):
                 path.write_bytes(bad)
                 self.replay_process(1, *check)
@@ -356,6 +362,14 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(changed["first"]["tick"], 4)
             self.assertTrue(changed["first"]["subsystem"].startswith("visual."))
             self.assertEqual(changed["frame"], 3)
+            # Reject before AppKit startup. A valid pilot requires an attended display.
+            pilot = ("--replay-check", path, "--preview", "--pilot")
+            self.assertEqual(self.replay_process(1, *pilot, "bad", folder)["reason"], "sessionTrace")
+            sentinel = Path(folder) / "trace.jsonl"
+            sentinel.write_bytes(b"prior trace")
+            self.assertEqual(self.replay_process(1, *pilot, "a" * 64, folder)["reason"], "sessionTrace")
+            self.assertEqual(sentinel.read_bytes(), b"prior trace")
+            self.assertEqual(set(Path(folder).iterdir()), {path, sentinel})
             self.assertEqual(self.replay_process(0, *check), match)
 
 

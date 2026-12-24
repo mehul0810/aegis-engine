@@ -24,6 +24,7 @@ final class ContinuityRoute {
     var targets: SceneSnapshotRenderTargetSet
     private let presentation: RoutePresentation?
     var presentationFailure: RoutePresentation.Failure? { presentation?.failure }
+    var lastPresentedTime: Double? { presentation?.previous }
     var window: NSWindow? { presentation?.window }
     let width = 640, height = 360
     private(set) var frameOrigin = base

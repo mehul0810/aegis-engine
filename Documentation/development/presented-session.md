@@ -18,6 +18,43 @@ the measured route and log them. Count every measured submission. Reject
 occlusion, GPU failures, missing samples, stale frames and pauses at source.
 The evaluator cannot detect omitted raw data or verify displayed content.
 
+## Recording from a native host
+
+Use the experimental `AegisPlatform.NativePresentedSession` on the main
+actor. Create one writer per process with a new private directory that
+already exists, the frozen candidate digest, the session ordinal and the
+profile's exact frame count per lap. Set `pilot: true` for the short check
+and `false` for the ordered release runs. The writer emits the binding
+header immediately to a private staging file.
+
+1. Arrange `defer { session.cancel() }` on every exit. After window startup
+   and before the first measured submission, call
+   `try session.monitorInterruptions(in: window)`. Observed changes to the
+   window's occlusion, backing or screen, display reconfiguration, sleep
+   and session deactivation invalidate the run. Keep checking visibility
+   and fresh drawable identity at submission and callback. Notifications
+   alone cannot establish continuous unobstructed visibility.
+2. Validate the route, join every GPU completion to its positive
+   `presentedTime` callback in submission order and drain each lap. Call
+   `try session.appendDrainedLap(timestamps: times, device: device)` once
+   with the original seconds. The writer samples current resident bytes
+   and Metal allocation at this point. It retains only the current row
+   and running counters. Stop immediately when the return value is true.
+3. Complete the host's final checks and shutdown drain. Only then call
+   `try session.finish()`. It publishes `trace.jsonl` exclusively in that
+   directory and returns laps, frames and seconds for the completion log.
+   Cancellation and ordinary failures discard the staging file. An abrupt
+   process exit can leave a hidden partial file. Never resume it or count
+   it as evidence. Use a new directory on retry.
+
+The writer checks shape, timestamp order and the evaluator's collection
+bounds. The host remains responsible for the supplied digest, device,
+workload and callbacks. Only the evaluator scores performance. The
+[five-frame replay pilot](replay-input-bundle.md#attended-replay-pilot)
+exercises the same writer on a lab route.
+
+## Evaluating a trace
+
 Freeze a JSON limits file before the session. The example below targets
 30 fresh FPS on a 22-frame route. Memory values are bytes.
 

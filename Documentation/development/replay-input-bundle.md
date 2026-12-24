@@ -102,6 +102,43 @@ six 50 Hz ticks at 20, 200, 20, 20 and 20 ms. The 90 ms clamp and two-step
 limit drop 110 ms and 40 ms respectively during the stall. The fixed fixture
 does not load arbitrary game content.
 
+## Attended replay pilot
+
+For a short display diagnostic, use the visual recording above with an
+unobstructed Mac desktop. This command opens a nonactivating panel. Freeze
+a [session profile](presented-session.md) with `framesPerLap` set to 5 first.
+Supply the 64 lowercase hexadecimal digits of the frozen candidate digest.
+For a standalone lab check use the digest of the diagnostic profile as a
+local identifier only. Keep that trace out of release dossiers.
+
+```sh
+mkdir -m 700 "$work/pilot"
+/usr/bin/time -l "$demo" --replay-check "$work/visual" --preview \
+    --pilot "$CANDIDATE_SHA256" "$work/pilot" 2>"$work/pilot/time.log"
+```
+
+The pilot prepares the six simulation ticks once. It repeatedly renders
+the five reference frames, compares all 26 checkpoints each lap and
+records raw presentation times until at least 15 seconds have elapsed
+across two or more laps. It stops admitting draws after 40 seconds.
+Serial GPU waits, readbacks and comparisons are part of this diagnostic.
+It does not measure interactive game throughput.
+
+Require exit 0, `mode: "pilot"`, `status: "matched"` and agreement between
+`presentedFrames`, `pilot.frames` and five times `pilot.laps`. Use the
+maximum resident set size in bytes from the time log as `RSS_BYTES`.
+
+```sh
+python3 Scripts/evaluate-presented-session.py "$PROFILE" "$work/pilot/trace.jsonl" \
+    --seconds 15 --maximum-rss "$RSS_BYTES" --candidate-sha256 "$CANDIDATE_SHA256" --session 1
+```
+
+Exit 2 from the demo reports the first divergent checkpoint in the
+failing lap. Exit 1 includes detected interruptions (`interrupted`) and
+invalid trace configuration or destination (`sessionTrace`). Neither
+failure publishes a trace. Leave prior output intact and retry in a fresh
+private directory. A successful pilot cannot satisfy a release session.
+
 ## Public session API and limits
 
 1. Construct a `ReplayTimeline` from a validated input bundle, fixed-step
