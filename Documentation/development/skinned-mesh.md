@@ -403,6 +403,17 @@ metallic/roughness and tangent normals use those gradients with the
 existing mip chains. Static draws, disabled deformation, directional
 shadows and the analytic environment keep their existing sampling paths.
 
+Under a diffuse probe, a visible sleeve could turn black when either the
+smooth normal or the normal map pointed behind the camera. The mapped
+skinned pass derives a camera-facing plane from the deformed triangle.
+It uses that plane for a reversed shading normal and blends back to the
+authored normal over the first quarter of the plane's view cosine. This
+applies separately to the base and clearcoat. A degenerate plane keeps
+the existing normals. No light is added. Static, unmapped and snapshot
+draws keep their previous shading. The shared shader source and optional
+library need matching digests. The [ABI 21 bindings](../adr/0132-snapshot-metal-library-artifact.md#abi-21-posed-shadow-receivers)
+have not changed.
+
 The replay compares all three deformation slots at rest. It requires the
 same initial pose, camera, placements and exact image bytes on interrupted
 and endpoint resets within the run. The Metal test uses a tilted checker

@@ -1953,6 +1953,16 @@ fragment float4 street_snapshot_fragment_diffuse_skin(
                                  emissiveFactor.xyz, clearcoatLayer, profile);
 }
 
+// A smooth normal or tangent map on a deformed silhouette can turn away
+// while the triangle is still visible. Ease back to that triangle over
+// the last quarter of its facing cosine, without adding light.
+static float3 visible_skin_normal(float3 n, float3 face, float3 view, float band) {
+    float facing = dot(n, view);
+    if (facing >= band) return n;
+    if (facing <= 0.0f) return face;
+    return environment_normal(mix(face, n, smoothstep(0.0f, band, facing)));
+}
+
 static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant float4 &factors,
                                  texture2d<float> baseColor, texture2d<float> metallicRoughness,
                                  texture2d<float> normalMap, float sunVisibility,
@@ -1980,6 +1990,23 @@ static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant f
         float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
         float mapped2 = dot(mapped, mapped);
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
+    }
+    // Only the opted-in skinned pipelines supply explicit UV gradients.
+    // Derive the plane before branching on a per-fragment normal so all
+    // lanes participate, even at a texture or silhouette edge.
+    if (gradients) {
+        float3 plane = cross(dfdx(in.eyeRelative), dfdy(in.eyeRelative));
+        float area2 = dot(plane, plane);
+        if (area2 > 1e-24f && isfinite(area2)) {
+            float3 view = environment_normal(-in.eyeRelative);
+            float3 face = plane * rsqrt(area2);
+            if (dot(face, view) < 0.0f) face = -face;
+            float band = 0.25f * dot(face, view);
+            if (band > 1e-6f) {
+                n = visible_skin_normal(n, face, view, band);
+                in.normal = visible_skin_normal(environment_normal(in.normal), face, view, band);
+            }
+        }
     }
     return shade_material_probe(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb,
                                 n, sunVisibility, coefficients, emissiveFactor, clearcoat, diffusion);

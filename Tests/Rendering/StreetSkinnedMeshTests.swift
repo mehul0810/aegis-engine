@@ -60,6 +60,23 @@ final class StreetSkinnedMeshTests: XCTestCase {
         }
     }
 
+    private func planeReadback(_ renderer: StreetRenderer, scene: BoxSceneSnapshot, pose: Skeleton.Pose,
+                               slot: Int?, plan: OffscreenFramePlan) throws -> Data {
+        let frame = try StreetOffscreenBindings.allocate(plan: plan, device: renderer.queue.device)
+        let cmd = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+        if let slot {
+            XCTAssertEqual(try renderer.encodeSkinned(snapshot: scene, pose: pose, slot: slot,
+                aspect: 1, pass: frame.makeScenePass(), command: cmd), .sceneEncoded)
+        } else {
+            XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: frame.makeScenePass(), command: cmd))
+        }
+        try frame.encodeReadback(cmd)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        XCTAssertEqual(cmd.status, .completed)
+        return Data(bytes: frame.readback.contents(), count: plan.readbackBytes)
+    }
+
     func testSurfaceGradientsPreserveMappedDetailAndFilterObliqueSkin() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let plane = try mesh()
@@ -107,19 +124,7 @@ final class StreetSkinnedMeshTests: XCTestCase {
             func render(_ resource: SceneMeshResourceTable.Handle, _ slot: Int? = nil) throws -> Data {
                 let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: resource))
                 let scene = try XCTUnwrap(BoxSceneSnapshot(eye: [1, 0.4, 4], target: .zero, boxes: [], meshPlacements: [placement]))
-                let frame = try StreetOffscreenBindings.allocate(plan: plan, device: device)
-                let cmd = try XCTUnwrap(renderer.queue.makeCommandBuffer())
-                if let slot {
-                    XCTAssertEqual(try renderer.encodeSkinned(snapshot: scene, pose: rig.restPose, slot: slot,
-                        aspect: 1, pass: frame.makeScenePass(), command: cmd), .sceneEncoded)
-                } else {
-                    XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: frame.makeScenePass(), command: cmd))
-                }
-                try frame.encodeReadback(cmd)
-                cmd.commit()
-                cmd.waitUntilCompleted()
-                XCTAssertEqual(cmd.status, .completed)
-                return Data(bytes: frame.readback.contents(), count: plan.readbackBytes)
+                return try planeReadback(renderer, scene: scene, pose: rig.restPose, slot: slot, plan: plan)
             }
             let reference = try render(other)
             XCTAssertEqual(try render(handle), reference)
@@ -145,6 +150,72 @@ final class StreetSkinnedMeshTests: XCTestCase {
             XCTAssertLessThanOrEqual(maxError, 2)
             XCTAssertGreaterThan(contrast, 20)
         }
+    }
+
+    func testProbeLitSkinRecoversTheVisiblePlaneAtReversedNormals() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let plane = try mesh()
+        let root = try XCTUnwrap(Skeleton.Transform())
+        let rig = try XCTUnwrap(Skeleton(id: 42, joints: [.init(id: 1, parentIndex: nil, restLocal: root)], maximumJoints: 1))
+        let row = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1, 0, 0, 0]))
+        let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+        let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
+                                  playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
+        let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: [0,1.2,0], resource: handle))
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 64, height: 64, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 1024 * 1024))
+
+        // Same visible triangles in every draw. Vary the smooth normal and
+        // the tangent map independently. Read both sides of the diagonal.
+        func sample(normal: SIMD3<Float> = [0,0,1], map: [UInt8] = [128,128,255,255],
+                    coat: Float = 0, dark: Bool = false, checkStatic: Bool = false) throws -> [Int] {
+            let vertices = plane.vertices.map {
+                SceneMesh.Vertex(position: $0.position, normal: normal, uv: $0.uv, tangent: $0.tangent)
+            }
+            let asset = try XCTUnwrap(SceneMesh(vertices: vertices, indices: plane.indices,
+                linearColor: [0.6,0.4,0.2], metallicRoughness: plane.metallicRoughness,
+                normalMap: try XCTUnwrap(.init(width: 1, height: 1, rgba: map)),
+                emissiveFactor: .zero, clearcoatFactor: coat, clearcoatRoughnessFactor: 0.2))
+            let binding = try XCTUnwrap(SkinBinding(skeleton: rig, mesh: asset, influences: Array(repeating: row, count: 4)))
+            var skin = StreetMeshSkin(handle: handle, binding: binding, framesInFlight: 2, budgetBytes: 4096)
+            skin.usesSurfaceGradients = true
+            let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: handle, mesh: asset)]))
+            let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: 8, height: 4,
+                linearRGB: Array(repeating: dark ? .zero : [0.4,0.4,0.4], count: 32)))
+            let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
+                                               diffuseProbe: probe, meshTable: table, skin: skin)
+            let scene = try XCTUnwrap(BoxSceneSnapshot(eye: [0,1.2,dark ? -4 : 4], target: [0,1.2,0],
+                                                       boxes: [], meshPlacements: [placement]))
+            func pixels(_ slot: Int?) throws -> [Int] {
+                let bytes = try planeReadback(renderer, scene: scene, pose: rig.restPose, slot: slot, plan: plan)
+                return [28, 35].flatMap { x -> [Int] in
+                    let i = (32 * 64 + x) * 4
+                    return bytes[i..<(i+3)].map(Int.init)
+                }
+            }
+            let result = try pixels(0)
+            XCTAssertEqual(try pixels(1), result)
+            if checkStatic { XCTAssertEqual(try pixels(nil), result) }
+            return result
+        }
+
+        let reference = try sample(checkStatic: true)
+        XCTAssertGreaterThan(reference.min() ?? 0, 20)
+        // A valid positive tangent Z still points behind the eye when
+        // tilted along the bitangent of a steep, forward-facing normal.
+        let smooth = try sample(normal: [0,-0.8,-0.6])
+        let mapped = try sample(normal: [0,0.8,0.6], map: [128,240,160,255])
+        for recovered in [smooth, mapped] {
+            XCTAssertLessThanOrEqual(zip(reference, recovered).map { abs($0 - $1) }.max() ?? 255, 3)
+        }
+        let wet = try sample(coat: 0.9, checkStatic: true)
+        let recoveredWet = try sample(normal: [0,-0.8,-0.6], coat: 0.9)
+        XCTAssertNotEqual(wet, reference)
+        XCTAssertLessThanOrEqual(zip(wet, recoveredWet).map { abs($0 - $1) }.max() ?? 255, 3)
+        XCTAssertNotEqual(try sample(map: [210,128,222,255], checkStatic: true), reference)
+        // With the camera behind the plane, the visible side faces away
+        // from the sun. An empty probe must leave it completely unlit.
+        XCTAssertEqual(try sample(dark: true), Array(repeating: 0, count: 6))
     }
 
     func testLitSkinnedDrawKeepsStaticAndBindControlsAcrossQueuedFrames() throws {
