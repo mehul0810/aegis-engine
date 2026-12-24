@@ -677,7 +677,9 @@ visual samples and joined presentation evidence.
 To exercise the pressure veto and recovery on the boarding scene, run
 `.build/release/aegis-demo --snapshot-interaction-metal-check --adaptive-resolution --4k-offscreen --pressure-gate`.
 This uses a synthetic pressure policy and validates fast GPU samples while
-the balanced tier is held under warning and restored after a normal sample.
+the balanced tier is held under warning. After 29 fast samples at normal
+pressure, a missing decision breaks recovery. Restoring quality requires
+30 new fast samples with a fresh normal decision.
 It does not measure operating-system pressure or physical presentation.
 
 The companion `--pressure-monitor` option uses the native pressure monitor

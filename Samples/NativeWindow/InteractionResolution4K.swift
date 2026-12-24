@@ -454,6 +454,11 @@ private func verifyPressureGate(renderer: SceneSnapshotRenderer, ledger: Resourc
         monitor?.stop()
     } else {
         update(.normal)
+        // A missing pressure decision must break an almost complete recovery streak.
+        for _ in 0..<29 { try draw(.balanced) }
+        controls.setPressureDecision(nil, maximumAgeNanoseconds: 60_000_000_000)
+        try draw(.balanced)
+        update(.normal)
     }
     for _ in 0..<29 { try draw(.balanced) }
     try draw(.quality)
