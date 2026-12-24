@@ -96,6 +96,40 @@ static bool denyMapping = false, denyAccess = false;
 #include <thread>
 #include <chrono>
 
+// Only this disposable executable replaces array allocation. Arm a single
+// refusal on the calling thread for the contact event array, never a solver job.
+static thread_local size_t refusedArrayBytes;
+void *operator new[](size_t bytes) {
+    if (refusedArrayBytes && bytes == refusedArrayBytes) {
+        refusedArrayBytes = 0;
+        throw std::bad_alloc();
+    }
+    return ::operator new(bytes);
+}
+void operator delete[](void *block) noexcept { ::operator delete(block); }
+void operator delete[](void *block, size_t) noexcept { ::operator delete(block); }
+
+static bool contactAdmission() {
+    AegisPhysicsWorldOwner world(aegis_physics_create(2, {}, nullptr));
+    if (!world) return false;
+    auto sensor = aegis_physics_add_sphere(world.get(), {}, 1, 3, 1, 0, 0);
+    auto moving = aegis_physics_add_sphere(world.get(), {0.5f, 0, 0}, 0.25f, 1, 1, 0, 0);
+    if (!sensor || !moving) return false;
+    constexpr uint32_t capacity = 4096;
+    refusedArrayBytes = capacity * sizeof(AegisContact);
+    const int admitted = aegis_physics_start_contacts(world.get(), capacity);
+    const bool injected = refusedArrayBytes == 0;
+    refusedArrayBytes = 0;
+    if (!injected || admitted || world->contacts || world->system.GetContactListener()) return false;
+    if (!aegis_physics_start_contacts(world.get(), capacity)
+        || aegis_physics_step(world.get(), 1.0f / 60)) return false;
+    AegisContact event{};
+    uint32_t discarded = 0;
+    return aegis_physics_drain_contacts(world.get(), &event, 1, &discarded) == 1
+        && !discarded && event.step == 1 && event.phase == 0 && event.sensor
+        && ((event.a == sensor && event.b == moving) || (event.a == moving && event.b == sensor));
+}
+
 // A locked rebuild cannot unwind. Startup also serves tree storage but
 // can still refuse the other allocations before publishing the world.
 static thread_local unsigned rebuildFallbacks;
@@ -797,6 +831,8 @@ int main() {
     std::puts("Intermediate overflow retained and cloned compound limit recovered");
     if (!compoundAdmission()) return 13;
     std::puts("Malformed compound children refused before single-slot recovery");
+    if (!contactAdmission() || active_worlds.load()) return 44;
+    std::puts("Contact array refusal left no listener, retry delivered one sensor event at tick one");
     if (!scratchAdmission()) return 12;
     std::puts("Injected scratch mapping and access refusal recovered all slots");
     if (!scratchBoundary()) return 11;
