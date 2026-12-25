@@ -1,0 +1,295 @@
+import simd
+
+/// Optional character-local pinned distance constraints for authored hair
+/// guides or garment patches. SkinBinding owns the rig and pin targets. The
+/// game owns topology, spherical proxies, wind, rendering and actor budgets.
+public struct SecondarySurface: Sendable {
+    public struct Particle: Sendable {
+        public let vertex: Int
+        public let pinned: Bool
+
+        public init(vertex: Int, pinned: Bool) {
+            self.vertex = vertex
+            self.pinned = pinned
+        }
+    }
+
+    public struct Edge: Sendable {
+        /// Particle-table indices, not mesh vertex indices.
+        public let first: Int
+        public let second: Int
+
+        public init(_ first: Int, _ second: Int) {
+            self.first = first
+            self.second = second
+        }
+    }
+
+    public struct Sphere: Sendable {
+        public let center: SIMD3<Float>
+        public let radiusMetres: Float
+
+        public init?(center: SIMD3<Float>, radiusMetres: Float) {
+            guard center.x.isFinite, center.y.isFinite, center.z.isFinite,
+                  radiusMetres.isFinite, radiusMetres > 0 else { return nil }
+            self.center = center
+            self.radiusMetres = radiusMetres
+        }
+    }
+
+    public struct Configuration: Sendable {
+        public let substeps: Int
+        public let fullIterations: Int
+        public let reducedIterations: Int
+        public let damping: Double
+        public let maximumSpeed: Double
+        public let maximumLocalMetres: Double
+        public let stretchToleranceMetres: Double
+        public let penetrationToleranceMetres: Double
+
+        public init?(substeps: Int, fullIterations: Int, reducedIterations: Int,
+                     damping: Double, maximumSpeed: Double, maximumLocalMetres: Double,
+                     stretchToleranceMetres: Double, penetrationToleranceMetres: Double) {
+            guard (1...4).contains(substeps), (1...8).contains(fullIterations),
+                  (1...fullIterations).contains(reducedIterations), (0...1).contains(damping),
+                  (0.01...100).contains(maximumSpeed), (0.01...10_000).contains(maximumLocalMetres),
+                  stretchToleranceMetres.isFinite, stretchToleranceMetres >= 0,
+                  penetrationToleranceMetres.isFinite, penetrationToleranceMetres >= 0 else { return nil }
+            self.substeps = substeps
+            self.fullIterations = fullIterations
+            self.reducedIterations = reducedIterations
+            self.damping = damping
+            self.maximumSpeed = maximumSpeed
+            self.maximumLocalMetres = maximumLocalMetres
+            self.stretchToleranceMetres = stretchToleranceMetres
+            self.penetrationToleranceMetres = penetrationToleranceMetres
+        }
+    }
+
+    public enum Detail: Sendable { case full, reduced }
+    public enum Outcome: Equatable, Sendable { case simulated, skinnedReset, skinnedFallback }
+    public enum Failure: Error, Equatable { case invalidTopology, invalidPose, invalidStep, invalidProxy, invalidAcceleration }
+
+    public struct Report: Sendable {
+        public let outcome: Outcome
+        /// Absolute stretch/compression and penetration on the attempted
+        /// solve. Fallback positions are the current authored skin, not a
+        /// certificate that those positions pass either limit.
+        public let maximumConstraintErrorMetres: Double
+        public let maximumPenetrationMetres: Double
+        public let constraintVisits: Int
+        public let collisionVisits: Int
+    }
+
+    private struct Constraint: Sendable {
+        let first: Int
+        let second: Int
+        let length: Double
+        /// Deterministic recovery direction if endpoints coincide.
+        let restDirection: SIMD3<Double>
+    }
+
+    public let binding: SkinBinding
+    public let particles: [Particle]
+    public let configuration: Configuration
+    private let constraints: [Constraint]
+    private var positions: [SIMD3<Double>]
+    private var velocities: [SIMD3<Double>]
+    private var priorTargets: [SIMD3<Double>]
+
+    /// Character/skeleton-space positions, ordered by the authored particle
+    /// table. Apply to the corresponding posed geometry, not to bind vertices
+    /// that will be skinned a second time.
+    public var posedPositions: [SIMD3<Float>] { positions.map { SIMD3<Float>($0) } }
+
+    public init(binding: SkinBinding, particles: [Particle], edges: [Edge],
+                configuration: Configuration) throws {
+        guard binding.skeleton.joints.count <= 256,
+              (2...512).contains(particles.count), (1...2048).contains(edges.count),
+              particles.contains(where: \.pinned), particles.contains(where: { !$0.pinned }) else {
+            throw Failure.invalidTopology
+        }
+        var vertices = Set<Int>()
+        for particle in particles {
+            guard binding.mesh.vertices.indices.contains(particle.vertex),
+                  vertices.insert(particle.vertex).inserted else { throw Failure.invalidTopology }
+        }
+
+        let rest = particles.map { SIMD3<Double>(binding.mesh.vertices[$0.vertex].position) }
+        var keys = Set<Int>()
+        var built: [Constraint] = []
+        var adjacency = [[Int]](repeating: [], count: particles.count)
+        // Canonical ordering makes projection order independent of edge authoring order.
+        for edge in edges.sorted(by: {
+            let la = min($0.first, $0.second), ra = min($1.first, $1.second)
+            return la == ra ? max($0.first, $0.second) < max($1.first, $1.second) : la < ra
+        }) {
+            let a = min(edge.first, edge.second), b = max(edge.first, edge.second)
+            guard particles.indices.contains(a), particles.indices.contains(b), a != b,
+                  keys.insert(a * particles.count + b).inserted else { throw Failure.invalidTopology }
+            let offset = rest[b] - rest[a]
+            let length = simd_length(offset)
+            guard length.isFinite, length > 1e-6 else { throw Failure.invalidTopology }
+            built.append(.init(first: a, second: b, length: length, restDirection: offset / length))
+            adjacency[a].append(b); adjacency[b].append(a)
+        }
+        // Every free vertex needs a constraint path to a pin. Detached
+        // islands are not valid guide/garment attachments.
+        var connected = Set(particles.indices.filter { particles[$0].pinned })
+        var queue = connected.sorted()
+        var cursor = 0
+        while cursor < queue.count {
+            let item = queue[cursor]; cursor += 1
+            for neighbor in adjacency[item] where connected.insert(neighbor).inserted {
+                queue.append(neighbor)
+            }
+        }
+        guard connected.count == particles.count else { throw Failure.invalidTopology }
+        guard let targets = Self.skin(binding, particles: particles, pose: binding.skeleton.restPose,
+                                      limit: configuration.maximumLocalMetres) else { throw Failure.invalidPose }
+        self.binding = binding
+        self.particles = particles
+        self.configuration = configuration
+        constraints = built
+        positions = targets
+        priorTargets = targets
+        velocities = Array(repeating: .zero, count: particles.count)
+    }
+
+    /// Advance every fixed tick. Reduced detail lowers projection iterations,
+    /// never pin refresh or collision cadence. Invalid input leaves all state
+    /// unchanged; an exhausting solve returns an explicit skinned fallback.
+    @discardableResult
+    public mutating func advance(pose: Skeleton.Pose, seconds: Double, acceleration: SIMD3<Float>,
+                                 proxies: [Sphere], detail: Detail, reset: Bool = false) throws -> Report {
+        guard (0.000_001...(1.0 / 15)).contains(seconds) else { throw Failure.invalidStep }
+        let force = SIMD3<Double>(acceleration)
+        guard simd_length(force) <= 1_000 else { throw Failure.invalidAcceleration }
+        guard proxies.count <= 16, proxies.allSatisfy({
+            Self.inside(SIMD3<Double>($0.center), configuration.maximumLocalMetres)
+                && Double($0.radiusMetres) <= configuration.maximumLocalMetres
+        }) else { throw Failure.invalidProxy }
+        guard let targets = Self.skin(binding, particles: particles, pose: pose,
+                                      limit: configuration.maximumLocalMetres) else { throw Failure.invalidPose }
+        if reset {
+            resetToSkin(targets)
+            return .init(outcome: .skinnedReset, maximumConstraintErrorMetres: 0,
+                         maximumPenetrationMetres: 0, constraintVisits: 0, collisionVisits: 0)
+        }
+
+        let iterations = detail == .full ? configuration.fullIterations : configuration.reducedIterations
+        let step = seconds / Double(configuration.substeps)
+        var next = positions, speed = velocities
+        var visits = 0, collisions = 0
+        var maxError = 0.0, maxPenetration = 0.0
+        for substep in 1...configuration.substeps {
+            let alpha = Double(substep) / Double(configuration.substeps)
+            let before = next
+            for index in next.indices {
+                if particles[index].pinned {
+                    next[index] = priorTargets[index] * (1 - alpha) + targets[index] * alpha
+                } else {
+                    speed[index] = Self.capped((speed[index] + force * step) * configuration.damping,
+                                               configuration.maximumSpeed)
+                    next[index] += speed[index] * step
+                }
+            }
+
+            for _ in 0..<iterations {
+                for c in constraints {
+                    visits += 1
+                    let a = particles[c.first].pinned ? 0.0 : 1.0
+                    let b = particles[c.second].pinned ? 0.0 : 1.0
+                    guard a + b > 0 else { continue }
+                    let offset = next[c.second] - next[c.first]
+                    let length = simd_length(offset)
+                    let direction = length > 1e-12 ? offset / length : c.restDirection
+                    let correction = direction * ((length - c.length) / (a + b))
+                    next[c.first] += correction * a
+                    next[c.second] -= correction * b
+                }
+                for index in next.indices where !particles[index].pinned {
+                    for proxy in proxies {
+                        collisions += 1
+                        let center = SIMD3<Double>(proxy.center)
+                        let offset = next[index] - center
+                        let length = simd_length(offset)
+                        let radius = Double(proxy.radiusMetres)
+                        if length < radius {
+                            let direction: SIMD3<Double> = length > 1e-12 ? offset / length : [1,0,0]
+                            next[index] = center + direction * radius
+                        }
+                    }
+                }
+            }
+            guard next.allSatisfy({ Self.inside($0, configuration.maximumLocalMetres) }) else {
+                // Unrepresentable intermediate state is never committed.
+                throw Failure.invalidPose
+            }
+            for index in next.indices {
+                speed[index] = particles[index].pinned ? .zero
+                    : Self.capped((next[index] - before[index]) / step, configuration.maximumSpeed)
+            }
+
+            // Each substep must meet the frozen limits; final convergence
+            // cannot conceal prolonged penetration during earlier substeps.
+            for c in constraints {
+                maxError = max(maxError, abs(simd_distance(next[c.first], next[c.second]) - c.length))
+            }
+            for index in next.indices where !particles[index].pinned {
+                for proxy in proxies {
+                    maxPenetration = max(maxPenetration, Double(proxy.radiusMetres)
+                        - simd_distance(next[index], SIMD3<Double>(proxy.center)))
+                }
+            }
+        }
+
+        let outcome: Outcome
+        if maxError > configuration.stretchToleranceMetres || maxPenetration > configuration.penetrationToleranceMetres {
+            resetToSkin(targets)
+            outcome = .skinnedFallback
+        } else {
+            positions = next
+            velocities = speed
+            priorTargets = targets
+            outcome = .simulated
+        }
+        return .init(outcome: outcome, maximumConstraintErrorMetres: maxError,
+                     maximumPenetrationMetres: maxPenetration, constraintVisits: visits, collisionVisits: collisions)
+    }
+
+    private mutating func resetToSkin(_ targets: [SIMD3<Double>]) {
+        positions = targets
+        priorTargets = targets
+        velocities = Array(repeating: .zero, count: particles.count)
+    }
+
+    private static func skin(_ binding: SkinBinding, particles: [Particle], pose: Skeleton.Pose,
+                             limit: Double) -> [SIMD3<Double>]? {
+        guard let palette = binding.palette(for: pose) else { return nil }
+        var result: [SIMD3<Double>] = []
+        result.reserveCapacity(particles.count)
+        for particle in particles {
+            let vertex = binding.mesh.vertices[particle.vertex].position
+            let weights = binding.influences[particle.vertex]
+            var position = SIMD3<Double>.zero
+            for index in 0..<4 where weights.weights[index] > 0 {
+                let moved = palette[Int(weights.jointIndices[index])] * SIMD4<Float>(vertex, 1)
+                position += SIMD3<Double>(Double(moved.x), Double(moved.y), Double(moved.z))
+                    * Double(weights.weights[index])
+            }
+            guard inside(position, limit) else { return nil }
+            result.append(position)
+        }
+        return result
+    }
+
+    private static func capped(_ value: SIMD3<Double>, _ maximum: Double) -> SIMD3<Double> {
+        let length = simd_length(value)
+        return length > maximum ? value * (maximum / length) : value
+    }
+
+    private static func inside(_ point: SIMD3<Double>, _ limit: Double) -> Bool {
+        abs(point.x) <= limit && abs(point.y) <= limit && abs(point.z) <= limit
+    }
+}
