@@ -40,6 +40,7 @@ extension NativeFrameDiagnosticCaptureSession.Report {
                 unlinkat(directory, "pixels", AT_REMOVEDIR)
                 unlinkat(directory, "resource-binding.json", 0)
                 unlinkat(directory, "resource-samples.csv", 0)
+                unlinkat(directory, "route-start.json", 0)
                 unlinkat(directory, "capture-events.jsonl", 0)
             }
             if images >= 0 { close(images) }
@@ -47,6 +48,11 @@ extension NativeFrameDiagnosticCaptureSession.Report {
             close(directory)
         }
         try Self.write(ledgerJSONL, in: directory, name: "capture-events.jsonl")
+        if let replayStartUTC {
+            let binding = RouteStartBinding(capturedAtUTC: replayStartUTC.ISO8601Format(.init(includingFractionalSeconds: true)),
+                                            inputSha256: Self.digest(ledgerJSONL))
+            try Self.write(JSONEncoder().encode(binding), in: directory, name: "route-start.json")
+        }
         if let resourceWindow, let csv = resourceWindow.csv {
             let binding = ResourceBinding(events: ledgerJSONL, csv: csv, rows: resourceWindow.rows)
             let encoder = JSONEncoder()
@@ -69,6 +75,16 @@ extension NativeFrameDiagnosticCaptureSession.Report {
         published = true
     }
 
+    private struct RouteStartBinding: Encodable {
+        let schemaVersion = 1
+        let capturedAtUTC: String
+        let inputSha256: String
+    }
+
+    private static func digest(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Created off the render path from the settled rows in CSV order.
     private struct ResourceBinding: Encodable {
         struct Frame: Encodable {
@@ -82,9 +98,6 @@ extension NativeFrameDiagnosticCaptureSession.Report {
         let frames: [Frame]
 
         init(events: Data, csv: Data, rows: [NativeFrameDiagnosticCaptureSession.FrameResources]) {
-            func digest(_ bytes: Data) -> String {
-                SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-            }
             inputSha256 = digest(events)
             resourceSamplesSha256 = digest(csv)
             frames = rows.map { row in

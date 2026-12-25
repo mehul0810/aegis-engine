@@ -1374,7 +1374,7 @@ extension NativeStreetApp {
         if let expectedDisplay, !binding.matches(expectedDisplay) {
             throw RenderError.badCommand("Replay display changed after hardware inspection")
         }
-        let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime(),
+        let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, replayStart: .init(),
                                                               observingDirectSDRFrame: observingDirectSDRFrame,
                                                               samplingReplayResources: samplingReplayResources,
                                                               captureAllDirectSDRFrames: captureAllDirectSDRFrames, sample: sample)
