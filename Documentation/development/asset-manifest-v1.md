@@ -205,3 +205,22 @@ test above used these SHA-256 identities, with engine source at
 Both comparisons matched every byte. Wrong digest and damaged pack
 rejections ran in 57.53 and 57.97 ms with zero compiler calls and no
 published output. No RSS sample was collected on those failure paths.
+
+## Bounded authoring process and source capture
+
+Asset cooking retains the resolved manifest directory descriptor and opens
+each source component relative to that descriptor without following symlinks.
+Each read is capped by both its individual limit and the remaining aggregate
+source budget before copying bytes into staging. The existing packaged-phase
+runner bounds one compiler invocation to 120 seconds and the combined
+diagnostic streams to 64 KiB; its failure/deadline cleanup stops the process
+group before the stage is discarded. This is a trusted local compiler boundary,
+not a sandbox for arbitrary executables.
+
+The compiled manifest's compiler binding now also records
+`phaseRunnerSha256`; reuse requires the same helper, driver, compiler and
+coarse host identity. The driver/helper bytes are checked again before
+publication, so edits during a cook invalidate the complete stage.
+`Scripts/test-asset-cook-bounds.py` supplies negative controls for bounded
+source reads, symlink rejection and phase-output refusal cleanup. No
+test/build or physical import timing was executed for this draft.
