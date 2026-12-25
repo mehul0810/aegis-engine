@@ -363,3 +363,79 @@ public struct HeightfieldTile: Sendable {
                        normal: [Float(-slopeX / length), Float(1 / length), Float(-slopeZ / length)])
     }
 }
+
+extension HeightfieldTile {
+    /// CPU comparison of the emitted border polylines, suitable for a
+    /// consumer's streamed-tile admission check. Tolerances are game-owned.
+    public struct SeamReport: Equatable, Sendable {
+        public let comparedVertices: Int
+        public let maximumHeightDifference: Double
+        /// Maximum Euclidean difference between emitted unit shading normals.
+        public let maximumNormalDifference: Double
+    }
+
+    /// Compare one complete boundary against the neighbor's opposite boundary.
+    /// Reject partial adjacency, gaps, collapsed world coordinates and unmatched
+    /// topology (including a fine edge before its 2:1 stitch). Height differences
+    /// are measured relative to this tile's origin, not rounded absolute heights.
+    /// This is not a GPU crack, collider or navigation qualification.
+    public func seam(across edge: Edge, to neighbor: HeightfieldTile) -> SeamReport? {
+        let opposite: Edge
+        switch edge {
+        case .north: opposite = .south
+        case .south: opposite = .north
+        case .west: opposite = .east
+        case .east: opposite = .west
+        }
+        let horizontal = edge == .north || edge == .south
+
+        // The stitched edge has no indexed odd boundary vertices. Comparing
+        // those unused attributes would incorrectly reject a valid transition.
+        func layout(_ tile: HeightfieldTile, _ side: Edge) -> (count: Int, step: Int) {
+            let count = horizontal ? tile.cellsX : tile.cellsZ
+            return (count, tile.transitionEdge == side ? 2 : 1)
+        }
+        func vertex(_ tile: HeightfieldTile, _ side: Edge, _ t: Int) -> SceneMesh.Vertex {
+            let point: (x: Int, z: Int)
+            switch side {
+            case .north: point = (t, 0)
+            case .south: point = (t, tile.cellsZ)
+            case .west: point = (0, t)
+            case .east: point = (tile.cellsX, t)
+            }
+            return tile.baseMesh.vertices[point.z * (tile.cellsX + 1) + point.x]
+        }
+        func hasRepresentableExtent(_ tile: HeightfieldTile) -> Bool {
+            let x = tile.origin.meters.x + Double(Float(tile.cellsX) * tile.spacing.x)
+            let z = tile.origin.meters.z + Double(Float(tile.cellsZ) * tile.spacing.y)
+            return x.isFinite && z.isFinite && x > tile.origin.meters.x && z > tile.origin.meters.z
+        }
+
+        let a = layout(self, edge), b = layout(neighbor, opposite)
+        guard a.count.isMultiple(of: a.step), b.count.isMultiple(of: b.step),
+              a.count / a.step == b.count / b.step,
+              hasRepresentableExtent(self), hasRepresentableExtent(neighbor) else { return nil }
+        let delta = neighbor.origin.meters - origin.meters
+        guard delta.x.isFinite, delta.y.isFinite, delta.z.isFinite else { return nil }
+        let intervals = a.count / a.step
+        var last: Double?
+        var heightError: Double = 0, normalError: Double = 0
+        for index in 0...intervals {
+            let first = vertex(self, edge, index * a.step)
+            let second = vertex(neighbor, opposite, index * b.step)
+            let local = SIMD3<Double>(first.position)
+            let other = delta + SIMD3<Double>(second.position)
+            guard local.x == other.x, local.z == other.z, other.y.isFinite else { return nil }
+            let worldTangent = horizontal ? origin.meters.x + local.x : origin.meters.z + local.z
+            guard worldTangent.isFinite, last.map({ worldTangent > $0 }) ?? true else { return nil }
+            last = worldTangent
+            let height = abs(local.y - other.y)
+            let normal = simd_length(SIMD3<Double>(first.normal) - SIMD3<Double>(second.normal))
+            guard height.isFinite, normal.isFinite else { return nil }
+            heightError = max(heightError, height)
+            normalError = max(normalError, normal)
+        }
+        return SeamReport(comparedVertices: intervals + 1, maximumHeightDifference: heightError,
+                          maximumNormalDifference: normalError)
+    }
+}
