@@ -21,6 +21,8 @@ public struct FoliagePatch: Sendable {
         /// Fraction of cell spacing measured from the minimum XZ corner.
         public let offset: SIMD2<Float>
         fileprivate let rank: Int
+        /// Recipe-stable rank for visual thinning across independent partitions.
+        public var detailRankPermille: Int { rank }
 
         /// Visual tip offset only. Use total accepted elapsed time across
         /// reloads. The root and any collision proxy stay at the planted point.
