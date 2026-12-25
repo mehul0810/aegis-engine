@@ -80,9 +80,11 @@ public struct WaterSurface: Sendable {
     /// normals and forces independently of the render origin or visual detail level.
     public func sample(at point: WorldPosition, clock: EnvironmentTransition,
                        elapsedMilliseconds time: UInt64) -> Sample? {
-        guard let geometry = geometry(at: point, clock: clock, elapsedMilliseconds: time, current: flow)
-        else { return nil }
-        return geometry.wetSample(meanDepth: depth)
+        sample(at: point, frame: clock.frame(elapsedMilliseconds: time))
+    }
+
+    public func sample(at point: WorldPosition, frame: EnvironmentFrame) -> Sample? {
+        geometry(at: point, frame: frame, current: flow)?.wetSample(meanDepth: depth)
     }
 
     /// Shared geometric evaluation for the constant-depth and authored shoreline
@@ -102,17 +104,17 @@ public struct WaterSurface: Sendable {
         }
     }
 
-    func geometry(at point: WorldPosition, clock: EnvironmentTransition,
-                  elapsedMilliseconds time: UInt64, current: SIMD2<Double>) -> Geometry? {
+    func geometry(at point: WorldPosition, frame: EnvironmentFrame,
+                  current: SIMD2<Double>) -> Geometry? {
+        let time = frame.elapsedMilliseconds
         guard simd_length(current) <= 50 else { return nil }
         let local = point.meters - center.meters
         guard abs(local.x) <= halfExtent.x, abs(local.z) <= halfExtent.y, local.y.isFinite,
-              let tide = clock.sample(elapsedMilliseconds: time).tideOffsetMeters(amplitude: tideAmplitude)
+              let tide = frame.state.tideOffsetMeters(amplitude: tideAmplitude)
         else { return nil }
         // Right derivative at triangular tide extrema. Reduce before adding one
         // millisecond so even the final representable input time remains valid.
-        let next = time % UInt64(EnvironmentTransition.millisecondsPerDay) + 1
-        guard let nextTide = clock.sample(elapsedMilliseconds: next).tideOffsetMeters(amplitude: tideAmplitude)
+        guard let nextTide = frame.nextTideOffsetMeters(amplitude: tideAmplitude)
         else { return nil }
         var vertical = (nextTide - tide) * 1_000
         var offset = tide
