@@ -167,7 +167,11 @@ checkpoint files private.
 
 Limits are 2 MiB encoded, 4,096 frames, 10 seconds per elapsed sample,
 a positive elapsed clamp at most one second, 1–64 steps per advance,
-8,192 checkpoints per trace and the inner input limits above. The route
+8,192 checkpoints per trace and the inner input limits above. After checksum
+verification, the JSON decoder checks both array counts before decoding
+any frame or checkpoint elements. The outer byte limit still applies to
+JSON parsing. The replay CLI reports a session bounds failure as
+`reason: "bounds"` with exit status 1. The route
 uses the existing 64 MiB residency ledger and serial readback. These
 functional diagnostics do not establish sustained display cadence, a
 portable image baseline, independent game qualification or full-engine

@@ -49,6 +49,46 @@ final class ReplaySessionTests: XCTestCase {
         XCTAssertThrowsError(try session.compare(actual: [.init(tick: 4, subsystem: "player", value: 0)]))
     }
 
+    func testRoundTripAtBothArrayLimits() throws {
+        let elapsed: [UInt32] = Array(repeating: 0, count: ReplayTimeline.maximumFrames - 2) + [20_000, 200_000]
+        let source = try timeline(elapsed)
+        let checkpoints = (0..<ReplayCheckpointComparator.maximumCheckpoints).map {
+            ReplayStateCheckpoint(tick: 3, subsystem: String(format: "state.%05d", $0), value: Int64($0))
+        }
+        let bytes = try ReplaySession(timeline: source, checkpoints: checkpoints).encoded()
+        let decoded = try ReplaySession(data: bytes, expectedEngineID: engine, expectedAssetID: assets)
+        XCTAssertEqual(try decoded.encoded(), bytes)
+    }
+
+    func testArrayLimitsPrecedeElementDecoding() throws {
+        let source = try timeline()
+        let data = try ReplaySession(timeline: source, checkpoints: simulate(source)).encoded()
+        let json = try JSONSerialization.jsonObject(with: data.dropFirst(8).dropLast(32))
+        var payload = try XCTUnwrap(json as? [String: Any])
+        for (key, limit) in [("frames", ReplayTimeline.maximumFrames),
+                             ("checkpoints", ReplayCheckpointComparator.maximumCheckpoints)] {
+            let original = payload[key]
+            for count in [limit, limit + 1] {
+                // Invalid first element distinguishes count rejection from element decoding.
+                payload[key] = Array(repeating: NSNull(), count: count)
+                var bytes = Data(data.prefix(8))
+                bytes.append(try JSONSerialization.data(withJSONObject: payload))
+                bytes.append(contentsOf: SHA256.hash(data: bytes))
+                XCTAssertThrowsError(try ReplaySession(data: bytes, expectedEngineID: engine,
+                                                       expectedAssetID: assets)) { error in
+                    if count > limit {
+                        XCTAssertEqual(error as? ReplayInputBundle.Failure, .bounds)
+                    } else {
+                        XCTAssertTrue(error is DecodingError)
+                    }
+                }
+            }
+            payload[key] = original
+        }
+        XCTAssertEqual(try ReplaySession(data: data, expectedEngineID: engine,
+                                         expectedAssetID: assets).encoded(), data)
+    }
+
     func testRejectsInvalidScheduleAndMissingTerminalState() throws {
         for schedule: [UInt32] in [[], [0], [200_000, 200_000], [10_000_001],
                                    Array(repeating: 0, count: ReplayTimeline.maximumFrames + 1)] {

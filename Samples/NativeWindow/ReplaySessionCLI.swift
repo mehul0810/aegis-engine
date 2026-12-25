@@ -187,6 +187,7 @@ enum ReplaySessionCLI {
             case NativePresentedSession.Failure.interrupted: reason = "interrupted"
             case is NativePresentedSession.Failure: reason = "sessionTrace"
             case let failure as RoutePresentation.Failure: reason = failure.rawValue
+            case ReplayInputBundle.Failure.bounds: reason = "bounds"
             case ReplayInputBundle.Failure.incompatible: reason = "incompatible"
             default: reason = "invalidRecordingOrIO"
             }

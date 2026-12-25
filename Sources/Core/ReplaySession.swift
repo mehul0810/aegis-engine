@@ -105,6 +105,31 @@ public struct ReplaySession: Sendable {
         let maximumSteps: Int
         let frames: [ReplayTimeline.Frame]
         let checkpoints: [ReplayStateCheckpoint]
+
+        init(session: ReplaySession) {
+            input = session.timeline.input.encoded()
+            maximumElapsedMicroseconds = session.timeline.maximumElapsedMicroseconds
+            maximumSteps = session.timeline.maximumSteps
+            frames = session.timeline.frames
+            checkpoints = session.checkpoints
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            // Check both counts before materializing either typed array.
+            let frameList = try fields.nestedUnkeyedContainer(forKey: .frames)
+            let checkpointList = try fields.nestedUnkeyedContainer(forKey: .checkpoints)
+            guard let frameCount = frameList.count, frameCount <= ReplayTimeline.maximumFrames,
+                  let checkpointCount = checkpointList.count,
+                  checkpointCount <= ReplayCheckpointComparator.maximumCheckpoints else {
+                throw ReplayInputBundle.Failure.bounds
+            }
+            input = try fields.decode(Data.self, forKey: .input)
+            maximumElapsedMicroseconds = try fields.decode(UInt32.self, forKey: .maximumElapsedMicroseconds)
+            maximumSteps = try fields.decode(Int.self, forKey: .maximumSteps)
+            frames = try fields.decode([ReplayTimeline.Frame].self, forKey: .frames)
+            checkpoints = try fields.decode([ReplayStateCheckpoint].self, forKey: .checkpoints)
+        }
     }
 
     private static let magic = Data("AEGSES01".utf8)
@@ -113,9 +138,7 @@ public struct ReplaySession: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var data = Self.magic
-        data.append(try encoder.encode(Payload(input: timeline.input.encoded(),
-            maximumElapsedMicroseconds: timeline.maximumElapsedMicroseconds, maximumSteps: timeline.maximumSteps,
-            frames: timeline.frames, checkpoints: checkpoints)))
+        data.append(try encoder.encode(Payload(session: self)))
         guard data.count <= Self.maximumEncodedBytes - 32 else { throw ReplayInputBundle.Failure.bounds }
         data.append(contentsOf: SHA256.hash(data: data))
         return data
@@ -128,7 +151,6 @@ public struct ReplaySession: Sendable {
             throw ReplayInputBundle.Failure.malformed
         }
         let payload = try JSONDecoder().decode(Payload.self, from: data.dropFirst(Self.magic.count).dropLast(32))
-        guard payload.frames.count <= ReplayTimeline.maximumFrames else { throw ReplayInputBundle.Failure.bounds }
         let input = try ReplayInputBundle(data: payload.input, expectedEngineID: expectedEngineID,
                                           expectedAssetID: expectedAssetID)
         let timeline = try ReplayTimeline(input: input, maximumElapsedMicroseconds: payload.maximumElapsedMicroseconds,
