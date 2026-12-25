@@ -47,17 +47,14 @@ final class SurfaceGridKernel {
 
     func encode(_ command: any MTLCommandBuffer, _ output: any MTLBuffer, _ input: (any MTLBuffer)?,
                 _ vectors: [SIMD4<Float>]) -> Bool {
-        guard grid.accepts(command), output.device === pipeline.device, output.length >= count * 16 else { return false }
-        if let input {
-            guard input !== output, input.device === pipeline.device, input.length >= count * 48 else { return false }
-        }
-        guard let encoder = command.makeComputeCommandEncoder() else { return false }
-        encoder.setComputePipelineState(pipeline)
-        encoder.setBuffer(output, offset: 0, index: 0)
-        vectors.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 1) }
-        if let input { encoder.setBuffer(input, offset: 0, index: 2) }
-        grid.dispatch(encoder, group: MTLSize(width: 8, height: 8, depth: 1))
-        encoder.endEncoding()
-        return true
+        guard (1...5).contains(vectors.count) else { return false }
+        var buffers: [SerialComputeGrid.BufferBinding] = [
+            .init(output, index: 0, minimumBytes: count * 16, access: .write)
+        ]
+        if let input { buffers.append(.init(input, index: 2, minimumBytes: count * 48, access: .read)) }
+        let bytes = vectors.withUnsafeBytes { Array($0) }
+        return grid.encode(command: command, pipeline: pipeline,
+            group: MTLSize(width: 8, height: 8, depth: 1), buffers: buffers,
+            constants: [.init(index: 1, bytes: bytes)]) != nil
     }
 }
