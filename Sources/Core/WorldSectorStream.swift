@@ -183,7 +183,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     }
 
     public func payload(for request: Request) -> Payload? {
-        window.payload(for: request.id, generationID: request.generationID)
+        window.payload(for: request)
     }
 
     public func localOrigin(for id: ID, relativeTo origin: WorldPosition,
@@ -201,8 +201,8 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
 
     public func localOrigin(for request: Request, relativeTo origin: WorldPosition,
                             maximumAxisOffsetMeters: Double) -> SIMD3<Float>? {
-        window.localOrigin(for: request.id, generationID: request.generationID,
-                           relativeTo: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
+        window.localOrigin(for: request, relativeTo: origin,
+                           maximumAxisOffsetMeters: maximumAxisOffsetMeters)
     }
 
     /// The error from the last attempt for a currently requested generation.
@@ -212,7 +212,9 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     }
 
     public func loadError(for request: Request) -> (any Error)? {
-        failures[Key(id: request.id, generationID: request.generationID)]?.error
+        guard let failure = failures[Key(id: request.id, generationID: request.generationID)],
+              failure.request == request else { return nil }
+        return failure.error
     }
 
     /// Exact generation state immediately before the actor installs a required window.

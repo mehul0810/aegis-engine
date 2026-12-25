@@ -88,6 +88,10 @@ package final class StreetMeshReplacementSession {
 
     package var meshRevision: StreetRenderer.MeshRevision { renderer.meshRevision }
     package func matches(_ revision: StreetRenderer.MeshRevision) -> Bool { renderer.matches(revision) }
+    package func meshGeneration(for handle: SceneMeshResourceTable.Handle) -> StreetRenderer.MeshGeneration? {
+        renderer.meshGeneration(for: handle)
+    }
+    package func matches(_ generation: StreetRenderer.MeshGeneration) -> Bool { renderer.matches(generation) }
     package var liveMeshPipelines: SceneMeshPipelineStatistics { renderer.liveMeshPipelines }
     package var lastColorSubmission: StreetRenderer.ColorSubmission { renderer.lastColorSubmission }
     package var installedHandles: Set<SceneMeshResourceTable.Handle> { Set(meshCharges.keys) }
@@ -123,7 +127,9 @@ package final class StreetMeshReplacementSession {
 
     /// Budget for both tables while the candidate uploads, even when the current renderer is idle.
     /// A failed upload leaves the current renderer and its pending work available.
-    package func replace(with table: SceneMeshResourceTable) throws {
+    package func replace(with table: SceneMeshResourceTable,
+                         expecting revision: StreetRenderer.MeshRevision? = nil) throws {
+        if let revision, !matches(revision) { throw Rejection.staleRevision }
         collectFinishedCommands()
         guard retired == nil else { throw Rejection.retiredGenerationBusy }
         guard table.estimatedLogicalBytes <= budgetBytes - activeBytes else {
@@ -170,7 +176,9 @@ package final class StreetMeshReplacementSession {
     }
 
     /// Install a new handle. The charge must fit alongside all active and retired resources.
-    package func addMesh(_ entry: SceneMeshResourceTable.Entry) throws {
+    package func addMesh(_ entry: SceneMeshResourceTable.Entry,
+                         expecting revision: StreetRenderer.MeshRevision? = nil) throws {
+        if let revision, !matches(revision) { throw Rejection.staleRevision }
         collectFinishedCommands()
         guard meshCharges[entry.handle] == nil else { throw Rejection.duplicateHandle }
         guard meshCharges.count < SceneMeshResourceTable.maximumEntries else { throw Rejection.entryLimit }
@@ -184,7 +192,11 @@ package final class StreetMeshReplacementSession {
     }
 
     /// Remove the handle for future encodes. A pending command keeps its old resources and charge.
-    package func evictMesh(_ handle: SceneMeshResourceTable.Handle) throws {
+    package func evictMesh(_ handle: SceneMeshResourceTable.Handle,
+                           expectingGeneration generation: StreetRenderer.MeshGeneration? = nil) throws {
+        if let generation, generation.handle != handle || !matches(generation) {
+            throw Rejection.staleRevision
+        }
         collectFinishedCommands()
         guard retired == nil else { throw Rejection.retiredGenerationBusy }
         guard let charge = meshCharges[handle] else { throw Rejection.unknownHandle }
@@ -199,8 +211,12 @@ package final class StreetMeshReplacementSession {
     /// A cancelled work item vetoes publication after upload. Never run its body here.
     package func replaceMesh(with entry: SceneMeshResourceTable.Entry, cancellation: DispatchWorkItem? = nil,
                              indexAllocation: StreetRenderer.IndexAllocation = .device,
-                             expecting revision: StreetRenderer.MeshRevision? = nil) throws {
+                             expecting revision: StreetRenderer.MeshRevision? = nil,
+                             expectingGeneration generation: StreetRenderer.MeshGeneration? = nil) throws {
         if let revision, !matches(revision) { throw Rejection.staleRevision }
+        if let generation, generation.handle != entry.handle || !matches(generation) {
+            throw Rejection.staleRevision
+        }
         collectFinishedCommands()
         guard retired == nil else { throw Rejection.retiredGenerationBusy }
         guard let oldCharge = meshCharges[entry.handle] else { throw Rejection.unknownHandle }

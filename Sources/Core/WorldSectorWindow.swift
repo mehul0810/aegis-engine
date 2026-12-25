@@ -64,6 +64,22 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         residents[Key(id: id, generationID: generationID)]?.payload
     }
 
+    /// Qualified lookups match the entire admitted request. A reused ID and
+    /// generation cannot authorize content created for a different origin or
+    /// byte declaration.
+    public func payload(for request: Request) -> Payload? {
+        guard let resident = residents[Key(id: request.id, generationID: request.generationID)],
+              resident.request == request else { return nil }
+        return resident.payload
+    }
+
+    public func localOrigin(for request: Request, relativeTo origin: WorldPosition,
+                            maximumAxisOffsetMeters: Double) -> SIMD3<Float>? {
+        guard let resident = residents[Key(id: request.id, generationID: request.generationID)],
+              resident.request == request else { return nil }
+        return resident.request.origin.relative(to: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
+    }
+
     /// Composes the sector's world origin with a caller-owned floating origin.
     public func localOrigin(for id: ID, relativeTo origin: WorldPosition,
                             maximumAxisOffsetMeters: Double) -> SIMD3<Float>? {

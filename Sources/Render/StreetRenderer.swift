@@ -602,6 +602,23 @@ public final class StreetRenderer {
             revision.versions.allSatisfy { meshResources[$0.key]?.version === $0.value }
     }
 
+    /// Per-admission identity for one registered handle. Unrelated mesh edits
+    /// preserve this token; replacing, evicting or reusing the handle does not.
+    /// The identity marker never retains GPU resource storage.
+    package struct MeshGeneration: Sendable {
+        package let handle: SceneMeshResourceTable.Handle
+        fileprivate let version: RegisteredMeshVersion
+    }
+
+    package func meshGeneration(for handle: SceneMeshResourceTable.Handle) -> MeshGeneration? {
+        guard let version = meshResources[handle]?.version else { return nil }
+        return MeshGeneration(handle: handle, version: version)
+    }
+
+    package func matches(_ generation: MeshGeneration) -> Bool {
+        meshResources[generation.handle]?.version === generation.version
+    }
+
     /// For the budgeted offscreen session. The caller validates aggregate charge and
     /// holds a reservation for retaining commands that used the previous mesh.
     func replaceRegisteredMesh(_ entry: SceneMeshResourceTable.Entry, indexAllocation: IndexAllocation,

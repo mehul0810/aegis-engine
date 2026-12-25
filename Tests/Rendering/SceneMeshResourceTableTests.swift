@@ -60,6 +60,56 @@ final class SceneMeshResourceTableTests: XCTestCase {
             maximumTotalEstimatedBytes: bytes, maximumTotalLogicalBytes: bytes, maximumLiveLeaseCount: 16)))
     }
 
+    func testPerHandleGenerationGuardsRejectStaleReuseAndPreserveNeighbors() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let red = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        let blue = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [0, 0, 1]))
+        let a = SceneMeshResourceTable.Entry(handle: .init(rawValue: 1), mesh: red)
+        let b = SceneMeshResourceTable.Entry(handle: .init(rawValue: 2), mesh: red)
+        let candidate = SceneMeshResourceTable.Entry(handle: a.handle, mesh: blue)
+        let table = try XCTUnwrap(SceneMeshResourceTable([a, b]))
+        let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: table,
+                                                       budgetBytes: table.estimatedLogicalBytes * 2)
+        let firstA = try XCTUnwrap(session.meshGeneration(for: a.handle))
+        let firstB = try XCTUnwrap(session.meshGeneration(for: b.handle))
+        let revision = session.meshRevision
+        try session.replaceMesh(with: candidate, expectingGeneration: firstA)
+        XCTAssertFalse(session.matches(firstA))
+        XCTAssertTrue(session.matches(firstB))
+        XCTAssertFalse(session.matches(revision))
+        let updatedA = try XCTUnwrap(session.meshGeneration(for: a.handle))
+        let liveBytes = session.logicalBytesInUse()
+
+        // The unchanged neighbor is valid for its own work, never for another handle.
+        XCTAssertThrowsError(try session.evictMesh(a.handle, expectingGeneration: firstB)) {
+            XCTAssertEqual($0 as? StreetMeshReplacementSession.Rejection, .staleRevision)
+        }
+        XCTAssertThrowsError(try session.replaceMesh(with: candidate, expectingGeneration: firstA)) {
+            XCTAssertEqual($0 as? StreetMeshReplacementSession.Rejection, .staleRevision)
+        }
+        XCTAssertThrowsError(try session.replace(with: table, expecting: revision)) {
+            XCTAssertEqual($0 as? StreetMeshReplacementSession.Rejection, .staleRevision)
+        }
+        XCTAssertEqual(session.logicalBytesInUse(), liveBytes)
+        XCTAssertTrue(session.matches(updatedA))
+        try session.evictMesh(b.handle, expectingGeneration: firstB)
+        XCTAssertNil(session.meshGeneration(for: b.handle))
+        XCTAssertTrue(session.matches(updatedA))
+        XCTAssertThrowsError(try session.addMesh(b, expecting: revision)) {
+            XCTAssertEqual($0 as? StreetMeshReplacementSession.Rejection, .staleRevision)
+        }
+        try session.addMesh(b, expecting: session.meshRevision)
+        let replacementB = try XCTUnwrap(session.meshGeneration(for: b.handle))
+        XCTAssertFalse(session.matches(firstB))
+        XCTAssertTrue(session.matches(replacementB))
+        XCTAssertThrowsError(try session.evictMesh(b.handle, expectingGeneration: firstB)) {
+            XCTAssertEqual($0 as? StreetMeshReplacementSession.Rejection, .staleRevision)
+        }
+        try session.replace(with: table, expecting: session.meshRevision)
+        XCTAssertFalse(session.matches(updatedA))
+        XCTAssertFalse(session.matches(replacementB))
+    }
+
     func testUploadPressureRollsBackBeforeMutationAndReturnsStaging() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
