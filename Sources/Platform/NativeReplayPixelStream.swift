@@ -23,6 +23,8 @@ final class NativeReplayPixelStream: @unchecked Sendable {
     private let width: Int
     private let height: Int
     private let maximumRequests: Int
+    private let selection: NativeFrameDiagnosticCaptureSession.ReplaySample?
+    private var selected: (frame: Frame, rgba: Data)?
     private let lock = NSLock()
     private let pending = DispatchGroup()
     private let worker = DispatchQueue(label: "aegis.replay.pixels", qos: .utility, autoreleaseFrequency: .workItem)
@@ -35,7 +37,8 @@ final class NativeReplayPixelStream: @unchecked Sendable {
     private var invalid = false
     private var closed = false
 
-    init(width: Int, height: Int, maximumRequests: Int) {
+    init(width: Int, height: Int, maximumRequests: Int, sample: NativeFrameDiagnosticCaptureSession.ReplaySample?) {
+        selection = sample
         self.width = width
         self.height = height
         self.maximumRequests = maximumRequests
@@ -92,8 +95,11 @@ final class NativeReplayPixelStream: @unchecked Sendable {
         slots[ticket.slot].phase = .hashing(ticket)
         worker.async { [self] in
             let sample = buffer.pixels(for: ticket.frame)
+            let matches = selection?.frameID == ticket.frame.frameID && selection?.routeFrameID == ticket.frame.routeFrameID
+            let rgba = matches ? buffer.copyConvertedRGBA() : nil
             lock.withLock {
                 guard !closed, slots[ticket.slot].phase == .hashing(ticket) else { return }
+                if let rgba { selected = (ticket.frame, rgba) }
                 samples.append(sample)
                 slots[ticket.slot].phase = .free
                 pending.leave()
@@ -121,16 +127,30 @@ final class NativeReplayPixelStream: @unchecked Sendable {
         let allocated = slots.compactMap { $0.buffer?.byteCount }
         for _ in 0..<unfinished { pending.leave() }
         slots.removeAll()
+        let image = selected
+        selected = nil
         let completed = samples
         samples.removeAll()
         lock.unlock()
 
         var attached = 0
+        var pair: NativeFrameDiagnosticCaptureSession.VisualSample?
         for sample in completed {
-            if collector.recordFixedPixelPair(internalSample: sample, outputSample: sample) { attached += 1 }
+            guard collector.recordFixedPixelPair(internalSample: sample, outputSample: sample) else { continue }
+            attached += 1
+            // Direct SDR has one surface. Encode it once, after the collector
+            // accepts the CPU and GPU record for this exact submission.
+            if drained, let image, image.frame == sample.frame,
+               let encoded = NativeFrameDiagnosticCaptureSession.SnapshotSamples.encodeRGBA(
+                    image.rgba, width: width, height: height, { DispatchTime.now() < deadline }),
+               encoded.hash == sample.sha256, DispatchTime.now() < deadline {
+                pair = .init(id: "fixed-\(sample.frame.frameID)", internalPNG: encoded.png, outputPNG: encoded.png)
+            }
         }
-        return .init(requested: requested, attached: attached, capacityMisses: capacityMisses,
+        let complete = drained && !invalid && requested > 0 && attached == requested
+            && (selection == nil || pair != nil)
+        return .init(sample: pair, requested: requested, attached: attached, capacityMisses: capacityMisses,
                      peakPending: peakPending, unfinished: unfinished, bufferCount: allocated.count,
-                     stagingBytes: allocated.reduce(0, +), valid: drained && !invalid && requested > 0 && attached == requested)
+                     stagingBytes: allocated.reduce(0, +), valid: complete)
     }
 }

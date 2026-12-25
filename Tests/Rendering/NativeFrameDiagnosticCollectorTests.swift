@@ -1328,14 +1328,43 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                 XCTAssertEqual(row["outputPixelSha256"] as? String, expected)
             }
         }
+        // Select a non-stride-aligned image. The wrong route step must not
+        // acquire evidence even when the ordinal and GPU digest are valid.
+        typealias Session = NativeFrameDiagnosticCaptureSession
+        XCTAssertThrowsError(try Session(metadata: directMetadata(width: width, height: height),
+            routeStartHostTime: origin, observingDirectSDRFrame: nil, sample: .init(frameID: 1, routeFrameID: 101)))
+        for id: UInt64 in [102, 101] {
+            let session = try Session(metadata: directMetadata(width: width, height: height),
+                routeStartHostTime: origin, maximumRequests: 1, observingDirectSDRFrame: nil,
+                captureAllDirectSDRFrames: true, sample: .init(frameID: 1, routeFrameID: id))
+            let item = try prepare(1, in: session)
+            item.command.commit()
+            item.command.waitUntilCompleted()
+            XCTAssertTrue(session.resolveFreshFrame(item.receipt, outcome: .committed(cpuEndSeconds: origin + 61.001)))
+            let settled = try XCTUnwrap(finalizedReport(session.finish(by: .now() + .seconds(5))))
+            XCTAssertEqual(settled.pixelWindow?.attached, 1)
+            XCTAssertEqual(settled.pixelWindow?.valid, id == 101)
+            XCTAssertEqual(settled.visualSamples.count, id == 101 ? 1 : 0)
+            XCTAssertFalse(settled.captureEvidenceComplete)
+            if id == 101 {
+                let pair = try XCTUnwrap(settled.visualSamples.first)
+                XCTAssertEqual(pair.id, "fixed-1")
+                XCTAssertEqual(pair.internalPNG, pair.outputPNG)
+                let png = try XCTUnwrap(NSBitmapImageRep(data: pair.outputPNG))
+                XCTAssertEqual(png.pixelsWide, width)
+                XCTAssertEqual(png.pixelsHigh, height)
+                XCTAssertEqual(png.colorAt(x: width - 1, y: height - 1)?.redComponent, 1)
+            }
+        }
         // Freeze the window with an encoded but uncommitted copy. The command owns its
         // Metal references, and its late completion must not reopen the stream.
         let interrupted = try NativeFrameDiagnosticCaptureSession(
             metadata: directMetadata(width: width, height: height), routeStartHostTime: origin, maximumRequests: 1,
-            observingDirectSDRFrame: nil, captureAllDirectSDRFrames: true)
+            observingDirectSDRFrame: nil, captureAllDirectSDRFrames: true, sample: .init(frameID: 1, routeFrameID: 101))
         let late = try prepare(1, in: interrupted)
         let frozen = try XCTUnwrap(finalizedReport(interrupted.finish(by: .now())))
         let incomplete = try XCTUnwrap(frozen.pixelWindow)
+        XCTAssertTrue(frozen.visualSamples.isEmpty)
         XCTAssertEqual(incomplete.unfinished, 1)
         XCTAssertEqual(incomplete.attached, 0)
         XCTAssertFalse(incomplete.valid)
@@ -2019,9 +2048,9 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(loopStops, 1)
             switch (lastPresentation, run.result) {
-            case (.presented, .complete(let report)?), (.unconsumedSchedule, .incomplete(let report?)?),
-                 (.resizedBetweenFrames, .incomplete(let report?)?),
-                 (.minimizedWhilePending, .incomplete(let report?)?):
+            case (.presented, .complete(let report)?), (.unconsumedSchedule, .incomplete(let report)?),
+                 (.resizedBetweenFrames, .incomplete(let report)?),
+                 (.minimizedWhilePending, .incomplete(let report)?):
                 let interrupted = lastPresentation != .presented
                 XCTAssertEqual(report.captureEvidenceComplete, !interrupted)
                 XCTAssertEqual(report.segmentBreaks, interrupted ? 1 : 0)
@@ -2038,10 +2067,10 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                                interrupted ? ["terminal_summary_segmentbreaks_nonzero"] : [])
                 print("Synthetic replay closeout: \(lastPresentation) callbacks=\(report.callbacksReceived) "
                       + "breaks=\(report.segmentBreaks) ledgerExit=\(produced.exitCode)")
-            case (.dropped, .incomplete(let report?)?):
+            case (.dropped, .incomplete(let report)?):
                 XCTAssertFalse(report.captureEvidenceComplete)
                 XCTAssertEqual(report.missingPresentationCallbacks, 1)
-            case (.pending, .incomplete(nil)?):
+            case (.pending, .interrupted(.drainTimedOut)?):
                 break
             default:
                 XCTFail("Unexpected replay closeout result for \(lastPresentation)")
@@ -2101,18 +2130,49 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testReplayCloseoutWithoutAReportRetainsFirstCause() async {
+        var stops = 0
+        let run = NativeReplayCaptureRun { stops += 1 }
+        await run.closeWith { nil }
+        run.interrupt(.displayBindingChanged)
+        guard case .interrupted(.closeoutUnavailable)? = run.result else {
+            return XCTFail("Expected unavailable closeout")
+        }
+        XCTAssertEqual(stops, 1)
+    }
+
+    @MainActor
     func testReplayWindowOwnerKeepsInterruptionWhenCloseoutReturnsLate() async throws {
         let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
         let report = try XCTUnwrap(finalizedReport(capture.finish()))
         var loopStops = 0
         let run = NativeReplayCaptureRun { loopStops += 1 }
         await run.closeWith {
-            run.interrupt()
+            run.interrupt(.windowOccluded)
             return .incomplete(report)
         }
-        run.interrupt()
-        guard case .incomplete(nil)? = run.result else { return XCTFail("Expected the original interruption result") }
+        run.interrupt(.windowClosed)
+        guard case .interrupted(.windowOccluded)? = run.result else { return XCTFail("Expected the original interruption result") }
         XCTAssertEqual(loopStops, 1)
+    }
+
+    @MainActor
+    func testReplayHoldsCannotConcealRejectedRouteActionsOrResets() throws {
+        let inputs = [NativeStreetSceneInput(elapsedSeconds: 0, action: true),
+                      NativeStreetSceneInput(elapsedSeconds: 0, reset: true), .init(elapsedSeconds: 0)]
+        for rejected in [nil, inputs[0], inputs[1]] {
+            let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+            let scene = try replayWindowTestScene().replayingForWindowProbe(inputs, capture: capture,
+                acceptsReplayInput: { $0 != rejected })
+            let replay = NativeStreetSceneSession(scene: scene)
+            for step in 1...inputs.count {
+                let result = replay.advanceFrame(liveInput: .init(elapsedSeconds: 0))
+                XCTAssertEqual(result.frame.routeFrameID, UInt64(step))
+                XCTAssertEqual(result.result, .unchanged)
+            }
+            let report = try XCTUnwrap(finalizedReport(capture.finish()))
+            XCTAssertEqual(report.segmentBreaks, rejected == nil ? 0 : 1)
+        }
     }
 
     @MainActor

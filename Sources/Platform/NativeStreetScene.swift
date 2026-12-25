@@ -160,18 +160,22 @@ public struct NativeStreetScene: Sendable {
     package private(set) var temporalReferenceEnabled = false
     private(set) var diagnosticCapture: NativeFrameDiagnosticCaptureSession?
     fileprivate var diagnosticReplay: [NativeStreetSceneInput]?
+    fileprivate var acceptsReplayInput: (@MainActor @Sendable (NativeStreetSceneInput) -> Bool)?
 
     var requiresReplayIdentity: Bool { diagnosticReplay != nil }
 
     /// Fixed input for the opt-in window probe. Ordinary scenes still consume live input.
     package func replayingForWindowProbe(_ inputs: [NativeStreetSceneInput],
-                                         capture: NativeFrameDiagnosticCaptureSession? = nil) throws -> NativeStreetScene {
+                                         capture: NativeFrameDiagnosticCaptureSession? = nil,
+                                         acceptsReplayInput: (@MainActor @Sendable (NativeStreetSceneInput) -> Bool)? = nil
+    ) throws -> NativeStreetScene {
         // A short probe can observe pose IDs. Full diagnostic capture still
         // requires the rigid route's resource and timing contract.
         guard !inputs.isEmpty, skin == nil || capture == nil else { throw RenderError.resources }
         var copy = self
         copy.diagnosticReplay = inputs
         copy.diagnosticCapture = capture
+        copy.acceptsReplayInput = acceptsReplayInput
         return copy
     }
 
@@ -383,6 +387,11 @@ public final class NativeStreetSceneSession {
         }
         let priorPose = step == nil ? nil : pose
         let result = meshStream?.advance(self, input: input) ?? advance(input)
+        // A submitted hold can still miss a route objective. Preserve that fact in
+        // the ledger even if every subsequent presentation callback arrives.
+        if step != nil, let capture = scene.diagnosticCapture, scene.acceptsReplayInput?(input) == false {
+            capture.recordSegmentBreak()
+        }
         if let pose {
             // An accepted step may still be a hold. Only distinct pose
             // updates can reach the short probe as fresh replay inputs.
