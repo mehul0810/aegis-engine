@@ -15,6 +15,9 @@ public struct AdaptiveResolution: Sendable {
 
     public enum Profile: Sendable {
         case automatic(minimumScale: MinimumScale)
+        /// Native-first output-relative ladder: 2/3 when exact, otherwise 3/4
+        /// when exact, then half. Existing automatic profiles are unchanged.
+        case adaptiveOutput
         case reconstructed4K(initial: Tier)
     }
 
@@ -25,6 +28,8 @@ public struct AdaptiveResolution: Sendable {
     private var transitions = 0
     private var suspendedLevel: Int?
     private var automaticRetryAfter: Double?
+    private var adaptiveSizes: [SIMD2<Int>] = []
+    private var lastAdaptiveUptime: Double?
     public let minimumScale: MinimumScale
     public let budgetMilliseconds: Double
     private var output = SIMD2<Int>(repeating: 0)
@@ -47,7 +52,7 @@ public struct AdaptiveResolution: Sendable {
         self.profile = profile
         switch profile {
         case .automatic(let floor): minimumScale = floor
-        case .reconstructed4K: minimumScale = .half
+        case .reconstructed4K, .adaptiveOutput: minimumScale = .half
         }
         self.budgetMilliseconds = budgetMilliseconds
     }
@@ -62,7 +67,7 @@ public struct AdaptiveResolution: Sendable {
         case .reconstructed4K:
             guard let entered, uptime >= entered else { return }
             self.entered = uptime
-        case .automatic:
+        case .automatic, .adaptiveOutput:
             // Keep the last admitted extent; avoid reallocation every
             // few over-budget frames when a replacement cannot fit.
             let retry = uptime + Self.minimumDwellSeconds
@@ -88,6 +93,8 @@ public struct AdaptiveResolution: Sendable {
         transitions = 0
         suspendedLevel = nil
         automaticRetryAfter = nil
+        adaptiveSizes = []
+        lastAdaptiveUptime = nil
         output = .zero
         rejected = false
         level = 0
@@ -124,6 +131,29 @@ public struct AdaptiveResolution: Sendable {
             fast = 0
             return nil
         }
+        if case .adaptiveOutput = profile {
+            // Guard the caller's time source, and never consume a backwards
+            // timestamp or time from another output generation.
+            let now = uptime()
+            guard now.isFinite, now >= 0, lastAdaptiveUptime.map({ now >= $0 }) ?? true else {
+                slow = 0; fast = 0
+                return level == 0 ? nil : adaptiveSizes[level]
+            }
+            lastAdaptiveUptime = now
+            if adaptiveSizes.isEmpty { adaptiveSizes = adaptiveTiers(width: width, height: height) }
+            let tiers = adaptiveSizes
+            let higher = max(0, level - 1)
+            let ratio = Double(tiers[level].x) / Double(tiers[higher].x)
+            let retryReady = automaticRetryAfter.map { now >= $0 } ?? true
+            if retryReady { automaticRetryAfter = nil }
+            let canSwitch = retryReady && transitions < Self.maximumTransitions
+                && (entered.map { now - $0 >= Self.minimumDwellSeconds } ?? true)
+            let old = level
+            update(previousGPUTimeMS, allowIncrease, higher: higher, ratio: ratio,
+                   lower: min(tiers.count - 1, level + 1), canSwitch: canSwitch)
+            if old != level { entered = now; transitions += 1; slow = 0; fast = 0 }
+            return level == 0 ? nil : tiers[level]
+        }
         let intermediate = width.isMultiple(of: 4) && height.isMultiple(of: 4)
         let higher = intermediate ? max(0, level - 1) : 0
         let ratio = Double(Self.quarters[level]) / Double(Self.quarters[higher])
@@ -140,6 +170,17 @@ public struct AdaptiveResolution: Sendable {
         guard level > 0 else { return nil }
         let quarter = Self.quarters[level]
         return SIMD2(width * quarter / 4, height * quarter / 4)
+    }
+
+    private func adaptiveTiers(width: Int, height: Int) -> [SIMD2<Int>] {
+        var tiers = [SIMD2(width, height)]
+        if width.isMultiple(of: 3) && height.isMultiple(of: 3) {
+            tiers.append(SIMD2(width * 2 / 3, height * 2 / 3))
+        } else if width.isMultiple(of: 4) && height.isMultiple(of: 4) {
+            tiers.append(SIMD2(width * 3 / 4, height * 3 / 4))
+        }
+        tiers.append(SIMD2(width / 2, height / 2))
+        return tiers
     }
 
     private mutating func reconstructed(_ size: SIMD2<Int>, _ initial: Tier, _ available: Bool,

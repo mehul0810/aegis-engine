@@ -71,11 +71,17 @@ final class OptionalLocalExtensionTests: XCTestCase {
         let service = MockService(identity)
         _ = try outbox.record(10)
         service.onCall = {
-            XCTAssertThrowsError(try outbox.record(20)) {
-                XCTAssertEqual($0 as? LocalAchievementOutbox.Failure, .busy)
+            do {
+                _ = try outbox.record(20)
+                XCTFail("Reentrant recording must fail")
+            } catch {
+                XCTAssertEqual(error as? LocalAchievementOutbox.Failure, .busy)
             }
-            XCTAssertThrowsError(try outbox.flush(using: nil, maximumDeliveries: 1)) {
-                XCTAssertEqual($0 as? LocalAchievementOutbox.Failure, .busy)
+            do {
+                _ = try outbox.flush(using: nil, maximumDeliveries: 1)
+                XCTFail("Reentrant flushing must fail")
+            } catch {
+                XCTAssertEqual(error as? LocalAchievementOutbox.Failure, .busy)
             }
         }
         let report = try outbox.flush(using: service, maximumDeliveries: 1)
