@@ -46,7 +46,8 @@ public struct WorldStatePage: Equatable, Sendable {
         public let goal: UInt64
         public let target: UInt64
         public let step: UInt64
-        /// Non-nil only for activities that opted into transfer-safe tokens.
+        /// Non-nil for activities with protected lifecycle tokens. The
+        /// existing V5 field also advances on decision suspension/resumption.
         public let transferGeneration: UInt64?
     }
 
@@ -61,11 +62,28 @@ public struct WorldStatePage: Equatable, Sendable {
 
         public init() {}
 
-        /// Only transfer-protected activities invalidate callbacks across a round trip.
+        /// Only protected activities invalidate callbacks across a lifecycle round trip.
         public func capture(for actor: UInt64, in page: WorldStatePage) throws -> Callback {
             guard let activity = page.actorStates[actor]?.activity, activity.transferGeneration != nil
             else { throw Failure.invalid }
             return Callback(owner: self, activity: activity)
+        }
+
+        /// Capture sensor-driven work only for an actor in the current active
+        /// decision set. Keep capture(for:in:) for game-managed work that is
+        /// intentionally independent of decision membership.
+        public func captureActive(for actor: UInt64, in page: WorldStatePage,
+                                  observationSpace: UInt64, decisions: [UInt64: NPCDecision]) throws -> Callback {
+            guard NPCDecisionBatch.accepts(decisions), let mind = decisions[actor],
+                  let current = mind.knowledge(in: observationSpace), current.tick == page.tick,
+                  page.pending.first?.tick != page.tick else { throw Failure.invalid }
+            if let saved = page.knowledge[actor] {
+                // A matching completed-tick snapshot must agree exactly. An
+                // earlier snapshot can remain while an active mind advances.
+                guard saved.space == observationSpace, saved.tick <= current.tick,
+                      saved.tick != current.tick || saved == current else { throw Failure.invalid }
+            }
+            return try capture(for: actor, in: page)
         }
 
         public func advance(_ callback: Callback, in page: inout WorldStatePage) throws -> Callback {
@@ -89,6 +107,36 @@ public struct WorldStatePage: Equatable, Sendable {
                            relationship: Int64? = nil) throws {
             guard callback.owner === self else { throw Failure.invalid }
             try page.finishActivity(callback.activity, relationship: relationship)
+        }
+
+        /// Commit a confirmed activity, its directed relationship change and
+        /// bounded future world events together. Resolve the target and verify
+        /// actual facts with the game before calling. No external side effects
+        /// are implied; the page's existing event protocol owns delivery.
+        public func finish(_ callback: Callback, in page: inout WorldStatePage,
+                           relationship: Int64? = nil, consequences: [ActivityConsequence]) throws {
+            guard consequences.count <= WorldStatePage.maximumBatch,
+                  page.pending.first?.tick != page.tick else { throw Failure.invalid }
+            var staged = page
+            try finish(callback, in: &staged, relationship: relationship)
+            for effect in consequences {
+                try staged.enqueue(id: effect.id, tick: effect.tick, entity: effect.entity, value: effect.value)
+            }
+            page = staged
+        }
+    }
+
+    /// An opaque consumer-defined future event committed with an activity.
+    /// IDs use the page's existing strictly increasing event namespace.
+    public struct ActivityConsequence: Equatable, Sendable {
+        public let id, tick, entity: UInt64
+        public let value: Int64
+
+        public init(id: UInt64, tick: UInt64, entity: UInt64, value: Int64) {
+            self.id = id
+            self.tick = tick
+            self.entity = entity
+            self.value = value
         }
     }
 
@@ -114,7 +162,8 @@ public struct WorldStatePage: Equatable, Sendable {
     }
 
     /// Opts this activity into version 5 persistence and invalidates its token
-    /// on each transfer. Older readers cannot load a page containing it.
+    /// on each transfer and decision lifecycle transition. Older readers cannot
+    /// load a page containing it.
     @discardableResult
     public mutating func beginTransferProtectedActivity(for actor: UInt64, id: UInt64, goal: UInt64,
                                                         target: UInt64) throws -> Activity {
@@ -186,6 +235,16 @@ public struct WorldStatePage: Equatable, Sendable {
         knowledge[entity] = value
     }
 
+    /// Keep progress and relationships intact while invalidating asynchronous
+    /// work captured before a protected actor changes its decision membership.
+    /// The V5 generation is already durable; no new save layout is needed.
+    private mutating func invalidateActivityCallbacks(for actor: UInt64) throws {
+        guard let task = actorStates[actor]?.activity, let generation = task.transferGeneration else { return }
+        guard generation < UInt64.max else { throw Failure.capacity }
+        actorStates[actor]?.activity = Activity(region: task.region, actor: task.actor, id: task.id,
+            goal: task.goal, target: task.target, step: task.step, transferGeneration: generation + 1)
+    }
+
     /// Game-owned sensing settings for a previously suspended identity.
     public struct DecisionResume: Sendable {
         public let id: UInt64
@@ -202,7 +261,10 @@ public struct WorldStatePage: Equatable, Sendable {
     /// Exchange a page's active minds at a completed tick. Keep actor state,
     /// scheduled events and physical ownership independent of sensing detail.
     /// The page retains the last observation snapshot until explicitly refreshed.
-    /// Capture active knowledge again before saving a later tick.
+    /// Protected activities revoke old decision-work callbacks at both boundaries;
+    /// capture fresh work only after revalidating the resumed target. Legacy
+    /// activity semantics are unchanged. Capture active knowledge again before
+    /// saving a later tick.
     public mutating func exchangeDecisions(at completedTick: UInt64, in space: UInt64,
         actors: inout [UInt64: NPCDecision], suspending: [UInt64], resuming: [DecisionResume]) throws {
         guard tick == completedTick, pending.first?.tick != tick else { throw Failure.invalid }
@@ -218,6 +280,7 @@ public struct WorldStatePage: Equatable, Sendable {
                   let observed = mind.knowledge(in: space),
                   knowledge[id].map({ $0.space == space }) ?? true else { throw Failure.invalid }
             try staged.setKnowledge(observed, for: id)
+            try staged.invalidateActivityCallbacks(for: id)
         }
         for request in resuming {
             let id = request.id
@@ -226,6 +289,12 @@ public struct WorldStatePage: Equatable, Sendable {
                   let mind = NPCDecision(resuming: saved, in: space, through: tick,
                     sightRadius: request.sightRadius, cosHalfFOV: request.cosHalfFOV)
             else { throw Failure.invalid }
+            try staged.invalidateActivityCallbacks(for: id)
+            // Publish the pruned, current-tick snapshot as part of resumption.
+            // Never persist expired observations from the old dormant record
+            // after the restored active mind has discarded them.
+            guard let current = mind.knowledge(in: space) else { throw Failure.invalid }
+            try staged.setKnowledge(current, for: id)
             active[id] = mind
         }
         self = staged
