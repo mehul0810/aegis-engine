@@ -20,6 +20,7 @@ public final class NativeSceneInput {
     public static let maximumControllers = 4
     public static let maximumPendingEvents = 256
     public private(set) var overflowCount: UInt64 = 0
+    public let feedback = NativeControllerFeedback()
     private var events: [ActionInputEvent] = []
     private var overflowed = false
     private var focused = false
@@ -64,7 +65,9 @@ public final class NativeSceneInput {
             // Only adjacent identical samples are redundant. Keep every threshold crossing.
             if case let .axis(previousDevice, previousCode, previousValue)? = events.last,
                device == previousDevice, code == previousCode, value == previousValue { return }
-        case let .focus(value): focused = value
+        case let .focus(value):
+            focused = value
+            feedback.setFocused(value)
         case let .connected(slot): connections.insert(slot)
         case let .disconnected(slot): connections.remove(slot)
         default: break
@@ -73,6 +76,7 @@ public final class NativeSceneInput {
         guard events.count < Self.maximumPendingEvents else {
             overflowed = true
             overflowCount &+= 1
+            feedback.invalidatePrepared()
             events.removeAll(keepingCapacity: true)
             return
         }
@@ -111,6 +115,7 @@ public final class NativeSceneInput {
         events.removeAll(keepingCapacity: true)
         overflowed = false
         isRunning = false
+        feedback.stop()
         sessionGeneration &+= 1
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
@@ -132,6 +137,7 @@ public final class NativeSceneInput {
         let subscription = ControllerSubscription(controller: controller, gamepad: pad, slot: slot,
                                                     generation: generation, input: self)
         controllers[slot] = subscription
+        feedback.connect(controller, slot: slot, generation: generation)
         enqueue(.connected(slot))
     }
 
@@ -139,6 +145,7 @@ public final class NativeSceneInput {
         guard let slot = controllers.first(where: { $0.value.controller === controller })?.key else { return }
         generations[slot, default: 0] &+= 1
         controllers.removeValue(forKey: slot)?.restore()
+        feedback.disconnect(slot)
         enqueue(.disconnected(slot))
         // The callback is queued on main. Do not reattach the just-disconnected controller
         // even if the framework's current-controller list has not yet been updated.
