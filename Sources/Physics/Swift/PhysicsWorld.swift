@@ -1125,6 +1125,7 @@ public struct PhysicsJoint: Hashable, Sendable {
 extension PhysicsWorld {
     /// Connects two dynamic bodies using a shared world-space swing/twist frame.
     /// The caller owns body geometry and collision filtering. Bodies should not overlap.
+    /// A capacity refusal leaves existing joints intact. Retry only after capacity is available.
     public func createJoint(_ a: PhysicsBody, _ b: PhysicsBody, anchor: SIMD3<Float>,
                             twistAxis: SIMD3<Float>, planeAxis: SIMD3<Float>,
                             swingRadians: Float, twistMinimum: Float, twistMaximum: Float) throws -> PhysicsJoint {
@@ -1142,10 +1143,11 @@ extension PhysicsWorld {
               twistMinimum <= twistMaximum, a != b else { throw PhysicsError.invalidInput }
         let left = try find(a), right = try find(b)
         guard left.motion == .dynamic, right.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
-        let token = aegis_physics_add_joint(native, left.native, right.native, Self.vector(anchor),
-                                            Self.vector(twistAxis), Self.vector(planeAxis),
-                                            swingRadians, twistMinimum, twistMaximum)
-        guard token != 0 else { throw PhysicsError.simulationFailed }
+        var capacity: Int32 = 0
+        let token = aegis_physics_try_add_joint(native, left.native, right.native, Self.vector(anchor),
+                                                Self.vector(twistAxis), Self.vector(planeAxis),
+                                                swingRadians, twistMinimum, twistMaximum, &capacity)
+        guard token != 0 else { throw capacity != 0 ? PhysicsError.capacityReached : PhysicsError.simulationFailed }
         return PhysicsJoint(world: identity, token: token)
     }
 
@@ -1179,10 +1181,12 @@ extension PhysicsWorld {
             guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
             return record.native
         }
+        var status: Int32 = 0
         let token = ids.withUnsafeBufferPointer {
-            aegis_physics_make_chain(native, $0.baseAddress, UInt32($0.count))
+            aegis_physics_try_make_chain(native, $0.baseAddress, UInt32($0.count), &status)
         }
-        guard token != 0 else { throw PhysicsError.simulationFailed }
+        if status < 0 { failed = true }
+        guard token != 0 else { throw status > 0 ? PhysicsError.capacityReached : PhysicsError.simulationFailed }
         return PhysicsCollisionChain(world: identity, token: token)
     }
 
@@ -1190,8 +1194,13 @@ extension PhysicsWorld {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
-        guard chain.world == identity,
-              aegis_physics_release_chain(native, chain.token) != 0 else { throw PhysicsError.invalidInput }
+        guard chain.world == identity else { throw PhysicsError.invalidInput }
+        let result = aegis_physics_try_release_chain(native, chain.token)
+        if result < 0 {
+            failed = true
+            throw PhysicsError.simulationFailed
+        }
+        guard result == 1 else { throw PhysicsError.invalidInput }
     }
 }
 

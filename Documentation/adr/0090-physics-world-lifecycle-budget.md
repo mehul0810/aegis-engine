@@ -342,6 +342,36 @@ It does not establish leak-free unwinding inside arbitrary third-party
 cooks, recovery from fatal internal allocations, solver scratch
 exhaustion or failures after broad-phase publication.
 
+## Swing-twist joint admission
+
+The checked allocator scope covers constraint creation and the pinned
+constraint manager's list growth. Jolt reserves space before assigning a
+constraint index. If either allocation refuses, the bridge returns zero
+and erases any unpublished joint record. A token may be consumed.
+Swift reports `capacityReached` for this refusal, the 64-joint limit or
+exhausted tokens. Freeing a slot cannot restore an exhausted token space.
+The original C entry point still returns zero on refusal.
+The isolated clone control refuses each request while adding a second
+joint, checks both owner and solver counts, steps the original pair,
+retries and removes both joints and all three bodies. This does not
+change the fatal boundary for scratch exhaustion inside a running solver.
+
+## Collision chain admission
+
+Construct the single-subgroup filter and insert all memberships before
+changing any body. Allocation refusal rolls back those new memberships.
+Swift reports `capacityReached` on allocation or group token exhaustion.
+The original C entry point still returns zero. On creation and release, invalidate all affected contact caches in a
+separate checked scope before changing collision groups or waking bodies.
+The pinned manager sets the invalid flag before its reset list grows. If
+growth fails, stop the world and report `simulationFailed`. Rebuild instead
+of retrying. The isolated test refuses each of the first two list allocations
+during creation and verifies no published filters, refused stepping and teardown.
+A release-time refusal retains both original groups and prevents another tick.
+The isolated control verifies filter allocation refusal beside a live
+chain, checks all four bodies, steps, retries and tears down both chains.
+This does not establish recovery from a failure during publication.
+
 ## Capsule character admission
 
 The bridge reserves both the owning records and Jolt's non-owning collision

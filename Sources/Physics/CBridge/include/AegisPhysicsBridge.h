@@ -162,8 +162,15 @@ int aegis_physics_cast_ray_excluding(AegisPhysicsWorld *world, AegisPhysicsVecto
                            AegisPhysicsVector displacement, uint32_t mask, uint64_t excluded, AegisPhysicsHit *out);
 uint64_t aegis_physics_add_joint(AegisPhysicsWorld *, uint64_t, uint64_t, AegisPhysicsVector,
                                  AegisPhysicsVector, AegisPhysicsVector, float, float, float);
+// Optional capacity flag is cleared on entry. Provide separate writable storage.
+uint64_t aegis_physics_try_add_joint(AegisPhysicsWorld *, uint64_t, uint64_t, AegisPhysicsVector,
+                                     AegisPhysicsVector, AegisPhysicsVector, float, float, float, int32_t *out_capacity);
 int aegis_physics_remove_joint(AegisPhysicsWorld *, uint64_t);
 uint32_t aegis_physics_make_chain(AegisPhysicsWorld *, const uint64_t *, uint32_t);
+// Optional separate status output: 1 capacity refusal, -1 failed world, 0 otherwise.
+uint32_t aegis_physics_try_make_chain(AegisPhysicsWorld *, const uint64_t *, uint32_t, int32_t *out_status);
+// Returns 1 on success, 0 on refusal and -1 on terminal cache failure.
+int aegis_physics_try_release_chain(AegisPhysicsWorld *, uint32_t);
 int aegis_physics_release_chain(AegisPhysicsWorld *, uint32_t);
 #ifdef __cplusplus
 }

@@ -1609,6 +1609,13 @@ int aegis_physics_cast_ray_excluding(AegisPhysicsWorld *world, AegisPhysicsVecto
 uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t b,
     AegisPhysicsVector point, AegisPhysicsVector twist, AegisPhysicsVector plane,
     float swing, float twistMin, float twistMax) {
+    return aegis_physics_try_add_joint(world, a, b, point, twist, plane, swing, twistMin, twistMax, nullptr);
+}
+
+uint64_t aegis_physics_try_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t b,
+    AegisPhysicsVector point, AegisPhysicsVector twist, AegisPhysicsVector plane,
+    float swing, float twistMin, float twistMax, int32_t *out_capacity) {
+    if (out_capacity) *out_capacity = 0;
     if (!world || !valid_vector(point, 100000) || !valid_vector(twist, 1) || !valid_vector(plane, 1)
         || !std::isfinite(swing) || swing < 0 || swing > JPH_PI
         || !std::isfinite(twistMin) || !std::isfinite(twistMax)
@@ -1618,8 +1625,13 @@ uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t 
         || std::abs(axis.Dot(other)) > 0.001f) return 0;
     std::lock_guard guard(world->mutex);
     auto left = world->bodies.find(a), right = world->bodies.find(b);
-    if (world->failed || world->joints.size() >= maximum_joints || left == world->bodies.end()
+    if (world->failed || left == world->bodies.end()
         || right == world->bodies.end() || left->second.motion != 1 || right->second.motion != 1) return 0;
+    const auto refuse = [out_capacity]() -> uint64_t {
+        if (out_capacity) *out_capacity = 1;
+        return 0;
+    };
+    if (world->joints.size() >= maximum_joints) return refuse();
     BodyID ids[] = {left->second.native, right->second.native};
     BodyLockMultiWrite bodyLock(world->system.GetBodyLockInterface(), ids, 2);
     Body *bodyA = bodyLock.GetBody(0), *bodyB = bodyLock.GetBody(1);
@@ -1637,12 +1649,15 @@ uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t 
     uint64_t token = 0;
     bool registered = false;
     try {
+        // The pinned constraint manager reserves its list before assigning the
+        // constraint index. Both allocations can still unwind before publication.
+        aegis::JoltAdmissionScope admission;
         Ref<TwoBodyConstraint> joint = settings.Create(*bodyA, *bodyB);
         if (!joint) return 0;
         token = next_joint.load(std::memory_order_relaxed);
         while (token != UINT64_MAX &&
                !next_joint.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
-        if (token == UINT64_MAX) return 0;
+        if (token == UINT64_MAX) return refuse();
         world->joints.emplace(token, JointRecord{joint, a, b});
         registered = true;
         bodyLock.ReleaseLocks();
@@ -1650,7 +1665,7 @@ uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t 
         return token;
     } catch (const std::bad_alloc &) {
         if (registered) world->joints.erase(token);
-        return 0;
+        return refuse();
     }
 }
 
@@ -1670,9 +1685,34 @@ int aegis_physics_remove_joint(AegisPhysicsWorld *world, uint64_t joint) {
 static std::atomic<uint32_t> next_chain{1};
 
 uint32_t aegis_physics_make_chain(AegisPhysicsWorld *world, const uint64_t *tokens, uint32_t count) {
+    return aegis_physics_try_make_chain(world, tokens, count, nullptr);
+}
+
+// The pinned BodyManager sets an invalid flag before appending to its reset list.
+// A refused append cannot be retried safely. Stop before publishing any group changes.
+static bool invalidateChainContacts(AegisPhysicsWorld *world, uint32_t group) {
+    try {
+        aegis::JoltAdmissionScope admission;
+        auto &interface = world->system.GetBodyInterface();
+        for (const auto &entry : world->chainMembership)
+            if (entry.second == group)
+                interface.InvalidateContactCache(world->bodies.at(entry.first).native);
+        return true;
+    } catch (const std::bad_alloc &) {
+        world->failed = true;
+        return false;
+    }
+}
+
+uint32_t aegis_physics_try_make_chain(AegisPhysicsWorld *world, const uint64_t *tokens, uint32_t count,
+                                      int32_t *out_status) {
+    if (out_status) *out_status = 0;
     if (!world || !tokens || count < 2 || count > 64) return 0;
     std::lock_guard guard(world->mutex);
-    if (world->failed) return 0;
+    if (world->failed) {
+        if (out_status) *out_status = -1;
+        return 0;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         auto it = world->bodies.find(tokens[i]);
         if (it == world->bodies.end() || it->second.motion != 1 ||
@@ -1682,28 +1722,43 @@ uint32_t aegis_physics_make_chain(AegisPhysicsWorld *world, const uint64_t *toke
     uint32_t group = next_chain.load(std::memory_order_relaxed);
     while (group != UINT32_MAX &&
            !next_chain.compare_exchange_weak(group, group + 1, std::memory_order_relaxed)) {}
-    if (group == UINT32_MAX) return 0;
-    try {
-        Ref<GroupFilterTable> filter = new GroupFilterTable(1);
-        for (uint32_t i = 0; i < count; ++i) world->chainMembership.emplace(tokens[i], group);
-        auto &interface = world->system.GetBodyInterface();
-        for (uint32_t i = 0; i < count; ++i) {
-            BodyID id = world->bodies.at(tokens[i]).native;
-            interface.SetCollisionGroup(id, CollisionGroup(filter, group, 0));
-            interface.InvalidateContactCache(id);
-            interface.ActivateBody(id);
-        }
-        return group;
-    } catch (const std::bad_alloc &) {
-        for (uint32_t i = 0; i < count; ++i) world->chainMembership.erase(tokens[i]);
+    if (group == UINT32_MAX) {
+        if (out_status) *out_status = 1;
         return 0;
     }
+    Ref<GroupFilterTable> filter;
+    try {
+        // Only preparation can unwind. Publish no body changes until all owners exist.
+        aegis::JoltAdmissionScope admission;
+        filter = new GroupFilterTable(1);
+        for (uint32_t i = 0; i < count; ++i) world->chainMembership.emplace(tokens[i], group);
+    } catch (const std::bad_alloc &) {
+        for (uint32_t i = 0; i < count; ++i) world->chainMembership.erase(tokens[i]);
+        if (out_status) *out_status = 1;
+        return 0;
+    }
+    if (!invalidateChainContacts(world, group)) {
+        if (out_status) *out_status = -1;
+        return 0;
+    }
+    auto &interface = world->system.GetBodyInterface();
+    for (uint32_t i = 0; i < count; ++i) {
+        BodyID id = world->bodies.at(tokens[i]).native;
+        interface.SetCollisionGroup(id, CollisionGroup(filter, group, 0));
+        interface.ActivateBody(id);
+    }
+    return group;
 }
 
 int aegis_physics_release_chain(AegisPhysicsWorld *world, uint32_t group) {
+    return aegis_physics_try_release_chain(world, group) == 1;
+}
+
+int aegis_physics_try_release_chain(AegisPhysicsWorld *world, uint32_t group) {
     if (!world || !group) return 0;
     std::lock_guard guard(world->mutex);
     if (world->failed) return 0;
+    if (!invalidateChainContacts(world, group)) return -1;
     bool found = false;
     auto &interface = world->system.GetBodyInterface();
     for (auto it = world->chainMembership.begin(); it != world->chainMembership.end();) {
@@ -1712,7 +1767,6 @@ int aegis_physics_release_chain(AegisPhysicsWorld *world, uint32_t group) {
         if (body == world->bodies.end()) return 0;
         BodyID id = body->second.native;
         interface.SetCollisionGroup(id, CollisionGroup());
-        interface.InvalidateContactCache(id);
         interface.ActivateBody(id);
         it = world->chainMembership.erase(it);
         found = true;
