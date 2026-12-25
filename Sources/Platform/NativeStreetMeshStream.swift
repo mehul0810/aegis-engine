@@ -79,8 +79,18 @@ package final class NativeStreetMeshStream {
         defer {
             if let start { updateTiming = (start, DispatchTime.now().uptimeNanoseconds - start) }
         }
-        let change = streaming?.nextChange(residency.installedHandles, scene.snapshot)
-        lastChange = apply(change, holding: scene.snapshot)
+        let change: NativeStreetScene.MeshStreaming.Change?
+        if let streaming {
+            // A game callback may synchronously publish another generation.
+            // Never apply a proposal computed for the earlier visible table.
+            let revision = residency.meshRevision
+            change = streaming.nextChange(residency.installedHandles, scene.snapshot)
+            lastChange = residency.matches(revision)
+                ? apply(change, holding: scene.snapshot) : .rejected(.staleRevision)
+        } else {
+            change = nil
+            lastChange = .unchanged
+        }
         let failed: Bool
         switch lastChange {
         case .unchanged, .added, .evicted: failed = false
