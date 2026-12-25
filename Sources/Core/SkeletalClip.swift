@@ -156,6 +156,19 @@ public struct SkeletalClipPlayer: Sendable {
         return true
     }
 
+    // Recovery may start from an accepted external physics-derived pose.
+    // Reuse the existing fade path; do not snap to the clip's first key.
+    package mutating func beginRecovery(from external: Skeleton.Pose, clip: Int, at offset: Double,
+                                       fadeSeconds: Double) -> Bool {
+        guard fadeSeconds.isFinite, fadeSeconds > 0,
+              skeleton.globalMatrices(for: external) != nil else { return false }
+        var candidate = self
+        candidate.pose = external
+        guard candidate.play(clip, at: offset, wrap: .clamp, fadeSeconds: fadeSeconds) else { return false }
+        self = candidate
+        return true
+    }
+
     /// A rejected step leaves both the published pose and playback state intact.
     @discardableResult
     public mutating func advance(seconds delta: Double) -> Bool {
