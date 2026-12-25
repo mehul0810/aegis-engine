@@ -6,6 +6,9 @@ public struct SceneOverlayContent: Equatable, Sendable {
     public let heading: String
     public let items: [String]
     public let selection: Int?
+    public let disabledItems: Set<Int>
+    public let itemIDs: [UInt64]?
+    public let menuPageID: UInt64?
     public let hint: String
     public let caption: String
     public let textScale: Double
@@ -13,17 +16,26 @@ public struct SceneOverlayContent: Equatable, Sendable {
 
     public init?(heading: String, items: [String] = [], selection: Int? = nil,
                  hint: String = "", caption: String = "", textScale: Double = 1,
-                 highContrast: Bool = false) {
+                 highContrast: Bool = false, disabledItems: Set<Int> = [],
+                 itemIDs: [UInt64]? = nil, menuPageID: UInt64? = nil) {
         func fits(_ string: String, _ limit: Int) -> Bool {
             string.utf8.prefix(limit + 1).count <= limit
         }
-        guard items.count <= 12, selection.map(items.indices.contains) ?? items.isEmpty,
+        guard items.count <= 12, disabledItems.count <= items.count,
+              disabledItems.allSatisfy(items.indices.contains),
+              selection.map({ items.indices.contains($0) && !disabledItems.contains($0) })
+                ?? items.indices.allSatisfy(disabledItems.contains),
+              itemIDs.map({ $0.count == items.count && !$0.contains(0) && Set($0).count == $0.count }) ?? true,
+              menuPageID.map({ $0 != 0 && itemIDs != nil && !items.isEmpty }) ?? true,
               textScale.isFinite, (1...1.5).contains(textScale),
               !heading.isEmpty, fits(heading, 128), fits(hint, 256), fits(caption, 256),
               items.allSatisfy({ !$0.isEmpty && fits($0, 192) }) else { return nil }
         self.heading = heading
         self.items = items
         self.selection = selection
+        self.disabledItems = disabledItems
+        self.itemIDs = itemIDs
+        self.menuPageID = menuPageID
         self.hint = hint
         self.caption = caption
         self.textScale = textScale
@@ -73,6 +85,13 @@ public final class NativeSceneOverlay {
         set { surface.onActivate = newValue }
     }
 
+    /// Prefer stable game-owned row IDs for dynamic menus. Legacy index
+    /// activation remains available when no matching ID handler is installed.
+    public var onActivateItemID: ((UInt64) -> Void)? {
+        get { surface.onActivateItemID }
+        set { surface.onActivateItemID = newValue }
+    }
+
     public func present(_ content: SceneOverlayContent?) {
         guard content != surface.content else { return }
         surface.content = content
@@ -108,6 +127,7 @@ public final class NativeSceneOverlay {
         surface.removeFromSuperview()
         present(nil)
         onActivate = nil
+        onActivateItemID = nil
     }
 }
 
@@ -136,6 +156,7 @@ private final class OverlaySurface: NSView {
     let document = OverlayDocument()
     var content: SceneOverlayContent?
     var onActivate: ((Int) -> Void)?
+    var onActivateItemID: ((UInt64) -> Void)?
     private var laidOut: SceneOverlayContent?
     private var lastSize: NSSize = .zero
 
@@ -155,14 +176,20 @@ private final class OverlaySurface: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard content?.selection != nil || document.bounds.height > scroll.contentView.bounds.height else { return nil }
+        guard content.map({ !$0.items.isEmpty }) == true || document.bounds.height > scroll.contentView.bounds.height else { return nil }
         let hit = super.hitTest(point)
         return hit === self ? nil : hit
     }
 
     @objc private func activate(_ sender: NSButton) {
-        guard sender.superview === document, let content, content == laidOut, content.items.indices.contains(sender.tag) else { return }
-        onActivate?(sender.tag)
+        guard sender.superview === document, let content, content == laidOut,
+              content.items.indices.contains(sender.tag), !content.disabledItems.contains(sender.tag),
+              sender.isEnabled else { return }
+        if let ids = content.itemIDs, let onActivateItemID {
+            onActivateItemID(ids[sender.tag])
+        } else {
+            onActivate?(sender.tag)
+        }
     }
 
     override func layout() {
@@ -175,13 +202,14 @@ private final class OverlaySurface: NSView {
         guard content != laidOut || bounds.size != lastSize else { return }
         let preserveScroll = laidOut.map {
             $0.heading == content.heading && $0.items == content.items && $0.selection == content.selection
+                && $0.itemIDs == content.itemIDs && $0.menuPageID == content.menuPageID
         } ?? false
         let previousScrollY = scroll.contentView.bounds.minY
         lastSize = bounds.size
         laidOut = content
         document.subviews.forEach { $0.removeFromSuperview() }
         let scale = CGFloat(content.textScale)
-        let menu = content.selection != nil
+        let menu = !content.items.isEmpty
         let width = min(bounds.width - 32, (menu ? 430 : 350) * scale)
         let inner = width - 40
         let ink = NSColor(srgbRed: 0.035, green: 0.065, blue: 0.11, alpha: 1)
@@ -207,17 +235,19 @@ private final class OverlaySurface: NSView {
         var focus = NSRect.zero
         for (index, title) in content.items.enumerated() {
             let current = index == content.selection
+            let enabled = !content.disabledItems.contains(index)
             let row = OverlayButton()
             row.isBordered = false
             row.tag = index
             row.target = self
             row.action = #selector(activate(_:))
+            row.isEnabled = enabled
             row.setAccessibilityLabel(title)
             row.setAccessibilitySelected(current)
             row.fill = current ? selected : NSColor(white: 0.16, alpha: 1)
             row.label = NSAttributedString(string: (current ? "›  " : "") + title, attributes: [
                 .font: NSFont.systemFont(ofSize: 16 * scale, weight: .semibold),
-                .foregroundColor: current ? ink : NSColor.white
+                .foregroundColor: current ? ink : (enabled ? NSColor.white : NSColor(white: 0.72, alpha: 1))
             ])
             let height = row.label.boundingRect(with: NSSize(width: inner - 24, height: 100_000),
                                                 options: [.usesLineFragmentOrigin, .usesFontLeading]).height
