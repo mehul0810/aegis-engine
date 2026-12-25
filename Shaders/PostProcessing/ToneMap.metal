@@ -99,12 +99,12 @@ static float3 agx_default_contrast_approx(float3 x) {
 fragment float4 tone_map_agx(float4 position [[position]],
                              texture2d<float, access::read> radiance [[texture(0)]],
                              constant float& exposure [[buffer(0)]]) {
-    constexpr float3x3 agxInset = float3x3(
+    const float3x3 agxInset = float3x3(
         float3(0.842479062253094f,  0.0423282422610123f, 0.0423756549057051f),
         float3(0.0784335999999992f, 0.878468636469772f,  0.0784336f),
         float3(0.0792237451477643f, 0.0791661274605434f, 0.879142973793104f)
     );
-    constexpr float3x3 agxOutset = float3x3(
+    const float3x3 agxOutset = float3x3(
         float3( 1.19687900512017f,   -0.0528968517574562f, -0.0529716355144438f),
         float3(-0.0980208811401368f,  1.15190312990417f,   -0.0980434501171241f),
         float3(-0.0990297440797205f, -0.0989611768448433f,  1.15107367264116f)

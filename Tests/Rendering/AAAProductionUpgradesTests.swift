@@ -111,6 +111,28 @@ final class AAAProductionUpgradesTests: XCTestCase {
         _ = try ToneMapPass(device: device, style: .agx(exposure: exposure))
     }
 
+    func testHDRBloomPassCompilesAndEncodesOnMetal() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("Metal device unavailable") }
+        let pass = try HDRBloomPass(device: device)
+        func makeHDR(w: Int, h: Int) -> any MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+            d.usage = [.shaderRead, .shaderWrite]
+            d.storageMode = .private
+            return device.makeTexture(descriptor: d)!
+        }
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertTrue(pass.encode(sceneHDR: makeHDR(w: 64, h: 64),
+                                  scratchHalfA: makeHDR(w: 32, h: 32),
+                                  scratchHalfB: makeHDR(w: 32, h: 32),
+                                  outputHDR: makeHDR(w: 64, h: 64),
+                                  settings: .cinematic,
+                                  command: command))
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+    }
+
     func testIBLSpecEnvironmentGeneratesBoundedBRDFLUT() throws {
         let env = try XCTUnwrap(IBLSpecEnvironment(lutSize: 32, cubeFaceSize: 64, mipLevels: 4))
         XCTAssertEqual(env.lutByteCount, 32 * 32 * 2 * MemoryLayout<Float>.stride)

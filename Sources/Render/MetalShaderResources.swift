@@ -63,7 +63,7 @@ enum MetalShaderResources {
             case .proceduralSky: "27ecab8e2d9aeba6706517347b99387cae57c92dcfcbed5ac9656f6b36830f7f"
             case .sceneTrace: "773272699e4fe40116231325593f541c18be121c5b59bf34880b306c73254b54"
             case .sceneTraceResolve: "83342fb026b6f0096519111ca540a9c0b0de19cae750b92d83d666ef54685eeb"
-            case .toneMap: "f08c770b64a6ae8f465e37dadf84f4b725a2dbaff99bf70681a9d02301457355"
+            case .toneMap: "7dc2c0b4b5f9bd9080e5755d7f7cdd3ddb5cd1c37f5247f9eabb62ab3dd3c468"
             }
         }
 
