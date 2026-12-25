@@ -126,8 +126,9 @@ public final class LocalPeerSession {
         replicaValue = value
     }
 
-    /// Full snapshots tolerate holes. Late deliveries cannot roll back a newer value.
-    public func reconcile(_ packet: Packet, received bytes: [UInt8], by member: Member) throws {
+    /// Shared, read-only provenance and ordering gate for local payload paths.
+    /// A caller must reconcile on the same executor after staging its payload.
+    func validateReceipt(_ packet: Packet, received bytes: [UInt8], by member: Member) throws {
         guard phase == .playing else { throw Failure.disconnected }
         guard member === replica.member, packet.destination === member,
               packet.source === authority.member else { throw Failure.unauthorized }
@@ -135,6 +136,11 @@ public final class LocalPeerSession {
         guard bytes[0] == 1 else { throw Failure.unsupportedVersion }
         guard bytes == packet.bytes else { throw Failure.malformed }
         if let acceptedTick, packet.tick <= acceptedTick { throw Failure.stale }
+    }
+
+    /// Full snapshots tolerate holes. Late deliveries cannot roll back a newer value.
+    public func reconcile(_ packet: Packet, received bytes: [UInt8], by member: Member) throws {
+        try validateReceipt(packet, received: bytes, by: member)
         let bits = bytes[13...16].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         replicaValue = Int32(bitPattern: bits)
         acceptedTick = packet.tick
