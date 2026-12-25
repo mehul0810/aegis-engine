@@ -25,7 +25,7 @@ public struct EngineConfiguration: Equatable, Sendable {
     public static let nativeLab = EngineConfiguration(maximumOwnedResources: 64)!
 }
 
-public enum EngineRuntimeState: String, Equatable, Sendable {
+public enum EngineRuntimeState: String, Encodable, Equatable, Sendable {
     case created
     case starting
     case running
@@ -67,6 +67,43 @@ public enum EngineRuntimeDrainResult: Equatable, Sendable {
     case tooManyWaiters(limit: Int)
 }
 
+/// A caller-classified fault requiring terminal session containment. Fixed
+/// vocabulary deliberately excludes raw errors, paths, game identifiers,
+/// device messages, stack traces and arbitrary text.
+public struct EngineRuntimeFault: Encodable, Equatable, Sendable {
+    public enum Domain: String, Encodable, Equatable, Sendable { case rendering, storage, memory, executor, host }
+    public enum Cause: String, Encodable, Equatable, Sendable {
+        case unavailable, capacityRefused, commandFailed, timeout, invariantViolation
+    }
+
+    public let domain: Domain
+    public let cause: Cause
+
+    public init(domain: Domain, cause: Cause) {
+        self.domain = domain
+        self.cause = cause
+    }
+}
+
+/// Constant-size evidence of a runtime containment request and the currently
+/// observed ownership boundary. It is not a crash dump or a diagnosis, and
+/// registry removal does not prove device/third-party resource destruction.
+public struct EngineRuntimeFaultReceipt: Encodable, Equatable, Sendable {
+    public enum DrainOutcome: String, Encodable, Equatable, Sendable {
+        case notObserved, drained, timedOut, cancelled, tooManyWaiters
+    }
+
+    public let schemaVersion: Int
+    public let firstFault: EngineRuntimeFault
+    public let stateAtFirstFault: EngineRuntimeState
+    public let registeredResourcesAtFirstFault: Int
+    public let state: EngineRuntimeState
+    public let registeredResources: Int
+    public let drainOutcome: DrainOutcome
+    /// Running work at a timeout, or the waiter limit when admission refused.
+    public let drainDetailCount: Int?
+}
+
 /// Owns one session's lifecycle, fixed-step policy, optional job executor, subsystem graph,
 /// and registered strong references.
 ///
@@ -90,6 +127,17 @@ public final class EngineRuntime: @unchecked Sendable {
     private var disposingStartupResources = false
     private var nextResourceIdentifier: UInt64 = 1
     private var resources: [UInt64: AnyObject] = [:]
+    // Protected by lock. Retain only the first terminal fault and latest
+    // useful drain observation; no unbounded event log or error object.
+    private struct Containment {
+        let fault: EngineRuntimeFault
+        let initialState: EngineRuntimeState
+        let initialOwners: Int
+        var drain: EngineRuntimeFaultReceipt.DrainOutcome = .notObserved
+        var detail: Int? = nil
+    }
+    private var containment: Containment?
+
 
     public init(configuration: EngineConfiguration,
                 jobSystemConfiguration: EngineJobSystemConfiguration? = nil) {
@@ -119,6 +167,32 @@ public final class EngineRuntime: @unchecked Sendable {
     }
 
     public var jobMetrics: EngineJobSystemMetrics? { ownedJobSystem?.metrics }
+
+    /// Read a consistent snapshot without acquiring the scheduler's lock.
+    /// The first reason remains stable across repeated containment requests.
+    public var faultReceipt: EngineRuntimeFaultReceipt? {
+        synchronized {
+            containment.map {
+                EngineRuntimeFaultReceipt(schemaVersion: 1, firstFault: $0.fault,
+                    stateAtFirstFault: $0.initialState, registeredResourcesAtFirstFault: $0.initialOwners,
+                    state: runtimeState, registeredResources: resources.count,
+                    drainOutcome: $0.drain, drainDetailCount: $0.detail)
+            }
+        }
+    }
+
+    /// Close the existing job, clock and resource admission gates for a fatal
+    /// caller-observed runtime fault. This does not drain jobs, stop subsystems
+    /// or release registered owners. Continue with shutdownAndDrain and
+    /// shutdown on the existing lifecycle executor; recovery requires a new
+    /// session. A nil result means no runtime containment was admitted.
+    /// Startup failures retain their existing rollback/retry contract instead.
+    @discardableResult
+    public func containFault(_ fault: EngineRuntimeFault) -> EngineRuntimeFaultReceipt? {
+        _ = closeAdmission(recording: fault)
+        return faultReceipt
+    }
+
 
     public func start() throws {
         var discarded: [UInt64: AnyObject] = [:]
@@ -312,6 +386,10 @@ public final class EngineRuntime: @unchecked Sendable {
                 let values = Array(resources.values)
                 resources.removeAll(keepingCapacity: false)
                 runtimeState = .stopped
+                // Both the synchronous stop hooks and the existing retirement
+                // guard completed. Record evidence, not physical destruction.
+                containment?.drain = .drained
+                containment?.detail = nil
                 return values
             }
         }()
@@ -326,15 +404,36 @@ public final class EngineRuntime: @unchecked Sendable {
     /// During startup rollback a drain returns `.cancelled` without closing the retryable executor.
     public func shutdownAndDrain(timeout: TimeInterval) async -> EngineRuntimeDrainResult {
         guard closeAdmission() else { return .cancelled }
+        let result: EngineRuntimeDrainResult
         if let ownedJobSystem {
             switch await ownedJobSystem.drain(timeout: timeout) {
-            case .drained: break
-            case let .timedOut(runningJobCount): return .timedOut(runningJobCount: runningJobCount)
-            case .cancelled: return .cancelled
-            case let .tooManyWaiters(limit): return .tooManyWaiters(limit: limit)
+            case .drained: result = .drained
+            case let .timedOut(runningJobCount): result = .timedOut(runningJobCount: runningJobCount)
+            case .cancelled: result = .cancelled
+            case let .tooManyWaiters(limit): result = .tooManyWaiters(limit: limit)
+            }
+        } else {
+            result = .drained
+        }
+        recordFaultDrain(result)
+        return result
+    }
+
+    private func recordFaultDrain(_ result: EngineRuntimeDrainResult) {
+        synchronized {
+            // A late waiter cannot downgrade a successfully drained session.
+            guard containment != nil, containment?.drain != .drained else { return }
+            switch result {
+            case .drained:
+                containment?.drain = .drained; containment?.detail = nil
+            case let .timedOut(count):
+                containment?.drain = .timedOut; containment?.detail = count
+            case .cancelled:
+                containment?.drain = .cancelled; containment?.detail = nil
+            case let .tooManyWaiters(limit):
+                containment?.drain = .tooManyWaiters; containment?.detail = limit
             }
         }
-        return .drained
     }
 
     /// Closes job admission and gates clock/resource access without releasing owners. A native
@@ -343,10 +442,18 @@ public final class EngineRuntime: @unchecked Sendable {
         _ = closeAdmission()
     }
 
-    private func closeAdmission() -> Bool {
+    private func closeAdmission(recording fault: EngineRuntimeFault? = nil) -> Bool {
         lifecycleLock.lock()
         sessionGateLock.lock()
         let phase = synchronized { () -> EngineRuntimeState in
+            if let fault {
+                guard runtimeState == .running || runtimeState == .stopping else { return runtimeState }
+                if containment == nil {
+                    containment = Containment(fault: fault, initialState: runtimeState,
+                                              initialOwners: resources.count)
+                }
+            }
+            // Publish the reason and gate state in one critical section.
             if runtimeState != .stopped && runtimeState != .starting { runtimeState = .stopping }
             return runtimeState
         }
