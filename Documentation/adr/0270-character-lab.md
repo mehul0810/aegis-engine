@@ -1,4 +1,4 @@
-# ADR 0270. Render one fitted character as a set of skinned parts
+# ADR 0270: Render one fitted character as a set of skinned parts
 
 ## Context
 

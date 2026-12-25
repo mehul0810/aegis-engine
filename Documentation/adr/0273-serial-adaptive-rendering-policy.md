@@ -1,4 +1,4 @@
-# ADR 0265 — Reuse adaptive rendering policy in serial custom renderers
+# ADR 0273 — Reuse adaptive rendering policy in serial custom renderers
 
 ## Decision
 

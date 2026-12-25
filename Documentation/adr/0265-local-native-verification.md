@@ -5,7 +5,7 @@
 Accepted. Supersedes the hosted runner placement in
 [ADR 0092](0092-defensive-quality-gates.md). The sanitizer scope is unchanged.
 
-> Note: Co-numbered with [ADR 0265: Serial adaptive rendering policy](0265-serial-adaptive-rendering-policy.md). Filenames are preserved to avoid breaking existing cross-references.
+The serial adaptive rendering decision now has its own number, [ADR 0273](0273-serial-adaptive-rendering-policy.md).
 
 ## Context
 
