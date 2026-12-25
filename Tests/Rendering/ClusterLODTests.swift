@@ -299,7 +299,7 @@ final class ClusterLODTests: XCTestCase {
                         XCTAssertTrue(try draw(XCTUnwrap(resident), near, nil, true, false).1 == original)
                         try data.write(to: url)
                     }
-                    weak var retired = resident
+                    weak let retired = resident
                     try autoreleasepool {
                         let start = now()
                         let incoming = try admit(sector, split, required)

@@ -2,18 +2,25 @@ import AegisCore
 import Metal
 import simd
 
+public struct SceneSnapshotSkinLimits: Equatable, Sendable {
+    public let maximumVertices: Int
+    public let maximumJoints: Int
+
+    /// Historical single-mesh lab ceiling (4,096 vertices, 256 joints).
+    public static let lab = SceneSnapshotSkinLimits(maximumVertices: 4_096, maximumJoints: 256)
+    /// Production hero-character ceiling (131,072 vertices, 256 joints).
+    public static let hero = SceneSnapshotSkinLimits(maximumVertices: 131_072, maximumJoints: 256)
+
+    public init(maximumVertices: Int, maximumJoints: Int) {
+        self.maximumVertices = maximumVertices
+        self.maximumJoints = maximumJoints
+    }
+}
+
 /// A single pose stream on the snapshot renderer's serial encoding thread.
 /// A temporal scaler can keep the identity of a generation, never a borrowed slot.
 final class SceneSnapshotSkin {
-    struct Limits: Equatable, Sendable {
-        let maximumVertices: Int
-        let maximumJoints: Int
-
-        /// Historical single-mesh lab ceiling (4,096 vertices, 256 joints).
-        static let lab = Limits(maximumVertices: 4_096, maximumJoints: 256)
-        /// Production hero-character ceiling (131,072 vertices, 256 joints).
-        static let hero = Limits(maximumVertices: 131_072, maximumJoints: 256)
-    }
+    typealias Limits = SceneSnapshotSkinLimits
 
     final class Generation {}
 

@@ -550,7 +550,7 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
                             jobSystem: executor, residencyBudget: shared) {
             try await loader.load($0.id, start: started)
         }
-        weak var witness = stream
+        weak let witness = stream
         try await stream?.update([request(1)])
         await fulfillment(of: [started], timeout: 3)
         stream = nil

@@ -2009,7 +2009,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             let host = Application(layout: .testStreet, title: "Replay closeout fixture", presentation: nil,
                                    decoration: nil, pointLight: nil, explicitScene: scene)
-            weak var renderer: StreetRenderer? = try host.startSession(device: device)
+            weak let renderer: StreetRenderer? = try host.startSession(device: device)
             let early = await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { 5_003 },
                 wait: { XCTAssertEqual($0, 237) }, drain: { _, _ in
                     XCTFail("An early wake must leave the capture and renderer running")

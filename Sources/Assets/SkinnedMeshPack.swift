@@ -11,6 +11,9 @@ public enum SkinnedMeshPack {
     public struct Limits: Sendable {
         public static let lab = Limits(maximumBytes: 2 * 1024 * 1024, maximumJoints: 256,
                                        maximumKeyframes: 4096, maximumJSONTokens: 100_000)!
+        /// Production authoring limit for hero characters and dense animation clips.
+        public static let production = Limits(maximumBytes: 64 * 1024 * 1024, maximumJoints: 256,
+                                              maximumKeyframes: 65_536, maximumJSONTokens: 4_000_000)!
         public let maximumBytes: Int
         public let maximumJoints: Int
         public let maximumKeyframes: Int

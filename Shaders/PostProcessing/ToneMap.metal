@@ -151,3 +151,49 @@ kernel void hdr_bloom_prefilter(texture2d<float, access::read> radiance [[textur
     const float contribution = max(soft, brightness - threshold) / max(brightness, 1e-5f);
     output.write(float4(avg * contribution * settings.z, 1.0f), id);
 }
+
+// Separable 9-tap Gaussian bloom blur kernel. direction = (1, 0) horizontal or (0, 1) vertical.
+kernel void hdr_bloom_blur(texture2d<float, access::read> source [[texture(0)]],
+                           texture2d<float, access::write> output [[texture(1)]],
+                           constant int2& direction [[buffer(0)]],
+                           uint2 id [[thread_position_in_grid]]) {
+    const int2 size(output.get_width(), output.get_height());
+    if (int(id.x) >= size.x || int(id.y) >= size.y) return;
+    constexpr float weights[5] = { 0.2270270270f, 0.1945945946f, 0.1216216216f, 0.0540540541f, 0.0162162162f };
+    const int2 origin = int2(id);
+    float3 sum = source.read(uint2(origin)).rgb * weights[0];
+    for (int i = 1; i < 5; ++i) {
+        const int2 p0 = clamp(origin + direction * i, int2(0), size - 1);
+        const int2 p1 = clamp(origin - direction * i, int2(0), size - 1);
+        sum += (source.read(uint2(p0)).rgb + source.read(uint2(p1)).rgb) * weights[i];
+    }
+    output.write(float4(max(sum, float3(0.0f)), 1.0f), id);
+}
+
+// Additive bloom composite into scene-linear HDR buffer before display tone mapping.
+kernel void hdr_bloom_composite(texture2d<float, access::read> sceneHDR [[texture(0)]],
+                                texture2d<float, access::sample> bloom [[texture(1)]],
+                                texture2d<float, access::write> output [[texture(2)]],
+                                constant float& bloomStrength [[buffer(0)]],
+                                uint2 id [[thread_position_in_grid]]) {
+    const uint2 size(output.get_width(), output.get_height());
+    if (any(id >= size)) return;
+    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);
+    const float2 uv = (float2(id) + 0.5f) / float2(size);
+    const float3 base = max(select(float3(0.0f), sceneHDR.read(id).rgb, isfinite(sceneHDR.read(id).rgb)), 0.0f);
+    const float3 glow = max(bloom.sample(bilinear, uv).rgb, 0.0f);
+    output.write(float4(base + glow * max(bloomStrength, 0.0f), 1.0f), id);
+}
+
+// Optional 3D LUT color grading fragment pass (tetrahedral-free trilinear lookup in [0,1] RGB).
+fragment float4 tone_map_lut3d(float4 position [[position]],
+                               texture2d<float, access::read> source [[texture(0)]],
+                               texture3d<float, access::sample> lut [[texture(1)]],
+                               constant float& blend [[buffer(0)]]) {
+    constexpr sampler trilinear(filter::linear, address::clamp_to_edge);
+    const float3 raw = clamp(source.read(uint2(position.xy)).rgb, 0.0f, 1.0f);
+    const float lutSize = float(lut.get_width());
+    const float3 scaled = raw * ((lutSize - 1.0f) / lutSize) + (0.5f / lutSize);
+    const float3 graded = lut.sample(trilinear, scaled).rgb;
+    return float4(mix(raw, graded, clamp(blend, 0.0f, 1.0f)), 1.0f);
+}

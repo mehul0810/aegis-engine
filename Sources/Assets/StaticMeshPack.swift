@@ -17,6 +17,8 @@ struct StaticMeshPackReadError: Error {
 /// Data-only mesh formats: JSON V1–V8 and bounded versioned binary runtime containers.
 public enum StaticMeshPack {
     public static let maximumBytes = 768 * 1024
+    /// Higher ceiling for production binary mesh packs (64 MiB).
+    public static let productionMaximumBytes = 64 * 1024 * 1024
     public static let maximumInputBytes = StaticMeshBinaryPack.maximumBytes
     private static let maximumJSONTextureDimension = 256
 

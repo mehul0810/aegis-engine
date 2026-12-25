@@ -739,7 +739,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         try unrelated.submit()
         try unrelated.waitUntilCompleted()
         XCTAssertEqual(unrelated.status, .completed)
-        weak var weakFrame = dropped
+        weak let weakFrame = dropped
         XCTAssertThrowsError(try view?.encode(snapshot: snapshot, viewIdentifier: identifier(1),
                                               output: invalid, frame: XCTUnwrap(dropped))) {
             XCTAssertEqual($0 as? AdaptiveSceneResolution.Failure, .invalidOutput)

@@ -344,7 +344,7 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
         if let engineRevision {
             let expectedFullTriangles = fullTriangleCount * visiblePerView
             let expectedCoarseTriangles = coarseTriangleCount * visiblePerView
-            var residency = try prepareSyntheticLODResidency(
+            let residency = try prepareSyntheticLODResidency(
                 engineRevision: engineRevision, deviceName: device.name,
                 fullTriangles: fullImage.redStatistics.submittedTriangles,
                 coarseTriangles: lodImage.redStatistics.submittedTriangles

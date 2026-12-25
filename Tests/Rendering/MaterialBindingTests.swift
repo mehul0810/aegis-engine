@@ -100,7 +100,7 @@ final class MaterialBindingTests: XCTestCase {
         let gate = try XCTUnwrap(device.makeSharedEvent())
         defer { if gate.signaledValue == 0 { gate.signaledValue = 1 } }
         var resident: Table? = try XCTUnwrap(Table(colors.map { try texture($0) }, device: device, preferIndexed: indexed != nil))
-        weak var retired = resident
+        weak let retired = resident
         var leases = [try XCTUnwrap(resident)]
         let first = try submit(leases[0], slot: 0, gate: gate)
         var textures = leases[0].textures

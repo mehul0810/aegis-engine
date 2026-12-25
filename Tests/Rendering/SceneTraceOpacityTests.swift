@@ -69,11 +69,13 @@ final class SceneTraceOpacityTests: XCTestCase {
     }
 
     func testThinGapDoesNotSkipOpaqueWall() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let layers = try [layer(1,-1,[1,0,0]), layer(2,-1.0000005,[0,1,0]), layer(3,-2,[0,0,1])]
         XCTAssertEqual(try draw(layers, [id(1):0.5])[8*17+8], [0.5,0.5,0,1])
     }
 
     func testNinthLayerBlocksOverflowAndZeroOpacityDoesNotSpendDepth() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let backdrop = try layer(10,-11,[0,0,1])
         let layers = try (1...9).map { try layer($0,-Float($0),.zero) } + [backdrop]
         var coverage = Dictionary(uniqueKeysWithValues: (1...9).map { (id($0),Float(0.5)) })

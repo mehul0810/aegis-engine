@@ -1,3 +1,4 @@
+import AegisAssets
 import AegisMetal
 import AegisPlatform
 import Metal
@@ -108,5 +109,53 @@ final class AAAProductionUpgradesTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let exposure = try XCTUnwrap(ToneMapPass.Exposure(stops: 0))
         _ = try ToneMapPass(device: device, style: .agx(exposure: exposure))
+    }
+
+    func testIBLSpecEnvironmentGeneratesBoundedBRDFLUT() throws {
+        let env = try XCTUnwrap(IBLSpecEnvironment(lutSize: 32, cubeFaceSize: 64, mipLevels: 4))
+        XCTAssertEqual(env.lutByteCount, 32 * 32 * 2 * MemoryLayout<Float>.stride)
+        XCTAssertGreaterThan(env.cubeLogicalBytes, 0)
+        XCTAssertNil(IBLSpecEnvironment(lutSize: 30, cubeFaceSize: 64, mipLevels: 4))
+        let lut = env.generateBRDFLUT(sampleCount: 16)
+        XCTAssertEqual(lut.count, 32 * 32)
+        XCTAssertTrue(lut.allSatisfy { $0.x.isFinite && $0.y.isFinite && $0.x >= 0 && $0.y >= 0 })
+    }
+
+    func testContactAudioBridgeEnforcesThresholdCooldownAndVoiceCap() {
+        let audio = SpatialAudioEngine(limits: .init(maximumVoices: 1)!)
+        let bridge = ContactAudioBridge(audio: audio, policy: .init(
+            minimumImpulse: 1.0, fullScaleImpulse: 11.0, cooldownSeconds: 0.1)!)
+        // Below impulse threshold
+        XCTAssertNil(bridge.handle(.init(sourceID: 1, position: .zero, impulse: 0.5, timestampSeconds: 0.0)))
+        // Admitted
+        let gain = bridge.handle(.init(sourceID: 1, position: SIMD3(1, 0, -2), impulse: 6.0, timestampSeconds: 1.0))
+        XCTAssertEqual(gain ?? -1, 0.5, accuracy: 0.001)
+        // Cooldown suppresses immediate repeat
+        XCTAssertNil(bridge.handle(.init(sourceID: 1, position: SIMD3(1, 0, -2), impulse: 6.0, timestampSeconds: 1.05)))
+        // Voice cap blocks second unique source
+        XCTAssertNil(bridge.handle(.init(sourceID: 2, position: .zero, impulse: 8.0, timestampSeconds: 1.2)))
+        // Re-trigger after cooldown succeeds
+        XCTAssertNotNil(bridge.handle(.init(sourceID: 1, position: SIMD3(2, 0, -2), impulse: 8.0, timestampSeconds: 1.2)))
+        bridge.release(sourceID: 1)
+        XCTAssertEqual(audio.activeVoiceCount, 0)
+        audio.stop()
+    }
+
+    func testProductionAssetBudgetPresets() {
+        XCTAssertGreaterThan(SkinnedMeshPack.Limits.production.maximumBytes, SkinnedMeshPack.Limits.lab.maximumBytes)
+        XCTAssertGreaterThan(StaticMeshPack.productionMaximumBytes, StaticMeshPack.maximumBytes)
+        XCTAssertGreaterThan(GLTFStaticMeshCompiler.productionMaximumInputBytes, GLTFStaticMeshCompiler.maximumInputBytes)
+        XCTAssertGreaterThan(GLTFStaticMeshCompiler.productionMaximumBufferBytes, GLTFStaticMeshCompiler.maximumBufferBytes)
+        XCTAssertGreaterThan(GLTFStaticMeshCompiler.productionMaximumDecodedTextureBytes,
+                             GLTFStaticMeshCompiler.maximumDecodedBaseColorBytes)
+    }
+
+    func testHeroSkinLimitsAndGPUCullParams() {
+        let params = GPUCullPass.Parameters(instanceCount: 65_536, batchCount: 128, activeLODMask: 0b11)
+        XCTAssertEqual(params.instanceCount, 65_536)
+        XCTAssertEqual(params.batchCount, 128)
+        XCTAssertEqual(params.activeLODMask, 3)
+        XCTAssertEqual(SceneSnapshotSkinLimits.lab.maximumVertices, 4_096)
+        XCTAssertEqual(SceneSnapshotSkinLimits.hero.maximumVertices, 131_072)
     }
 }

@@ -152,7 +152,8 @@ public final class SceneSnapshotRenderer {
                             deformation: StreetMeshSkin.Deformation = .linear,
                             skinShadow: SceneSnapshotSkinShadow?,
                             budget: SceneSnapshotRendererBudget = .standard,
-                            sharedBudget: ResourceResidencyBudget? = nil) throws {
+                            sharedBudget: ResourceResidencyBudget? = nil,
+                            skinLimits: SceneSnapshotSkinLimits = .lab) throws {
         guard staticMeshes.count < budget.maximumMeshes,
               !staticMeshes.contains(where: { $0.vertexTarget == skinIdentifier }) else {
             throw SceneSnapshotRendererError.invalidBudget
@@ -160,7 +161,8 @@ public final class SceneSnapshotRenderer {
         let mesh = SceneRenderMesh(identifier: skinIdentifier, mesh: skin.mesh)
         try self.init(device: device, color: color, meshes: staticMeshes + [mesh], budget: budget,
                       sharedBudget: sharedBudget, requireArtifact: false,
-                      animation: (skinIdentifier, skin, deformation), shadow: skinShadow)
+                      animation: (skinIdentifier, skin, deformation), shadow: skinShadow,
+                      skinLimits: skinLimits)
     }
 
     /// Only the source-backed, serial multipart path may request these surfaces.
@@ -240,7 +242,8 @@ public final class SceneSnapshotRenderer {
                 shadow: SceneSnapshotSkinShadow? = nil,
                 parts: [(SceneRenderIdentifier, SkinBinding)] = [],
                 portrait: [SceneRenderIdentifier: PortraitMaterial] = [:],
-                sessionQueue: (any MTLCommandQueue)? = nil) throws {
+                sessionQueue: (any MTLCommandQueue)? = nil,
+                skinLimits: SceneSnapshotSkinLimits = .lab) throws {
         guard let device else { throw SceneSnapshotRendererError.unavailable }
         guard [.bgra8Unorm_srgb, .rgba8Unorm_srgb, .rgba16Float].contains(color),
               MemoryLayout<SnapshotVertex>.stride == 48,
@@ -341,7 +344,7 @@ public final class SceneSnapshotRenderer {
         lodGroups = resolvedLODGroups
         if let (id, binding, deformation) = animation {
             skin = try SceneSnapshotSkin(identifier: id, binding: binding, deformation: deformation, queue: queue,
-                budgetBytes: budget.maximumResourceBytes - plannedBytes, ledger: sharedBudget)
+                budgetBytes: budget.maximumResourceBytes - plannedBytes, ledger: sharedBudget, limits: skinLimits)
         } else {
             skin = nil
         }

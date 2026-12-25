@@ -23,6 +23,10 @@ public enum GLTFStaticMeshCompiler {
     public static let maximumBufferBytes = 16 * 1024 * 1024
     public static let maximumDecodedBaseColorBytes = 4 * 1024 * 1024
     public static let maximumDecodedMaterialDataBytes = 8 * 1024 * 1024
+    /// Higher budget constants for AAA production static glTF/GLB assets (256 MiB input, 4K textures).
+    public static let productionMaximumInputBytes = 256 * 1024 * 1024
+    public static let productionMaximumBufferBytes = 192 * 1024 * 1024
+    public static let productionMaximumDecodedTextureBytes = 64 * 1024 * 1024
     /// Source-compatible alias for the base-color budget; linear textures have a separate budget.
     @available(*, deprecated, message: "Use maximumDecodedBaseColorBytes and maximumDecodedMaterialDataBytes.")
     public static let maximumDecodedTextureBytes = maximumDecodedBaseColorBytes
