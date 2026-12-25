@@ -20,8 +20,12 @@ public struct NPCDecisionBatch: Sendable {
         public let decisions: [UInt64: NPCDecision.Result]
         public let searches: Int
         public let expansions: UInt
+        /// All submitted stimuli, including those not selected for sight checks.
+        public let stimuli: Int
     }
 
+    public enum BudgetFailure: Swift.Error, Equatable { case perceptionCapacity }
+    public static let maximumStimuliPerBatch = 4096
     package static let maximumActors = 64
 
     package static func accepts(_ actors: [UInt64: NPCDecision]) -> Bool {
@@ -119,11 +123,13 @@ public struct NPCDecisionBatch: Sendable {
     /// leaves every actor, the service cursor and the tick unchanged.
     public mutating func advance(tick: UInt64, actors: inout [UInt64: NPCDecision],
         maximumSearches: Int, maximumExpansions: UInt,
+        maximumStimuli: Int = NPCDecisionBatch.maximumStimuliPerBatch,
         input: (UInt64) throws -> Input,
         hasLineOfSight: (UInt64, NPCDecision.Cell, NPCDecision.Cell) -> Bool,
         utility: (UInt64, NPCDecision.Memory, UInt64) -> Double) throws -> Report {
         try advance(tick: tick, actors: &actors, maximumSearches: maximumSearches,
-                    maximumExpansions: maximumExpansions, input: input, hasLineOfSight: hasLineOfSight,
+                    maximumExpansions: maximumExpansions, maximumStimuli: maximumStimuli,
+                    input: input, hasLineOfSight: hasLineOfSight,
                     utility: utility, applying: { _ in })
     }
 
@@ -134,11 +140,13 @@ public struct NPCDecisionBatch: Sendable {
     /// cannot undo external side effects or restore a failed physics world.
     public mutating func advance(tick: UInt64, actors: inout [UInt64: NPCDecision],
         maximumSearches: Int, maximumExpansions: UInt,
+        maximumStimuli: Int = NPCDecisionBatch.maximumStimuliPerBatch,
         input: (UInt64) throws -> Input,
         hasLineOfSight: (UInt64, NPCDecision.Cell, NPCDecision.Cell) -> Bool,
         utility: (UInt64, NPCDecision.Memory, UInt64) -> Double,
         applying apply: (Report) throws -> Void) throws -> Report {
         guard Self.accepts(actors), (0...Self.maximumActors).contains(maximumSearches), maximumExpansions <= 4096,
+              (0...Self.maximumStimuliPerBatch).contains(maximumStimuli),
               previousTick.map({ tick > $0 }) ?? true else { throw NPCDecision.Failure.invalidInput }
         let ids = actors.keys.sorted()
         let start = lastServed.flatMap { last in ids.firstIndex { $0 > last } } ?? 0
@@ -146,10 +154,14 @@ public struct NPCDecisionBatch: Sendable {
         var cursor = lastServed
         var searches = 0
         var expansions: UInt = 0
+        var stimuli = 0
         var decisions: [UInt64: NPCDecision.Result] = [:]
         for offset in ids.indices {
             let id = ids[(start + offset) % ids.count]
             let request = try input(id)
+            guard request.stimuli.count <= 64 else { throw NPCDecision.Failure.invalidInput }
+            guard request.stimuli.count <= maximumStimuli - stimuli else { throw BudgetFailure.perceptionCapacity }
+            stimuli += request.stimuli.count
             let remaining = searches < maximumSearches ? maximumExpansions - expansions : 0
             let outcome = try staged[id]!.measuredAdvance(tick: tick, observer: request.observer,
                 facing: request.facing, stimuli: request.stimuli, grid: request.grid,
@@ -164,7 +176,7 @@ public struct NPCDecisionBatch: Sendable {
             }
             decisions[id] = outcome.result
         }
-        let report = Report(decisions: decisions, searches: searches, expansions: expansions)
+        let report = Report(decisions: decisions, searches: searches, expansions: expansions, stimuli: stimuli)
         try apply(report)
         actors = staged
         previousTick = tick
