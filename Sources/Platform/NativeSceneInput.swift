@@ -123,7 +123,10 @@ public final class NativeSceneInput {
             generations[slot, default: 0] &+= 1
             controllers.removeValue(forKey: slot)?.restore()
         }
-        for slot in connections.sorted() { enqueue(.disconnected(slot)) }
+        // The consumer may not have received a pending disconnect yet,
+        // including one discarded above after overflow. Reset every supported
+        // slot, not just those presently connected to this native session.
+        for slot in UInt8(0)..<UInt8(Self.maximumControllers) { enqueue(.disconnected(slot)) }
         enqueue(.focus(false))
     }
 

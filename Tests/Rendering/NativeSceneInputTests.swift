@@ -131,4 +131,43 @@ final class NativeSceneInputTests: XCTestCase {
         XCTAssertEqual(snapshot.edges, [.pressed(.select), .released(.select)])
         XCTAssertTrue(snapshot.values.isEmpty)
     }
+    func testStopPreservesDisconnectEvenWhenPendingEventsAreDiscarded() throws {
+        let source = NativeSceneInput()
+        var actions = ActionInput<Action>(bindings: try .init([
+            .init(.controllerButton(device: 0, code: 1), to: .move)
+        ]))
+        source.enqueue(.connected(0))
+        source.enqueue(.button(device: 0, code: 1, down: true))
+        XCTAssertEqual(try source.advance(&actions).edges, [.pressed(.move)])
+        // Native state now knows the slot disconnected but the consumer has
+        // not drained that event; stop discards the pending batch.
+        source.enqueue(.disconnected(0))
+        source.stop()
+        XCTAssertEqual(try source.advance(&actions).edges, [.released(.move)])
+        source.enqueue(.focus(true))
+        source.enqueue(.button(device: 0, code: 1, down: true))
+        XCTAssertTrue(try source.advance(&actions).values.isEmpty)
+        // Only a new explicit connection can authorize fresh input.
+        source.enqueue(.connected(0))
+        source.enqueue(.button(device: 0, code: 1, down: true))
+        XCTAssertEqual(try source.advance(&actions).edges, [.pressed(.move)])
+    }
+
+    func testStopAfterOverflowResetsDiscardedConnectionTransitions() throws {
+        let source = NativeSceneInput()
+        var actions = ActionInput<Action>(bindings: try .init([
+            .init(.controllerButton(device: 1, code: 1), to: .move)
+        ]))
+        source.enqueue(.connected(1))
+        _ = try source.advance(&actions)
+        for _ in 0...NativeSceneInput.maximumPendingEvents { source.enqueue(.key(8, down: true)) }
+        source.enqueue(.disconnected(1))
+        source.stop()
+        let reset = source.drain()
+        XCTAssertEqual(reset.count, NativeSceneInput.maximumControllers + 1)
+        _ = try actions.advance(reset)
+        source.enqueue(.focus(true))
+        source.enqueue(.button(device: 1, code: 1, down: true))
+        XCTAssertTrue(try source.advance(&actions).values.isEmpty)
+    }
 }
