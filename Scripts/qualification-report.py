@@ -115,18 +115,31 @@ def audit_runtime(entry, dossier_bytes, profile_path, sessions, *, tier, engine,
                 promotion=False)
 
 
-def consumer(entry_bytes, capture_bytes, engine, revision, budget, reviewed):
+def consumer(entry_bytes, capture_bytes, engine, revision, budget, reviewed, *, scenario=None):
+    # Scope selection comes from the fixed catalog, never from candidate data.
+    if scenario is None:
+        capability, issue, workload, row_id = CAPABILITY, 6, WORKLOAD, WORKLOAD["id"]
+    else:
+        require(scenario in LAB["CATALOG"], "unknown mapped scenario")
+        item = LAB["CATALOG"][scenario]
+        capability, issue = item["capability"], item["issue"]
+        workload, row_id = LAB["consumer_gate"](scenario), scenario
+    for value, length in ((engine, 40), (revision, 40), (budget, 64), (reviewed, 64)):
+        require(isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value), "digest")
+    require(digest(entry_bytes) == reviewed, "untrusted candidate")
     entry, capture = parse(entry_bytes), parse(capture_bytes)
     registry, error = VALIDATOR["load_registry"]()
     require(not error, "registry")
-    current = next(c for c in registry["capabilities"] if c["id"] == CAPABILITY)
+    current = next((c for c in registry["capabilities"] if c["id"] == capability), None)
+    require(current is not None, "unknown mapped capability")
     q = entry["qualification"]
-    require(entry["id"] == CAPABILITY and entry["maturityLevel"] == 3, "wrong capability")
+    require(entry["id"] == capability and type(entry["maturityLevel"]) is int
+            and entry["maturityLevel"] == 3, "wrong capability")
     current.update(maturityLevel=3, maturity="production_validated", qualification=q)
     require(not VALIDATOR["validate_document"](registry), "qualification contract")
     require(q["engineRevision"] == engine == capture["engine"] and
             q["consumer"]["revision"] == revision == capture["consumer"] and
-            q["workload"] == dict(WORKLOAD, revision=revision), "mixed revisions or workload")
+            q["workload"] == dict(workload, revision=revision), "mixed revisions or workload")
     require(q["acceptanceBudgets"]["sha256"] == budget and
             capture["budget"] == q["acceptanceBudgets"], "stale budget")
     require(len(q["tierResults"]) == 1, "one functional tier required")
@@ -135,26 +148,41 @@ def consumer(entry_bytes, capture_bytes, engine, revision, budget, reviewed):
             capture["hardware"] == tier["hardwareReport"]["report"] and
             capture["capturedAtUTC"] == tier["capturedAtUTC"] and
             capture["scope"] == q["supportedScope"], "capture mismatch")
+    if scenario is not None:
+        require(capture["workload"] == q["workload"] and capture["tier"] == tier["tier"]
+                and capture["outputMode"] == tier["outputMode"], "capture workload or tier mismatch")
     require(tier["result"] == "passed" and all(g["status"] == "passed" for g in tier["gateResults"])
             and all(r["result"] == "passed" for r in q["failureRecoveryChecks"]), "incomplete gates")
-    require(digest(entry_bytes) == reviewed, "untrusted candidate")
-    return dict(id=WORKLOAD["id"], capability=CAPABILITY, issue=6, consumer="pass", lab="missing",
+    return dict(id=row_id, capability=capability, issue=issue, consumer="pass", lab="missing",
                 scope="functional-only", consumerRevision=revision, budgetSHA256=budget,
                 entrySHA256=reviewed, captureSHA256=digest(capture_bytes),
                 hardwareSHA256=tier["hardwareReport"]["sha256"], resultSHA256=tier["resultSha256"],
-                workloadVersion=WORKLOAD["version"], reviewedAtUTC=q["review"]["reviewedAtUTC"])
+                workloadId=workload["id"], workloadVersion=workload["version"],
+                reviewedAtUTC=q["review"]["reviewedAtUTC"])
 
 
-def report(data, engine, binary, game=None, benchmark=None):
+def report(data, engine, binary, game=None, benchmark=None, *, mapped_games=()):
     receipt = parse(data)
     require(set(receipt) <= {"schemaVersion", "catalogSHA256", "checkoutRevision", "device",
                              "evidenceScope", "scenarios", "status", "thermalState"}, "lab fields")
     matrix = LAB["matrix"](data, engine)
     rows = []
+    require(len(mapped_games) <= len(LAB["CATALOG"]), "mapped candidate limit")
+    cases = {candidate["id"]: candidate for candidate in mapped_games}
+    require(len(cases) == len(mapped_games) and set(cases) <= set(LAB["CATALOG"]), "duplicate or unknown mapped candidate")
     for item in matrix["rows"]:
         # Do not emit raw lab results, caller paths or unreviewed registry content.
         row = {key: item[key] for key in ("id", "capability", "issue", "lab")}
         row["consumer"] = "missing"
+        candidate = cases.get(row["id"])
+        if candidate is not None:
+            require(candidate["capability"] == row["capability"] and candidate["issue"] == row["issue"]
+                    and candidate["consumer"] == "pass", "mapped candidate mismatch")
+            # Only validated consumer provenance. Never replace the lab verdict.
+            for key in ("consumer", "scope", "consumerRevision", "budgetSHA256", "entrySHA256",
+                        "captureSHA256", "hardwareSHA256", "resultSHA256", "workloadId",
+                        "workloadVersion", "reviewedAtUTC"):
+                row[key] = candidate[key]
         record = item["diagnostic"]
         if record and record["status"] == "timed_out":
             row["reason"] = "timeout"
@@ -423,6 +451,8 @@ def main():
     parser.add_argument("--benchmark-sha256")
     for option in ("candidate", "capture", "consumer", "budget", "reviewed-sha256"):
         parser.add_argument("--" + option)
+    parser.add_argument("--mapped-consumer", nargs=6, action="append", default=[],
+                        metavar=("SCENARIO", "ENTRY", "CAPTURE", "CONSUMER", "BUDGET", "REVIEWED"))
     parser.add_argument("--table", action="store_true")
     args = parser.parse_args()
     stage = "checkout"
@@ -439,10 +469,16 @@ def main():
             stage = "consumer"
             game = consumer(read(args.candidate), read(args.capture), engine, args.consumer,
                             args.budget, args.reviewed_sha256)
+        stage = "mapped-consumer"
+        require(len(args.mapped_consumer) <= len(LAB["CATALOG"]), "mapped candidate limit")
+        names = [request[0] for request in args.mapped_consumer]
+        require(len(set(names)) == len(names) and set(names) <= set(LAB["CATALOG"]), "unknown or duplicate scenario")
+        mapped = [consumer(read(entry), read(capture), engine, revision, budget, reviewed, scenario=name)
+                  for name, entry, capture, revision, budget, reviewed in args.mapped_consumer]
         stage = "lab-file"
         data = read(args.lab, LAB["LIMIT"])
         stage = "lab-validation"
-        result = report(data, engine, args.binary_sha256, game, args.benchmark_sha256)
+        result = report(data, engine, args.binary_sha256, game, args.benchmark_sha256, mapped_games=mapped)
         if args.table:
             print("Workload | Issue | Lab | Consumer | Owner")
             for row in result["rows"]:

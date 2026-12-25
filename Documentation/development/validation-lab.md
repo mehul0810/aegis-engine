@@ -154,6 +154,27 @@ Neither supplies the other's missing rows. Prior reviewed candidate and binary
 hashes are caller trust anchors. The bridge cannot authenticate a reviewer or
 establish source provenance from a binary alone. Keep build records separately.
 
+
+For the other fixed runtime catalog rows, optionally supply one explicitly reviewed,
+single-tier functional consumer receipt per scenario:
+
+    python3 Scripts/qualification-report.py lab.json --binary-sha256 DEMO_SHA256 \
+      --mapped-consumer recovery ENTRY.json CAPTURE.json CONSUMER_SHA BUDGET_SHA REVIEWED_SHA
+
+The six arguments can be repeated for distinct catalog IDs only. The existing
+catalog decides the capability, issue owner, and exact workload ID/version.
+The reviewed raw entry hash, consumer pin and frozen budget hash must be supplied
+independently. The private capture uses the existing functional fields and
+also repeats the exact qualification workload object, tier and output mode.
+The authoritative validator verifies the candidate in memory; the capture and
+hardware/result hashes, accepted workload and review timestamp are reported.
+A mismatched or duplicate mapping rejects the report; it never borrows evidence
+from another workload for the same capability. No caller filenames or raw
+private content are reported. Lab verdicts and consumer verdicts are independent:
+a consumer receipt cannot convert a failed lab check into a pass.
+This is still a functional, single-tier bridge, not a substitute for the
+three-run physical evaluator or proof of consumer authenticity.
+
 A successful lab check is diagnostic-only. Failed and timed-out scenarios
 map to fail, blocked and unavailable to skipped, missing inputs to missing,
 and unsupported devices to unsupported. A pass applies only to the reviewed
