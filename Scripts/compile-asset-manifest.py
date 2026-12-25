@@ -19,6 +19,10 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
+PHASE_RUNNER_DIRECTORY = Path(__file__).resolve().parents[1] / "Samples/PinnedScene/Scripts"
+sys.path.insert(0, str(PHASE_RUNNER_DIRECTORY))
+from phase_runner import PhaseError, PhaseFailure, PhaseOutputLimit, PhaseTimeout, run_phase
+
 
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SOURCE_BYTES = 24 * 1024 * 1024
@@ -27,6 +31,7 @@ MAX_ASSETS = 32
 MAX_TOTAL_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_PACK_BYTES = 768 * 1024
 MAX_COMPILER_BYTES = 512 * 1024 * 1024
+MAX_COMPILER_DIAGNOSTIC_BYTES = 64 * 1024
 
 PROFILE = "aegis-static-gltf-v1"
 OUTPUT_FORMAT = "aegis-static-mesh-json-v5"
@@ -79,11 +84,11 @@ def reject_non_json_constant(value):
     raise ManifestError(f"invalid JSON number {value!r}")
 
 
-def read_regular_file(path: Path, limit: int, label: str) -> bytes:
+def read_regular_file(path: Path | str, limit: int, label: str, *, directory_fd=None) -> bytes:
     flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
              | getattr(os, "O_NONBLOCK", 0))
     try:
-        descriptor = os.open(path, flags)
+        descriptor = os.open(path, flags, dir_fd=directory_fd)
     except OSError as error:
         raise ManifestError(f"{label}: cannot open regular file without following a symlink: {error}") from error
     try:
@@ -217,14 +222,22 @@ def parse_manifest(raw: bytes, path: Path) -> dict:
     return manifest
 
 
-def safe_source_path(root: Path, source: str, label: str) -> Path:
-    candidate = root.joinpath(*PurePosixPath(source).parts)
-    cursor = root
-    for part in PurePosixPath(source).parts:
-        cursor = cursor / part
-        if cursor.is_symlink():
-            raise ManifestError(f"{label}: source path contains a symlink")
-    return candidate
+def read_manifest_source(root_fd: int, source: str, limit: int, label: str) -> bytes:
+    """Walk from the held manifest root, never following a source path symlink."""
+    parts = PurePosixPath(source).parts
+    directory = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            try:
+                following = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                    | os.O_NONBLOCK, dir_fd=directory)
+            except OSError as error:
+                raise ManifestError(f"{label}: cannot open source directory without following a symlink") from error
+            os.close(directory)
+            directory = following
+        return read_regular_file(parts[-1], limit, label, directory_fd=directory)
+    finally:
+        os.close(directory)
 
 
 def write_new_file(path: Path, data: bytes) -> None:
@@ -288,30 +301,27 @@ def publish_staging_directory(staging: Path, destination: Path) -> None:
 def compile_pack(compiler: Path, asset: dict, source_snapshot: Path, source_bytes: bytes, pack_path: Path) -> bytes:
     write_new_file(source_snapshot, source_bytes)
     started = time.perf_counter()
+    label = f"asset {asset['id']!r} source {asset['source']!r}"
     try:
-        result = subprocess.run(
-            [str(compiler), "--compile-static-gltf", str(source_snapshot), str(pack_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise ManifestError(
-            f"asset {asset['id']!r} source {asset['source']!r}: compiler exceeded 120 seconds"
-        ) from error
+        # Merge and bound both streams; the existing process-group runner
+        # handles deadlines and descendant cleanup before staging is removed.
+        output = run_phase("asset compiler", [compiler, "--compile-static-gltf", source_snapshot, pack_path],
+                           timeout=120, capture_stdout=True, max_stdout_bytes=MAX_COMPILER_DIAGNOSTIC_BYTES,
+                           stdin_target=subprocess.DEVNULL, stderr_target=subprocess.STDOUT)
+    except PhaseOutputLimit as error:
+        raise ManifestError(f"{label}: compiler diagnostic output exceeded {MAX_COMPILER_DIAGNOSTIC_BYTES} bytes") from error
+    except PhaseTimeout as error:
+        raise ManifestError(f"{label}: compiler exceeded 120 seconds") from error
+    except PhaseFailure as error:
+        raise ManifestError(f"{label}: compiler rejected input (exit {error.returncode})") from error
+    except (PhaseError, UnicodeDecodeError) as error:
+        raise ManifestError(f"{label}: compiler phase failed or emitted malformed diagnostics") from error
+    finally:
+        source_snapshot.unlink(missing_ok=True)
     elapsed_ms = (time.perf_counter() - started) * 1000
-    source_snapshot.unlink(missing_ok=True)
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        suffix = f": {detail}" if detail else ""
-        raise ManifestError(
-            f"asset {asset['id']!r} source {asset['source']!r}: compiler rejected input "
-            f"(exit {result.returncode}){suffix}"
-        )
     pack_bytes = read_regular_file(pack_path, MAX_PACK_BYTES, f"compiled pack for {asset['id']!r}")
-    if result.stdout.strip():
-        print(result.stdout.strip())
+    if output and output.strip():
+        print(output.strip())
     print(f"Asset {asset['id']}: compiler invocation {elapsed_ms:.3f} ms; pack SHA-256 {hashlib.sha256(pack_bytes).hexdigest()}")
     return pack_bytes
 
@@ -356,12 +366,17 @@ def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path
         raise ManifestError(f"compiler is not an executable file: {compiler}")
     compiler_hash = hash_regular_file(compiler, MAX_COMPILER_BYTES, "compiler executable")
 
+    driver_path = Path(__file__).resolve()
+    phase_runner_path = PHASE_RUNNER_DIRECTORY / "phase_runner.py"
+    driver_hash = hash_regular_file(driver_path, MAX_MANIFEST_BYTES, "manifest driver")
+    runner_hash = hash_regular_file(phase_runner_path, MAX_MANIFEST_BYTES, "phase runner")
     shared = {
         "schemaVersion": 1,
         "profile": PROFILE,
         "compiler": {
             "sha256": compiler_hash,
-            "driverSha256": hash_regular_file(Path(__file__).resolve(), MAX_MANIFEST_BYTES, "manifest driver"),
+            "driverSha256": driver_hash,
+            "phaseRunnerSha256": runner_hash,
             "host": {
                 "system": platform.system(),
                 "release": platform.release(),
@@ -375,19 +390,23 @@ def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path
     previous = previous_assets(*reuse, shared) if reuse else {}
     inputs = []
     total_source_bytes = 0
-    for asset in assets:
-        label = f"asset {asset['id']!r} source {asset['source']!r}"
-        source_path = safe_source_path(manifest_root, asset["source"], label)
-        source_bytes = read_regular_file(source_path, MAX_SOURCE_BYTES, label)
-        total_source_bytes += len(source_bytes)
-        if total_source_bytes > MAX_TOTAL_SOURCE_BYTES:
-            raise ManifestError(f"asset {asset['id']!r}: manifest exceeds the {MAX_TOTAL_SOURCE_BYTES}-byte aggregate source limit")
-        actual_hash = hashlib.sha256(source_bytes).hexdigest()
-        if actual_hash != asset["sourceSha256"]:
-            raise ManifestError(
-                f"{label}: SHA-256 mismatch; manifest has {asset['sourceSha256']}, source has {actual_hash}"
-            )
-        inputs.append((asset, source_bytes))
+    root_fd = os.open(manifest_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        for asset in assets:
+            label = f"asset {asset['id']!r} source {asset['source']!r}"
+            remaining = MAX_TOTAL_SOURCE_BYTES - total_source_bytes
+            if remaining <= 0:
+                raise ManifestError(f"{label}: manifest exceeds the {MAX_TOTAL_SOURCE_BYTES}-byte aggregate source limit")
+            source_bytes = read_manifest_source(root_fd, asset["source"], min(MAX_SOURCE_BYTES, remaining), label)
+            total_source_bytes += len(source_bytes)
+            actual_hash = hashlib.sha256(source_bytes).hexdigest()
+            if actual_hash != asset["sourceSha256"]:
+                raise ManifestError(
+                    f"{label}: SHA-256 mismatch; manifest has {asset['sourceSha256']}, source has {actual_hash}"
+                )
+            inputs.append((asset, source_bytes))
+    finally:
+        os.close(root_fd)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.stage-", dir=output.parent))
@@ -426,6 +445,9 @@ def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path
 
         if hash_regular_file(compiler, MAX_COMPILER_BYTES, "compiler executable") != compiler_hash:
             raise ManifestError("compiler executable changed during compilation; refusing an unidentifiable build")
+        if (hash_regular_file(driver_path, MAX_MANIFEST_BYTES, "manifest driver") != driver_hash
+                or hash_regular_file(phase_runner_path, MAX_MANIFEST_BYTES, "phase runner") != runner_hash):
+            raise ManifestError("manifest driver or phase runner changed during compilation")
         lock = dict(shared, sourceManifestSha256=hashlib.sha256(manifest_bytes).hexdigest(),
                     assets=compiled_assets)
         write_new_file(staging / "compiled-manifest.v1.json", canonical_json(lock))
