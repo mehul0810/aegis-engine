@@ -185,4 +185,34 @@ final class CheckpointWriterTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate), attached)
         }
     }
+
+    func testGenerationBoundMigrationUsesWriterBudgetAndCancellation() async throws {
+        try await fixture { store, jobs in
+            try store.save(Data([1, 7]), validate: { _ in })
+            let first = try XCTUnwrap(store.loadSnapshot())
+            let oldValidator: @Sendable (Data) throws -> Void = { bytes in
+                guard bytes.count == 2, bytes.first == 1 else { throw CheckpointStore.Failure.invalid }
+            }
+            let writer = try CheckpointWriter(store: store, jobs: jobs, estimatedMemoryBytes: bytes) { payload in
+                guard payload.count == 3, payload.first == 2 else { throw CheckpointStore.Failure.invalid }
+                if payload.last == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+            let cancelled = try writer.submitReplacement(Data([2, 7, 1]), replacing: first,
+                                                         validatePrevious: oldValidator)
+            do { try await cancelled.value(); XCTFail("Published cancelled migration") } catch is CancellationError {}
+            XCTAssertEqual(try store.loadSnapshot(), first)
+            let migrated = try writer.submitReplacement(Data([2, 7, 0]), replacing: first,
+                                                        validatePrevious: oldValidator)
+            try await migrated.value()
+            let current = try XCTUnwrap(store.loadSnapshot())
+            XCTAssertEqual(current.generation, 2)
+            XCTAssertEqual(current.payload, Data([2, 7, 0]))
+            let stale = try writer.submitReplacement(Data([2, 7, 0]), replacing: first,
+                                                     validatePrevious: oldValidator)
+            do { try await stale.value(); XCTFail("Published a stale migration") }
+            catch CheckpointStore.ReplacementFailure.stale {}
+            XCTAssertEqual(try store.loadSnapshot(), current)
+        }
+    }
+
 }
