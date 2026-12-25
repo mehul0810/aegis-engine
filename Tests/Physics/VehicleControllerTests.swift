@@ -469,4 +469,35 @@ final class VehicleControllerTests: XCTestCase {
         XCTAssertTrue(try seat.exit(clearance: world.isCapsuleClear(feet: [5, 0, 0], radius: 0.3,
                                                                     cylinderHalfHeight: 0.5)))
     }
+    func testOccupantInputRefusesStaleOrEmptySeatAndUsesDisconnectedPolicy() throws {
+        let (world, chassis, initial) = try fixture()
+        var vehicle = initial
+        let driver = try world.createCapsuleCharacter(feet: [2.5, 0, 0], radius: 0.3, cylinderHalfHeight: 0.6)
+        let before = try world.bodyMotion(of: chassis)
+        let control = WheelDrivetrain.Input(throttle: 1)
+        XCTAssertThrowsError(try vehicle.applyOccupantInput(in: world, chassis: chassis,
+            expectedDriver: driver, seconds: 1 / 60, input: control, friction: 1, lateralResistance: 1))
+        XCTAssertThrowsError(try vehicle.applyOccupantInput(in: world, chassis: chassis,
+            expectedDriver: nil, seconds: 1 / 60, input: control, friction: 1, lateralResistance: 1))
+        XCTAssertEqual(try world.bodyMotion(of: chassis), before)
+        XCTAssertTrue(try world.enterVehicle(chassis, character: driver, seatFeet: [0, -0.8, 0], maximumDistance: 3))
+        XCTAssertThrowsError(try vehicle.applyOccupantInput(in: world, chassis: chassis,
+            expectedDriver: nil, seconds: 1 / 60, input: nil, friction: 1, lateralResistance: 1))
+        let contacts = try vehicle.applyOccupantInput(in: world, chassis: chassis,
+            expectedDriver: driver, seconds: 1 / 60, input: nil, friction: 1, lateralResistance: 1)
+        XCTAssertGreaterThan(contacts, 0)
+        XCTAssertEqual(try world.driver(of: chassis), driver)
+    }
+
+    func testEmptySeatNeutralBrakeMatchesExistingPolicy() throws {
+        let (worldA, chassisA, initialA) = try fixture()
+        let (worldB, chassisB, initialB) = try fixture()
+        var a = initialA, b = initialB
+        _ = try a.applyOccupantInput(in: worldA, chassis: chassisA, expectedDriver: nil,
+            seconds: 1 / 60, input: nil, friction: 1, lateralResistance: 1)
+        _ = try b.apply(in: worldB, chassis: chassisB, seconds: 1 / 60, input: .disconnected,
+                        friction: 1, lateralResistance: 1)
+        XCTAssertEqual(try worldA.bodyMotion(of: chassisA), try worldB.bodyMotion(of: chassisB))
+        XCTAssertEqual(a.wheels.map(\.contact), b.wheels.map(\.contact))
+    }
 }
