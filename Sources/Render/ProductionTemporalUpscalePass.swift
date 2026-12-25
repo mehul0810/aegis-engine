@@ -78,6 +78,7 @@ public final class ProductionTemporalUpscalePass {
                        jitter: SIMD2<Float> = .zero,
                        resetHistory: Bool = false,
                        bloomSettings: HDRBloomPass.Settings = .cinematic,
+                       exposureOverride: ToneMapPass.Exposure? = nil,
                        command: any MTLCommandBuffer) -> Bool {
         guard colorHDR.width == inputWidth, colorHDR.height == inputHeight,
               depthTexture.width == inputWidth, depthTexture.height == inputHeight,
@@ -103,6 +104,7 @@ public final class ProductionTemporalUpscalePass {
                                            compositedHDR: compositedHDR,
                                            output: output,
                                            bloomSettings: bloomSettings,
-                                           command: command)
+                                           command: command,
+                                           exposureOverride: exposureOverride)
     }
 }

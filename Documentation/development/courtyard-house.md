@@ -9,6 +9,28 @@ swift build -c release -j 2
 .build/release/aegis-demo --residential-lab
 ```
 
+By default, `--residential-lab` launches on the upgraded **Forward+ V2** production pipeline (`HomeProductionApp` + `HomeProductionRenderer`): unified `UInt32` geometry with MikkTSpace tangents (`TangentSpaceBuilder`), mipmapped PBR `texture2d_array` atlases (sRGB albedo, tangent normal, ORM), weather-matched prefiltered sky specular cubemaps (`IBLSpecEnvironment`), 4-cascade 2048 px texel-snapped `depth2d_array` PCF 3×3 CSM shadows (`CascadedShadowPlan`), localized 12×4×14 L2 SH `IrradianceProbeGrid` GI, `ClusteredLightGrid` dynamic local lights (16×9×24 froxels), `GPUCullPass` + `HiZOcclusionPass` indirect drawing (opaque + translucent glazing/water), roughness-masked `ScreenSpaceEffectsPass` (GTAO + 24-step SSR + exponential volumetric fog/Mie scattering coupled to `WeatherConsequenceState`), single Bloom + AgX resolve (with optional MetalFX 2× temporal reconstruction), and `HomeAudio` (`SpatialAudioEngine` + `AudioMixRuntime`). Pass `--no-mfx` for native 1080p or `--legacy-renderer` to opt back into the original SDR `SceneSnapshotRenderer` host.
+
+## Forward+ V2 verification and M1 Max measurements
+
+```sh
+.build/release/aegis-demo --residential-v2-check
+.build/release/aegis-demo --residential-v2-check --mfx
+.build/release/aegis-demo --residential-v2-check --4k
+```
+
+Set `AEGIS_WEATHER_EVIDENCE_DIR` to write PNG captures (`v2-living`, `v2-garden`, `v2-kitchen`, `v2-deck`, `v2-rain`, `v2-night`, `v2-evening`, `v2-parking`, `v2-portraitM`, `v2-portraitF`). The check verifies audio/gameplay triggers (`steps`, `doors`, `greet`, `splash`), ablations (CSM, Probe GI, GTAO/SSR/Fog, Rain, Night), and runs a 4-warmup / 24-sample camera-pan benchmark.
+
+Offscreen Apple M1 Max measurements on branch `feat/courtyard-house-aa` (193,861 vertices, 199,127 triangles, 364 batches, 218 active instances, 29 albedo / 19 normal / 5 ORM mipmapped slices [17.67 MiB], 27 clustered lights, 4-cascade 2048 px CSM, 12×4×14 L2 SH probe GI):
+
+| Mode | Render | Output | CPU encode p50/p95 | GPU p50 / p95 / max | p50 FPS |
+| --- | --- | --- | --- | --- | --- |
+| Native 1080p | 1920×1080 | 1920×1080 | 0.639 / 0.757 ms | 18.121 / 25.716 / 27.282 ms | 55.2 |
+| MetalFX 2× 4K (`r2`) | 1920×1080 | 3840×2160 | 0.635 / 0.713 ms | 33.790 / 39.312 / 39.847 ms | 29.6 |
+| Native 4K | 3840×2160 | 3840×2160 | 0.616 / 0.730 ms | 60.488 / 73.935 / 84.934 ms | 16.5 |
+
+These are offscreen synchronous readback timings, not sustained presented display captures. While the rendering, lighting, weather, and spatial-audio pipeline uses the full Forward+ V2 stack, the Courtyard House characters (procedural torsos/garments and CC0 MakeHuman heads), foliage cards, and coupe remain diagnostic sample assets rather than final AAA photographic production art.
+
 Walk from the living room to the patio, open the sliding doors, greet your partner on the deck, optionally press E again to invite the partner along the deck, enter the pool and return to the living room. Use the front door for the garden. Take the stairs on the right from the front of the house, then circle back along the landing for the roof. The balcony opens from the upstairs hall.
 
 | Keys | Action |

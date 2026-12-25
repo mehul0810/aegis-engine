@@ -65,7 +65,7 @@ enum MetalShaderResources {
             case .skinDeformation: "e3188759fa4813a9b294f62952fde621de48e42361821653abb71d104a610198"
             case .street: SceneSnapshotShaderLibraryLoader.sourceSHA256
             case .productionForward: "c57823eb7f990225f60305310022c51b4dba660763d5169e05cdf542d7d81209"
-            case .productionForwardV2: "85622486d2556018ee06d08b3a073565c27d5b6611689b69ec7bb002f709defe"
+            case .productionForwardV2: "7e387c64c99fb7730a8559429eaff627a2ee3e5f966cf49650ede6140fe4e983"
             case .portrait: "6838ccdfa3b4d81fdf26b263a1e0cb6b576d3e2e683de7dba5f65c9389234453"
             case .streetMotion: "06241d428231dc36ac74d5409e74d0eb0d944b73de13d4d1a8c4f36471d6223f"
             case .contactOcclusion: "834b740a6bf53f65730f84f1bb6b778ac3df788d1e064eb457d85db0c8f9000e"
@@ -76,7 +76,7 @@ enum MetalShaderResources {
             case .cullInstances: "7354708c2eaf52470cd46b26253d0a062cf84f5dd9bb9fa13f5eeaa8bd52718d"
             case .hizPyramid: "9f16d9ff9c564579343715489179c6fa1533ea7e2b3e338c23bc3294c16c28fb"
             case .batchedSkinning: "ee091c0dada536eedd9b9cedf591401363b886bac586046e572b5ed001686726"
-            case .screenSpaceEffects: "4b4239ff8c5816f47cf5622fd4fd2a6eaa3e4f9224353be1daf49ad9aa4d714d"
+            case .screenSpaceEffects: "cf9d48dcf3f07f7d4072786fddb6c99f0eac2d94a40e3e9c30f722742a30b948"
             }
         }
 

@@ -82,13 +82,17 @@ kernel void aegis_ssr_trace(
     constant AegisSSParams& params [[buffer(0)]],
     texture2d<half, access::sample> sceneHDR [[texture(0)]],
     depth2d<float, access::read> depthTex [[texture(1)]],
-    texture2d<half, access::write> ssrOut [[texture(2)]],
+    texture2d<half, access::read> ssrMaskTex [[texture(2)]],
+    texture2d<half, access::write> ssrOut [[texture(3)]],
     uint2 tid [[thread_position_in_grid]]) {
     const uint2 size(ssrOut.get_width(), ssrOut.get_height());
     if (any(tid >= size)) return;
     const float depth = depthTex.read(tid);
-    const float strength = clamp(params.aoAndSSR.z, 0.0f, 1.0f);
-    if (depth >= 0.9999f || strength <= 0.0f) {
+    const float maskW = (tid.x < ssrMaskTex.get_width() && tid.y < ssrMaskTex.get_height())
+        ? clamp(float(ssrMaskTex.read(tid).r), 0.0f, 1.0f)
+        : 1.0f;
+    const float strength = clamp(params.aoAndSSR.z, 0.0f, 1.0f) * maskW;
+    if (depth >= 0.9999f || strength <= 0.01f) {
         ssrOut.write(half4(0.0h), tid);
         return;
     }
@@ -98,18 +102,19 @@ kernel void aegis_ssr_trace(
     const float3 n = ss_normal_from_depth(depthTex, tid, size, params.invProjection);
     const float3 v = normalize(-origin);
     const float3 reflDir = reflect(-v, n);
-    if (reflDir.z >= -0.02f) {
+    if (reflDir.z >= -0.01f) {
         ssrOut.write(half4(0.0h), tid);
         return;
     }
 
     const float maxDist = max(params.aoAndSSR.w, 1.0f);
-    const float stepLen = maxDist / 16.0f;
+    const uint steps = 24u;
+    const float stepLen = maxDist / float(steps);
     constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);
 
     float3 hitColor = 0.0f;
     float hitAlpha = 0.0f;
-    for (uint step = 1u; step <= 16u; ++step) {
+    for (uint step = 1u; step <= steps; ++step) {
         const float3 p = origin + reflDir * (stepLen * float(step));
         const float4 clip = params.projection * float4(p, 1.0f);
         if (clip.w <= 1e-4f) break;
@@ -119,13 +124,18 @@ kernel void aegis_ssr_trace(
 
         const uint2 rCoord = uint2(clamp(rUV * float2(size), 0.0f, float2(size - 1u)));
         const float sceneDepth = depthTex.read(rCoord);
+        if (sceneDepth >= 0.9999f) continue;
         const float3 scenePos = ss_reconstruct_view(rUV, sceneDepth, params.invProjection);
         const float diff = scenePos.z - p.z;
-        if (diff >= 0.0f && diff < stepLen * 1.8f) {
+        const float thickness = stepLen * 1.6f;
+        if (diff >= 0.0f && diff < thickness) {
             const float edgeFade = min(min(rUV.x, 1.0f - rUV.x), min(rUV.y, 1.0f - rUV.y));
+            const float distFade = 1.0f - (float(step) / float(steps)) * 0.5f;
+            const float thickFade = 1.0f - (diff / thickness) * 0.5f;
             const float fresnel = pow(clamp(1.0f - max(dot(n, v), 0.0f), 0.0f, 1.0f), 3.0f);
             hitColor = float3(sceneHDR.sample(linearClamp, rUV).rgb);
-            hitAlpha = clamp(edgeFade * 8.0f, 0.0f, 1.0f) * clamp(0.25f + fresnel * 0.75f, 0.0f, 1.0f) * strength;
+            hitAlpha = clamp(edgeFade * 10.0f, 0.0f, 1.0f) * distFade * thickFade
+                * clamp(0.18f + fresnel * 0.82f, 0.0f, 1.0f) * strength;
             break;
         }
     }
@@ -149,7 +159,7 @@ kernel void aegis_volumetric_fog_composite(
     const float4 ssr = float4(ssrTex.read(tid));
     const float depth = depthTex.read(tid);
 
-    float3 color = max(src.rgb * mix(1.0f, ao, 0.65f), 0.0f);
+    float3 color = max(src.rgb * mix(1.0f, ao, 0.85f), 0.0f);
     color = mix(color, max(ssr.rgb, 0.0f), clamp(ssr.a, 0.0f, 1.0f));
 
     const float extinction = max(params.sunDirAndFog.w, 0.0f);

@@ -14,6 +14,14 @@ public struct IrradianceProbeGrid: Sendable {
             SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
         )
 
+        public init(sh: (
+            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
+        )) {
+            self.sh = sh
+        }
+
         public static func == (lhs: Probe, rhs: Probe) -> Bool {
             lhs.sh.0 == rhs.sh.0 && lhs.sh.1 == rhs.sh.1 && lhs.sh.2 == rhs.sh.2 &&
             lhs.sh.3 == rhs.sh.3 && lhs.sh.4 == rhs.sh.4 && lhs.sh.5 == rhs.sh.5 &&

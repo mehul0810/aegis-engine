@@ -89,6 +89,7 @@ struct ProdV2Varying {
 struct ProdV2Output {
     float4 color [[color(0)]];
     half2 velocity [[color(1)]];
+    half ssrMask [[color(2)]];
 };
 
 static inline float v2_ggx_ndf(float nDotH, float roughness) {
@@ -157,20 +158,21 @@ static inline float v2_sample_cascade_pcf(depth2d_array<float, access::sample> s
 
 static inline float v2_eval_csm(depth2d_array<float, access::sample> shadowArray,
                                 constant ProdV2Cascades& csm,
-                                float3 worldPos, float viewDepth, float bias) {
+                                float3 worldPos, float viewDepth, float bias, float nDotL) {
+    const float slopeBias = max(bias * (1.0f - clamp(nDotL, 0.0f, 1.0f)) * 1.8f, bias * 0.35f);
     const uint count = min(max(csm.countsAndBlend.x, 1u), 4u);
     uint idx = count - 1u;
     for (uint i = 0u; i < count; ++i) {
         if (viewDepth <= csm.splitFarMeters[i]) { idx = i; break; }
     }
-    float shadow = v2_sample_cascade_pcf(shadowArray, csm.lightViewProjection[idx], worldPos, idx, bias);
+    float shadow = v2_sample_cascade_pcf(shadowArray, csm.lightViewProjection[idx], worldPos, idx, slopeBias);
     const float blendFrac = clamp(as_type<float>(csm.countsAndBlend.y), 0.0f, 0.5f);
     if (blendFrac > 0.0f && idx + 1u < count) {
         const float splitFar = csm.splitFarMeters[idx];
         const float blendWidth = splitFar * blendFrac;
         const float t = clamp((viewDepth - (splitFar - blendWidth)) / max(blendWidth, 1e-4f), 0.0f, 1.0f);
         if (t > 0.0f) {
-            const float next = v2_sample_cascade_pcf(shadowArray, csm.lightViewProjection[idx + 1u], worldPos, idx + 1u, bias);
+            const float next = v2_sample_cascade_pcf(shadowArray, csm.lightViewProjection[idx + 1u], worldPos, idx + 1u, slopeBias);
             shadow = mix(shadow, next, t);
         }
     }
@@ -293,15 +295,51 @@ fragment ProdV2Output production_v2_fragment(
     texture2d_array<half, access::sample> normalArray [[texture(4)]],
     texture2d_array<half, access::sample> ormArray [[texture(5)]],
     texture2d_array<half, access::sample> emissiveArray [[texture(6)]]) {
-    constexpr sampler texSampler(filter::linear, mip_filter::linear, address::repeat);
+    constexpr sampler texSampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
     constexpr sampler clampSampler(filter::linear, mip_filter::linear, address::clamp_to_edge);
 
     const ProdV2Material mat = materials[in.materialIndex];
+    const uint matFlags = as_type<uint>(mat.emissive.w);
+    const bool isUnlit = (matFlags & 1u) != 0u;
+    const bool hasClearcoat = (matFlags & 2u) != 0u;
+    const bool isSkin = (matFlags & 4u) != 0u;
+    const bool isWettable = (matFlags & 8u) != 0u;
+    const bool isGlazing = (matFlags & 16u) != 0u;
+    const bool isWater = (matFlags & 32u) != 0u;
+
     float3 albedo = mat.baseColor.rgb;
     if (mat.textureIndices.x >= 0) {
         albedo *= float3(albedoArray.sample(texSampler, in.uv, uint(mat.textureIndices.x)).rgb);
     }
     albedo = max(albedo * in.tint, 0.0f);
+
+    float3 emissive = max(mat.emissive.rgb, 0.0f);
+    if (mat.textureIndices.w >= 0) {
+        emissive += float3(emissiveArray.sample(texSampler, in.uv, uint(mat.textureIndices.w)).rgb);
+    }
+
+    // Screen-space velocity (shared by opaque, unlit sky vault, and glazing).
+    float2 velocity = 0.0f;
+    if (in.currentClip.w > 1e-5f && in.previousClip.w > 1e-5f) {
+        const float2 currNDC = in.currentClip.xy / in.currentClip.w;
+        const float2 prevNDC = in.previousClip.xy / in.previousClip.w;
+        const float2 currPx = float2((currNDC.x * 0.5f + 0.5f) * camera.eyeWorld.w,
+                                     (0.5f - currNDC.y * 0.5f) * camera.viewportAndFlags.x);
+        const float2 prevPx = float2((prevNDC.x * 0.5f + 0.5f) * camera.eyeWorld.w,
+                                     (0.5f - prevNDC.y * 0.5f) * camera.viewportAndFlags.x);
+        const float2 delta = prevPx - currPx;
+        if (all(isfinite(delta)) && all(abs(delta) < 65500.0f)) {
+            velocity = delta;
+        }
+    }
+
+    if (isUnlit) {
+        ProdV2Output skyOut;
+        skyOut.color = float4(max(albedo + emissive, 0.0f), 1.0f);
+        skyOut.velocity = half2(velocity);
+        skyOut.ssrMask = 0.0h;
+        return skyOut;
+    }
 
     float ao = clamp(mat.pbr.z, 0.0f, 1.0f);
     float roughness = clamp(mat.pbr.y, 0.04f, 1.0f);
@@ -313,12 +351,15 @@ fragment ProdV2Output production_v2_fragment(
         metallic = clamp(metallic * orm.b, 0.0f, 1.0f);
     }
 
-    float3 emissive = max(mat.emissive.rgb, 0.0f);
-    if (mat.textureIndices.w >= 0) {
-        emissive += float3(emissiveArray.sample(texSampler, in.uv, uint(mat.textureIndices.w)).rgb);
+    const float wetness = isWettable ? clamp(camera.skyHorizon.w, 0.0f, 1.0f) : 0.0f;
+    if (wetness > 0.0f) {
+        // Porous outdoor surfaces darken and form a thin glossy film when wet.
+        albedo *= mix(1.0f, 0.54f, wetness);
+        roughness = mix(roughness, 0.09f, wetness * 0.85f);
     }
 
     float3 nW = normalize(in.worldNormal);
+    const float3 nGeomW = nW;
     if (mat.textureIndices.y >= 0) {
         const float3 sampled = float3(normalArray.sample(texSampler, in.uv, uint(mat.textureIndices.y)).rgb) * 2.0f - 1.0f;
         const float normalScale = mat.pbr.w > 0.0f ? mat.pbr.w : 1.0f;
@@ -329,19 +370,31 @@ fragment ProdV2Output production_v2_fragment(
     }
 
     const float3 vW = normalize(camera.eyeWorld.xyz - in.worldPos);
+    // Double-sided foliage, glass and thin cloth face the viewer cleanly.
+    if (dot(nW, vW) < 0.0f) { nW = -nW; }
     const float3x3 viewRot = float3x3(camera.view[0].xyz, camera.view[1].xyz, camera.view[2].xyz);
     const float3 nV = normalize(viewRot * nW);
     const float3 vV = normalize(-in.viewPos);
     const float viewDepth = max(-in.viewPos.z, clusterParams.nearMeters);
+    const float3 sunDirW = normalize(camera.sunDirection.xyz);
+    const float sunNDotL = dot(nW, sunDirW);
+    const float maxMip = float(max(int(specCube.get_num_mip_levels()) - 1, 0));
 
-    // 1. Directional key light with 4-cascade CSM PCF 3x3 shadows.
+    // 1. Directional key light with 4-cascade CSM PCF 3x3 shadows & slope bias.
     float3 color = 0.0f;
+    float sunShadow = 1.0f;
     if (camera.sunColorIntensity.w > 0.0f) {
-        const float shadow = camera.viewportAndFlags.y > 0.5f
-            ? v2_eval_csm(csmShadows, cascades, in.worldPos, viewDepth, camera.sunDirection.w)
+        sunShadow = camera.viewportAndFlags.y > 0.5f
+            ? v2_eval_csm(csmShadows, cascades, in.worldPos, viewDepth, camera.sunDirection.w, sunNDotL)
             : 1.0f;
-        const float3 sunRad = camera.sunColorIntensity.rgb * (camera.sunColorIntensity.w * shadow);
-        color += v2_direct_pbr(nW, vW, normalize(camera.sunDirection.xyz), albedo, metallic, roughness, sunRad);
+        const float3 sunRad = camera.sunColorIntensity.rgb * (camera.sunColorIntensity.w * sunShadow);
+        color += v2_direct_pbr(nW, vW, sunDirW, albedo, metallic, roughness, sunRad);
+        if (isSkin) {
+            // Pre-integrated warm dermis terminator wrap approximation.
+            const float wrap = clamp((sunNDotL + 0.42f) / 1.42f, 0.0f, 1.0f);
+            const float scatter = max(wrap - max(sunNDotL, 0.0f), 0.0f);
+            color += albedo * float3(1.0f, 0.42f, 0.24f) * sunRad * (scatter * 0.48f);
+        }
     }
 
     // 2. Clustered dynamic local lights (up to 1,024 per view).
@@ -367,14 +420,20 @@ fragment ProdV2Output production_v2_fragment(
                 atten *= clamp((cosAngle - outerCos) / max(innerCos - outerCos, 1e-5f), 0.0f, 1.0f);
             }
             if (atten > 0.0f) {
-                color += v2_direct_pbr(nV, vV, lV, albedo, metallic, roughness,
-                                       light.colorAndIntensity.rgb * (light.colorAndIntensity.w * atten));
+                const float3 lRad = light.colorAndIntensity.rgb * (light.colorAndIntensity.w * atten);
+                color += v2_direct_pbr(nV, vV, lV, albedo, metallic, roughness, lRad);
+                if (isSkin) {
+                    const float ln = dot(nV, lV);
+                    const float wrap = clamp((ln + 0.38f) / 1.38f, 0.0f, 1.0f);
+                    color += albedo * float3(1.0f, 0.40f, 0.22f) * lRad * (max(wrap - max(ln, 0.0f), 0.0f) * 0.35f);
+                }
             }
         }
     }
 
     // 3. Localized L2 SH Irradiance Probe Grid GI + split-sum IBL specular.
     const float iblIntensity = camera.skyZenith.w;
+    float alpha = 1.0f;
     if (iblIntensity > 0.0f) {
         const float nDotV = clamp(dot(nW, vW), 0.0f, 1.0f);
         const float3 f0 = mix(float3(0.04f), albedo, metallic);
@@ -386,35 +445,65 @@ fragment ProdV2Output production_v2_fragment(
             : mix(camera.skyHorizon.rgb, camera.skyZenith.rgb, nW.y * 0.5f + 0.5f);
 
         const float3 rW = reflect(-vW, nW);
-        const float maxMip = float(max(int(specCube.get_num_mip_levels()) - 1, 0));
         const float3 prefiltered = camera.viewportAndFlags.w > 0.5f
             ? float3(specCube.sample(clampSampler, rW, level(roughness * maxMip)).rgb)
             : mix(camera.skyHorizon.rgb, camera.skyZenith.rgb, rW.y * 0.5f + 0.5f);
 
         const float2 brdf = float2(brdfLUT.sample(clampSampler, float2(nDotV, roughness)).rg);
         color += (kd * albedo * diffuseEnv + prefiltered * (f * brdf.x + brdf.y)) * (iblIntensity * ao);
+
+        // Dielectric clearcoat layer (car paint, water, varnished walnut, glass).
+        if (hasClearcoat || wetness > 0.15f) {
+            const float coatWeight = hasClearcoat ? 1.0f : wetness * 0.65f;
+            const float coatRough = isWater ? 0.06f : (hasClearcoat ? 0.09f : 0.12f);
+            const float3 cn = isWater ? nW : normalize(mix(nW, dot(nGeomW, vW) < 0.0f ? -nGeomW : nGeomW, 0.35f));
+            const float cNDotV = clamp(dot(cn, vW), 0.0f, 1.0f);
+            const float3 cf = v2_fresnel_schlick(cNDotV, float3(0.04f));
+            const float3 cr = reflect(-vW, cn);
+            const float3 coatEnv = camera.viewportAndFlags.w > 0.5f
+                ? float3(specCube.sample(clampSampler, cr, level(coatRough * maxMip)).rgb)
+                : mix(camera.skyHorizon.rgb, camera.skyZenith.rgb, cr.y * 0.5f + 0.5f);
+            color = mix(color, coatEnv * iblIntensity, cf.x * coatWeight * (isWater ? 0.92f : 0.72f));
+            // Crisp sun glint on clearcoat.
+            const float3 hW = normalize(vW + sunDirW);
+            const float cNDotH = max(dot(cn, hW), 0.0f);
+            const float cSpec = v2_ggx_ndf(cNDotH, coatRough) * 0.25f * coatWeight;
+            color += camera.sunColorIntensity.rgb * (camera.sunColorIntensity.w * sunShadow * cf.x * min(cSpec, 8.0f));
+        }
+
+        if (isGlazing) {
+            const float fresnel = clamp(v2_fresnel_schlick(nDotV, float3(0.04f)).x, 0.0f, 1.0f);
+            alpha = mix(0.20f, 0.88f, fresnel);
+        } else if (isWater) {
+            const float fresnel = clamp(v2_fresnel_schlick(nDotV, float3(0.02f)).x, 0.0f, 1.0f);
+            alpha = mix(0.76f, 0.96f, fresnel);
+        }
     }
 
     color += emissive;
 
-    // 4. MRT screen-space velocity (current -> previous in input pixels, +right, +down).
-    float2 velocity = 0.0f;
-    if (in.currentClip.w > 1e-5f && in.previousClip.w > 1e-5f) {
-        const float2 currNDC = in.currentClip.xy / in.currentClip.w;
-        const float2 prevNDC = in.previousClip.xy / in.previousClip.w;
-        const float2 currPx = float2((currNDC.x * 0.5f + 0.5f) * camera.eyeWorld.w,
-                                     (0.5f - currNDC.y * 0.5f) * camera.viewportAndFlags.x);
-        const float2 prevPx = float2((prevNDC.x * 0.5f + 0.5f) * camera.eyeWorld.w,
-                                     (0.5f - prevNDC.y * 0.5f) * camera.viewportAndFlags.x);
-        const float2 delta = prevPx - currPx;
-        if (all(isfinite(delta)) && all(abs(delta) < 65500.0f)) {
-            velocity = delta;
+    // Roughness- and material-aware SSR mask so matte rugs/concrete/plaster/ceilings
+    // stay naturally matte while water, glass, wet stone, metals, and clearcoat reflect.
+    float ssrWeight = 0.0f;
+    if (isWater) {
+        ssrWeight = 0.88f;
+    } else if (isGlazing) {
+        ssrWeight = 0.78f;
+    } else if (!isSkin) {
+        const float smoothFactor = clamp((0.40f - roughness) / 0.32f, 0.0f, 1.0f);
+        ssrWeight = smoothFactor * (0.28f + 0.65f * metallic);
+        if (hasClearcoat) {
+            ssrWeight = max(ssrWeight, 0.42f + 0.42f * metallic);
+        }
+        if (wetness > 0.05f) {
+            ssrWeight = max(ssrWeight, wetness * 0.62f);
         }
     }
 
     ProdV2Output out;
-    out.color = float4(max(color, 0.0f), 1.0f);
+    out.color = float4(max(color, 0.0f), alpha);
     out.velocity = half2(velocity);
+    out.ssrMask = half(clamp(ssrWeight, 0.0f, 1.0f));
     return out;
 }
 

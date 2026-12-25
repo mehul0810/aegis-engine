@@ -38,7 +38,8 @@ public final class ProductionForwardV2Pass {
                     sunIntensity: Float = 3.0,
                     skyZenith: SIMD3<Float> = SIMD3(0.35, 0.5, 0.8),
                     skyHorizon: SIMD3<Float> = SIMD3(0.18, 0.17, 0.16),
-                    iblIntensity: Float = 1.0) {
+                    iblIntensity: Float = 1.0,
+                    puddleWetness: Float = 0.0) {
             self.view = view
             self.viewProjection = viewProjection
             self.previousViewProjection = previousViewProjection ?? viewProjection
@@ -48,7 +49,7 @@ public final class ProductionForwardV2Pass {
             self.sunDirection = SIMD4(simd_normalize(sunDirection), shadowBias)
             self.sunColorIntensity = SIMD4(sunColor, sunIntensity)
             self.skyZenith = SIMD4(skyZenith, iblIntensity)
-            self.skyHorizon = SIMD4(skyHorizon, 0)
+            self.skyHorizon = SIMD4(skyHorizon, min(max(puddleWetness, 0), 1))
         }
     }
 
@@ -82,20 +83,32 @@ public final class ProductionForwardV2Pass {
         }
     }
 
+    public struct MaterialFlags: OptionSet, Sendable {
+        public let rawValue: UInt32
+        public init(rawValue: UInt32) { self.rawValue = rawValue }
+        public static let unlit = MaterialFlags(rawValue: 1)
+        public static let clearcoat = MaterialFlags(rawValue: 2)
+        public static let subsurfaceSkin = MaterialFlags(rawValue: 4)
+        public static let weatherWettable = MaterialFlags(rawValue: 8)
+        public static let translucentGlazing = MaterialFlags(rawValue: 16)
+        public static let water = MaterialFlags(rawValue: 32)
+    }
+
     public struct Material: Equatable, Sendable {
         public var baseColor: SIMD4<Float>
         public var pbr: SIMD4<Float>          // x = metallic, y = roughness, z = ao, w = normalScale
-        public var emissive: SIMD4<Float>
+        public var emissive: SIMD4<Float>     // w = bit-cast MaterialFlags
         public var textureIndices: SIMD4<Int32> // x = albedo, y = normal, z = orm, w = emissive (-1 = none)
 
         public init(baseColor: SIMD3<Float>, metallic: Float = 0, roughness: Float = 0.5,
                     ao: Float = 1, normalScale: Float = 1, emissive: SIMD3<Float> = .zero,
                     albedoSlice: Int32 = -1, normalSlice: Int32 = -1,
-                    ormSlice: Int32 = -1, emissiveSlice: Int32 = -1) {
+                    ormSlice: Int32 = -1, emissiveSlice: Int32 = -1,
+                    flags: MaterialFlags = []) {
             self.baseColor = SIMD4(baseColor, 1)
             self.pbr = SIMD4(min(max(metallic, 0), 1), min(max(roughness, 0.04), 1),
                              min(max(ao, 0), 1), normalScale)
-            self.emissive = SIMD4(emissive, 0)
+            self.emissive = SIMD4(emissive, flags.isEmpty ? 0 : Float(bitPattern: flags.rawValue))
             self.textureIndices = SIMD4(albedoSlice, normalSlice, ormSlice, emissiveSlice)
         }
     }
@@ -158,6 +171,7 @@ public final class ProductionForwardV2Pass {
     public let brdfLUTTexture: any MTLTexture
     public let sceneHDRTexture: any MTLTexture
     public let velocityTexture: any MTLTexture
+    public let ssrMaskTexture: any MTLTexture
     public let compositedHDRTexture: any MTLTexture
     public let depthTexture: any MTLTexture
     public let bloomHalfA: any MTLTexture
@@ -168,8 +182,10 @@ public final class ProductionForwardV2Pass {
     public let fallbackTexArraySRGB: any MTLTexture
 
     private let renderPipeline: any MTLRenderPipelineState
+    private let glassPipeline: any MTLRenderPipelineState
     private let shadowPipeline: any MTLRenderPipelineState
     private let depthState: any MTLDepthStencilState
+    private let glassDepthState: any MTLDepthStencilState
 
     public init(device: any MTLDevice,
                 width: Int,
@@ -215,8 +231,27 @@ public final class ProductionForwardV2Pass {
         rDesc.fragmentFunction = fs
         rDesc.colorAttachments[0].pixelFormat = .rgba16Float
         rDesc.colorAttachments[1].pixelFormat = .rg16Float
+        rDesc.colorAttachments[2].pixelFormat = .r8Unorm
         rDesc.depthAttachmentPixelFormat = .depth32Float
         renderPipeline = try device.makeRenderPipelineState(descriptor: rDesc)
+
+        let gDesc = MTLRenderPipelineDescriptor()
+        gDesc.label = "AEGIS Production Forward+ V2 Glazing"
+        gDesc.vertexFunction = vs
+        gDesc.fragmentFunction = fs
+        gDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        gDesc.colorAttachments[0].isBlendingEnabled = true
+        gDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        gDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        gDesc.colorAttachments[0].rgbBlendOperation = .add
+        gDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        gDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        gDesc.colorAttachments[1].pixelFormat = .rg16Float
+        gDesc.colorAttachments[1].isBlendingEnabled = false
+        gDesc.colorAttachments[2].pixelFormat = .r8Unorm
+        gDesc.colorAttachments[2].isBlendingEnabled = false
+        gDesc.depthAttachmentPixelFormat = .depth32Float
+        glassPipeline = try device.makeRenderPipelineState(descriptor: gDesc)
 
         let sDesc = MTLRenderPipelineDescriptor()
         sDesc.label = "AEGIS Production V2 Shadow"
@@ -232,6 +267,14 @@ public final class ProductionForwardV2Pass {
             throw ProductionFramePipeline.Failure.resourceAllocation
         }
         depthState = ds
+
+        let gdDesc = MTLDepthStencilDescriptor()
+        gdDesc.depthCompareFunction = .lessEqual
+        gdDesc.isDepthWriteEnabled = false
+        guard let gds = device.makeDepthStencilState(descriptor: gdDesc) else {
+            throw ProductionFramePipeline.Failure.resourceAllocation
+        }
+        glassDepthState = gds
 
         func tex2D(_ fmt: MTLPixelFormat, _ w: Int, _ h: Int, _ usage: MTLTextureUsage, _ label: String) throws -> any MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: w, height: h, mipmapped: false)
@@ -261,6 +304,7 @@ public final class ProductionForwardV2Pass {
         let hw = max(1, width / 2), hh = max(1, height / 2)
         sceneHDRTexture = try tex2D(.rgba16Float, width, height, [.renderTarget, .shaderRead], "V2 HDR")
         velocityTexture = try tex2D(.rg16Float, width, height, [.renderTarget, .shaderRead], "V2 Velocity")
+        ssrMaskTexture = try tex2D(.r8Unorm, width, height, [.renderTarget, .shaderRead], "V2 SSR Mask")
         compositedHDRTexture = try tex2D(.rgba16Float, width, height, [.shaderRead, .shaderWrite], "V2 Composited")
         depthTexture = try tex2D(.depth32Float, width, height, [.renderTarget, .shaderRead], "V2 Depth")
         bloomHalfA = try tex2D(.rgba16Float, hw, hh, [.shaderRead, .shaderWrite], "V2 Bloom A")
@@ -335,6 +379,7 @@ public final class ProductionForwardV2Pass {
         batchCountsBuffer: any MTLBuffer,
         indirectArgsBuffer: any MTLBuffer,
         batches: [ProductionFramePipeline.BatchDraw],
+        translucentBatches: [ProductionFramePipeline.BatchDraw] = [],
         cascades: CascadesUniform = CascadesUniform(),
         cascadeShadowArray: (any MTLTexture)? = nil,
         probeGrid: ProbeGridUniform = .disabled,
@@ -351,9 +396,11 @@ public final class ProductionForwardV2Pass {
         bloomSettings: HDRBloomPass.Settings = .cinematic,
         clearColor: MTLClearColor = MTLClearColor(red: 0.02, green: 0.02, blue: 0.03, alpha: 1),
         output: any MTLTexture,
-        rebuildHiZAfterRender: Bool = true
+        rebuildHiZAfterRender: Bool = true,
+        resolveToneMap: Bool = true,
+        exposureOverride: ToneMapPass.Exposure? = nil
     ) -> Bool {
-        guard !batches.isEmpty, output.width == width, output.height == height else { return false }
+        guard !batches.isEmpty, (!resolveToneMap || (output.width == width && output.height == height)) else { return false }
 
         // 1. Cull (optional conservative Hi-Z occlusion against previous frame's depth pyramid).
         if useHiZOcclusion {
@@ -386,6 +433,10 @@ public final class ProductionForwardV2Pass {
         pass.colorAttachments[1].loadAction = .clear
         pass.colorAttachments[1].storeAction = .store
         pass.colorAttachments[1].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[2].texture = ssrMaskTexture
+        pass.colorAttachments[2].loadAction = .clear
+        pass.colorAttachments[2].storeAction = .store
+        pass.colorAttachments[2].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         pass.depthAttachment.texture = depthTexture
         pass.depthAttachment.loadAction = .clear
         pass.depthAttachment.storeAction = .store
@@ -428,12 +479,26 @@ public final class ProductionForwardV2Pass {
                                       indexBuffer: indexBuffer, indexBufferOffset: batch.indexBufferOffset,
                                       indirectBuffer: indirectArgsBuffer, indirectBufferOffset: off)
         }
+        if !translucentBatches.isEmpty {
+            enc.setRenderPipelineState(glassPipeline)
+            enc.setDepthStencilState(glassDepthState)
+            for batch in translucentBatches {
+                var baseOffset = batch.batchBaseOffset
+                enc.setVertexBytes(&baseOffset, length: MemoryLayout<UInt32>.stride, index: 4)
+                let off = batch.batchIndex * MemoryLayout<MTLDrawIndexedPrimitivesIndirectArguments>.stride
+                enc.drawIndexedPrimitives(type: .triangle, indexType: batch.indexType,
+                                          indexBuffer: indexBuffer, indexBufferOffset: batch.indexBufferOffset,
+                                          indirectBuffer: indirectArgsBuffer, indirectBufferOffset: off)
+            }
+        }
         enc.endEncoding()
 
         // 3. Rebuild Hi-Z depth pyramid for next frame's occlusion culling.
         if rebuildHiZAfterRender {
             guard hiZPass.encode(depthSource: depthTexture, command: command) else { return false }
         }
+
+        guard resolveToneMap else { return true }
 
         // 4. HDR Bloom -> AgX resolve.
         return toneMapPass.encodeWithBloom(sourceHDR: sceneHDRTexture,
@@ -443,7 +508,8 @@ public final class ProductionForwardV2Pass {
                                            compositedHDR: compositedHDRTexture,
                                            output: output,
                                            bloomSettings: bloomSettings,
-                                           command: command)
+                                           command: command,
+                                           exposureOverride: exposureOverride)
     }
 
     /// Renders all cascades (1...4) into slices of a `depth2d_array` texture with per-cascade

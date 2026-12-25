@@ -39,6 +39,7 @@ public final class ScreenSpaceEffectsPass {
     public let aoTexture: any MTLTexture
     public let ssrTexture: any MTLTexture
     public let outputHDRTexture: any MTLTexture
+    private let fullMaskFallback: any MTLTexture
 
     public var logicalTextureBytes: Int {
         // ao (r16Float=2B) + ssr (rgba16Float=8B) + outputHDR (rgba16Float=8B)
@@ -70,6 +71,16 @@ public final class ScreenSpaceEffectsPass {
         aoTexture = try makeTex(.r16Float, "AEGIS GTAO")
         ssrTexture = try makeTex(.rgba16Float, "AEGIS SSR")
         outputHDRTexture = try makeTex(.rgba16Float, "AEGIS Post-Fog HDR")
+        let fbDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false)
+        fbDesc.storageMode = .shared
+        fbDesc.usage = .shaderRead
+        guard let fb = device.makeTexture(descriptor: fbDesc) else {
+            throw ProductionFramePipeline.Failure.resourceAllocation
+        }
+        var white: [UInt8] = [255]
+        fb.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &white, bytesPerRow: 1)
+        fullMaskFallback = fb
 
         let source = try MetalShaderResources.Source.screenSpaceEffects.load()
         let library = try device.makeLibrary(source: source, options: nil)
@@ -87,6 +98,7 @@ public final class ScreenSpaceEffectsPass {
     public func encode(sceneHDR: any MTLTexture,
                        depthTexture: any MTLTexture,
                        parameters: Parameters,
+                       ssrMaskTexture: (any MTLTexture)? = nil,
                        command: any MTLCommandBuffer) -> Bool {
         guard sceneHDR.width == width, sceneHDR.height == height,
               depthTexture.width == width, depthTexture.height == height,
@@ -112,7 +124,8 @@ public final class ScreenSpaceEffectsPass {
         encoder.setComputePipelineState(ssrPipeline)
         encoder.setTexture(sceneHDR, index: 0)
         encoder.setTexture(depthTexture, index: 1)
-        encoder.setTexture(ssrTexture, index: 2)
+        encoder.setTexture(ssrMaskTexture ?? fullMaskFallback, index: 2)
+        encoder.setTexture(ssrTexture, index: 3)
         dispatch(ssrPipeline)
 
         encoder.setComputePipelineState(compositePipeline)
