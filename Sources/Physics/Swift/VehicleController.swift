@@ -92,6 +92,23 @@ public struct VehicleController: Sendable {
         return next.contacts.count
     }
 
+    /// Applies one fresh driver command only while the expected occupant owns
+    /// this chassis. Use nil input on focus/disconnect loss or an empty seat;
+    /// the existing disconnected policy releases throttle and brakes. A stale
+    /// seat handoff throws before sampling wheels or mutating the world.
+    /// The caller serializes seat transitions and the full simulation tick and
+    /// discards queued commands on every handoff (including same-driver reentry).
+    @discardableResult
+    public mutating func applyOccupantInput(in world: PhysicsWorld, chassis: PhysicsBody,
+                                           expectedDriver: PhysicsCharacter?, seconds: Float,
+                                           input: WheelDrivetrain.Input?, friction: Float,
+                                           lateralResistance: Float) throws -> Int {
+        guard try world.driver(of: chassis) == expectedDriver else { throw PhysicsError.invalidInput }
+        if let _ = input, expectedDriver == nil { throw PhysicsError.invalidInput }
+        return try apply(in: world, chassis: chassis, seconds: seconds, input: input ?? .disconnected,
+                         friction: friction, lateralResistance: lateralResistance)
+    }
+
     public static let maximumBatchCount = Int(AEGIS_PHYSICS_MAX_VEHICLE_BATCH)
 
     public struct Entry: Sendable {
