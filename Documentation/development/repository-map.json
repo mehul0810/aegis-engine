@@ -303,11 +303,6 @@
       "roadmap": "ROADMAP.md#pending-production-work",
       "notes": "The experimental --world-stream-check path is in aegis-benchmark; visible traversal, physical residency, and hitch evidence remain roadmap work."
     },
-    "Documentation/api": {
-      "status": "Implemented elsewhere",
-      "entry": "Documentation/development/starter-sdk-boundary.md",
-      "notes": "Consumer boundaries are documented under development; there is no stable generated API reference."
-    },
     "Documentation/benchmarks": {
       "status": "Implemented elsewhere",
       "entry": "Documentation/development/physical-mac-performance-capture.md",
