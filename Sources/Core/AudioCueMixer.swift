@@ -10,6 +10,7 @@ public struct AudioCueMixer: Sendable {
     /// Normalized mono PCM, at most one second at 48 kHz.
     public struct Clip: Sendable {
         fileprivate let samples: [Float]
+        public var logicalSampleBytes: Int { samples.count * MemoryLayout<Float>.stride }
 
         public init(monoSamples: [Float], sampleRate: Int) throws {
             guard sampleRate == 48_000 else { throw Failure.sampleRate }
