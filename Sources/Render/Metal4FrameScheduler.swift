@@ -15,11 +15,34 @@ fileprivate final class FrameStorage: @unchecked Sendable {
 /// Admission never waits for the GPU. A failed submission retires this scheduler.
 public final class Metal4FrameScheduler {
     public enum Failure: Error { case invalid, busy, retired, unavailable }
-    private let state = OSAllocatedUnfairLock(initialState: (active: 0, failed: false, free: [FrameStorage]()))
+    private let state = OSAllocatedUnfairLock(initialState: (active: 0, failed: false, stopped: false, free: [FrameStorage]()))
+    public struct Status: Sendable, Equatable {
+        public let accepting: Bool
+        public let failed: Bool
+        public let inFlight: Int
+        public let cachedSlots: Int
+        public var isDrained: Bool { !accepting && inFlight == 0 }
+    }
     private let queue: AnyObject
     private let limit: Int
     public var failed: Bool { state.withLock { $0.failed } }
     public var inFlight: Int { state.withLock { $0.active } }
+    public var status: Status {
+        state.withLock {
+            Status(accepting: !$0.failed && !$0.stopped, failed: $0.failed,
+                   inFlight: $0.active, cachedSlots: $0.free.count)
+        }
+    }
+
+    /// Permanently stop new frames and discard idle storage. Active slots
+    /// remain owned by completion callbacks until their submitted work ends.
+    /// Inspect status.isDrained before replacing the scheduler's backend.
+    public func stopAdmission() {
+        state.withLock {
+            $0.stopped = true
+            $0.free.removeAll()
+        }
+    }
 
     @available(macOS 26.0, *)
     public init(device: any MTLDevice, maximumFrames: Int = 2) throws {
@@ -35,7 +58,7 @@ public final class Metal4FrameScheduler {
         guard let queue = queue as? any MTL4CommandQueue else { throw Failure.unavailable }
         let limit = limit
         let slot = try state.withLock {
-            guard !$0.failed else { throw Failure.retired }
+            guard !$0.failed && !$0.stopped else { throw Failure.retired }
             guard $0.active < limit else { throw Failure.busy }
             $0.active += 1
             return $0.free.popLast() ?? FrameStorage()
@@ -46,7 +69,7 @@ public final class Metal4FrameScheduler {
         }) { success in
             state.withLock {
                 $0.active -= 1
-                if success && !$0.failed { $0.free.append(slot) }
+                if success && !$0.failed && !$0.stopped { $0.free.append(slot) }
             }
         }
     }

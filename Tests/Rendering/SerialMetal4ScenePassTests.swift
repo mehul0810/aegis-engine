@@ -3,6 +3,29 @@ import Metal
 import XCTest
 
 final class SerialMetal4ScenePassTests: XCTestCase {
+    func testSchedulerStopAdmissionDrainsWithoutRecyclingActiveSlots() throws {
+        guard #available(macOS 26.0, *), let device = MTLCreateSystemDefaultDevice(),
+              device.supportsFamily(.metal4) else { throw XCTSkip("Metal 4 unavailable") }
+        let scheduler = try Metal4FrameScheduler(device: device)
+        var idle: Metal4Frame? = try scheduler.begin()
+        XCTAssertNotNil(idle)
+        idle = nil
+        XCTAssertEqual(scheduler.status.cachedSlots, 1)
+        var active: Metal4Frame? = try scheduler.begin()
+        XCTAssertNotNil(active)
+        scheduler.stopAdmission()
+        XCTAssertFalse(scheduler.status.accepting)
+        XCTAssertFalse(scheduler.status.failed)
+        XCTAssertFalse(scheduler.status.isDrained)
+        XCTAssertEqual(scheduler.status.inFlight, 1)
+        XCTAssertThrowsError(try scheduler.begin())
+        active = nil
+        XCTAssertTrue(scheduler.status.isDrained)
+        XCTAssertEqual(scheduler.status.cachedSlots, 0)
+        scheduler.stopAdmission()
+        XCTAssertTrue(scheduler.status.isDrained)
+    }
+
     func testVertexBindingsAndIndexedDepthReadback() throws {
         guard #available(macOS 26.0, *), let device = MTLCreateSystemDefaultDevice(),
               device.supportsFamily(.metal4) else { throw XCTSkip("Metal 4 unavailable") }
