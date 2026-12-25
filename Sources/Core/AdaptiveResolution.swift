@@ -24,6 +24,7 @@ public struct AdaptiveResolution: Sendable {
     private var entered: Double?
     private var transitions = 0
     private var suspendedLevel: Int?
+    private var automaticRetryAfter: Double?
     public let minimumScale: MinimumScale
     public let budgetMilliseconds: Double
     private var output = SIMD2<Int>(repeating: 0)
@@ -56,8 +57,18 @@ public struct AdaptiveResolution: Sendable {
     package mutating func deferReplacement(
         uptime: Double = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
     ) {
-        guard case .reconstructed4K = profile, let entered, uptime.isFinite, uptime >= entered else { return }
-        self.entered = uptime
+        guard uptime.isFinite, uptime >= 0 else { return }
+        switch profile {
+        case .reconstructed4K:
+            guard let entered, uptime >= entered else { return }
+            self.entered = uptime
+        case .automatic:
+            // Keep the last admitted extent; avoid reallocation every
+            // few over-budget frames when a replacement cannot fit.
+            let retry = uptime + Self.minimumDwellSeconds
+            guard retry.isFinite, retry > uptime else { return }
+            automaticRetryAfter = max(automaticRetryAfter ?? retry, retry)
+        }
         fast = 0
         slow = 0
     }
@@ -65,6 +76,7 @@ public struct AdaptiveResolution: Sendable {
     /// Discard the failed scaler and hold native until resize or explicit reset.
     public mutating func rejectScaler() {
         suspendedLevel = nil
+        automaticRetryAfter = nil
         rejected = true
         level = 0
         slow = 0
@@ -75,6 +87,7 @@ public struct AdaptiveResolution: Sendable {
         entered = nil
         transitions = 0
         suspendedLevel = nil
+        automaticRetryAfter = nil
         output = .zero
         rejected = false
         level = 0
@@ -115,9 +128,15 @@ public struct AdaptiveResolution: Sendable {
         let higher = intermediate ? max(0, level - 1) : 0
         let ratio = Double(Self.quarters[level]) / Double(Self.quarters[higher])
         let lowest = minimumScale == .half ? 2 : 1
+        var canSwitch = true
+        if let retryAfter = automaticRetryAfter {
+            let now = uptime()
+            canSwitch = now.isFinite && now >= retryAfter
+            if canSwitch { automaticRetryAfter = nil }
+        }
         update(previousGPUTimeMS, allowIncrease, higher: higher, ratio: ratio,
                lower: intermediate ? min(lowest, level + 1) : (minimumScale == .half ? 2 : 0),
-               canSwitch: true)
+               canSwitch: canSwitch)
         guard level > 0 else { return nil }
         let quarter = Self.quarters[level]
         return SIMD2(width * quarter / 4, height * quarter / 4)

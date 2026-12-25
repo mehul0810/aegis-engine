@@ -153,14 +153,15 @@ public final class AdaptiveSceneResolution {
         var policy = self.policy
         var denied = self.denied
         var available = supported && spatialEnabled
-        var preserveTier = false
         var resetPolicy = true
         if case .reconstructed4K = policy.profile {
             available = available && size == SIMD2(3840, 2160)
             resetPolicy = native.first?.size != size || denied
-            preserveTier = available && !scaled.isEmpty && native.first?.size == size
             if available && scaled.isEmpty && !denied { restart = true }
         }
+        // Both profiles may retain an admitted spatial generation if a
+        // same-output replacement fails. Never reuse invalidated scalers.
+        let preserveTier = available && !invalidateScalers && !scaled.isEmpty && native.first?.size == size
         var elapsed: Double?
         var requested = scaled.first?.size
         if !restart, let last = pending.prefix(retired).last, last.feedback != .stale {
