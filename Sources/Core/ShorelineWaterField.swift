@@ -104,9 +104,12 @@ public struct ShorelineWaterField: Sendable {
     /// explicitly represents valid land, not a missing generation.
     public func sample(surface: WaterSurface, at point: WorldPosition,
                        clock: EnvironmentTransition, elapsedMilliseconds: UInt64) -> Sample? {
+        sample(surface: surface, at: point, frame: clock.frame(elapsedMilliseconds: elapsedMilliseconds))
+    }
+
+    public func sample(surface: WaterSurface, at point: WorldPosition, frame: EnvironmentFrame) -> Sample? {
         guard let local = bed(at: point),
-              let geometry = surface.geometry(at: point, clock: clock,
-                      elapsedMilliseconds: elapsedMilliseconds, current: local.currentXZ) else { return nil }
+              let geometry = surface.geometry(at: point, frame: frame, current: local.currentXZ) else { return nil }
         let depth = local.meanDepth + geometry.verticalOffset
         let wet = geometry.wetSample(meanDepth: local.meanDepth)
         let t = min(1, max(0, depth / foamBandMeters))
