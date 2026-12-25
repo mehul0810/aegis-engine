@@ -3,7 +3,7 @@ import Foundation
 import simd
 
 /// Four raycast wheels in chassis-local metres. The caller serializes the
-/// complete vehicle tick and advances the physics world after applying forces.
+/// complete vehicle tick. Only step advances the physics world.
 public struct VehicleController: Sendable {
     /// Sampled before applying impulses. A supporting ray may carry zero load.
     public struct Contact: Equatable, Sendable {
@@ -115,6 +115,31 @@ public struct VehicleController: Sendable {
     public static func apply(_ entries: inout [Entry], in world: PhysicsWorld, seconds: Float,
                              frictionAtContact: (UInt64, PhysicsRayHit) throws -> Float,
                              lateralResistance: Float) throws -> Int {
+        let batch = try prepareBatch(entries, in: world, seconds: seconds, frictionAtContact: frictionAtContact,
+                                     lateralResistance: lateralResistance)
+        try world.applyImpulseGroups(batch.groups)
+        entries = batch.entries
+        return batch.contacts
+    }
+
+    /// Serialize the entire call and use a pure grip callback as for apply. A refused grant
+    /// consumes no wheel state, impulses or time. Rebuild on simulationFailed. Do not step again.
+    public static func step(_ entries: inout [Entry], in world: PhysicsWorld, seconds: Float,
+                            sharedWorkerLimit: Int, scratchBudgetBytes: Int,
+                            frictionAtContact: (UInt64, PhysicsRayHit) throws -> Float,
+                            lateralResistance: Float) throws -> (contacts: Int, workers: Int) {
+        let batch = try prepareBatch(entries, in: world, seconds: seconds, frictionAtContact: frictionAtContact,
+                                     lateralResistance: lateralResistance)
+        let workers = try world.stepVehicles(seconds: seconds, groups: batch.groups,
+                                             sharedWorkerLimit: sharedWorkerLimit, scratchBudgetBytes: scratchBudgetBytes)
+        entries = batch.entries
+        return (batch.contacts, workers)
+    }
+
+    private static func prepareBatch(_ entries: [Entry], in world: PhysicsWorld, seconds: Float,
+                                     frictionAtContact: (UInt64, PhysicsRayHit) throws -> Float,
+                                     lateralResistance: Float) throws
+        -> (entries: [Entry], groups: [PhysicsWorld.ImpulseGroup], contacts: Int) {
         guard !entries.isEmpty, entries.count <= maximumBatchCount,
               Set(entries.map(\.id)).count == entries.count,
               Set(entries.map(\.chassis)).count == entries.count else { throw PhysicsError.invalidInput }
@@ -129,9 +154,7 @@ public struct VehicleController: Sendable {
             staged[index].controller.wheels = next.wheels
             groups.append((entry.chassis, next.contacts))
         }
-        try world.applyImpulseGroups(groups)
-        entries = staged
-        return groups.reduce(0) { $0 + $1.contacts.count }
+        return (staged, groups, groups.reduce(0) { $0 + $1.contacts.count })
     }
 
     private func prepare(in world: PhysicsWorld, chassis: PhysicsBody, seconds: Float,
