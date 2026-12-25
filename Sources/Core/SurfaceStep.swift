@@ -1,13 +1,14 @@
 /// Per-actor confirmed support contacts. The game owns surface classification,
 /// impact recordings or synthesis and the monotonically increasing event IDs.
 public struct SurfaceStep: Sendable {
-    public enum Material: Sendable { case stone, timber, shallowWater }
-    public enum Footwear: Sendable { case soft, hard }
-    public enum Action: Sendable { case walk, run, slide, land }
+    public enum Material: Hashable, Sendable { case stone, timber, shallowWater }
+    public enum Footwear: Hashable, Sendable { case soft, hard }
+    public enum Action: Hashable, Sendable { case walk, run, slide, land }
     public struct Cue: Sendable, Equatable {
         public let id: UInt64
         public let center: SIMD2<Float>
         public let material: Material
+        public let footwear: Footwear
         public let action: Action
         public let wetness: Float
         public let gain: Float
@@ -45,7 +46,7 @@ public struct SurfaceStep: Sendable {
         let variant = Int(seed & 3)
         let pitch: Float = (footwear == .soft ? 0.87 : 1.06) + Float(variant) * 0.025
         let gain: Float = force * (footwear == .soft ? 0.66 : 0.9)
-        return Cue(id: id, center: center, material: surface, action: action, wetness: film,
+        return Cue(id: id, center: center, material: surface, footwear: footwear, action: action, wetness: film,
                    gain: gain, pitch: pitch, variant: variant, rustle: optionalVoice ? force * 0.09 : 0)
     }
 }
