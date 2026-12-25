@@ -50,6 +50,10 @@ package final class SkinDeformationPass {
             else { throw Rejection.invalidPose }
         }
         let vertexCount = skin.mesh.vertices.count
+        guard let grid = SerialComputeGrid(queue: queue, width: vertexCount, height: 1) else {
+            throw Rejection.invalidBudget
+        }
+        self.grid = grid
         let vertexBytes = vertexCount * MemoryLayout<Vertex>.stride
         let tangentBytes = vertexCount * MemoryLayout<SIMD4<Float>>.stride
         let jointBytes = vertexCount * MemoryLayout<SIMD4<UInt16>>.stride
@@ -109,10 +113,6 @@ package final class SkinDeformationPass {
             return Slot(palette: palette, output: Output(vertices: vertices, tangents: tangents))
         }
         self.skin = skin
-        guard let grid = SerialComputeGrid(queue: queue, width: vertexCount, height: 1) else {
-            throw Rejection.invalidBudget
-        }
-        self.grid = grid
 
         // The pass can die before a retained-reference command or a borrowed
         // output. Keep the whole ring charged until the last buffer dies.
@@ -147,19 +147,30 @@ package final class SkinDeformationPass {
             throw Rejection.slotBusy
         }
         guard let palette = deformation.palette(skin: skin, pose: pose) else { throw Rejection.invalidPose }
-        guard let encoder = command.makeComputeCommandEncoder() else { throw RenderError.resources }
         let buffers = slots[slot]
-        palette.withUnsafeBytes { bytes in
-            if let base = bytes.baseAddress { buffers.palette.contents().copyMemory(from: base, byteCount: bytes.count) }
-        }
-        encoder.setComputePipelineState(pipeline)
-        for (index, buffer) in [positions, tangents, joints, weights, buffers.palette,
-                                buffers.output.vertices, buffers.output.tangents].enumerated() {
-            encoder.setBuffer(buffer, offset: 0, index: index)
-        }
         let count = skin.mesh.vertices.count
-        grid.dispatch(encoder, group: MTLSize(width: min(count, pipeline.threadExecutionWidth), height: 1, depth: 1))
-        encoder.endEncoding()
+        let vertexBytes = count * MemoryLayout<Vertex>.stride
+        let tangentBytes = count * MemoryLayout<SIMD4<Float>>.stride
+        let jointBytes = count * MemoryLayout<SIMD4<UInt16>>.stride
+        let paletteBytes = palette.count * MemoryLayout<simd_float4x4>.stride
+        let bindings: [SerialComputeGrid.BufferBinding] = [
+            .init(positions, index: 0, minimumBytes: vertexBytes, access: .read),
+            .init(tangents, index: 1, minimumBytes: tangentBytes, access: .read),
+            .init(joints, index: 2, minimumBytes: jointBytes, access: .read),
+            .init(weights, index: 3, minimumBytes: tangentBytes, access: .read),
+            .init(buffers.palette, index: 4, minimumBytes: paletteBytes, access: .read),
+            .init(buffers.output.vertices, index: 5, minimumBytes: vertexBytes, access: .write),
+            .init(buffers.output.tangents, index: 6, minimumBytes: tangentBytes, access: .write)
+        ]
+        let width = min(count, pipeline.threadExecutionWidth, pipeline.maxTotalThreadsPerThreadgroup)
+        guard grid.encodePrepared(command: command, pipeline: pipeline,
+            group: MTLSize(width: width, height: 1, depth: 1), buffers: bindings, prepare: {
+                palette.withUnsafeBytes { bytes in
+                    if let base = bytes.baseAddress {
+                        buffers.palette.contents().copyMemory(from: base, byteCount: bytes.count)
+                    }
+                }
+            }) != nil else { throw RenderError.resources }
         slots[slot].command = command
         return buffers.output
     }

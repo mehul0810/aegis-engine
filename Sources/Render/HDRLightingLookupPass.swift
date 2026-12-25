@@ -1,30 +1,6 @@
 import Metal
 import simd
 
-/// Serial compute admission shared by the lookup and skinning passes.
-/// Bindings stay typed and private to each pass. The caller must either commit
-/// the retaining command on the original queue or abandon it before submission.
-/// Only completion or error retires submitted work. Never cancel a live slot.
-package struct SerialComputeGrid {
-    private let queue: any MTLCommandQueue
-    private let extent: MTLSize
-
-    package init?(queue: any MTLCommandQueue, width: Int, height: Int) {
-        guard (1...4096).contains(width), (1...2048).contains(height),
-              width * height <= 1_048_576 else { return nil }
-        self.queue = queue
-        extent = MTLSize(width: width, height: height, depth: 1)
-    }
-
-    package func accepts(_ command: any MTLCommandBuffer) -> Bool {
-        command.commandQueue === queue && command.retainedReferences && command.status == .notEnqueued
-    }
-
-    func dispatch(_ encoder: any MTLComputeCommandEncoder, group: MTLSize) {
-        encoder.dispatchThreads(extent, threadsPerThreadgroup: group)
-    }
-}
-
 /// Updates one linear HDR lighting lookup from a caller-authored Metal kernel.
 /// A retaining command on the supplied queue owns both the update and its reads.
 public final class HDRLightingLookupPass {
@@ -81,15 +57,12 @@ public final class HDRLightingLookupPass {
     /// the update. Multiple commands may be in flight on the same queue. The
     /// lookup is reused at every update and does not retain prior contents.
     public func encode(parameters: SIMD4<Float>, command: any MTLCommandBuffer) -> (any MTLTexture)? {
-        guard grid.accepts(command), (0..<4).allSatisfy({ parameters[$0].isFinite }),
-              let encoder = command.makeComputeCommandEncoder() else { return nil }
-        var uniforms = parameters
-        encoder.label = "AEGIS HDR lighting lookup"
-        encoder.setComputePipelineState(pipeline)
-        encoder.setTexture(texture, index: 0)
-        encoder.setBytes(&uniforms, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-        grid.dispatch(encoder, group: group)
-        encoder.endEncoding()
+        guard (0..<4).allSatisfy({ parameters[$0].isFinite }) else { return nil }
+        let constants = withUnsafeBytes(of: parameters) { Array($0) }
+        guard grid.encode(command: command, pipeline: pipeline, group: group,
+            textures: [.init(texture, index: 0, width: width, height: height,
+                             format: .rgba16Float, access: .write)],
+            constants: [.init(index: 0, bytes: constants)], label: "AEGIS HDR lighting lookup") != nil else { return nil }
         return texture
     }
 }
