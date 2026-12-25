@@ -4,18 +4,20 @@ import XCTest
 
 /// Opt-in synthetic workload. It is not a substitute for a game route or frame timings.
 final class PhysicsSoakTests: XCTestCase {
-    private struct Run {
+    private struct Run: Sendable {
+        let interval: Range<UInt64>
+        let contacts: [Int]
         let positions: [SIMD3<Float>]
         let feet: SIMD3<Float>
         let timings: [Double]
         let peak: Int
     }
 
-    private func replay(steps: Int) throws -> Run {
+    private static func replay(steps: Int, observing supplied: PhysicsWorld? = nil) throws -> Run {
         // Sixteen stacks of four bodies share the same floor.
         let extended = steps > 600
-        let world = try PhysicsWorld(maxBodies: extended ? 69 : 65)
-        _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20], motion: .stationary)
+        let world = try supplied ?? PhysicsWorld(maxBodies: extended ? 69 : 65)
+        let floor = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20], motion: .stationary)
         if extended {
             // Repeated impacts can roll spheres off the finite floor. Keep
             // them in the workload for the full extended measurement.
@@ -41,9 +43,13 @@ final class PhysicsSoakTests: XCTestCase {
         }
         let character = try world.createCapsuleCharacter(feet: [2, 0.02, 2], radius: 0.35,
                                                          cylinderHalfHeight: 0.55, stepHeight: 0.3)
+        let owners = Set(bodies + [floor])
+        var counts = [Int]()
+        if supplied != nil { try world.enableContactEvents(capacity: 4096) }
         var timings: [Double] = []
         timings.reserveCapacity(steps - 120)
         XCTAssertEqual(world.peakScratchBytes, 0)
+        let begin = DispatchTime.now().uptimeNanoseconds
         for tick in 0..<steps {
             // Keep the stacks active throughout the measurement window.
             if tick.isMultiple(of: 60) {
@@ -57,7 +63,17 @@ final class PhysicsSoakTests: XCTestCase {
             if tick >= 120 {
                 timings.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
             }
+            if supplied != nil {
+                let batch = try world.drainContactEvents()
+                XCTAssertEqual(batch.discardedCount, 0)
+                XCTAssertTrue(batch.events.allSatisfy {
+                    $0.step == UInt64(tick + 1) && $0.first != $0.second &&
+                    owners.contains($0.first) && owners.contains($0.second)
+                }, "Foreign or mistimed contact at tick \(tick + 1)")
+                counts.append(batch.events.count)
+            }
         }
+        let end = DispatchTime.now().uptimeNanoseconds
         let state = try world.characterState(of: character)
         XCTAssertEqual(state.groundState, .onGround)
         XCTAssertGreaterThan(state.transform.position.x, 2.7)
@@ -68,7 +84,44 @@ final class PhysicsSoakTests: XCTestCase {
         }
         XCTAssertGreaterThan(world.peakScratchBytes, 0)
         XCTAssertLessThanOrEqual(world.peakScratchBytes, PhysicsWorld.scratchAllocatorCapacityBytesPerWorld)
-        return Run(positions: positions, feet: state.transform.position, timings: timings, peak: world.peakScratchBytes)
+        return Run(interval: begin..<end, contacts: counts, positions: positions, feet: state.transform.position, timings: timings, peak: world.peakScratchBytes)
+    }
+
+    private static func pair(budget: PhysicsScratchBudget) async throws -> (Run, Run) {
+        let first = try PhysicsWorld(maxBodies: 65, scheduling: .serial, scratchBudget: budget)
+        let second = try PhysicsWorld(maxBodies: 65, scheduling: .serial, scratchBudget: budget)
+        XCTAssertEqual(budget.reservedBytes, budget.limitBytes)
+        XCTAssertThrowsError(try PhysicsWorld(maxBodies: 65, scheduling: .serial, scratchBudget: budget)) {
+            XCTAssertEqual($0 as? PhysicsError, .capacityReached)
+        }
+        async let left = replay(steps: 600, observing: first)
+        async let right = replay(steps: 600, observing: second)
+        return try await (left, right)
+    }
+
+    @MainActor
+    func testConcurrentDenseContactsReleaseAndRestart() async throws {
+        guard ProcessInfo.processInfo.environment["AEGIS_TEST_PHYSICS_SOAK"] == "1" else {
+            throw XCTSkip("Set AEGIS_TEST_PHYSICS_SOAK=1 for concurrent dense contact replay.")
+        }
+        let budget = try PhysicsScratchBudget(limitBytes: 2 * PhysicsWorld.scratchAllocatorCapacityBytesPerWorld)
+        let reference = try Self.replay(steps: 600, observing: PhysicsWorld(maxBodies: 65))
+        XCTAssertGreaterThan(reference.contacts.reduce(0, +), 0)
+        for wave in 1...2 {
+            let (a, b) = try await Self.pair(budget: budget)
+            XCTAssertTrue(a.interval.overlaps(b.interval))
+            XCTAssertEqual(budget.snapshot.rejectedAdmissions, UInt64(wave))
+            XCTAssertEqual(budget.reservedBytes, 0)
+            for run in [a, b] {
+                XCTAssertEqual(run.contacts, reference.contacts)
+                XCTAssertEqual(run.positions.count, reference.positions.count)
+                for (actual, expected) in zip(run.positions + [run.feet], reference.positions + [reference.feet]) {
+                    for axis in 0..<3 { XCTAssertEqual(actual[axis], expected[axis], accuracy: 0.0001) }
+                }
+            }
+            print("Concurrent contact wave \(wave): events per world=\(a.contacts.reduce(0, +)), " +
+                  "peak reserved=\(budget.snapshot.peakReservedBytes), remaining=\(budget.reservedBytes)")
+        }
     }
 
     func testDenseContactsControllerAndWorldRecreation() throws {
@@ -77,9 +130,9 @@ final class PhysicsSoakTests: XCTestCase {
         }
         // Three minutes of simulated time per world in the extended profile.
         let steps = ProcessInfo.processInfo.environment["AEGIS_TEST_PHYSICS_LONG"] == "1" ? 10_800 : 600
-        let reference = try replay(steps: steps)
+        let reference = try Self.replay(steps: steps)
         for _ in 0..<2 {
-            let next = try replay(steps: steps)
+            let next = try Self.replay(steps: steps)
             for (a, b) in zip(reference.positions, next.positions) {
                 XCTAssertEqual(a.x, b.x, accuracy: 0.0001)
                 XCTAssertEqual(a.y, b.y, accuracy: 0.0001)
