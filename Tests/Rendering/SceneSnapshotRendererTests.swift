@@ -1080,6 +1080,39 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertGreaterThan(try blue(-1.3), try blue(-5.2))
     }
 
+    func testOptInSeparatedShellLayersSplitInstancesAndRejectOverlapBeforeDrawing() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        func budget(_ draws: Int) -> SceneSnapshotRendererBudget {
+            SceneSnapshotRendererBudget(maximumMeshes: 3, maximumInstances: 4,
+                maximumResourceBytes: 1_048_576, maximumTextures: 2, maximumDrawCalls: draws,
+                maximumRainStreaks: 0, allowsGlazing: true, maximumGlazingShells: 2)!
+        }
+        var shell = SceneRenderMesh(identifier: identifier(1), mesh: makeQuad(color: .zero))
+        shell.surface = .glazing(absorption: 0.32)
+        let back = SceneRenderMesh(identifier: identifier(2),
+                                  mesh: makeQuad(color: .zero, emissiveFactor: [0.8,0.2,0.1]))
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                meshes: [shell, back], budget: budget(4))
+        let first = makeInstance(5, mesh: 1, x: 0, mask: .max, z: -3)
+        let second = makeInstance(6, mesh: 1, x: 0, mask: .max, z: -7)
+        let wall = makeInstance(7, mesh: 2, x: 0, mask: .max, z: -10)
+        func output(_ inputs: [SceneRenderInstance], _ owner: SceneSnapshotRenderer? = nil) throws
+            -> (pixels: [UInt8], statistics: SceneSnapshotRenderStatistics) {
+            try render(owner ?? renderer, snapshot: makeSnapshot(views: [makeView(9)], instances: inputs),
+                       view: identifier(9), layerMask: .max, device: device, size: 32)
+        }
+        let one = try output([first,wall])
+        let two = try output([second,wall,first])
+        XCTAssertEqual(two.statistics.drawCalls, 3)
+        XCTAssertEqual(two.pixels, try output([first, second, wall]).pixels)
+        XCTAssertLessThan(two.pixels[(16*32+16)*4+2], one.pixels[(16*32+16)*4+2])
+        XCTAssertThrowsError(try output([first,makeInstance(8, mesh: 1, x: 0, mask: .max, z: -4),wall]))
+        let capped = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                               meshes: [shell,back], budget: budget(2))
+        XCTAssertThrowsError(try output([first,second,wall], capped))
+        XCTAssertEqual(try output([first,second,wall]).pixels, two.pixels)
+    }
+
     func testAlbedoOnlyAndMappedMaterialsUseTheSameMipPolicyAndBudgetedChain() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for material mip-policy readback.")
