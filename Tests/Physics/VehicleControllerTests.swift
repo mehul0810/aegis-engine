@@ -133,6 +133,34 @@ final class VehicleControllerTests: XCTestCase {
         XCTAssertEqual(leftDry.yaw, -rightDry.yaw, accuracy: 0.0001)
     }
 
+    func testVehicleStepRefusesBeforeImpulseAndRetriesExactlyOnce() throws {
+        let (world, body, car) = try fixture()
+        let (control, reference, expected) = try fixture()
+        let grant = PhysicsWorld.rigidStepScratchBoundBytes
+        var cars = [VehicleController.Entry(id: 1, chassis: body, controller: car, input: .init(throttle: 1))]
+        let before = try world.bodyMotion(of: body)
+        func tick(_ limit: Int, _ bytes: Int) throws -> (contacts: Int, workers: Int) {
+            try VehicleController.step(&cars, in: world, seconds: 1.0 / 60, sharedWorkerLimit: limit,
+                                       scratchBudgetBytes: bytes, frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000)
+        }
+        for (limit, bytes, error) in [(0, grant - 1, PhysicsError.capacityReached), (-1, grant, .invalidInput)] {
+            XCTAssertThrowsError(try tick(limit, bytes)) { XCTAssertEqual($0 as? PhysicsError, error) }
+            XCTAssertEqual(try world.bodyMotion(of: body), before)
+            XCTAssertEqual(cars[0].controller.wheels.map(\.localPose), car.wheels.map(\.localPose))
+            XCTAssertTrue(cars[0].controller.wheels.allSatisfy { $0.contact == nil && $0.drivetrain.angularVelocity == 0 })
+        }
+        var baseline = expected
+        let hits = try baseline.apply(in: control, chassis: reference, seconds: 1.0 / 60, input: .init(throttle: 1),
+                                      friction: 1, lateralResistance: 2_000)
+        try control.step(seconds: 1.0 / 60)
+        let result = try tick(0, grant)
+        XCTAssertEqual(result.workers, 0)
+        XCTAssertEqual(result.contacts, hits)
+        XCTAssertEqual(hits, 4)
+        XCTAssertEqual(try world.bodyMotion(of: body), try control.bodyMotion(of: reference))
+        XCTAssertEqual(cars[0].controller.wheels.map(\.localPose), baseline.wheels.map(\.localPose))
+    }
+
     func testVehicleBatchRejectsLastContactAndPreservesCallerOrderOnRetry() throws {
         let (world, first, template) = try fixture(capacity: 3)
         let second = try world.createBox(position: [4, 0.8, 0], halfExtent: [0.8, 0.2, 1.2],

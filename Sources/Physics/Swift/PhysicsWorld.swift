@@ -757,11 +757,26 @@ public final class PhysicsWorld: @unchecked Sendable {
     }
 
     func applyImpulseGroups(_ batches: [ImpulseGroup]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try applyImpulseGroupsLocked(batches)
+    }
+
+    func stepVehicles(seconds: Float, groups: [ImpulseGroup], sharedWorkerLimit: Int,
+                      scratchBudgetBytes: Int) throws -> Int {
+        let limit = try admittedWorkerLimit(sharedWorkerLimit)
+        lock.lock()
+        defer { lock.unlock() }
+        try admitRigidLocked(seconds: seconds, scratchBudgetBytes: scratchBudgetBytes)
+        try applyImpulseGroupsLocked(groups)
+        try advanceRigidLocked(seconds: seconds, workerLimit: limit)
+        return selectedWorkers
+    }
+
+    private func applyImpulseGroupsLocked(_ batches: [ImpulseGroup]) throws {
         guard !batches.isEmpty, batches.count <= Int(AEGIS_PHYSICS_MAX_VEHICLE_BATCH) else {
             throw PhysicsError.invalidInput
         }
-        lock.lock()
-        defer { lock.unlock() }
         var groups = [AegisPhysicsImpulseGroup]()
         var impulses = [AegisPhysicsVector]()
         var points = [AegisPhysicsVector]()
@@ -979,17 +994,21 @@ public final class PhysicsWorld: @unchecked Sendable {
                       scratchBudgetBytes: Int = PhysicsWorld.rigidStepScratchBoundBytes) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
+        try admitRigidLocked(seconds: seconds, scratchBudgetBytes: scratchBudgetBytes)
+        if let (body, value) = impulse {
+            try applyImpulseLocked(value, to: body)
+        }
+        try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
+        return selectedWorkers
+    }
+
+    private func admitRigidLocked(seconds: Float, scratchBudgetBytes: Int) throws {
         guard !failed else { throw PhysicsError.simulationFailed }
         guard seconds.isFinite, seconds > 0, seconds <= 0.05, scratchBudgetBytes >= 0 else {
             throw PhysicsError.invalidInput
         }
         guard scratchBudgetBytes >= Self.rigidStepScratchBoundBytes else { throw PhysicsError.capacityReached }
         try admitSolver()
-        if let (body, value) = impulse {
-            try applyImpulseLocked(value, to: body)
-        }
-        try advanceRigidLocked(seconds: seconds, workerLimit: workerLimit)
-        return selectedWorkers
     }
 
     private func advanceRigidLocked(seconds: Float, workerLimit: Int) throws {

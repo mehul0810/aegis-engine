@@ -157,8 +157,9 @@ extension InteractionSimulation {
                 let start = DispatchTime.now().uptimeNanoseconds
                 var hits = 0
                 if batched {
-                    hits = try VehicleController.apply(&cars, in: world, seconds: 1.0 / 60,
-                        frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000)
+                    hits = try VehicleController.step(&cars, in: world, seconds: 1.0 / 60,
+                        sharedWorkerLimit: .max, scratchBudgetBytes: PhysicsWorld.rigidStepScratchBoundBytes,
+                        frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000).contacts
                 } else {
                     for i in cars.indices {
                         let car = cars[i]
@@ -167,8 +168,8 @@ extension InteractionSimulation {
                             input: car.input, friction: 1, lateralResistance: 2_000)
                         cars[i] = .init(id: car.id, chassis: car.chassis, controller: controller, input: car.input)
                     }
+                    try world.step(seconds: 1.0 / 60)
                 }
-                try world.step(seconds: 1.0 / 60)
                 elapsed.append(DispatchTime.now().uptimeNanoseconds - start)
                 try trial?.record(world, tick: elapsed.count, elapsed: elapsed[elapsed.count - 1])
                 guard hits == cars.count * 4 else { throw Failure.verificationFailed }
