@@ -101,6 +101,12 @@ at the run root, alongside the exact hardware report, settings and route.
 Keep the originals. Run the frame-ledger producer on this event stream into
 a new `frame-ledger` directory there.
 
+For recorder build `streamed-sector-native-sdr-readback-v2`, also copy
+`capture/route-start.json` to the run root. Use its `capturedAtUTC` in
+`run-input.json`. Preparation and subsequent reporting check this UTC instant
+and the sidecar's event digest against the manifest and v1 producer ledger.
+This binds the declared start to that recording without attesting the wall clock.
+
 Use the same `run-input.json` fields listed below. Supply the actual route
 start in UTC, physical model and verified source cleanliness. Never infer
 these from file dates or a successful process exit. Stop writers first.

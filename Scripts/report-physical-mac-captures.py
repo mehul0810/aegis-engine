@@ -1177,6 +1177,17 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
     if current_device and (frame_ledger is None or frame_ledger["schemaVersion"] != SCHEMA_VERSION
                            or frame_ledger["evidence"]["evidenceScope"] != "physical"):
         raise BundleError("current_device requires a physical v1 frame ledger")
+    if build_id == "streamed-sector-native-sdr-readback-v2":
+        if not current_device:
+            raise BundleError("streamed replay requires current_device evidence")
+        start = _read_json(_safe_file(run_root, "route-start.json", "route-start.json", 1024))
+        _require_keys(start, {"schemaVersion", "inputSha256", "capturedAtUTC"}, "route-start.json")
+        if _required_int(start["schemaVersion"], "route-start.json schemaVersion", 1) != 1:
+            raise BundleError("unsupported route-start.json schemaVersion")
+        if start["inputSha256"] != frame_ledger["evidence"]["inputSha256"]:
+            raise BundleError("route-start.json does not match the frame ledger input")
+        if _parse_route_start_utc(start["capturedAtUTC"], "route-start.json capturedAtUTC") != _parse_route_start_utc(captured_at):
+            raise BundleError("capturedAtUTC does not match route-start.json")
     adaptive_capture = frame_ledger is not None and frame_ledger["schemaVersion"] == ADAPTIVE_SCHEMA_VERSION
     if preparing:
         if prepare_current_device:

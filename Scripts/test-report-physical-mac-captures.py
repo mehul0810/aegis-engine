@@ -672,6 +672,7 @@ def make_fixed_input(parent: Path, *, split_surface: bool = False) -> Path:
     root = make_bundle(parent) / "run-01"
     manifest = json.loads((root / "run.json").read_bytes())
     manifest["hostProfile"] = "current_device"
+    manifest["source"]["buildId"] = "streamed-sector-native-sdr-readback-v2"
     manifest["machine"]["modelIdentifier"] = "MacBookPro18,2"
     manifest["frameLedgerPath"] = "frame-ledger"
     dimensions = {"internalWidth": 32, "internalHeight": 24, "outputWidth": 32, "outputHeight": 24}
@@ -723,6 +724,8 @@ def make_fixed_input(parent: Path, *, split_surface: bool = False) -> Path:
                "frames": [{"frameId": 1+60*i, "routeFrameIdSha256": hashlib.sha256(
                    f"route-{3601+60*i}".encode()).hexdigest()} for i in range(180)]}
     (root / "resource-binding.json").write_text(json.dumps(binding))
+    (root / "route-start.json").write_text(json.dumps({
+        "schemaVersion": 1, "inputSha256": binding["inputSha256"], "capturedAtUTC": manifest["capturedAtUTC"]}))
     return root
 
 
@@ -1515,6 +1518,10 @@ class PhysicalMacReportTests(unittest.TestCase):
                 ("run-input.json", lambda b: json.dumps(dict(json.loads(b), pixelEvidence={})).encode(), "unknown"),
                 ("run-input.json", lambda b: b.replace(b'"dirtyTree": false', b'"dirtyTree": true'), "dirtyTree"),
                 ("capture-events.jsonl", lambda b: b + b"\n", "frame ledger input"),
+                ("route-start.json", lambda b: None, "route-start"),
+                ("route-start.json", lambda b: json.dumps(dict(json.loads(b), schemaVersion=True)).encode(), "route-start"),
+                ("route-start.json", lambda b: json.dumps(dict(json.loads(b), inputSha256="a"*64)).encode(), "route-start"),
+                ("route-start.json", lambda b: json.dumps(dict(json.loads(b), capturedAtUTC="2026-12-03T10:00:01Z")).encode(), "route-start"),
                 ("resource-binding.json", lambda b: None, "resource-binding"),
                 ("pixels/visual-samples/fixed-180.output.png", lambda b: _png(32, 24, (9, 9, 9, 255)), "pixel artifact"),
             ):
@@ -1540,6 +1547,10 @@ class PhysicalMacReportTests(unittest.TestCase):
             self.assertEqual(reporter._validate_run(root, root.name)["distinctPresentedFrameCount"], 10800)
             self.assertEqual(prepare().returncode, 2)
             self.assertEqual(dest.read_bytes(), before)
+            run["capturedAtUTC"] = "2026-12-03T10:00:02Z"
+            dest.write_text(json.dumps(run))
+            with self.assertRaisesRegex(reporter.BundleError, "route-start"):
+                reporter._validate_run(root, root.name)
 
     def test_bound_resources_reject_swaps_bad_joins_and_recover(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
