@@ -3,6 +3,7 @@ import AegisMetal
 import AegisPlatform
 import AppKit
 import MetalKit
+import MetalFX
 import simd
 
 /// Interactive native macOS window running Courtyard House on the latest AEGIS
@@ -57,7 +58,7 @@ final class HomeProductionApp: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let container = NSView(frame: rect)
         container.autoresizingMask = [.width, .height]
-        let view = MTKView(frame: rect, device: device)
+        let view = MTKView(frame: container.bounds, device: device)
         view.autoresizingMask = [.width, .height]
         view.colorPixelFormat = .bgra8Unorm_srgb
         view.framebufferOnly = false
@@ -76,7 +77,7 @@ final class HomeProductionApp: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         installKeyboardMonitors()
 
-        let settings: HomeProductionRenderer.Settings = useMetalFX
+        let settings: HomeProductionRenderer.Settings = useMetalFX && MTLFXTemporalScalerDescriptor.supportsDevice(device)
             ? HomeProductionRenderer.Settings(
                 renderWidth: 960, renderHeight: 540, useMetalFX2x: true, useHiZOcclusion: true,
                 enableCSM: true, enableProbeGI: true, enableScreenSpaceEffects: true, shadowResolution: 2048)
@@ -89,7 +90,14 @@ final class HomeProductionApp: NSObject, NSApplicationDelegate, NSWindowDelegate
                 width: settings.outputWidth, height: settings.outputHeight, mipmapped: false)
             desc.usage = [.renderTarget, .shaderRead]
             desc.storageMode = .private
-            self.cachedOutput = device.makeTexture(descriptor: desc)
+            guard let output = device.makeTexture(descriptor: desc) else {
+                throw HomeCheckError.failed("Could not allocate the presentation target")
+            }
+            self.cachedOutput = output
+            // Keep a complete fixed-resolution drawable. The layer scales it to the view.
+            view.autoResizeDrawable = false
+            view.drawableSize = CGSize(width: output.width, height: output.height)
+            view.layer?.contentsGravity = .resize
             audio.startIfAvailable()
             audio.reset(walk: scene.walk)
             pendingEvents.append(.focus(true))
@@ -181,7 +189,7 @@ final class HomeProductionApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         pendingEvents.removeAll(keepingCapacity: true)
         try? scene.walk.update(events, time: elapsed)
 
-        let aspect = Float(max(drawable.texture.width, 1)) / Float(max(drawable.texture.height, 1))
+        let aspect = Float(max(view.bounds.width, 1) / max(view.bounds.height, 1))
         if let snap = scene.snapshot(aspect, frameID), let v = snap.views.first {
             let pos = SIMD3<Float>(v.currentCameraPose.position.meters)
             let fwd = simd_quatf(vector: v.currentCameraPose.orientation.xyzw).act(SIMD3<Float>(0, 0, -1))
@@ -193,13 +201,7 @@ final class HomeProductionApp: NSObject, NSApplicationDelegate, NSWindowDelegate
             home: scene, output: target, aspect: aspect, frameID: frameID, snapWeatherToMode: false, dt: dt) {
             if let cmd = renderer.queue.makeCommandBuffer(),
                let blit = cmd.makeBlitCommandEncoder() {
-                let copyW = min(target.width, drawable.texture.width)
-                let copyH = min(target.height, drawable.texture.height)
-                blit.copy(from: target, sourceSlice: 0, sourceLevel: 0,
-                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                          sourceSize: MTLSize(width: copyW, height: copyH, depth: 1),
-                          to: drawable.texture, destinationSlice: 0, destinationLevel: 0,
-                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+                blit.copy(from: target, to: drawable.texture)
                 blit.endEncoding()
                 cmd.present(drawable)
                 cmd.commit()

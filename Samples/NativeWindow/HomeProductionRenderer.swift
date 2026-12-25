@@ -154,7 +154,10 @@ final class HomeProductionRenderer {
         self.v2Pass = v2
         self.ssEffectsPass = try ScreenSpaceEffectsPass(
             device: device, width: settings.renderWidth, height: settings.renderHeight)
-        if settings.useMetalFX2x && MTLFXTemporalScalerDescriptor.supportsDevice(device) {
+        if settings.useMetalFX2x {
+            guard MTLFXTemporalScalerDescriptor.supportsDevice(device) else {
+                throw HomeCheckError.failed("MetalFX temporal scaling is unavailable on this device")
+            }
             self.mfxPass = try ProductionTemporalUpscalePass(
                 device: device, inputWidth: settings.renderWidth, inputHeight: settings.renderHeight)
         } else {
@@ -193,20 +196,17 @@ final class HomeProductionRenderer {
         var albedoSlices: [[UInt8]] = []
         var normalSlices: [[UInt8]] = []
         var ormSlices: [[UInt8]] = []
-        var albedoCache: [Int: Int32] = [:]
-        var normalCache: [Int: Int32] = [:]
-        var ormCache: [Int: Int32] = [:]
+        struct SliceKey: Hashable {
+            let width, height: Int
+            let rgba: [UInt8]
+        }
+        var albedoCache: [SliceKey: Int32] = [:]
+        var normalCache: [SliceKey: Int32] = [:]
+        var ormCache: [SliceKey: Int32] = [:]
 
         func cacheSlice(width: Int, height: Int, rgba: [UInt8], targetDim: Int,
-                        cache: inout [Int: Int32], store: inout [[UInt8]]) -> Int32 {
-            var hasher = Hasher()
-            hasher.combine(width)
-            hasher.combine(height)
-            hasher.combine(rgba.count)
-            // Sample strided signature + edges for fast deterministic deduplication.
-            let step = max(1, rgba.count / 128)
-            for i in stride(from: 0, to: rgba.count, by: step) { hasher.combine(rgba[i]) }
-            let key = hasher.finalize()
+                        cache: inout [SliceKey: Int32], store: inout [[UInt8]]) -> Int32 {
+            let key = SliceKey(width: width, height: height, rgba: rgba)
             if let existing = cache[key] { return existing }
             let resampled = Self.resampleRGBA(src: rgba, srcW: width, srcH: height, dstW: targetDim, dstH: targetDim)
             let index = Int32(store.count)
@@ -464,6 +464,7 @@ final class HomeProductionRenderer {
     }
 
     func resetHistory() {
+        frameCounter = 0
         hasValidHistory = false
         previousVP = nil
         lastCameraPos = nil

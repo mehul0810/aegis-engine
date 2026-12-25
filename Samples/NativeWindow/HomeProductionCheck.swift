@@ -67,6 +67,7 @@ extension HomeScene {
 
         var nextFrame: UInt64 = 1
         func capture(enableCSM: Bool = true, enableGI: Bool = true, enableSS: Bool = true) throws -> (Data, HomeProductionRenderer.FrameTelemetry) {
+            renderer.resetHistory()
             let tel = try renderer.renderFrame(
                 home: self, output: outputTex, aspect: Float(outW) / Float(outH),
                 frameID: nextFrame, snapWeatherToMode: true,
@@ -92,6 +93,8 @@ extension HomeScene {
         walk.state.player = [0, 0, 13.8]
         walk.state.pitch = 0.23
         let (garden, _) = try capture()
+        let (repeatGarden, _) = try capture()
+        guard garden == repeatGarden else { throw HomeCheckError.failed("Garden baseline changed after reset") }
         let (gardenNoCSM, _) = try capture(enableCSM: false)
         let (gardenNoGI, _) = try capture(enableGI: false)
         let (gardenNoSS, _) = try capture(enableSS: false)
