@@ -136,6 +136,14 @@ do {
         try await HomeScene().verify(uhd: routeArguments.count == 2)
         exit(EXIT_SUCCESS)
     }
+    if routeArguments == ["--residential-v2-check"] ||
+        routeArguments == ["--residential-v2-check", "--4k"] ||
+        routeArguments == ["--residential-v2-check", "--mfx"] {
+        try await HomeScene().verifyProductionV2(
+            uhd: routeArguments.contains("--4k"),
+            mfx: routeArguments.contains("--mfx"))
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--residential-check", "--local-light-shadows"] ||
         routeArguments == ["--residential-check", "--local-light-shadows", "--4k"] {
         try await HomeScene().verify(uhd: routeArguments.count == 3, measureLocalShadows: true)

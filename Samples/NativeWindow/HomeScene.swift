@@ -39,6 +39,13 @@ final class HomeScene {
     }
     private let blockers, localBlockers: [SceneSunBlocker]
     private let solids: [HomeSolid]
+    var vaultIdentifier: [ID] { vault }
+    var waveIdentifiers: Set<ID> { Set(waves.flatMap { $0 }) }
+    var portraitIdentifiers: Set<ID> { Set(portraits.flatMap { [$0.near, $0.greeting, $0.reference] }) }
+    var indoorGroupIdentifiers: Set<ID> { Set(shell + decor + cockpit) }
+    var outdoorMeshIdentifiers: Set<ID> {
+        Set([planter, palmNear, palmFar, broadleaf, succulent, haworthia] + surroundings + understory + car + front + left + right + waves.flatMap { $0 })
+    }
 
     init() throws {
         var house = HomeBuilder()
@@ -445,18 +452,25 @@ final class HomeScene {
     }
 
     static func run(_ arguments: [String]) throws {
-        guard arguments.isEmpty || arguments == ["--local-light-shadows"] || (arguments.count == 2 && ["--record","--restore"].contains(arguments[0])
-            && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
+        let wantsLegacy = arguments.contains("--legacy-renderer")
+        let wantsNative4K = arguments.contains("--no-mfx")
+        let filtered = arguments.filter { $0 != "--legacy-renderer" && $0 != "--no-mfx" }
+        guard filtered.isEmpty || filtered == ["--local-light-shadows"] || (filtered.count == 2 && ["--record","--restore"].contains(filtered[0])
+            && !filtered[1].isEmpty && !filtered[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
         let scene = try HomeScene()
-        scene.localLightShadows = arguments == ["--local-light-shadows"]
-        let directory = arguments.count == 2 ? arguments.last.map { URL(fileURLWithPath: $0,isDirectory: true) } : nil
-        if let directory, arguments.first == "--restore" {
+        scene.localLightShadows = filtered == ["--local-light-shadows"]
+        let directory = filtered.count == 2 ? filtered.last.map { URL(fileURLWithPath: $0,isDirectory: true) } : nil
+        if let directory, filtered.first == "--restore" {
             try scene.walk.restore(from: CheckpointStore(directory: directory))
         }
-        if let directory, arguments.first == "--record", FileManager.default.fileExists(atPath: directory.path) {
+        if let directory, filtered.first == "--record", FileManager.default.fileExists(atPath: directory.path) {
             throw CheckpointStore.Failure.unavailable
         }
-        if let directory, arguments.first == "--record" { scene.walk.enableRecording(directory) }
+        if let directory, filtered.first == "--record" { scene.walk.enableRecording(directory) }
+        if !wantsLegacy && !scene.localLightShadows {
+            try HomeProductionApp.run(scene: scene, useMetalFX: !wantsNative4K)
+            return
+        }
         let input = NativeSceneInput(), overlay = NativeSceneOverlay()
         if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(meshes: scene.meshes,
             viewIdentifier: SnapshotLabScene.viewID, title: "AEGIS · Courtyard House", workingSet: try Self.limits(),

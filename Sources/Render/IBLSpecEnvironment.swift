@@ -113,4 +113,103 @@ public struct IBLSpecEnvironment: Sendable {
         }
         return SIMD2(scale / Float(samples), bias / Float(samples))
     }
+
+    /// Generates a deterministic 6-face mipmapped `rgba16Float` prefiltered sky specular cubemap
+    /// from zenith/horizon/ground linear radiance plus a directional solar lobe so reflective
+    /// metals, car paint, water, glass, and clearcoats mirror the live sky without external HDRIs.
+    public static func makeSkySpecularCube(
+        device: any MTLDevice,
+        zenith: SIMD3<Float>,
+        horizon: SIMD3<Float>,
+        ground: SIMD3<Float>,
+        sunDirection: SIMD3<Float>,
+        sunColor: SIMD3<Float>,
+        sunIntensity: Float,
+        size: Int = 64,
+        mipLevels: Int = 6
+    ) -> (any MTLTexture)? {
+        guard (16...256).contains(size), size & (size - 1) == 0, (1...8).contains(mipLevels) else { return nil }
+        let levels = min(mipLevels, Int(log2(Double(size))) + 1)
+        let desc = MTLTextureDescriptor.textureCubeDescriptor(pixelFormat: .rgba16Float, size: size, mipmapped: true)
+        desc.mipmapLevelCount = levels
+        desc.storageMode = .shared
+        desc.usage = .shaderRead
+        guard let cube = device.makeTexture(descriptor: desc) else { return nil }
+        cube.label = "AEGIS Prefiltered Sky Specular Cube"
+
+        let sunDir = simd_length_squared(sunDirection) > 1e-6 ? simd_normalize(sunDirection) : SIMD3<Float>(0, 1, 0)
+
+        func faceDir(face: Int, u: Float, v: Float) -> SIMD3<Float> {
+            switch face {
+            case 0: return simd_normalize(SIMD3(1, -v, -u))   // +X
+            case 1: return simd_normalize(SIMD3(-1, -v, u))   // -X
+            case 2: return simd_normalize(SIMD3(u, 1, v))     // +Y
+            case 3: return simd_normalize(SIMD3(u, -1, -v))   // -Y
+            case 4: return simd_normalize(SIMD3(u, -v, 1))    // +Z
+            default: return simd_normalize(SIMD3(-u, -v, -1)) // -Z
+            }
+        }
+
+        func evalSky(_ d: SIMD3<Float>, roughness: Float) -> SIMD3<Float> {
+            let up = d.y
+            var sky: SIMD3<Float>
+            if up >= 0 {
+                let t = pow(min(max(up, 0), 1), 0.55)
+                sky = horizon * (1 - t) + zenith * t
+            } else {
+                let t = pow(min(max(-up, 0), 1), 0.65)
+                sky = horizon * (1 - t) + ground * t
+            }
+            // Broaden solar lobe cleanly with roughness mip level.
+            let cosSun = max(simd_dot(d, sunDir), 0)
+            let exponent = max(2.0, 220.0 * pow(max(1.0 - roughness, 0.04), 3.2))
+            let lobeScale = sunIntensity * (0.04 + 0.55 * pow(max(1.0 - roughness, 0.0), 2.0))
+            sky += sunColor * (pow(cosSun, exponent) * lobeScale)
+            // Soft horizon atmospheric glow when sun is low or moderate.
+            let horizonBand = exp(-abs(up) * (4.0 + 4.0 * (1.0 - roughness)))
+            sky += horizon * (horizonBand * 0.22)
+            return simd_clamp(sky, .zero, SIMD3(repeating: 16.0))
+        }
+
+        for level in 0..<levels {
+            let dim = max(1, size >> level)
+            let roughness = levels > 1 ? Float(level) / Float(levels - 1) : 0
+            var pixels = [Float16](repeating: 0, count: dim * dim * 4)
+            let bytesPerRow = dim * 4 * MemoryLayout<Float16>.stride
+            let bytesPerImage = bytesPerRow * dim
+
+            for face in 0..<6 {
+                for y in 0..<dim {
+                    let v = (Float(y) + 0.5) / Float(dim) * 2 - 1
+                    for x in 0..<dim {
+                        let u = (Float(x) + 0.5) / Float(dim) * 2 - 1
+                        let dir = faceDir(face: face, u: u, v: v)
+                        // Fast 5-tap spherical blur on rougher mips to soften zenith/ground seam.
+                        var col = evalSky(dir, roughness: roughness)
+                        if roughness > 0.15 {
+                            let spread = roughness * 0.45
+                            let refUp = abs(dir.y) > 0.9 ? SIMD3<Float>(1, 0, 0) : SIMD3<Float>(0, 1, 0)
+                            let t1 = simd_normalize(simd_cross(refUp, dir)) * spread
+                            let t2 = simd_normalize(simd_cross(dir, t1)) * spread
+                            col = col * 0.36
+                                + evalSky(simd_normalize(dir + t1), roughness: roughness) * 0.16
+                                + evalSky(simd_normalize(dir - t1), roughness: roughness) * 0.16
+                                + evalSky(simd_normalize(dir + t2), roughness: roughness) * 0.16
+                                + evalSky(simd_normalize(dir - t2), roughness: roughness) * 0.16
+                        }
+                        let i = (y * dim + x) * 4
+                        pixels[i] = Float16(col.x)
+                        pixels[i + 1] = Float16(col.y)
+                        pixels[i + 2] = Float16(col.z)
+                        pixels[i + 3] = 1
+                    }
+                }
+                pixels.withUnsafeBytes { raw in
+                    cube.replace(region: MTLRegionMake2D(0, 0, dim, dim), mipmapLevel: level, slice: face,
+                                 withBytes: raw.baseAddress!, bytesPerRow: bytesPerRow, bytesPerImage: bytesPerImage)
+                }
+            }
+        }
+        return cube
+    }
 }
