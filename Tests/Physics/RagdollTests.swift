@@ -25,6 +25,24 @@ final class RagdollTests: XCTestCase {
         try world.remove(b)
     }
 
+    func testJointCapacityRefusalLeavesWorldUsableForRetry() throws {
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+        let a = try world.createSphere(position: .zero, radius: 0.2, motion: .dynamic)
+        let b = try world.createSphere(position: [1, 0, 0], radius: 0.2, motion: .dynamic)
+        func connect() throws -> PhysicsJoint {
+            try world.createJoint(a, b, anchor: [0.5, 0, 0], twistAxis: [1, 0, 0], planeAxis: [0, 1, 0],
+                                  swingRadians: 0.5, twistMinimum: -0.5, twistMaximum: 0.5)
+        }
+        var joints = try (0..<64).map { _ in try connect() }
+        XCTAssertThrowsError(try connect()) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+        try world.remove(joints.removeLast())
+        joints.append(try connect())
+        try world.step(seconds: 1 / 60)
+        for joint in joints { try world.remove(joint) }
+        try world.remove(a)
+        try world.remove(b)
+    }
+
     func testJointRejectsInvalidAxesAndForeignBodies() throws {
         let world = try PhysicsWorld(maxBodies: 2)
         let other = try PhysicsWorld(maxBodies: 1)

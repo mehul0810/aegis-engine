@@ -1609,6 +1609,13 @@ int aegis_physics_cast_ray_excluding(AegisPhysicsWorld *world, AegisPhysicsVecto
 uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t b,
     AegisPhysicsVector point, AegisPhysicsVector twist, AegisPhysicsVector plane,
     float swing, float twistMin, float twistMax) {
+    return aegis_physics_try_add_joint(world, a, b, point, twist, plane, swing, twistMin, twistMax, nullptr);
+}
+
+uint64_t aegis_physics_try_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t b,
+    AegisPhysicsVector point, AegisPhysicsVector twist, AegisPhysicsVector plane,
+    float swing, float twistMin, float twistMax, int32_t *out_capacity) {
+    if (out_capacity) *out_capacity = 0;
     if (!world || !valid_vector(point, 100000) || !valid_vector(twist, 1) || !valid_vector(plane, 1)
         || !std::isfinite(swing) || swing < 0 || swing > JPH_PI
         || !std::isfinite(twistMin) || !std::isfinite(twistMax)
@@ -1618,8 +1625,13 @@ uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t 
         || std::abs(axis.Dot(other)) > 0.001f) return 0;
     std::lock_guard guard(world->mutex);
     auto left = world->bodies.find(a), right = world->bodies.find(b);
-    if (world->failed || world->joints.size() >= maximum_joints || left == world->bodies.end()
+    if (world->failed || left == world->bodies.end()
         || right == world->bodies.end() || left->second.motion != 1 || right->second.motion != 1) return 0;
+    const auto refuse = [out_capacity]() -> uint64_t {
+        if (out_capacity) *out_capacity = 1;
+        return 0;
+    };
+    if (world->joints.size() >= maximum_joints) return refuse();
     BodyID ids[] = {left->second.native, right->second.native};
     BodyLockMultiWrite bodyLock(world->system.GetBodyLockInterface(), ids, 2);
     Body *bodyA = bodyLock.GetBody(0), *bodyB = bodyLock.GetBody(1);
@@ -1637,12 +1649,15 @@ uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t 
     uint64_t token = 0;
     bool registered = false;
     try {
+        // The pinned constraint manager reserves its list before assigning the
+        // constraint index. Both allocations can still unwind before publication.
+        aegis::JoltAdmissionScope admission;
         Ref<TwoBodyConstraint> joint = settings.Create(*bodyA, *bodyB);
         if (!joint) return 0;
         token = next_joint.load(std::memory_order_relaxed);
         while (token != UINT64_MAX &&
                !next_joint.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
-        if (token == UINT64_MAX) return 0;
+        if (token == UINT64_MAX) return refuse();
         world->joints.emplace(token, JointRecord{joint, a, b});
         registered = true;
         bodyLock.ReleaseLocks();
@@ -1650,7 +1665,7 @@ uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t 
         return token;
     } catch (const std::bad_alloc &) {
         if (registered) world->joints.erase(token);
-        return 0;
+        return refuse();
     }
 }
 
