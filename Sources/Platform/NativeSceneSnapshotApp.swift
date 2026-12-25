@@ -445,24 +445,43 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
-    func applicationDidChangeScreenParameters(_ notification: Notification) { checkDisplay() }
-    func windowDidChangeBackingProperties(_ notification: Notification) { checkDisplay() }
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        checkDisplay()
+        resetCadence()
+    }
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        checkDisplay()
+        resetCadence()
+    }
     func windowDidMove(_ notification: Notification) { checkDisplay() }
     func windowDidResize(_ notification: Notification) { checkDisplay() }
 
+    private func resetCadence(apply: Bool = true) {
+        driver?.cadenceController?.invalidate()
+        if apply, let view { driver?.cadenceController?.apply(to: view) }
+    }
+
     func windowDidChangeScreen(_ notification: Notification) {
         checkDisplay()
-        driver?.cadenceController?.invalidate()
-        if let view { driver?.cadenceController?.apply(to: view) }
+        resetCadence()
+    }
+    func windowDidEnterFullScreen(_ notification: Notification) { checkDisplay(); resetCadence() }
+    func windowDidExitFullScreen(_ notification: Notification) { checkDisplay(); resetCadence() }
+    func windowDidMiniaturize(_ notification: Notification) { resetCadence(apply: false) }
+    func windowDidDeminiaturize(_ notification: Notification) { checkDisplay(); resetCadence() }
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if window?.occlusionState.contains(.visible) != true { resetCadence(apply: false) }
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        resetCadence(apply: false)
         if adaptive?.display != nil {
             adaptive?.capture?.recordMeasuredInterruption(atHostTime: CACurrentMediaTime())
         }
         input?.enqueue(.focus(false))
     }
     func windowDidBecomeKey(_ notification: Notification) {
+        resetCadence()
         if window?.firstResponder === view { input?.enqueue(.focus(true)) }
     }
 
