@@ -117,6 +117,11 @@ public struct SceneRenderPose: Equatable, Sendable {
         position.relative(to: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
     }
 
+    /// Uses the same explicit precision budget as sector admission and local queries.
+    public func localPosition(in frame: WorldPosition.LocalFrame) -> SIMD3<Float>? {
+        frame.localPosition(of: position)
+    }
+
     private static func isValidScale(_ value: SIMD3<Float>) -> Bool {
         isValidScaleComponent(value.x) && isValidScaleComponent(value.y) && isValidScaleComponent(value.z)
     }
