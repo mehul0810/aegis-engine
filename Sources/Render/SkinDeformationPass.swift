@@ -71,14 +71,22 @@ package final class SkinDeformationPass {
 
         // One resident generation, including unused slots. Reserve before
         // mapping the source arrays or allocating any of the Metal buffers.
-        func charge(_ bytes: Int, _ phase: ResourceResidencyPhase) throws -> ResourceResidencyLease? {
-            guard let sharedBudget else { return nil }
-            guard let estimate = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)
+        let resident: ResourceResidencyLease?, staging: ResourceResidencyLease?
+        if let sharedBudget {
+            guard let live = ResourceResidencyEstimate(logicalByteCount: logicalBufferBytes,
+                                                        estimatedByteCount: logicalBufferBytes),
+                  let temporary = ResourceResidencyEstimate(logicalByteCount: immutableBytes,
+                                                             estimatedByteCount: immutableBytes)
             else { throw Rejection.invalidBudget }
-            return try sharedBudget.admit(estimate, to: phase)
+            let reservations = try sharedBudget.admitBatch([
+                .init(live, to: .resident), .init(temporary, to: .staging)
+            ])
+            resident = reservations[0]
+            staging = reservations[1]
+        } else {
+            resident = nil
+            staging = nil
         }
-        let resident = try charge(logicalBufferBytes, .resident)
-        let staging = try charge(immutableBytes, .staging)
         defer { withExtendedLifetime(staging) {} }
 
         let options = MTLCompileOptions()

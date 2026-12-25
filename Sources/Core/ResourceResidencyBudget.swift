@@ -51,6 +51,7 @@ public enum ResourceResidencyBudgetError: Error, Equatable, Sendable {
     case logicalBudgetExceeded(requiredLogicalByteCount: Int, limit: Int)
     case leaseCountBudgetExceeded(limit: Int)
     case counterOverflow
+    case invalidAdmissionBatch
 }
 
 /// Independent per-phase and aggregate limits for caller-estimated resource use.
@@ -187,6 +188,19 @@ public final class ResourceResidencyBudget: @unchecked Sendable {
         self.limits = limits
     }
 
+    public struct Admission: Sendable {
+        public let estimate: ResourceResidencyEstimate
+        public let phase: ResourceResidencyPhase
+
+        public init(_ estimate: ResourceResidencyEstimate, to phase: ResourceResidencyPhase) {
+            self.estimate = estimate
+            self.phase = phase
+        }
+    }
+
+    /// Hard per-call limit, independent of the ledger's long-lived lease limit.
+    public static let maximumAdmissionBatch = 256
+
     /// Reserves a logical payload and estimated charge before work enters the selected phase.
     public func admit(_ estimate: ResourceResidencyEstimate,
                       to phase: ResourceResidencyPhase) throws -> ResourceResidencyLease {
@@ -226,6 +240,64 @@ public final class ResourceResidencyBudget: @unchecked Sendable {
         peakEstimatedBytes = max(peakEstimatedBytes, currentEstimatedBytes)
         peakLiveLeaseCount = max(peakLiveLeaseCount, records.count)
         return ResourceResidencyLease(owner: self, budgetID: identifier, id: leaseID)
+    }
+
+    /// Simultaneously reserve a complete allocation set (including cross-phase
+    /// overlap) before starting any allocation. Failed admission changes no
+    /// counters, high-water values or lease ownership. Returned leases match
+    /// input order and retain their existing individual retirement semantics.
+    public func admitBatch(_ admissions: [Admission]) throws -> [ResourceResidencyLease] {
+        guard (1...Self.maximumAdmissionBatch).contains(admissions.count) else {
+            throw ResourceResidencyBudgetError.invalidAdmissionBatch
+        }
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard admissions.count <= limits.maximumLiveLeaseCount - records.count else {
+            throw ResourceResidencyBudgetError.leaseCountBudgetExceeded(limit: limits.maximumLiveLeaseCount)
+        }
+
+        var nextPhase = counters.mapValues { $0.estimated }
+        var nextEstimated = currentEstimatedBytes
+        var nextLogical = currentLogicalBytes
+        for admission in admissions {
+            let estimate = admission.estimate, phase = admission.phase
+            let required = try adding(nextPhase[phase]!, estimate.estimatedByteCount)
+            guard required <= limits.estimatedLimit(for: phase) else {
+                throw ResourceResidencyBudgetError.phaseBudgetExceeded(
+                    phase: phase, requiredEstimatedByteCount: required,
+                    limit: limits.estimatedLimit(for: phase)
+                )
+            }
+            nextPhase[phase] = required
+            nextEstimated = try adding(nextEstimated, estimate.estimatedByteCount)
+            guard nextEstimated <= limits.maximumTotalEstimatedBytes else {
+                throw ResourceResidencyBudgetError.totalEstimatedBudgetExceeded(
+                    requiredEstimatedByteCount: nextEstimated, limit: limits.maximumTotalEstimatedBytes
+                )
+            }
+            nextLogical = try adding(nextLogical, estimate.logicalByteCount)
+            guard nextLogical <= limits.maximumTotalLogicalBytes else {
+                throw ResourceResidencyBudgetError.logicalBudgetExceeded(
+                    requiredLogicalByteCount: nextLogical, limit: limits.maximumTotalLogicalBytes
+                )
+            }
+        }
+
+        var leases = [ResourceResidencyLease]()
+        leases.reserveCapacity(admissions.count)
+        for admission in admissions {
+            let leaseID = UUID()
+            records[leaseID] = Record(phase: admission.phase, estimate: admission.estimate)
+            add(admission.estimate, to: admission.phase)
+            leases.append(ResourceResidencyLease(owner: self, budgetID: identifier, id: leaseID))
+        }
+        currentLogicalBytes = nextLogical
+        peakLogicalBytes = max(peakLogicalBytes, currentLogicalBytes)
+        currentEstimatedBytes = nextEstimated
+        peakEstimatedBytes = max(peakEstimatedBytes, currentEstimatedBytes)
+        peakLiveLeaseCount = max(peakLiveLeaseCount, records.count)
+        return leases
     }
 
     /// Atomically changes a live lease's phase and charge. Returns false for a stale lease.
