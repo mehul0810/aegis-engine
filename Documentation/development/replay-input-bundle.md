@@ -274,3 +274,32 @@ a state difference. The observations alone cannot establish causation.
 For a missed launch, inspect the shared controller input to the tied AI,
 movement and physics observations before diagnosing the later sector and
 objective differences. Raw values and paths stay out of the report.
+
+## Repeated gameplay restart
+
+Run the full check against an offscreen gameplay recording from this build.
+
+```sh
+"$demo" --replay-check "$work/game" --gameplay --offscreen --soak
+```
+
+The same process reads the session once and creates a new input cursor,
+simulation, sector window, renderer, runtime and readback for each pass.
+One Metal command queue serves the rig and renderer across drained passes.
+The Metal baseline includes that queue. Recreating queues on every pass
+exceeded the allocation limit by lap four on the M1 Max.
+After one warmup, require 180 exact replays of 60 ticks and 59 images each,
+paced to one lap per second. After lap 90, an extra capture must refuse
+its second frame, drain and allow the next complete lap to match. Require
+182 drained capture sessions including warmup and refusal. Stop on the
+first divergence with exit 2 and omit the success summary. A different
+capture failure or a drain failure must exit 1.
+
+Sample resident bytes and Metal allocations separately after teardown.
+Cap growth above the warm baseline at 32 MiB and 4 MiB respectively. The
+limits cover sampled retention between sessions. They do not measure
+in-frame peaks. Check a 240-second deadline between cycles and retain the
+per-capture deadline. Use an external 300-second process timeout for a
+blocked driver call. The `--soak-short` regression runs six unpaced laps
+with refusal after the third, under a 30-second cycle deadline. Neither
+test establishes sustained interactive frame rate or physical presentation.

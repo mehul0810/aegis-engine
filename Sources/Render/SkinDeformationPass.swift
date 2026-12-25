@@ -146,6 +146,28 @@ package final class SkinDeformationPass {
         }
     }
 
+    // Same indices, weights, UVs and storage. The caller stages every part
+    // before changing any shared bytes on the serial encoding thread.
+    func checkRestVertices(_ vertices: [SceneMesh.Vertex]) throws -> SIMD3<Float> {
+        guard !slots.contains(where: { $0.submission?.busy == true }) else {
+            throw SceneSnapshotRendererError.frameResourcesBusy
+        }
+        let mesh = skin.mesh
+        guard vertices.count == mesh.vertices.count,
+              zip(mesh.vertices, vertices).allSatisfy({ $0.tangent == nil && $1.tangent == nil && $0.uv == $1.uv }),
+              SceneMesh(vertices: vertices, indices: mesh.indices, materials: mesh.materials,
+                        submeshes: mesh.submeshes) != nil else { throw SceneSnapshotRendererError.invalidPose }
+        return vertices.reduce(.zero) { simd_max($0, simd_abs($1.position)) }
+    }
+
+    func installRestVertices(_ vertices: [SceneMesh.Vertex]) {
+        let output = positions.contents().bindMemory(to: Vertex.self, capacity: vertices.count)
+        for (i, v) in vertices.enumerated() {
+            output[i] = Vertex(point: SIMD4(v.position, 1), normal: SIMD4(v.normal, 0),
+                               texcoord: SIMD4(v.uv.x, v.uv.y, 0, 0))
+        }
+    }
+
     /// After a successful encode the caller must submit the command. A slot becomes
     /// available again when Metal reports completion or failure.
     /// Release a slot only when its command was never submitted.

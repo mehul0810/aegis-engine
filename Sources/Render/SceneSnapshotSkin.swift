@@ -23,7 +23,17 @@ final class SceneSnapshotSkin {
 
     let identifier: SceneRenderIdentifier
     private let pass: SkinDeformationPass
-    private let extent: SIMD3<Float>
+    private var extent: SIMD3<Float>
+
+    func validateEdit(_ vertices: [SceneMesh.Vertex]) throws -> SIMD3<Float> {
+        try pass.checkRestVertices(vertices)
+    }
+
+    func installEdit(_ vertices: [SceneMesh.Vertex], extent: SIMD3<Float>) {
+        pass.installRestVertices(vertices)
+        self.extent = extent
+        last = nil
+    }
     private let deformation: StreetMeshSkin.Deformation
     private var last: Submission?
     var logicalBytes: Int { pass.logicalBufferBytes }

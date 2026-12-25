@@ -306,7 +306,7 @@ class DemoArgumentsTest(unittest.TestCase):
 
     def replay_process(self, code, *args):
         result = subprocess.run([DEMO, *args], capture_output=True, text=True,
-                                timeout=55 if "--profile" in args else 20)
+                                timeout=55 if "--profile" in args or "--soak-short" in args else 20)
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
         report = json.loads(result.stdout)
         self.assertEqual(report["schemaVersion"], 1)
@@ -485,6 +485,9 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(fault["state"]["first"]["tick"], 2)
             self.assertEqual(fault["image"]["status"], "matched")
             self.assertNotIn("profile", fault)
+            failed = self.replay_process(2, *check, "--soak-short")
+            self.assertNotIn("soak", failed)
+            self.assertEqual(failed, fault)
             self.assertEqual(fault["differences"]["stateOnlyFrames"], 1)
             self.assertEqual(fault["differences"]["sharedFrames"], 0)
             separate = self.replay_process(2, *check, "--change-image")["differences"]
@@ -501,6 +504,13 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(early["changes"][0]["changedTicks"], 1)
             self.assertEqual((early["imageOnlyFrames"], early["stateOnlyFrames"], early["sharedFrames"]), (1, 1, 0))
             path.write_bytes(original)
+            repeated = self.replay_process(0, *check, "--soak-short")
+            soak = repeated.pop("soak")
+            self.assertEqual(repeated, match)
+            self.assertEqual([soak[k] for k in ("matchedCycles", "matchedFrames", "drainedSessions",
+                                                "refusalAfterCycle")], [6, 354, 8, 3])
+            for key, limit in (("resident", 32), ("metal", 4)):
+                self.assertTrue(0 <= soak[key+"PeakBytes"] - soak[key+"BaselineBytes"] <= limit << 20)
             report = self.replay_process(0, *check, "--profile")
             self.assertEqual(report["presentedFrames"], 0)
             profile = report.pop("profile")

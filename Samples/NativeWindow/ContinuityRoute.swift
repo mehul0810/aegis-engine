@@ -60,11 +60,11 @@ final class ContinuityRoute {
     }
 
     init(visible: Bool, preview: Bool, runtime: EngineRuntime, lane: (PhysicsWorld, PhysicsBody),
-         meshes: [SceneRenderMesh], assets: RouteResidency) throws {
+         meshes: [SceneRenderMesh], assets: RouteResidency, sessionQueue: (any MTLCommandQueue)? = nil) throws {
         self.runtime = runtime
         (collision, floor) = lane
-        guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.resources }
-        rig = try RouteRig(base: Self.base, device: device, ledger: assets.ledger)
+        guard let device = sessionQueue?.device ?? MTLCreateSystemDefaultDevice() else { throw RenderError.resources }
+        rig = try RouteRig(base: Self.base, device: device, ledger: assets.ledger, sessionQueue: sessionQueue)
         ground = try RouteGround(base: Self.base)
         self.assets = assets
         guard let first = assets.required else { throw RouteResidency.Failure.missing }
@@ -73,7 +73,14 @@ final class ContinuityRoute {
         var meshes = meshes
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: floorMesh)
         meshes += try RouteInterior.meshes(alternate: false)
-        renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes + ground.meshes + rig.meshes, sharedBudget: assets.ledger)
+        meshes += ground.meshes + rig.meshes
+        if let sessionQueue {
+            renderer = try SceneSnapshotRenderer(queue: sessionQueue, color: .bgra8Unorm_srgb,
+                                                 meshes: meshes, sharedBudget: assets.ledger)
+        } else {
+            renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                 meshes: meshes, sharedBudget: assets.ledger)
+        }
         let pool = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: RouteResidency.limit,
                                                                 sharedBudget: assets.ledger)
         targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,

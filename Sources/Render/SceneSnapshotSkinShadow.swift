@@ -26,8 +26,10 @@ struct SceneSnapshotSkinShadowPass {
     private let coverage: SceneSnapshotSkinShadow
     private let texture: any MTLTexture
     private let pipeline: any MTLRenderPipelineState
+    private let fiberPipeline: (any MTLRenderPipelineState)?
 
-    init(device: any MTLDevice, library: any MTLLibrary, coverage: SceneSnapshotSkinShadow) throws {
+    init(device: any MTLDevice, library: any MTLLibrary, coverage: SceneSnapshotSkinShadow,
+         hasFibers: Bool = false) throws {
         let size = SceneSnapshotSkinShadow.resolution
         let depth = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float,
             width: size, height: size, mipmapped: false)
@@ -43,6 +45,15 @@ struct SceneSnapshotSkinShadowPass {
         }
         self.coverage = coverage
         self.pipeline = pipeline
+        if hasFibers {
+            guard let fragment = library.makeFunction(name: "portrait_fiber_depth") else {
+                throw SceneSnapshotRendererError.resourceAllocation
+            }
+            descriptor.fragmentFunction = fragment
+            fiberPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        } else {
+            fiberPipeline = nil
+        }
         self.texture = texture
     }
 
@@ -59,10 +70,15 @@ struct SceneSnapshotSkinShadowPass {
         }
     }
 
+    struct Caster {
+        let vertices, indices: any MTLBuffer
+        let indexCount: Int
+        let fiberMask: (any MTLTexture)?
+    }
+
     func encode(command: any MTLCommandBuffer, depthState: any MTLDepthStencilState,
                 camera: SceneSnapshotCameraUniform, light: SceneRenderDirectionalLight,
-                instance: SceneSnapshotInstanceUniform, vertices: any MTLBuffer,
-                indices: any MTLBuffer, indexCount: Int) throws -> Receiver {
+                instance: SceneSnapshotInstanceUniform, casters: [Caster]) throws -> Receiver {
         let axis = light.directionTowardLight
         let up: SIMD3<Float> = abs(axis.y) < 0.99 ? [0,1,0] : [0,0,1]
         let right = simd_normalize(simd_cross(up, axis))
@@ -92,17 +108,25 @@ struct SceneSnapshotSkinShadowPass {
         }
         defer { encoder.endEncoding() }
         encoder.label = "Snapshot posed directional caster"
-        encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depthState)
         var pose = instance, view = camera
         view.viewProjection = projection
         var tint = SIMD4<Float>(repeating: 1)
-        encoder.setVertexBuffer(vertices, offset: 0, index: 0)
         encoder.setVertexBytes(&pose, length: MemoryLayout<SceneSnapshotInstanceUniform>.stride, index: 1)
         encoder.setVertexBytes(&view, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
         encoder.setVertexBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
-        encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint16,
-                                      indexBuffer: indices, indexBufferOffset: 0)
+        for caster in casters {
+            if let mask = caster.fiberMask {
+                guard let fiberPipeline else { throw SceneSnapshotRendererError.invalidBudget }
+                encoder.setRenderPipelineState(fiberPipeline)
+                encoder.setFragmentTexture(mask, index: 0)
+            } else {
+                encoder.setRenderPipelineState(pipeline)
+            }
+            encoder.setVertexBuffer(caster.vertices, offset: 0, index: 0)
+            encoder.drawIndexedPrimitives(type: .triangle, indexCount: caster.indexCount, indexType: .uint16,
+                                          indexBuffer: caster.indices, indexBufferOffset: 0)
+        }
         return Receiver(projection: projection,
             parameters: [0.002 * inverseDepth, inverseDepth, texel, 1 / Float(texture.width)], texture: texture)
     }

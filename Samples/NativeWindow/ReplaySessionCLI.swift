@@ -1,4 +1,5 @@
 import AegisCore
+import Metal
 import AegisPlatform
 import CryptoKit
 import Foundation
@@ -14,6 +15,7 @@ enum ReplaySessionCLI {
         let presentedFrames: Int
         let comparison: ReplaySession.Report?
         var pilot: NativePresentedSession.Summary?
+        var soak: ReplaySoak.Report?
         var differences: ReplayDifferences?
         var state: ReplaySession.Report?
         var image: ReplaySession.Report?
@@ -72,6 +74,8 @@ enum ReplaySessionCLI {
             let gameplay = options.contains("--gameplay")
             let preview = options.contains("--preview")
             let visual = preview || options.contains("--offscreen")
+            let short = options.contains("--soak-short")
+            let soak = short || options.contains("--soak")
             let verify = options.contains("--verify-visuals")
             let profile = options.contains("--profile")
             let limited = options.contains("--limit-capture")
@@ -79,7 +83,9 @@ enum ReplaySessionCLI {
             let changeState = options.contains("--change-state")
             guard pilot || options.count == arguments.count - 2,
                   options.isSubset(of: ["--preview", "--offscreen", "--change-image", "--change-state",
-                                        "--gameplay", "--profile", "--limit-capture", "--verify-visuals"]),
+                                        "--gameplay", "--profile", "--limit-capture", "--verify-visuals",
+                                        "--soak", "--soak-short"]),
+                  !soak || (!record && gameplay && options.contains("--offscreen")),
                   !verify || (!record && gameplay && options.contains("--offscreen")),
                   !profile || (!record && !changeImage && !changeState && options.contains("--offscreen")),
                   !limited || (record && options.contains("--offscreen")),
@@ -115,6 +121,8 @@ enum ReplaySessionCLI {
             let trace = pilot ? try NativePresentedSession(directory: URL(fileURLWithPath: arguments[5]),
                 candidateSHA256: arguments[4], session: 1, framesPerLap: ticks.count, pilot: true) : nil
             defer { trace?.cancel() }
+            var soakReport: ReplaySoak.Report?
+            var latest = state
             var captureResult = Capture()
             if visual {
                 let render: @MainActor () async throws -> Void = {
@@ -122,7 +130,17 @@ enum ReplaySessionCLI {
                                                       change: changeImage, trace: trace, expected: expected,
                                                       profile: profile, limited: limited, verify: verify)
                 }
-                if preview { try ContinuityRoute.withApplication(preview: true, operation: render) }
+                if soak, let expected {
+                    let referenceImages = expected.checkpoints.filter { $0.subsystem.hasPrefix("visual.") }
+                    let referenceState = expected.checkpoints.filter { !$0.subsystem.hasPrefix("visual.") }
+                    soakReport = try await ReplaySoak.run(short: short, frames: ticks.count) { queue, refuse in
+                        latest = try ReplayRouteState.play(timeline, gameplay: true, changeState: false)
+                        captureResult = try await capture(ticks: ticks, state: latest, preview: false,
+                            change: false, trace: nil, expected: expected, profile: false, limited: refuse, verify: false, sessionQueue: queue)
+                        return latest.checkpoints == referenceState && captureResult.images == referenceImages
+                    }
+                    observations = latest.checkpoints
+                } else if preview { try ContinuityRoute.withApplication(preview: true, operation: render) }
                 else { try await render() }
                 observations += captureResult.images
                 observations.sort { ($0.tick, $0.subsystem) < ($1.tick, $1.subsystem) }
@@ -145,10 +163,11 @@ enum ReplaySessionCLI {
                 // mismatch need not have a pixel difference in the corresponding frame.
                 let reference = expected.checkpoints
                 result.state = try ReplaySession(timeline: timeline, checkpoints:
-                    reference.filter { !$0.subsystem.hasPrefix("visual.") }).compare(actual: state.checkpoints)
+                    reference.filter { !$0.subsystem.hasPrefix("visual.") }).compare(actual: latest.checkpoints)
                 result.image = try ReplaySession(timeline: timeline, checkpoints:
                     reference.filter { $0.subsystem.hasPrefix("visual.") }).compare(actual: captureResult.images)
                 result.profile = captureResult.profile
+                result.soak = soakReport
                 if comparison?.first == nil { result.changedPixels = captureResult.changedPixels }
             }
             let encoder = JSONEncoder()
@@ -161,7 +180,10 @@ enum ReplaySessionCLI {
             case is PackageResourceBundle.Unavailable: reason = "missingResources"
             case Failure.arguments: reason = "arguments"
             case Failure.drain: reason = "drain"
-            case Failure.capture: reason = "capture"
+            case Failure.capture, is ReplaySoak.CaptureLimit: reason = "capture"
+            case ReplaySoak.Failure.memory: reason = "soakMemory"
+            case ReplaySoak.Failure.deadline: reason = "soakDeadline"
+            case ReplaySoak.Failure.expectedRefusal: reason = "soakRecovery"
             case NativePresentedSession.Failure.interrupted: reason = "interrupted"
             case is NativePresentedSession.Failure: reason = "sessionTrace"
             case let failure as RoutePresentation.Failure: reason = failure.rawValue
@@ -182,7 +204,8 @@ enum ReplaySessionCLI {
 
     private static func capture(ticks: [UInt32], state: ReplayRouteState, preview: Bool,
                                 change: Bool, trace: NativePresentedSession?,
-                                expected: ReplaySession?, profile: Bool, limited: Bool, verify: Bool) async throws -> Capture {
+                                expected: ReplaySession?, profile: Bool, limited: Bool, verify: Bool,
+                                sessionQueue: (any MTLCommandQueue)? = nil) async throws -> Capture {
         let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration:
             EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2))
         try runtime.start()
@@ -196,7 +219,7 @@ enum ReplaySessionCLI {
             var meshes = try SnapshotLabScene.makeMeshes()
             if !state.scenes.isEmpty { try await ReplayScene.prepare(&meshes, assets: residency, runtime: runtime) }
             let route = try ContinuityRoute(visible: preview, preview: true, runtime: runtime,
-                lane: ContinuityRoute.lane(ContinuityRoute.base), meshes: meshes, assets: residency)
+                lane: ContinuityRoute.lane(ContinuityRoute.base), meshes: meshes, assets: residency, sessionQueue: sessionQueue)
             defer {
                 failure = route.presentationFailure
                 route.window?.close()
@@ -215,7 +238,8 @@ enum ReplaySessionCLI {
                 var images = [ReplayStateCheckpoint]()
                 for tick in ticks {
                     try Task.checkCancellation()
-                    guard ContinuousClock.now < deadline, !limited || images.isEmpty else { throw Failure.capture }
+                    guard ContinuousClock.now < deadline else { throw Failure.capture }
+                    if limited && !images.isEmpty { throw ReplaySoak.CaptureLimit() }
                     let index = Int(tick) - 1
                     let scene: RenderSceneSnapshot
                     if let initial = state.scenes.first {
@@ -275,6 +299,8 @@ enum ReplaySessionCLI {
                     if try trace.appendDrainedLap(timestamps: stamps, device: route.renderer.device) { break }
                 }
             }
+        } catch let limit as ReplaySoak.CaptureLimit {
+            failure = failure ?? limit
         } catch { failure = failure ?? (error as? NativePresentedSession.Failure) ?? Failure.capture }
         runtime.stopAdmission()
         guard await runtime.shutdownAndDrain(timeout: 5) == .drained, runtime.shutdown().completed else {

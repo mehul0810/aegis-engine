@@ -4,11 +4,11 @@ import Foundation
 /// Local direct-light approximation on a convex patch with constant albedo.
 /// The caller supplies a curvature radius and per-channel Gaussian lengths
 /// in the same units. The table is built once, independently of camera pose.
-package struct SkinDiffuseProfile: Sendable {
+public struct SkinDiffuseProfile: Sendable {
     package let material: SceneMesh.MaterialHandle
     package let samples: [SIMD4<Float>]
 
-    package init?(material: SceneMesh.MaterialHandle, radius: Double, lengths: SIMD3<Double>) {
+    public init?(material: SceneMesh.MaterialHandle, radius: Double, lengths: SIMD3<Double>) {
         guard radius.isFinite, radius > 0 else { return nil }
         let sigma = lengths / radius
         for c in 0..<3 where !sigma[c].isFinite || !(0.005...0.125).contains(sigma[c]) { return nil }

@@ -10,7 +10,7 @@ struct RouteRig {
     let meshes: [SceneRenderMesh]
     let pose: SceneRenderPose
 
-    init(base: WorldPosition, device: any MTLDevice, ledger: ResourceResidencyBudget) throws {
+    init(base: WorldPosition, device: any MTLDevice, ledger: ResourceResidencyBudget, sessionQueue: (any MTLCommandQueue)? = nil) throws {
         let asset = try SkinnedMeshPack.bundledLab()
         let source = asset.binding
         // Rebind the sample geometry to a route-owned hierarchy and clip pair.
@@ -24,7 +24,7 @@ struct RouteRig {
         guard skeleton.joints.count == 2, skin.mesh.vertices.count == 8,
               let position = base.offset(by: [1.2, 1.05, -5.75]),
               let pose = SceneRenderPose(position: position, orientation: .identity),
-              let queue = device.makeCommandQueue() else { throw RenderError.badCommand("Invalid lab rig or device") }
+              let queue = sessionQueue ?? device.makeCommandQueue(), queue.device === device else { throw RenderError.badCommand("Invalid lab rig or device") }
         self.pose = pose
         let rest = skeleton.joints[1].restLocal
         guard let raised = Skeleton.Transform(translation: rest.translation,

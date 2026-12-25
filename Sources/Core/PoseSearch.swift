@@ -5,7 +5,7 @@ import simd
 /// Search authored clip instants against the current blended pose and one
 /// desired root displacement. The existing clip player owns all playback.
 public struct PoseSearch: Sendable {
-    public enum Contact: Equatable, Sendable { case airborne, left, right, both }
+    public enum Contact: Hashable, Sendable { case airborne, left, right, both }
 
     public struct Sample: Equatable, Sendable {
         public let clip: Int
@@ -29,6 +29,65 @@ public struct PoseSearch: Sendable {
         let displacement: SIMD2<Double>
     }
 
+    // This is a derived index over canonical candidate offsets. It never
+    // changes candidate order, checkpoint identity or admission budgets.
+    private enum Axis: Sendable {
+        case trajectory(Int)
+        case joint(Int, Int)
+
+        func value(_ features: [SIMD3<Double>], _ displacement: SIMD2<Double>) -> Double {
+            switch self {
+            case let .trajectory(axis): displacement[axis]
+            case let .joint(joint, axis): features[joint][axis]
+            }
+        }
+
+        func value(_ candidate: Candidate) -> Double {
+            value(candidate.features, candidate.displacement)
+        }
+    }
+
+    private indirect enum Node: Sendable {
+        case leaf([Int])
+        case split(Axis, Double, Node, Node)
+
+        /// Median partitions give at most six splits per path for 512 samples.
+        /// An unsplittable bucket keeps the original exhaustive traversal.
+        static func build(_ ids: [Int], _ candidates: [Candidate], _ axes: [Axis]) -> Node {
+            guard ids.count > 8 else { return .leaf(ids) }
+            var widest: Axis?
+            var width = 0.0
+            for axis in axes {
+                var low = Double.infinity, high = -Double.infinity
+                for id in ids {
+                    let x = axis.value(candidates[id])
+                    low = min(low, x)
+                    high = max(high, x)
+                }
+                if high - low > width {
+                    width = high - low
+                    widest = axis
+                }
+            }
+            guard let axis = widest else { return .leaf(ids) }
+            let sorted = ids.sorted {
+                let a = axis.value(candidates[$0]), b = axis.value(candidates[$1])
+                return a == b ? $0 < $1 : a < b
+            }
+            let mid = sorted.count / 2
+            return .split(axis, axis.value(candidates[sorted[mid]]),
+                          build(Array(sorted[..<mid]), candidates, axes),
+                          build(Array(sorted[mid...]), candidates, axes))
+        }
+    }
+
+    // Pure queries cannot prune a node split on a zero-weight feature.
+    // All three trees refer to the same bounded candidate table.
+    private struct Bucket: Sendable {
+        let combined, trajectory, pose: Node
+        let count: Int
+    }
+    private let index: [Contact: Bucket]
     public private(set) var player: SkeletalClipPlayer
     private let skeleton: Skeleton
     private let featureJoints: [Int]
@@ -68,6 +127,16 @@ public struct PoseSearch: Sendable {
             let features = try Self.features(skeleton, pose, featureJoints)
             candidates.append(Candidate(sample: sample, features: features, displacement: [delta.x, delta.z]))
         }
+        var axes: [Axis] = [.trajectory(0), .trajectory(1)]
+        for i in featureJoints.indices {
+            for component in 0..<3 { axes.append(.joint(i, component)) }
+        }
+        let groups = Dictionary(grouping: candidates.indices) { candidates[$0].sample.contact }
+        index = groups.mapValues { ids in
+            Bucket(combined: Node.build(ids, candidates, axes),
+                   trajectory: Node.build(ids, candidates, Array(axes.prefix(2))),
+                   pose: Node.build(ids, candidates, Array(axes.dropFirst(2))), count: ids.count)
+        }
         self.player = player
         self.skeleton = skeleton
         self.featureJoints = featureJoints
@@ -80,27 +149,66 @@ public struct PoseSearch: Sendable {
     @discardableResult
     public mutating func select(displacementXZ: SIMD2<Float>, contact: Contact,
                                 trajectoryWeight: Double, fadeSeconds: Double) throws -> Sample {
+        try selectMeasured(displacementXZ: displacementXZ, contact: contact,
+                           trajectoryWeight: trajectoryWeight, fadeSeconds: fadeSeconds).sample
+    }
+
+    /// Same transition as select. Counts cover only exact-contact matches.
+    /// They measure full score evaluations and skipped candidates, not time.
+    public mutating func selectMeasured(displacementXZ: SIMD2<Float>, contact: Contact,
+                                        trajectoryWeight: Double, fadeSeconds: Double) throws
+        -> (sample: Sample, examined: Int, pruned: Int) {
         guard displacementXZ.x.isFinite, displacementXZ.y.isFinite, (0...1).contains(trajectoryWeight),
               fadeSeconds.isFinite, fadeSeconds >= 0 else { throw Failure.invalidQuery }
         let current = try Self.features(skeleton, player.pose, featureJoints)
+        guard let group = index[contact] else { throw Failure.noCompatibleContact }
+        let desired = SIMD2<Double>(displacementXZ)
         var lowest = Double.infinity
-        var winner: Sample?
-        for candidate in candidates where candidate.sample.contact == contact {
-            let trajectory = simd_length_squared(candidate.displacement - SIMD2<Double>(displacementXZ))
-            var pose = 0.0
-            for i in current.indices {
-                pose += simd_length_squared(current[i] - candidate.features[i])
-            }
-            let cost = (1 - trajectoryWeight) * (pose / Double(current.count)) + trajectoryWeight * trajectory
-            if cost < lowest {
-                lowest = cost
-                winner = candidate.sample
+        var winner = Int.max
+        var examined = 0
+        func visit(_ node: Node) {
+            switch node {
+            case let .leaf(ids):
+                examined += ids.count
+                for id in ids {
+                    let candidate = candidates[id]
+                    let trajectory = simd_length_squared(candidate.displacement - desired)
+                    var pose = 0.0
+                    for i in current.indices {
+                        pose += simd_length_squared(current[i] - candidate.features[i])
+                    }
+                    let cost = (1 - trajectoryWeight) * (pose / Double(current.count)) + trajectoryWeight * trajectory
+                    if cost < lowest || (cost == lowest && id < winner) {
+                        lowest = cost
+                        winner = id
+                    }
+                }
+            case let .split(axis, pivot, lower, upper):
+                let delta = axis.value(current, desired) - pivot
+                visit(delta < 0 ? lower : upper)
+                // Every point in the opposite half is at least this far
+                // along one coordinate. All omitted terms are nonnegative.
+                // Preserve the score's evaluation order and visit equal bounds
+                // because the other half may contain an earlier clip or time.
+                let square = delta * delta
+                let bound: Double
+                switch axis {
+                case .trajectory: bound = trajectoryWeight * square
+                case .joint: bound = (1 - trajectoryWeight) * (square / Double(current.count))
+                }
+                if bound <= lowest { visit(delta < 0 ? upper : lower) }
             }
         }
-        guard let winner else { throw Failure.noCompatibleContact }
-        guard player.play(winner.clip, at: winner.timeSeconds, wrap: .clamp, fadeSeconds: fadeSeconds)
+        switch trajectoryWeight {
+        case 0: visit(group.pose)
+        case 1: visit(group.trajectory)
+        default: visit(group.combined)
+        }
+        guard candidates.indices.contains(winner) else { throw Failure.invalidPose }
+        let sample = candidates[winner].sample
+        guard player.play(sample.clip, at: sample.timeSeconds, wrap: .clamp, fadeSeconds: fadeSeconds)
         else { throw Failure.invalidPose }
-        return winner
+        return (sample, examined, group.count - examined)
     }
 
     @discardableResult

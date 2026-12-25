@@ -45,7 +45,15 @@ not promise cross-platform bitwise replay or general motion-matching state.
 Run `swift test --filter PoseSearchTests`. Two synthetic opposing takes must
 select exact offsets under pose, trajectory and contact constraints, keep
 the previous pose unchanged at an interrupted fade, and reject a mismatched
-rig, invalid offsets and missing support. This is a bounded linear search.
+rig, invalid offsets and missing support. The index groups by exact
+contact and partitions at medians, with up to six splits per path. Pure
+pose and pure trajectory queries use their corresponding axes. Mixed
+queries use a combined tree. Each references the same ordered candidates.
+Traversal includes tied bounds to preserve the earliest matching sample.
+A constant feature set falls back to a full bucket scan. The 512-sample
+admission limit remains in force. `selectMeasured` reports examined and
+pruned exact-contact candidates. These counters measure work, not latency.
+The `IndexedPoseSearchTests` compare against an exhaustive oracle.
 Whole-body animation quality, ragdoll recovery, physical drift and crowd
 cost remain separate gates.
 

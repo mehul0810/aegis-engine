@@ -1,0 +1,171 @@
+import AegisAssets
+import AegisCore
+import AegisMetal
+import Foundation
+import Metal
+import simd
+
+/// Share the same actor pool and camera path between the viewer and CLI.
+/// Distinct subjects reuse at most four immutable renderer/rig pairs. Each
+/// subject finishes its serial deformation before reusing a pair.
+@MainActor
+final class CharacterLabSession {
+    typealias Failure = CharacterLabAsset.Failure
+    let scenario: CharacterLabScenario
+    let labs: [CharacterLab]
+    let count: Int
+    let replay: [Skeleton.Pose]
+    let ledger: ResourceResidencyBudget
+    var hero: CharacterLab { labs[0] }
+    private var load = AdaptiveDetail()
+    private let policy = CharacterFidelity(closeMetres: 3, farMetres: 7)!
+    private var cache = [Int: [Int: Skeleton.Pose]]()
+    private(set) var lastGPU: Double?
+    private(set) var lastCPU = 0.0
+    private(set) var lastDraws = 0
+    private(set) var tiers = [String: Int]()
+    private(set) var lastPose: Skeleton.Pose?
+
+    static func budget() -> ResourceResidencyBudget {
+        let bytes = 512 << 20
+        return ResourceResidencyBudget(limits: ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: bytes,
+            maximumResidentEstimatedBytes: bytes, maximumInFlightRetirementEstimatedBytes: bytes,
+            maximumTotalEstimatedBytes: bytes, maximumTotalLogicalBytes: bytes, maximumLiveLeaseCount: 256)!)
+    }
+
+    init(url: URL, scenario: CharacterLabScenario, count requested: Int? = nil,
+         ledger: ResourceResidencyBudget, save: CharacterLabAsset.SaveMode = .memory,
+         replacing prior: CharacterLabSession? = nil) throws {
+        let n = requested ?? (scenario == .population ? 4 : scenario == .conversation ? 3 : 1)
+        guard scenario == .population ? [4,16,32,64].contains(n) : n == (scenario == .conversation ? 3 : 1)
+        else { throw Failure.invalidPack }
+        // Conversation and population use the same extended rig. Reuse a
+        // resident renderer only after checking the selected bytes again.
+        func load(_ source: URL) throws -> CharacterLab {
+            let pack = try CharacterAssetPack(url: source)
+            if let prior, prior.ledger === ledger, prior.count > 1, n > 1,
+               let resident = prior.labs.first(where: {
+                   $0.pack.sha256 == pack.sha256 && ($0.design.neutral || (source == url && $0 === prior.hero))
+               }) {
+                return resident
+            }
+            return try CharacterLab(pack: pack, scenario: scenario, ledger: ledger)
+        }
+        let first = try load(url)
+        var models = [first]
+        if n > 1 {
+            let directory = url.deletingLastPathComponent()
+            let codes = ["M00", "F00", "M01", "M00-alt"]
+            for code in codes where code != url.deletingPathExtension().lastPathComponent && models.count < min(4,n) {
+                let candidate = directory.appendingPathComponent(code + ".acl")
+                if (code.hasSuffix("-alt") || (first.model.detailed && code == "M01")) && !FileManager.default.fileExists(atPath: candidate.path) { continue }
+                let item = try load(candidate)
+                guard item.model.name == String(code.prefix(3)), item.model.detailed == first.model.detailed,
+                      item.renderer.device.registryID == first.renderer.device.registryID
+                else { throw Failure.invalidPack }
+                models.append(item)
+            }
+        }
+        self.ledger = ledger
+        self.scenario = scenario
+        count = n
+        labs = models
+        replay = scenario == .replay ? try first.model.replay(save) : []
+    }
+
+    private func placement(_ index: Int, aspect: Float, light: CharacterLabLight, tick: Int, yaw: Float) -> CharacterLabShot {
+        var shot = CharacterLabShot()
+        shot.light = light
+        if scenario == .environment { shot.wetness = CharacterLabAsset.performanceWetness(tick: tick) }
+        guard count > 1 else { return shot }
+        shot.ensemble = true
+        shot.population = scenario == .population
+        shot.stage = index == 0
+        if scenario == .conversation {
+            let side = Float(index - 1)
+            shot.placement = [side * 0.74, 0, abs(side) * 0.24]
+            shot.heading = -side * 0.68
+            shot.target = [0,1.34,0]
+            shot.eyeOffset = [0,0.28,max(2.4, 4.0/aspect)]
+        } else {
+            let columns = count > 16 ? 8 : 4
+            let row = index / columns
+            let offset = Float(index % columns) - Float(columns - 1) / 2
+            shot.placement = [(offset + (row % 2 == 1 ? 0.22 : -0.22)) * 0.96, 0, -Float(row) * 1.1]
+            shot.heading = 0.24 * sin(Float(index) * 3.4)
+            let rows = Float(count / columns)
+            shot.target = [0,0.96,-(rows-1)*0.55]
+            shot.eyeOffset = [0, 0.6 + (rows-1)*0.9, max(4, Float(columns)*1.95/aspect + (rows-1)*0.5)]
+        }
+        shot.eyeOffset = simd_quatf(angle: yaw, axis: [0,1,0]).act(shot.eyeOffset)
+        return shot
+    }
+
+    private func sample(lab: CharacterLab, tick: Int, index: Int, shot: CharacterLabShot) throws -> Skeleton.Pose {
+        let model = lab.model
+        switch scenario {
+        case .movement, .anatomy, .interaction, .recovery:
+            return try model.motorPose(tick: tick, scenario: scenario)
+        case .conversation, .environment:
+            return try model.performancePose(tick: tick, actor: index, scenario: scenario)
+        case .population:
+            let distance = Double(simd_distance(shot.placement, (shot.target ?? .zero) + shot.eyeOffset))
+            let observation = SimulationRelevance(id: UInt64(index+1), critical: index == 0, visible: true,
+                distance: distance, predictedDistance: distance, lastDetailTick: nil)
+            guard let timing = policy.sample(observation, tick: UInt64(tick), lastTick: 95, load: load.tier)
+            else { throw Failure.invalidPose }
+            tiers[timing.tier.rawValue, default: 0] += 1
+            func key(_ tick: Int) throws -> Skeleton.Pose {
+                if let pose = cache[index]?[tick] { return pose }
+                let pose = try model.performancePose(tick: tick, actor: index, scenario: scenario)
+                if (cache[index]?.count ?? 0) >= 2 { cache[index] = [:] }
+                cache[index, default: [:]][tick] = pose
+                return pose
+            }
+            let a = try key(Int(timing.firstTick))
+            if timing.firstTick == timing.lastTick { return a }
+            guard let pose = try model.rig.blendedPose(from: a, to: key(Int(timing.lastTick)), weight: timing.blend)
+            else { throw Failure.invalidPose }
+            return pose
+        case .replay: return replay[tick]
+        default: return try model.pose(tick: tick)
+        }
+    }
+
+    func draw(tick: Int, yaw: Float, light: CharacterLabLight, portrait: Bool,
+              hand: Bool = false, detail: CharacterLab.Detail? = nil, pass: MTLRenderPassDescriptor,
+              finish: (SceneSnapshotFrame) throws -> Void) throws {
+        guard (0..<96).contains(tick), let target = pass.colorAttachments[0].texture else { throw Failure.invalidCapture }
+        let aspect = Float(target.width) / Float(target.height)
+        var gpu = 0.0, available = true, draws = 0, cpu = 0.0
+        // One shared colour/depth pair for the entire conversation. Resolve
+        // only after the last speaker so earlier actors still occlude it.
+        let high = scenario == .conversation && labs.allSatisfy({ $0.renderer.portraitResolve != nil })
+            ? hero.samplingPass(target) : nil
+        let destination = high ?? pass
+        tiers.removeAll(keepingCapacity: true)
+        for index in 0..<count {
+            let lab = labs[index % labs.count]
+            let shot = placement(index, aspect: aspect, light: light, tick: tick, yaw: yaw)
+            let start = ProcessInfo.processInfo.systemUptime
+            let pose = try sample(lab: lab, tick: tick, index: index, shot: shot)
+            cpu += (ProcessInfo.processInfo.systemUptime - start) * 1000
+            if index == 0 { lastPose = pose }
+            destination.colorAttachments[0].loadAction = index == 0 ? .clear : .load
+            destination.depthAttachment.loadAction = index == 0 ? .clear : .load
+            destination.depthAttachment.storeAction = index == count-1 ? .dontCare : .store
+            try lab.draw(tick: tick, portrait: portrait, yaw: yaw, hand: hand, detail: detail,
+                         pose: pose, shot: shot, pass: pass, sharedPass: high, last: index == count-1) { frame in
+                if index == count - 1 { try finish(frame) }
+            }
+            if let ms = lab.gpuMS { gpu += ms } else { available = false }
+            draws += lab.submittedDraws
+        }
+        lastCPU = cpu
+        lastGPU = available ? gpu : nil
+        lastDraws = draws
+        load.observe(gpuMS: lastGPU, budgetMS: 1000.0/30, atResolutionFloor: true,
+                     underPressure: false, allowRecovery: true)
+    }
+}
