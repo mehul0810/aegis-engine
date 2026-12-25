@@ -75,7 +75,7 @@ final class HomeProductionRenderer {
         let indexBufferOffset: Int
         let indexCount: Int
         let baseOffset: UInt32
-        let capacity: Int
+        let occurrence: Int
         let batchIndex: Int
     }
 
@@ -221,11 +221,9 @@ final class HomeProductionRenderer {
         var builtBatches: [BatchMeta] = []
         var baseOffsetCounter: UInt32 = 0
 
-        // Conservative per-mesh instance capacity matching Courtyard House (with headroom for props).
-        func capacityFor(_ meshID: SceneRenderIdentifier) -> Int {
-            if outdoorIDs.contains(meshID) { return 16 }
-            return 2
-        }
+        // GPU compaction uses atomics. Give repeated plants separate draw slots
+        // so coplanar foliage never depends on thread scheduling.
+        let repetitions = home.repeatedMeshCounts
 
         for entry in home.meshes {
             let mesh = entry.mesh
@@ -342,23 +340,24 @@ final class HomeProductionRenderer {
                 for idxPos in submesh.indexRange {
                     allIndices.append(vertexOffset + UInt32(mesh.indices[idxPos]))
                 }
-                let cap = capacityFor(id)
-                let bIndex = builtBatches.count
-                builtBatches.append(BatchMeta(
-                    meshID: id,
-                    materialIndex: matIndex,
-                    isTranslucent: isGlazing || isWater,
-                    isVault: isVault,
-                    isLampEmissive: isHomeLamp,
-                    localCenter: localCenter,
-                    localRadius: localRadius,
-                    indexBufferOffset: startByteOffset,
-                    indexCount: submesh.indexRange.count,
-                    baseOffset: baseOffsetCounter,
-                    capacity: cap,
-                    batchIndex: bIndex
-                ))
-                baseOffsetCounter += UInt32(cap)
+                for occurrence in 0..<(repetitions[id] ?? 1) {
+                    let bIndex = builtBatches.count
+                    builtBatches.append(BatchMeta(
+                        meshID: id,
+                        materialIndex: matIndex,
+                        isTranslucent: isGlazing || isWater,
+                        isVault: isVault,
+                        isLampEmissive: isHomeLamp,
+                        localCenter: localCenter,
+                        localRadius: localRadius,
+                        indexBufferOffset: startByteOffset,
+                        indexCount: submesh.indexRange.count,
+                        baseOffset: baseOffsetCounter,
+                        occurrence: occurrence,
+                        batchIndex: bIndex
+                    ))
+                    baseOffsetCounter += 1
+                }
             }
         }
 
@@ -382,7 +381,7 @@ final class HomeProductionRenderer {
         }
 
         let baseOffsets = builtBatches.map(\.baseOffset)
-        let capacities = builtBatches.map { UInt32($0.capacity) }
+        let capacities = Array(repeating: UInt32(1), count: builtBatches.count)
         let initIndirect = builtBatches.map {
             MTLDrawIndexedPrimitivesIndirectArguments(
                 indexCount: UInt32($0.indexCount), instanceCount: 0, indexStart: 0, baseVertex: 0, baseInstance: 0)
@@ -547,7 +546,7 @@ final class HomeProductionRenderer {
 
         var nextPrevModels: [UInt64: simd_float4x4] = [:]
         nextPrevModels.reserveCapacity(snapshot.instances.count)
-        var usedPerBatch = [Int](repeating: 0, count: batches.count)
+        var occurrences: [SceneRenderIdentifier: Int] = [:]
         var activeInstanceCount = 0
 
         for sInst in snapshot.instances {
@@ -561,11 +560,13 @@ final class HomeProductionRenderer {
             nextPrevModels[instKey] = model
             let maxScale = max(abs(scl.x), max(abs(scl.y), abs(scl.z)))
 
-            for meta in meshBatches {
-                let localSlot = usedPerBatch[meta.batchIndex]
-                guard localSlot < meta.capacity else { continue }
-                let slot = Int(meta.baseOffset) + localSlot
-                usedPerBatch[meta.batchIndex] = localSlot + 1
+            let occurrence = occurrences[sInst.meshIdentifier, default: 0]
+            occurrences[sInst.meshIdentifier] = occurrence + 1
+            guard meshBatches.contains(where: { $0.occurrence == occurrence }) else {
+                throw HomeCheckError.failed("Unexpected repeated mesh in Courtyard House")
+            }
+            for meta in meshBatches where meta.occurrence == occurrence {
+                let slot = Int(meta.baseOffset)
                 instPtr[slot] = .init(model: model, previousModel: prevModel,
                                       tint: .one, materialIndex: meta.materialIndex)
                 let worldCenter = (model * SIMD4(meta.localCenter, 1)).xyz

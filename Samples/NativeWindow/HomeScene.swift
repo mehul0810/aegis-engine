@@ -39,6 +39,13 @@ final class HomeScene {
     }
     private let blockers, localBlockers: [SceneSunBlocker]
     private let solids: [HomeSolid]
+    // Upper bounds include the near/far switch and the adjoining garden.
+    var repeatedMeshCounts: [ID: Int] {
+        [palmNear: Self.palms.count + 2, palmFar: Self.palms.count,
+         broadleaf: HomeBorder.bushes.count + 3, succulent: HomeBorder.succulents.count,
+         planter: Self.placements.count, haworthia: 2]
+    }
+
     var vaultIdentifier: [ID] { vault }
     var waveIdentifiers: Set<ID> { Set(waves.flatMap { $0 }) }
     var portraitIdentifiers: Set<ID> { Set(portraits.flatMap { [$0.near, $0.greeting, $0.reference] }) }

@@ -94,7 +94,11 @@ extension HomeScene {
         walk.state.pitch = 0.23
         let (garden, _) = try capture()
         let (repeatGarden, _) = try capture()
-        guard garden == repeatGarden else { throw HomeCheckError.failed("Garden baseline changed after reset") }
+        guard garden == repeatGarden else {
+            try writeWeatherCaptures([("garden-first", garden), ("garden-repeat", repeatGarden)],
+                                     width: outW, height: outH)
+            throw HomeCheckError.failed("Garden baseline changed after reset")
+        }
         let (gardenNoCSM, _) = try capture(enableCSM: false)
         let (gardenNoGI, _) = try capture(enableGI: false)
         let (gardenNoSS, _) = try capture(enableSS: false)
