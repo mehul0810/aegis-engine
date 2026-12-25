@@ -1,0 +1,63 @@
+# Scoped replay defect observation envelope
+
+Issue [#91](https://github.com/mehul0810/aegis-engine/issues/91) — implementation
+candidate, not qualification.
+
+ReplayDefectEvidence wraps the existing authenticated-by-checksum ReplaySession
+format. It does not replace its virtual input stream, engine/asset identities,
+seed, fixed-step schedule, overload decisions or state checkpoint comparator.
+Consumers retain their own initial state and replay input lifecycle.
+
+Supply explicitly authorized, tightly packed RGBA8 bytes from a declared
+bounded rectangular crop and the same exact frame schedule. Capture scope IDs
+are consumer-owned numeric codes. The crop, output size, format and
+headless/displayed readback mode must match; a changed combination is an
+incompatible comparison, not a pixel change. SHA-256 fingerprints exact bytes
+with no visual tolerance. Pixel buffers, image files, paths, prompts, or
+dynamic descriptions are not retained. Displayed-readback labeling is an
+adapter-provided description, **not evidence of physical presentation**;
+retain the existing #5 capture procedure for physical measurements. Digests
+can still identify known content, and state checkpoints remain the
+consumer's responsibility: never include private assets or identifying data
+in a public bundle.
+
+Trace codes are stable game-defined numeric subsystem/event identifiers,
+not raw event payloads. A simulation event's tick must occur in its declared
+frame's accepted tick interval. Presentation trace events use the frame-end
+tick (including zero-tick frames). Per-frame ordinals start at zero and are
+contiguous in an expected bundle, ordered by simulation before presentation.
+Observed traces may have ordinal gaps so missing evidence is reported.
+Neither the API nor its codec collects traces automatically.
+
+Compare against a restarted replay of the exact wrapped session. State
+differences reuse ReplaySession.compare. Image and trace comparison identifies
+their first mismatched key, then the combined report selects the first
+frame/tick (state before trace before image on a tie). Reports expose only
+the mismatched family, kind, frame/tick and stable subsystem/scope/ordinal,
+never raw values, pixel digests or trace payloads. Missing and unexpected
+observations remain divergences; compare all expected scopes, not a subset.
+
+Format AEGDEF01 (big-endian fields; no trailing payload):
+8-byte magic, 4-byte wrapped-session length, 2-byte capture count, 2-byte
+trace count, original ReplaySession bytes, fixed capture records, fixed
+trace records, 32-byte SHA-256 over all preceding bytes. Capture records:
+4-byte frame, 2-byte scope, one-byte mode and format, six 2-byte output/crop
+geometry values, 32-byte digest. Trace records: 4-byte frame and tick, 2-byte
+ordinal/subsystem/code, one-byte phase. Validate complete input length,
+checksum, exact inner identities, record limits, ordering, crop bounds
+and frame/tick compatibility before returning a record. Checksums detect
+corruption, not malicious re-signing; caller supplies trusted provenance.
+
+Maximum crop is 262,144 pixels (1 MiB tightly packed bytes), output axis
+16,384, up to 256 captures, 4,096 trace events, and 3 MiB encoded envelope.
+The inner ReplaySession's own limits still apply. Hashing captures and
+selecting their schedule is off real-time paths, with caller-owned readback
+admission, memory and duration limits; this API does not create or retain
+GPU resources. Refusal leaves the caller's live session unchanged.
+
+Regression source includes synthetic crop and trace values, zero-step
+frames, round-trip, first mismatch, malformed record and corruption controls.
+Tests/builds were not run for this draft. Actual capture integration,
+restarted independent consumer with authorized defect route, image tolerance
+and scope selection, physical presentation and measured overhead remain
+outstanding. No capability promotion or closure.
