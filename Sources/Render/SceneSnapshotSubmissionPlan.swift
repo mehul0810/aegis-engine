@@ -11,8 +11,25 @@ public struct SceneRenderMesh: Sendable {
     package enum Surface: Sendable {
         case standard
         case skin(SkinDiffuseProfile)
+        case skinSet([SkinDiffuseProfile])
         /// One non-overlapping convex window shell viewed from outside.
         case glazing(absorption: Float)
+
+        package var skinProfiles: [SkinDiffuseProfile] {
+            switch self {
+            case .skin(let profile): return [profile]
+            case .skinSet(let profiles): return profiles
+            default: return []
+            }
+        }
+
+        package func skinProfile(for material: SceneMesh.MaterialHandle) -> SkinDiffuseProfile? {
+            switch self {
+            case .skin(let profile): return profile.material == material ? profile : nil
+            case .skinSet(let profiles): return profiles.first { $0.material == material }
+            default: return nil
+            }
+        }
     }
     package var surface: Surface = .standard
 
