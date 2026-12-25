@@ -44,6 +44,7 @@ enum MetalShaderResources {
         case cullInstances = "CullInstances"
         case hizPyramid = "HiZPyramid"
         case batchedSkinning = "BatchedSkinning"
+        case screenSpaceEffects = "ScreenSpaceEffects"
 
         static let maximumBytes = 256 * 1024
 
@@ -51,7 +52,7 @@ enum MetalShaderResources {
             switch self {
             case .boxVolume, .cutout, .reliefProfile, .skinDeformation, .street, .productionForward, .productionForwardV2, .streetMotion, .portrait: "Geometry"
             case .contactOcclusion, .proceduralSky, .sceneTrace, .sceneTraceResolve, .toneMap: "PostProcessing"
-            case .cullInstances, .hizPyramid, .batchedSkinning: "Compute"
+            case .cullInstances, .hizPyramid, .batchedSkinning, .screenSpaceEffects: "Compute"
             }
         }
 
@@ -75,6 +76,7 @@ enum MetalShaderResources {
             case .cullInstances: "7354708c2eaf52470cd46b26253d0a062cf84f5dd9bb9fa13f5eeaa8bd52718d"
             case .hizPyramid: "9f16d9ff9c564579343715489179c6fa1533ea7e2b3e338c23bc3294c16c28fb"
             case .batchedSkinning: "ee091c0dada536eedd9b9cedf591401363b886bac586046e572b5ed001686726"
+            case .screenSpaceEffects: "4b4239ff8c5816f47cf5622fd4fd2a6eaa3e4f9224353be1daf49ad9aa4d714d"
             }
         }
 

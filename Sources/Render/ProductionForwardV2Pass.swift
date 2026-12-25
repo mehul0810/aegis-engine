@@ -445,4 +445,68 @@ public final class ProductionForwardV2Pass {
                                            bloomSettings: bloomSettings,
                                            command: command)
     }
+
+    /// Renders all cascades (1...4) into slices of a `depth2d_array` texture with per-cascade
+    /// light-frustum culling via `GPUCullPass`. Ready to pass directly into `encodeFrame(...)`.
+    @discardableResult
+    public func encodeCascades(
+        command: any MTLCommandBuffer,
+        plan: CascadedShadowPlan,
+        shadowArray: any MTLTexture,
+        cullPlan: GPUCullPlan,
+        vertexBuffer: any MTLBuffer,
+        indexBuffer: any MTLBuffer,
+        instancesBuffer: any MTLBuffer,
+        boundsBuffer: any MTLBuffer,
+        batchBaseOffsetsBuffer: any MTLBuffer,
+        batchCapacitiesBuffer: any MTLBuffer,
+        visibleIndicesBuffer: any MTLBuffer,
+        batchCountsBuffer: any MTLBuffer,
+        indirectArgsBuffer: any MTLBuffer,
+        batches: [ProductionFramePipeline.BatchDraw],
+        activeLODMask: UInt32 = .max
+    ) -> Bool {
+        guard shadowArray.textureType == .type2DArray,
+              shadowArray.pixelFormat == .depth32Float,
+              shadowArray.arrayLength >= plan.cascades.count,
+              !batches.isEmpty else { return false }
+
+        for (slice, cascade) in plan.cascades.enumerated() {
+            let lightFrustum = GPUCullPlan.FrustumPlanes(viewProjection: cascade.viewProjection)
+            guard cullPass.encode(command: command, plan: cullPlan, frustum: lightFrustum,
+                                  boundsBuffer: boundsBuffer,
+                                  batchBaseOffsetsBuffer: batchBaseOffsetsBuffer,
+                                  batchCapacitiesBuffer: batchCapacitiesBuffer,
+                                  visibleIndicesBuffer: visibleIndicesBuffer,
+                                  batchCountsBuffer: batchCountsBuffer,
+                                  indirectArgsBuffer: indirectArgsBuffer,
+                                  activeLODMask: activeLODMask) else { return false }
+
+            let sPass = MTLRenderPassDescriptor()
+            sPass.depthAttachment.texture = shadowArray
+            sPass.depthAttachment.slice = slice
+            sPass.depthAttachment.loadAction = .clear
+            sPass.depthAttachment.storeAction = .store
+            sPass.depthAttachment.clearDepth = 1.0
+            guard let enc = command.makeRenderCommandEncoder(descriptor: sPass) else { return false }
+            enc.label = "AEGIS V2 CSM Slice \(slice)"
+            enc.setRenderPipelineState(shadowPipeline)
+            enc.setDepthStencilState(depthState)
+            var lvp = cascade.viewProjection
+            enc.setVertexBytes(&lvp, length: MemoryLayout<simd_float4x4>.stride, index: 0)
+            enc.setVertexBuffer(vertexBuffer, offset: 0, index: 1)
+            enc.setVertexBuffer(instancesBuffer, offset: 0, index: 2)
+            enc.setVertexBuffer(visibleIndicesBuffer, offset: 0, index: 3)
+            for batch in batches {
+                var baseOffset = batch.batchBaseOffset
+                enc.setVertexBytes(&baseOffset, length: MemoryLayout<UInt32>.stride, index: 4)
+                let off = batch.batchIndex * MemoryLayout<MTLDrawIndexedPrimitivesIndirectArguments>.stride
+                enc.drawIndexedPrimitives(type: .triangle, indexType: batch.indexType,
+                                          indexBuffer: indexBuffer, indexBufferOffset: batch.indexBufferOffset,
+                                          indirectBuffer: indirectArgsBuffer, indirectBufferOffset: off)
+            }
+            enc.endEncoding()
+        }
+        return true
+    }
 }

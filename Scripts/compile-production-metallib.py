@@ -18,6 +18,7 @@ PRODUCTION_SHADERS = [
     ROOT / "Shaders/Compute/CullInstances.metal",
     ROOT / "Shaders/Compute/HiZPyramid.metal",
     ROOT / "Shaders/Compute/BatchedSkinning.metal",
+    ROOT / "Shaders/Compute/ScreenSpaceEffects.metal",
     ROOT / "Shaders/PostProcessing/ToneMap.metal",
 ]
 

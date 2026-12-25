@@ -29,6 +29,7 @@ func run() throws {
     if args == ["--mixed-metalfx-reference"] { try runMixedMetalFXReference(); return }
     if args == ["--production-pipeline-report"] { try runProductionPipelineReport(); return }
     if args == ["--production-pipeline-4k-report"] { try runProductionPipeline4KReport(); return }
+    if args == ["--production-pipeline-mfx4k-report"] { try runProductionPipelineMFX4KReport(); return }
     if args == ["--mixed-metalfx-motion"] || args == ["--mixed-metalfx-motion", "--stratified"] {
         try runMixedFXMotion(stratified: args.count == 2)
         return
