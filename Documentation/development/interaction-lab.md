@@ -350,7 +350,15 @@ one and three cars in the same Jolt world. An upstream queue advances in
 slot. Only the permit holder can enter. The downstream gate stays blocked
 for 240 ticks. Remove each vehicle after its rear clears the second exit.
 
-Use `VehicleController.apply(_:in:seconds:frictionAtContact:lateralResistance:)`
+The batched route uses `VehicleController.step` with a shared worker ceiling
+and the full rigid scratch grant. It commits the prepared impulses and
+advances the world once under the same lock. Do not step again for that
+tick. On a grant refusal, restore capacity and retry with unchanged inputs.
+Grip sampling can occur before refusal, so keep it pure. A solver failure
+requires rebuilding the world. The caller serializes sampling through commit.
+
+For an independently scheduled world step, use
+`VehicleController.apply(_:in:seconds:frictionAtContact:lateralResistance:)`
 to submit 1...32 distinct active chassis with distinct game IDs. This is a
 per-call budget of four rays per car and at most 128 supporting contacts.
 The caller owns membership, stable IDs, the surface snapshot and the

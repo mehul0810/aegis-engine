@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -308,7 +309,7 @@ def add_frame_ledger(bundle: Path, evidence_scope: str = "physical",
 def add_produced_frame_ledger(bundle: Path) -> None:
     """Run the actual JSONL producer against the synthetic fixture for each bundle run."""
     fixture_events = [json.loads(line) for line in FRAME_EVENT_FIXTURE.read_text(encoding="utf-8").splitlines()]
-    for run_name in reporter.RUN_NAMES:
+    for index, run_name in enumerate(reporter.RUN_NAMES):
         run_root = bundle / run_name
         manifest_path = run_root / "run.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -340,6 +341,9 @@ def add_produced_frame_ledger(bundle: Path) -> None:
                 event["internalHeight"] = capture["internalHeight"]
                 event["outputWidth"] = capture["outputWidth"]
                 event["outputHeight"] = capture["outputHeight"]
+                # Shift the synthetic host clock without changing durations or pixels.
+                for key in ("cpuStartSeconds", "cpuEndSeconds"):
+                    event[key] += index / 1024
                 if event["frameId"] == 1:
                     event["internalPixelSha256"] = frame_one["internal_pixel_sha256"]
                     event["outputPixelSha256"] = frame_one["output_pixel_sha256"]
@@ -661,6 +665,68 @@ def write_run_cadence(run_root: Path, callback_fps: int, rendered_fps: int) -> N
     evidence["presentationIntervals"] = callback_count - 1
     evidence["renderedFrames"] = rendered_count
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def make_fixed_input(parent: Path, *, split_surface: bool = False) -> Path:
+    """Exercise the real v1 producer. All host and event declarations here are synthetic."""
+    root = make_bundle(parent) / "run-01"
+    manifest = json.loads((root / "run.json").read_bytes())
+    manifest["hostProfile"] = "current_device"
+    manifest["source"]["buildId"] = "streamed-sector-native-sdr-readback-v2"
+    manifest["machine"]["modelIdentifier"] = "MacBookPro18,2"
+    manifest["frameLedgerPath"] = "frame-ledger"
+    dimensions = {"internalWidth": 32, "internalHeight": 24, "outputWidth": 32, "outputHeight": 24}
+    manifest["capture"].update(dimensions)
+    settings = json.loads((root / "settings.json").read_bytes())
+    settings.update(dimensions)
+    settings["qualityOptions"].update(sampleFrameID=180, sampleRouteFrameID=3780)
+    encoded = json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()
+    (root / "settings.json").write_bytes(encoded)
+    manifest["workload"]["settingsSha256"] = hashlib.sha256(encoded).hexdigest()
+    for key in ("captureEvidence", "pixelEvidence"):
+        del manifest[key]
+    (root / "run-input.json").write_text(json.dumps(manifest))
+    (root / "run.json").unlink()
+    (root / "offscreen.csv").unlink()
+    pixels = root / "pixels/visual-samples"
+    pixels.mkdir()
+    color = (61, 120, 210, 255)
+    output_color = (120, 30, 211, 255) if split_surface else color
+    for kind, rgba in (("internal", color), ("output", output_color)):
+        (pixels / f"fixed-180.{kind}.png").write_bytes(_png(32, 24, rgba))
+    header, render, *_, summary = [json.loads(line) for line in FRAME_EVENT_FIXTURE.read_text().splitlines()]
+    header.update(hostProfile="current_device", evidenceScope="physical",
+                  source={k: v for k, v in manifest["source"].items() if k != "dirtyTree"},
+                  routeSha256=manifest["route"]["sha256"], workloadSha256=manifest["workload"]["settingsSha256"],
+                  hardwareReportSha256=hashlib.sha256((root / "hardware-report.json").read_bytes()).hexdigest(),
+                  target=dict(dimensions, outputMode="native", targetFPS=60))
+    render.update(dimensions, drawableWidth=32, drawableHeight=24,
+                  internalPixelSha256=_pixel_sha(32, 24, color), outputPixelSha256=_pixel_sha(32, 24, output_color))
+    events = root / "capture-events.jsonl"
+    with events.open("w") as stream:
+        print(json.dumps(header), file=stream)
+        for i in range(10800):
+            elapsed = 60 + i / 60
+            token = f"p-{i}"
+            print(json.dumps(dict(render, frameId=i+1, routeFrameId=f"route-{3601+i}", presentationToken=token,
+                                  elapsedSeconds=elapsed, cpuStartSeconds=elapsed, cpuEndSeconds=elapsed+0.004,
+                                  gpuStartSeconds=elapsed, gpuEndSeconds=elapsed+0.003)), file=stream)
+            print(json.dumps(dict(type="presented", presentationToken=token, callbackId=f"c-{i}",
+                                  observedIndex=i+1, presentedAtSeconds=elapsed+0.01)), file=stream)
+        summary.update(acceptedSubmissions=10800, presentationRequests=10800, callbacksReceived=10800, renderedFrames=10800)
+        print(json.dumps(summary), file=stream)
+    subprocess.run([sys.executable, "-B", str(PRODUCER), str(events), str(root / "frame-ledger")],
+                   check=True, stdout=subprocess.DEVNULL)
+    csv = root / "resource-samples.csv"
+    _write_csv(csv, reporter.CSV_HEADERS[csv.name], [[i+1, 60.001+i, 500000, 500, "nominal"] for i in range(180)])
+    binding = {"schemaVersion": 1, "inputSha256": hashlib.sha256(events.read_bytes()).hexdigest(),
+               "resourceSamplesSha256": hashlib.sha256(csv.read_bytes()).hexdigest(),
+               "frames": [{"frameId": 1+60*i, "routeFrameIdSha256": hashlib.sha256(
+                   f"route-{3601+60*i}".encode()).hexdigest()} for i in range(180)]}
+    (root / "resource-binding.json").write_text(json.dumps(binding))
+    (root / "route-start.json").write_text(json.dumps({
+        "schemaVersion": 1, "inputSha256": binding["inputSha256"], "capturedAtUTC": manifest["capturedAtUTC"]}))
+    return root
 
 
 def make_run_input(root: Path) -> dict[str, object]:
@@ -1372,6 +1438,22 @@ class PhysicalMacReportTests(unittest.TestCase):
                     self.assertIn("complete producer frame-ledger has rendered frames without a presentation callback",
                                   result.stderr)
 
+    def test_fixed_report_rejects_reused_event_stream_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_produced_frame_ledger(bundle)
+            original = bundle / "run-03/frame-ledger"
+            saved = bundle / "run-03/original-ledger"
+            original.rename(saved)
+            shutil.copytree(bundle / "run-01/frame-ledger", original)
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle)],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 2, result.stdout[:200])
+            self.assertIn("unique producer inputSha256", result.stderr)
+            original.rename(bundle / "run-03/copied-ledger")
+            saved.rename(original)
+            self.assertEqual(len(reporter.build_report(bundle)["runs"]), 3)
+
     def test_actual_frame_ledger_producer_and_reporter_accept_zero_offscreen_samples(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
             bundle = make_bundle(Path(directory))
@@ -1394,6 +1476,81 @@ class PhysicalMacReportTests(unittest.TestCase):
     def prepare_run(self, root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-B", str(TOOL), "--prepare-adaptive-run", str(root), *extra],
                               capture_output=True, text=True, check=False)
+
+    def test_fixed_sample_rejects_shifted_steps_repeats_and_wrong_selection(self) -> None:
+        ids = list(range(1, 5401))
+        digests = {i: hashlib.sha256(f"route-{1800+i}".encode()).hexdigest() for i in ids}
+        options = {"sampleFrameID": 90, "sampleRouteFrameID": 1890}
+        self.assertEqual(reporter._fixed_pixel_evidence(options, digests, 30, ids)["frameId"], 90)
+        for bad in (True, 0, 5401, "90", None):
+            with self.assertRaises(reporter.BundleError):
+                reporter._fixed_pixel_evidence(dict(options, sampleFrameID=bad), digests, 30, ids)
+        with self.assertRaisesRegex(reporter.BundleError, "selected route"):
+            reporter._fixed_pixel_evidence(dict(options, sampleRouteFrameID=1891), digests, 30, ids)
+        with self.assertRaisesRegex(reporter.BundleError, "per tick"):
+            reporter._fixed_pixel_evidence(options, digests, 30, ids[:-1])
+        with self.assertRaisesRegex(reporter.BundleError, "scheduled route"):
+            reporter._fixed_pixel_evidence(options, digests, 30, [1, *ids[:-1]])
+        with self.assertRaisesRegex(reporter.BundleError, "scheduled route"):
+            reporter._fixed_pixel_evidence(options, {**digests, 345: digests[344]}, 30, ids)
+
+    def test_fixed_direct_sdr_rejects_individually_valid_but_different_images(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = make_fixed_input(Path(directory), split_surface=True)
+            result = subprocess.run([sys.executable, "-B", str(TOOL), "--prepare-current-device-run", str(root)],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("same surface", result.stderr)
+            self.assertFalse((root / "run.json").exists())
+
+    def test_prepare_current_device_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = make_fixed_input(Path(directory))
+            dest = root / "run.json"
+
+            def prepare(*extra: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([sys.executable, "-B", str(TOOL), "--prepare-current-device-run", str(root), *extra],
+                                      capture_output=True, text=True, check=False)
+
+            self.assertEqual(prepare("--profile", "unused").returncode, 2)
+            self.assertIn("v2 adaptive", self.prepare_run(root).stderr)
+            for name, damage, expected in (
+                ("run-input.json", lambda b: json.dumps(dict(json.loads(b), pixelEvidence={})).encode(), "unknown"),
+                ("run-input.json", lambda b: b.replace(b'"dirtyTree": false', b'"dirtyTree": true'), "dirtyTree"),
+                ("capture-events.jsonl", lambda b: b + b"\n", "frame ledger input"),
+                ("route-start.json", lambda b: None, "route-start"),
+                ("route-start.json", lambda b: json.dumps(dict(json.loads(b), schemaVersion=True)).encode(), "route-start"),
+                ("route-start.json", lambda b: json.dumps(dict(json.loads(b), inputSha256="a"*64)).encode(), "route-start"),
+                ("route-start.json", lambda b: json.dumps(dict(json.loads(b), capturedAtUTC="2026-12-03T10:00:01Z")).encode(), "route-start"),
+                ("resource-binding.json", lambda b: None, "resource-binding"),
+                ("pixels/visual-samples/fixed-180.output.png", lambda b: _png(32, 24, (9, 9, 9, 255)), "pixel artifact"),
+            ):
+                path = root / name
+                original = path.read_bytes()
+                damaged = damage(original)
+                if damaged is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(damaged)
+                result = prepare()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertFalse(dest.exists())
+                path.write_bytes(original)
+            result = prepare()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["performanceTargets"], "unverified")
+            before = dest.read_bytes()
+            run = json.loads(before)
+            self.assertEqual(run["captureEvidence"]["presentationIntervals"], 10799)
+            self.assertEqual(run["pixelEvidence"]["frameId"], 180)
+            self.assertEqual(reporter._validate_run(root, root.name)["distinctPresentedFrameCount"], 10800)
+            self.assertEqual(prepare().returncode, 2)
+            self.assertEqual(dest.read_bytes(), before)
+            run["capturedAtUTC"] = "2026-12-03T10:00:02Z"
+            dest.write_text(json.dumps(run))
+            with self.assertRaisesRegex(reporter.BundleError, "route-start"):
+                reporter._validate_run(root, root.name)
 
     def test_bound_resources_reject_swaps_bad_joins_and_recover(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

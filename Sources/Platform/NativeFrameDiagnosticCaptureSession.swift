@@ -536,7 +536,24 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         package func finish() -> FinalizationResult { session.finish() }
     }
 
+    struct ReplayStart {
+        let hostTime: CFTimeInterval
+        let utc: Date
+
+        init(host: () -> CFTimeInterval = { CACurrentMediaTime() }, wall: () -> Date = { Date() }) throws {
+            let before = host()
+            utc = wall()
+            let after = host()
+            guard before > 0, after.isFinite, after >= before, after - before <= 0.001,
+                  utc.timeIntervalSince1970.isFinite else { throw InitializationError.invalidMetadataOrLimits }
+            hostTime = before + (after - before) / 2
+        }
+    }
+
+    private var replayStartUTC: Date?
+
     public struct Report: Sendable {
+        let replayStartUTC: Date?
         private let value: NativeFrameDiagnosticCollector.Report
         package let frameResources: FrameResources?
         package let resourceWindow: ResourceWindow?
@@ -544,9 +561,10 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         public let visualSamples: [VisualSample]
         private let observationRequired: Bool
 
-        fileprivate init(_ value: NativeFrameDiagnosticCollector.Report, frameResources: FrameResources?,
+        fileprivate init(_ value: NativeFrameDiagnosticCollector.Report, replayStartUTC: Date?, frameResources: FrameResources?,
                          observationRequired: Bool, resourceWindow: ResourceWindow?, pixelWindow: PixelWindow?,
                          visualSamples: [VisualSample]) {
+            self.replayStartUTC = replayStartUTC
             self.visualSamples = visualSamples
             self.value = value
             self.frameResources = frameResources
@@ -606,6 +624,14 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         let (total, overflow) = collector.postCutoffRejections
             .addingReportingOverflow(callbackAdmission.postCutoffRejections)
         return overflow ? UInt64.max : total
+    }
+
+    convenience init(metadata: Metadata, replayStart: ReplayStart, observingDirectSDRFrame: UInt64?,
+                     samplingReplayResources: Bool, captureAllDirectSDRFrames: Bool, sample: ReplaySample?) throws {
+        try self.init(metadata: metadata, routeStartHostTime: replayStart.hostTime,
+                      observingDirectSDRFrame: observingDirectSDRFrame, samplingReplayResources: samplingReplayResources,
+                      captureAllDirectSDRFrames: captureAllDirectSDRFrames, sample: sample)
+        replayStartUTC = replayStart.utc
     }
 
     convenience init(metadata: Metadata, routeStartHostTime: CFTimeInterval,
@@ -951,7 +977,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                 return .alreadyFinalized
             }
             callbackAdmission.markFinalized()
-            return .finalized(Report(value, frameResources: resources, observationRequired: replayObserver != nil,
+            return .finalized(Report(value, replayStartUTC: replayStartUTC, frameResources: resources, observationRequired: replayObserver != nil,
                                      resourceWindow: window, pixelWindow: pixels,
                                      visualSamples: pixels?.sample.map { [$0] } ?? samples))
         }

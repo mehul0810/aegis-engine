@@ -56,3 +56,48 @@ Use [active search restart](living-world.md#active-search-restart) for a
 pause at the same tick. Sensing membership is separate from physical
 membership. Keep critical collision, occupancy and movement under their
 existing owners. The game still selects relevance and validates targets.
+
+### Protected activity callbacks at decision boundaries
+
+[#200](https://github.com/mehul0810/aegis-engine/issues/200) extends the existing
+opt-in V5 activity generation to actual sensing suspension and resumption.
+Either transition invalidates outstanding callbacks for that actor without
+changing its activity ID, step, target or relationship history. The
+generation increment and current observation snapshot publish in the same
+staged exchange as the active decision dictionary; an exhausted generation
+or any invalid member rolls the entire exchange back. Legacy activities
+retain their previous token behavior. On resumption the page now stores the
+same aged, pruned observation snapshot as the restored mind. World events
+that happened while dormant do not become observations by being applied to
+the page.
+
+Capture decision-dependent asynchronous work using
+`ActivityTimeline.captureActive(for:in:observationSpace:decisions:)` with the serial owner's
+current compact active set at the completed page tick and observation space.
+A same-tick retained snapshot must also match exactly. This is a value check,
+not proof of map ownership: always supply the serial owner’s current set,
+never a retained copy. A dormant actor cannot admit new decision work
+through this API. An existing callback fails after either membership
+transition, including a same-region round trip without activity progress.
+Install a fresh timeline on successful restore/rollback as before. Raw
+activity operations and game-managed capture remain available only when the
+consumer owns their lifetime. The engine does not infer target presence
+from memory, relationships or planner predictions; revalidate the game facts
+and use `replan` when a target is stale.
+
+When a confirmed activity produces future in-world consequences, call
+`ActivityTimeline.finish(_:in:relationship:consequences:)`. Supply at most
+64 events with valid, strictly increasing page event IDs and future ticks.
+Progress, relationship and all events commit together or none do. Finishing
+the same callback again is rejected. Publish the staged world page/group
+through the existing checkpoint owner before admitting external effects.
+Neither a V5 generation nor a game event queue authenticates saved data or
+guarantees exactly-once delivery outside this world record.
+
+The added `DormantActivityLifecycleTests` source covers expired knowledge,
+saved/resumed callback invalidation, transactional replan and consequence
+commit, corrupt/overflow generation admission and rollback after a late
+failure. It has not been executed under the owner's test waiver. Compare
+uninterrupted, dormant and fresh-process independent-game traces at matched
+ticks and frozen capacity/time budgets before any qualification. No physical
+or independent-consumer evidence is claimed.

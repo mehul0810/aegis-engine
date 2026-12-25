@@ -33,6 +33,9 @@ public struct CinematicTimeline: Sendable {
     }
 
     private let shots: [Shot]
+    // The transaction layer validates all declared bindings before playback.
+    // This remains module-internal so games cannot mutate the authored edit.
+    var authoredShots: [Shot] { shots }
     private let ends: [UInt64]
     private let markers: [Marker]
     private var nextMarker = 0

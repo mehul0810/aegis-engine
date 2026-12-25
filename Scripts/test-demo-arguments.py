@@ -1048,7 +1048,7 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertEqual(plan["binarySHA256"], sha256(DEMO.read_bytes()).hexdigest())
                 self.assertEqual((plan["commit"], plan["toolchain"]), (revision, toolchain))
                 self.assertEqual(plan["packSHA256"], packs)
-                self.assertEqual(plan["buildID"], "streamed-sector-native-sdr-readback-v1")
+                self.assertEqual(plan["buildID"], "streamed-sector-native-sdr-readback-v2")
                 settings = {"contentVersion": plan["buildID"], "targetFPS": 60, "renderMode": "native",
                             "internalWidth": 1920, "internalHeight": 1080, "outputWidth": 1920, "outputHeight": 1080,
                             "qualityOptions": {"sectorPackSHA256": packs, "directSDRReadback": "every-frame",

@@ -1040,6 +1040,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         let stream = run.appendingPathComponent("capture-events.jsonl")
         try report.writeCapture(in: parent, runName: "run-01")
         XCTAssertEqual(try Data(contentsOf: stream), report.ledgerJSONL)
+        XCTAssertFalse(manager.fileExists(atPath: run.appendingPathComponent("route-start.json").path))
         let produced = try runLedger(events: stream, output: run.appendingPathComponent("frame-ledger"))
         XCTAssertEqual(produced.exitCode, 0, produced.stderr)
         XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
@@ -1063,6 +1064,35 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: run.path).sorted(), ["capture-events.jsonl", "frame-ledger"])
         XCTAssertEqual(try Data(contentsOf: stream), report.ledgerJSONL)
         try report.writeCapture(in: parent, runName: "retry")
+    }
+
+    func testReplayClockBindsUTCToTheScheduleAndOriginalStream() throws {
+        typealias Session = NativeFrameDiagnosticCaptureSession
+        let utc = Date(timeIntervalSince1970: 1_800_000_000.125)
+        for end in [99.0, 100.002, .infinity, Double.nan] {
+            var reads = [100.0, end].makeIterator()
+            XCTAssertThrowsError(try Session.ReplayStart(host: { reads.next()! }, wall: { utc }))
+        }
+        var times = [100.0, 100.0008].makeIterator()
+        let start = try Session.ReplayStart(host: { times.next()! }, wall: { utc })
+        XCTAssertEqual(start.hostTime, 100.0004, accuracy: 1e-10)
+        let session = try Session(metadata: sessionMetadata(), replayStart: start, observingDirectSDRFrame: nil,
+                                  samplingReplayResources: false, captureAllDirectSDRFrames: false, sample: nil)
+        XCTAssertEqual(try XCTUnwrap(session.remainingReplaySeconds(atHostTime: start.hostTime)), 240)
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        XCTAssertFalse(report.captureEvidenceComplete)
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try report.writeCapture(in: parent, runName: "capture")
+        let data = try Data(contentsOf: parent.appendingPathComponent("capture/route-start.json"))
+        let binding = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(binding["schemaVersion"] as? Int, 1)
+        XCTAssertEqual(binding["capturedAtUTC"] as? String, "2027-01-15T08:00:00.125Z")
+        let events = try Data(contentsOf: parent.appendingPathComponent("capture/capture-events.jsonl"))
+        XCTAssertEqual(binding["inputSha256"] as? String, SHA256.hash(data: events).map { String(format: "%02x", $0) }.joined())
+        XCTAssertThrowsError(try report.writeCapture(in: parent, runName: "capture"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parent.path), ["capture"])
     }
 
     func testReplayResourceWindowSamplesOncePerSecondAndFeedsExistingReporter() throws {

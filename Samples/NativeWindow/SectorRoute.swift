@@ -402,7 +402,7 @@ final class SectorRoute {
         let hardwareBytes = try encoder.encode(hardware)
         let trace = try SectorRouteReplayTrace()
         let packs = try replayPackDigests()
-        let build = "streamed-sector-native-sdr-readback-v1"
+        let build = "streamed-sector-native-sdr-readback-v2"
         let settings: [String: Any] = [
             "contentVersion": build, "renderMode": "native", "targetFPS": target.targetFPS,
             "internalWidth": target.internalWidth, "internalHeight": target.internalHeight,
