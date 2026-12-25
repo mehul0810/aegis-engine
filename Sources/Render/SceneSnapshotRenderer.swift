@@ -165,7 +165,7 @@ public final class SceneSnapshotRenderer {
         for input in meshInputs where !identifiers.insert(input.identifier).inserted {
             throw SceneSnapshotRendererError.duplicateMeshIdentifier(input.identifier.rawValue)
         }
-        var hasShell = false
+        var shellCount = 0
         for input in meshInputs {
             switch input.surface {
             case .standard: break
@@ -175,11 +175,11 @@ public final class SceneSnapshotRenderer {
                     $0.resolvedMetallicRoughness?.metallic == 0
                 }) else { throw SceneSnapshotRendererError.invalidBudget }
             case .glazing(let absorption):
-                guard !hasShell, budget.allowsGlazing, (0...1).contains(absorption),
+                guard shellCount < budget.maximumGlazingShells, budget.allowsGlazing, (0...1).contains(absorption),
                       input.mesh.submeshes.count == 1, input.mesh.materials.count == 1,
                       input.mesh.materials[0].variantV1 == .metallicRoughness
                 else { throw SceneSnapshotRendererError.invalidBudget }
-                hasShell = true
+                shellCount += 1
             }
             meshBounds[input.identifier] = Self.conservativeBoundingRadiusMeters(input.mesh)
         }
@@ -705,7 +705,7 @@ public final class SceneSnapshotRenderer {
                      SIMD4(sheet.upper, 0), SIMD4(sheet.lower, 0)])
             glassCount += sheet.openingFraction > 0 ? 2 : 1
         }
-        var preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
+        let preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
             guard let mesh = meshes[group.meshIdentifier],
                   mesh.submeshes.allSatisfy({ mesh.materials[$0.material] != nil }) else {
                 throw SceneSnapshotRendererError.unresolvedMesh(group.meshIdentifier.rawValue)
@@ -713,25 +713,69 @@ public final class SceneSnapshotRenderer {
             return (group, mesh)
         }
 
-        // Keep opaque order and all base-instance offsets. A shell is one
-        // transparent layer only when its whole bound clears each XY sheet.
-        let eyeZ = plan.camera.eye.z
-        sheets.sort { abs($0[0].z-eyeZ) > abs($1[0].z-eyeZ) }
-        var beforeShell = 0
-        if let index = preparedGroups.firstIndex(where: { $0.1.isShell }) {
-            guard preparedGroups[index].0.instanceRange.count == 1, glassPipeline != nil else {
+        // Preserve opaque order. Transparent layers are only supported when
+        // their conservative Z intervals are strictly separated; no triangle
+        // sorting or order-independent compositing is implied.
+        guard sheets.count <= 8 else { throw SceneSnapshotRendererError.invalidBudget }
+        let eyeZ = Double(plan.camera.eye.z)
+        var layerBounds: [(lower: Double, upper: Double)] = []
+        var ordered: [(distance: Double, sheet: Int?, shell: Int?)] = []
+        for (index, sheet) in sheets.enumerated() {
+            let z = Double(sheet[0].z)
+            layerBounds.append((z, z))
+            ordered.append((abs(z - eyeZ), index, nil))
+        }
+        let opaqueGroups = preparedGroups.filter { !$0.1.isShell }
+        var shellGroups: [(SceneSnapshotMeshGroup, MeshResources)] = []
+        for (group, mesh) in preparedGroups where mesh.isShell {
+            guard glassPipeline != nil,
+                  let bound = meshBoundingRadii[group.meshIdentifier],
+                  group.instanceRange.count <= budget.maximumGlazingShells - shellGroups.count else {
                 throw SceneSnapshotRendererError.invalidBudget
             }
-            let shell = preparedGroups.remove(at: index)
-            let instance = plan.instances[shell.0.instanceRange.lowerBound]
-            let z = instance.origin.z
-            let scale = instance.scale
-            let radius = meshBoundingRadii[shell.0.meshIdentifier]! * Double(max(abs(scale.x),abs(scale.y),abs(scale.z)))
-            guard sheets.allSatisfy({ abs(Double($0[0].z)-Double(z)) > radius }) else {
+            // One draw per shell, including separate instances of a registered
+            // mesh. Charge extra draw calls before acquiring frame resources.
+            draws += group.instanceRange.count - 1
+            guard draws <= budget.maximumDrawCalls else {
+                throw SceneSnapshotRendererError.tooManyDrawCalls(actual: draws, limit: budget.maximumDrawCalls)
+            }
+            for index in group.instanceRange {
+                let instance = plan.instances[index]
+                let z = Double(instance.origin.z)
+                let scale = instance.scale
+                let radius = bound * Double(max(abs(scale.x), abs(scale.y), abs(scale.z)))
+                guard radius.isFinite, z.isFinite,
+                      budget.maximumGlazingShells == 1 || abs(z - eyeZ) > radius else {
+                    throw SceneSnapshotRendererError.invalidView
+                }
+                layerBounds.append((z - radius, z + radius))
+                ordered.append((abs(z - eyeZ), nil, shellGroups.count))
+                shellGroups.append((SceneSnapshotMeshGroup(meshIdentifier: group.meshIdentifier,
+                                                           instanceRange: index..<(index + 1)), mesh))
+            }
+        }
+        // Coplanar sheets are ambiguous only if their XY boxes overlap.
+        // An exact Z tie on disjoint sheets keeps authored index order.
+        for i in layerBounds.indices {
+            for j in (i + 1)..<layerBounds.count {
+                let a = layerBounds[i], b = layerBounds[j]
+                if a.upper < b.lower || b.upper < a.lower { continue }
+                if i < sheets.count, j < sheets.count {
+                    // Preserve established sheet-only compositing unless the
+                    // caller opts into the expanded separated-layer contract.
+                    if budget.maximumGlazingShells == 1 { continue }
+                    let a = sheets[i], b = sheets[j]
+                    if a[1].x <= b[0].x || b[1].x <= a[0].x ||
+                       a[1].y <= b[0].y || b[1].y <= a[0].y { continue }
+                }
                 throw SceneSnapshotRendererError.invalidView
             }
-            beforeShell = sheets.prefix { abs($0[0].z-eyeZ) > abs(z-eyeZ) }.count
-            preparedGroups.append(shell)
+        }
+        ordered.sort {
+            if $0.distance != $1.distance { return $0.distance > $1.distance }
+            // Distinct opposite-side layers cannot share a camera ray.
+            return ($0.sheet ?? sheets.count + ($0.shell ?? 0)) <
+                   ($1.sheet ?? sheets.count + ($1.shell ?? 0))
         }
 
         var frameBuffer: (any MTLBuffer)?
@@ -790,8 +834,7 @@ public final class SceneSnapshotRenderer {
                                        instanceCount: glass[0].w > 0 ? 2 : 1)
             }
         }
-        for (group, mesh) in preparedGroups {
-            if mesh.isShell { drawSheets(sheets.prefix(beforeShell)) }
+        func drawGroup(_ group: SceneSnapshotMeshGroup, _ mesh: MeshResources) {
             encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
             encoder.setVertexBuffer(frameBuffer, offset: 0, index: 1)
             if let target = mesh.vertexTarget {
@@ -841,7 +884,15 @@ public final class SceneSnapshotRenderer {
                 )
             }
         }
-        drawSheets(sheets.dropFirst(beforeShell))
+        for (group, mesh) in opaqueGroups { drawGroup(group, mesh) }
+        for entry in ordered {
+            if let index = entry.sheet {
+                drawSheets(sheets[index...index])
+            } else if let index = entry.shell {
+                let (group, mesh) = shellGroups[index]
+                drawGroup(group, mesh)
+            }
+        }
         precipitation?.encode(encoder)
         encoder.endEncoding()
         if tracksLOD { previousLOD = plan.lodSelections }
