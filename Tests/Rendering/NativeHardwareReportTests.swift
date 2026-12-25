@@ -49,11 +49,21 @@ final class NativeHardwareReportTests: XCTestCase {
                 XCTAssertEqual(gpu.supportedFamilies.contains("metal4"), device.supportsFamily(.metal4))
                 XCTAssertEqual(gpu.supportsMetal4FXSpatial, MTLFXSpatialScalerDescriptor.supportsMetal4FX(device))
                 XCTAssertEqual(gpu.supportsMetal4FXTemporal, MTLFXTemporalScalerDescriptor.supportsMetal4FX(device))
+                XCTAssertEqual(gpu.supportsMetalFXFrameInterpolation, MTLFXFrameInterpolatorDescriptor.supportsDevice(device))
+                XCTAssertEqual(gpu.supportsMetal4FXFrameInterpolation, MTLFXFrameInterpolatorDescriptor.supportsMetal4FX(device))
+                let facts = report.techniqueEnvironment(engineRevision: "test", workloadID: "test")
+                XCTAssertEqual(facts.deviceSupport["metalfx.frame_interpolation"],
+                               gpu.supportsMetalFXFrameInterpolation == true ? .supported : .unsupported)
+                XCTAssertEqual(facts.deviceSupport["metalfx.frame_interpolation.metal4"],
+                               gpu.supportsMetal4FXFrameInterpolation == true ? .supported : .unsupported)
+                XCTAssertEqual(facts.commandQueueAvailability, .unknown)
             } else {
                 XCTAssertFalse(gpu.supportsMetal4Family)
                 XCTAssertFalse(gpu.supportedFamilies.contains("metal4"))
                 XCTAssertFalse(gpu.supportsMetal4FXSpatial)
                 XCTAssertFalse(gpu.supportsMetal4FXTemporal)
+                XCTAssertNil(gpu.supportsMetalFXFrameInterpolation)
+                XCTAssertNil(gpu.supportsMetal4FXFrameInterpolation)
             }
         }
     }
@@ -106,6 +116,15 @@ final class NativeHardwareReportTests: XCTestCase {
             XCTAssertEqual(environment.deviceSupport["metal4.family"], .unknown)
             XCTAssertEqual(environment.deviceSupport["metal4.command_queue"], .unknown)
             XCTAssertEqual(environment.deviceSupport["metalfx.spatial.metal4"], .unknown)
+            XCTAssertEqual(environment.deviceSupport["metalfx.frame_interpolation"], .unknown)
+            XCTAssertEqual(environment.deviceSupport["metalfx.frame_interpolation.metal4"], .unknown)
+            if #available(macOS 26.0, *) {
+                XCTAssertEqual(environment.apiAvailability["metalfx.frame_interpolation.api"], .available)
+                XCTAssertEqual(environment.apiAvailability["metalfx.frame_interpolation.metal4.api"], .available)
+            } else {
+                XCTAssertEqual(environment.apiAvailability["metalfx.frame_interpolation.api"], .unavailable)
+                XCTAssertEqual(environment.apiAvailability["metalfx.frame_interpolation.metal4.api"], .unavailable)
+            }
             XCTAssertEqual(environment.resourceAvailability["upload-budget"], .available)
 
             let evidence = try XCTUnwrap(TechniqueCatalog.Measurement(

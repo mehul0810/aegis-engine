@@ -20,6 +20,9 @@ public struct NativeHardwareReport: Encodable, Sendable {
         public let supportsMetalFXTemporal: Bool
         public let supportsMetal4FXSpatial: Bool
         public let supportsMetal4FXTemporal: Bool
+        // Nil means the API could not be queried, rather than unsupported.
+        public let supportsMetalFXFrameInterpolation: Bool?
+        public let supportsMetal4FXFrameInterpolation: Bool?
 
         fileprivate init(_ device: any MTLDevice) {
             let profile = RenderDeviceProfile(device: device)
@@ -46,9 +49,13 @@ public struct NativeHardwareReport: Encodable, Sendable {
             if #available(macOS 26.0, *) {
                 supportsMetal4FXSpatial = MTLFXSpatialScalerDescriptor.supportsMetal4FX(device)
                 supportsMetal4FXTemporal = MTLFXTemporalScalerDescriptor.supportsMetal4FX(device)
+                supportsMetalFXFrameInterpolation = MTLFXFrameInterpolatorDescriptor.supportsDevice(device)
+                supportsMetal4FXFrameInterpolation = MTLFXFrameInterpolatorDescriptor.supportsMetal4FX(device)
             } else {
                 supportsMetal4FXSpatial = false
                 supportsMetal4FXTemporal = false
+                supportsMetalFXFrameInterpolation = nil
+                supportsMetal4FXFrameInterpolation = nil
             }
         }
     }
@@ -146,7 +153,9 @@ public struct NativeHardwareReport: Encodable, Sendable {
             "metalfx.spatial.api": Self.spatialMetalFXOSAvailability,
             "metalfx.temporal.api": Self.temporalMetalFXOSAvailability,
             "metalfx.spatial.metal4.api": Self.metal4OSAvailability,
-            "metalfx.temporal.metal4.api": Self.metal4OSAvailability
+            "metalfx.temporal.metal4.api": Self.metal4OSAvailability,
+            "metalfx.frame_interpolation.api": Self.metal4OSAvailability,
+            "metalfx.frame_interpolation.metal4.api": Self.metal4OSAvailability
         ]
         var deviceAvailability: TechniqueCatalog.Fact = gpu == nil ? .unavailable : .available
         var commandQueueAvailability: TechniqueCatalog.Fact = .unknown
@@ -157,7 +166,9 @@ public struct NativeHardwareReport: Encodable, Sendable {
             "metalfx.spatial": gpu.map { $0.supportsMetalFXSpatial ? .supported : .unsupported } ?? .unknown,
             "metalfx.temporal": gpu.map { $0.supportsMetalFXTemporal ? .supported : .unsupported } ?? .unknown,
             "metalfx.spatial.metal4": gpu.map { $0.supportsMetal4FXSpatial ? .supported : .unsupported } ?? .unknown,
-            "metalfx.temporal.metal4": gpu.map { $0.supportsMetal4FXTemporal ? .supported : .unsupported } ?? .unknown
+            "metalfx.temporal.metal4": gpu.map { $0.supportsMetal4FXTemporal ? .supported : .unsupported } ?? .unknown,
+            "metalfx.frame_interpolation": gpu.flatMap { $0.supportsMetalFXFrameInterpolation }.map { $0 ? .supported : .unsupported } ?? .unknown,
+            "metalfx.frame_interpolation.metal4": gpu.flatMap { $0.supportsMetal4FXFrameInterpolation }.map { $0 ? .supported : .unsupported } ?? .unknown
         ]
 
         if let diagnostic {

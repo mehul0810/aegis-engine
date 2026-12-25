@@ -240,6 +240,11 @@ def _validate_native_hardware_report(value: Any, location: str, errors: list[str
                 for field in sorted(gpu_allowed - gpu_fields):
                     if type(gpu.get(field)) is not bool:
                         errors.append(f"{gpu_location}.{field}: expected a boolean")
+                interpolation_fields = {"supportsMetalFXFrameInterpolation", "supportsMetal4FXFrameInterpolation"}
+                gpu_allowed |= interpolation_fields
+                for field in sorted(interpolation_fields & gpu.keys()):
+                    if type(gpu[field]) is not bool:
+                        errors.append(f"{gpu_location}.{field}: expected a boolean")
             _qualification_fields(gpu, gpu_fields, gpu_allowed, gpu_location, errors)
             _qualification_string(gpu.get("name"), f"{gpu_location}.name", errors, 128)
             _qualification_integer(gpu.get("maximumBufferBytes"), f"{gpu_location}.maximumBufferBytes", errors)
