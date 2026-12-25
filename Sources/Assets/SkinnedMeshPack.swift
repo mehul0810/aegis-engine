@@ -18,8 +18,19 @@ public enum SkinnedMeshPack {
         public let maximumJoints: Int
         public let maximumKeyframes: Int
         public let maximumJSONTokens: Int
+        /// Trusted caller selection, never controlled by a serialized pack.
+        /// Fine detail is supported by multi-material JSON and the bounded
+        /// binary static mesh container embedded by skinned-pack encoding.
+        public let trianglePolicy: SceneMesh.TrianglePolicy
 
         public init?(maximumBytes: Int, maximumJoints: Int, maximumKeyframes: Int, maximumJSONTokens: Int) {
+            self.init(maximumBytes: maximumBytes, maximumJoints: maximumJoints,
+                      maximumKeyframes: maximumKeyframes, maximumJSONTokens: maximumJSONTokens,
+                      trianglePolicy: .standard)
+        }
+
+        public init?(maximumBytes: Int, maximumJoints: Int, maximumKeyframes: Int, maximumJSONTokens: Int,
+                     trianglePolicy: SceneMesh.TrianglePolicy) {
             guard maximumBytes > 0, maximumBytes < Int.max, maximumJoints > 0,
                   maximumJoints <= Int(UInt16.max) + 1,
                   maximumKeyframes > 0, maximumJSONTokens > 0 else { return nil }
@@ -27,6 +38,7 @@ public enum SkinnedMeshPack {
             self.maximumJoints = maximumJoints
             self.maximumKeyframes = maximumKeyframes
             self.maximumJSONTokens = maximumJSONTokens
+            self.trianglePolicy = trianglePolicy
         }
     }
 
@@ -77,7 +89,9 @@ public enum SkinnedMeshPack {
             do { try JSONPackShape.validate(meshData, maximumTokens: limits.maximumJSONTokens) }
             catch { throw Rejection.invalidMesh }
         }
-        guard let mesh = try? StaticMeshPack.decode(meshData) else { throw Rejection.invalidMesh }
+        guard let mesh = try? StaticMeshPack.decode(meshData, trianglePolicy: limits.trianglePolicy) else {
+            throw Rejection.invalidMesh
+        }
 
         let joints = try pack.joints.map {
             Skeleton.Joint(id: $0.id, parentIndex: $0.parent, restLocal: try transform($0.rest, error: .invalidRig))
@@ -157,7 +171,7 @@ public enum SkinnedMeshPack {
             try validate(body, clip: clip)
         }
         let mesh: Data
-        do { mesh = try StaticMeshPack.encodeBinary(binding.mesh) }
+        do { mesh = try BinaryStaticMeshPack.encode(binding.mesh, trianglePolicy: limits.trianglePolicy) }
         catch StaticMeshPackError.tooLarge { throw Rejection.tooLarge }
         catch { throw Rejection.invalidMesh }
         let bytes = min(limits.maximumBytes, Limits.lab.maximumBytes)

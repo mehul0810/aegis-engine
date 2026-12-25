@@ -29,6 +29,23 @@ joint indices have an unsigned 16-bit representation. The loader rejects
 a final symlink or non-regular file. There are no external resource
 references, decompression, script hooks, or network reads.
 
+### Fine-detail triangle validation
+
+For an approved high-density rig, pass `trianglePolicy: .fineDetail` to the
+five-argument `SkinnedMeshPack.Limits` initializer. Use the same limits for
+reading and writing. The choice belongs to the caller. No serialized field
+can opt in. Both preset profiles and the original initializers stay strict.
+
+This option applies to the embedded multi-material JSON mesh versions 5–8
+and `AEGMSHBN` versions 1–4 inside skinned pack versions 1 and 2. The writer
+embeds binary geometry. JSON versions 1–4 retain standard geometry checks.
+Standalone static pack readers and writers retain the standard threshold.
+
+With coordinates in metres, let L² be the squared longest edge. Fine detail
+requires L² ≥ 1e-10 and squared cross product > (L²)² × 1e-12, evaluated
+in double precision. Index, position, material, rig and resource limits still
+apply. A successful decode establishes no visual or anatomical quality.
+
 ### Optional body in version 2
 
 Use `SkinnedMeshPack.encode(binding:clip:body:limits:)` to include a

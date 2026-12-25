@@ -271,6 +271,20 @@ public struct SceneMesh: Equatable, Sendable {
 
     /// Validates a bounded shared geometry buffer and its complete material/submesh partition.
     public init?(vertices: [Vertex], indices: [UInt16], materials: [Material], submeshes: [Submesh]) {
+        self.init(vertices: vertices, indices: indices, materials: materials,
+                  submeshes: submeshes, trianglePolicy: .standard)
+    }
+
+    /// The standard contract remains the default. Articulated human face,
+    /// eye, lash and hand geometry can opt in when the importer recognizes
+    /// its validated fine-detail asset contract.
+    public enum TrianglePolicy: Sendable {
+        case standard
+        case fineDetail
+    }
+
+    public init?(vertices: [Vertex], indices: [UInt16], materials: [Material], submeshes: [Submesh],
+                 trianglePolicy: TrianglePolicy) {
         guard (3...Self.vertexLimit).contains(vertices.count),
               (3...Self.indexLimit).contains(indices.count), indices.count.isMultiple(of: 3),
               (1...Self.materialLimit).contains(materials.count),
@@ -312,7 +326,21 @@ public struct SceneMesh: Equatable, Sendable {
                     }
                 }
                 let a = vertices[ia].position, b = vertices[ib].position, c = vertices[ic].position
-                guard simd_length_squared(simd_cross(b - a, c - a)) > 1e-10 else { return nil }
+                switch trianglePolicy {
+                case .standard:
+                    guard simd_length_squared(simd_cross(b - a, c - a)) > 1e-10 else { return nil }
+                case .fineDetail:
+                    // Scale the quality limit to the longest edge. Use Double
+                    // for the area/edge ratio, retaining explicit physical
+                    // and numerical floors, index and coordinate bounds.
+                    let u = SIMD3<Double>(b) - SIMD3<Double>(a)
+                    let v = SIMD3<Double>(c) - SIMD3<Double>(a)
+                    let w = SIMD3<Double>(c) - SIMD3<Double>(b)
+                    let edge2 = max(simd_length_squared(u), max(simd_length_squared(v), simd_length_squared(w)))
+                    let area2 = simd_length_squared(simd_cross(u, v))
+                    guard edge2.isFinite, edge2 >= 1e-10, area2.isFinite,
+                          area2 > edge2 * edge2 * 1e-12 else { return nil }
+                }
             }
             usedHandles.insert(submesh.material)
             nextIndex = range.upperBound

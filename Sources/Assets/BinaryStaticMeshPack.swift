@@ -15,7 +15,13 @@ enum BinaryStaticMeshPack {
     private static let versionThreeMaterialBytes = 32
     private static let versionFourMaterialBytes = 40
 
-    static func encode(_ mesh: SceneMesh) throws -> Data {
+    static func encode(_ mesh: SceneMesh, trianglePolicy: SceneMesh.TrianglePolicy = .standard) throws -> Data {
+        // A fine-detail mesh may have been constructed outside the pack reader.
+        // Never emit a payload the selected reader would reject for geometry.
+        guard SceneMesh(vertices: mesh.vertices, indices: mesh.indices, materials: mesh.materials,
+                        submeshes: mesh.submeshes, trianglePolicy: trianglePolicy) != nil else {
+            throw StaticMeshPackError.invalidMesh
+        }
         let hasEmission = mesh.materials.contains { $0.emissiveFactor != .zero }
         let hasClearcoat = mesh.materials.contains {
             $0.clearcoatFactor != 0 || $0.clearcoatRoughnessFactor != 0
@@ -92,6 +98,10 @@ enum BinaryStaticMeshPack {
     }
 
     static func decode(_ data: Data) throws -> SceneMesh {
+        try decode(data, trianglePolicy: .standard)
+    }
+
+    static func decode(_ data: Data, trianglePolicy: SceneMesh.TrianglePolicy) throws -> SceneMesh {
         try data.withUnsafeBytes { bytes in
             var reader = Reader(bytes: bytes, offset: signature.count)
             let candidateVersion: UInt16 = try reader.read()
@@ -144,7 +154,9 @@ enum BinaryStaticMeshPack {
             for _ in 0..<materialCount { materials.append(try reader.material(version: candidateVersion)) }
             guard reader.offset == data.count else { throw StaticMeshPackError.malformed }
             guard let mesh = SceneMesh(vertices: vertices, indices: indices, materials: materials,
-                                       submeshes: submeshes) else { throw StaticMeshPackError.invalidMesh }
+                                       submeshes: submeshes, trianglePolicy: trianglePolicy) else {
+                throw StaticMeshPackError.invalidMesh
+            }
             return mesh
         }
     }

@@ -202,11 +202,19 @@ public enum StaticMeshPack {
     }
 
     public static func decode(_ data: Data) throws -> SceneMesh {
+        try decode(data, trianglePolicy: .standard)
+    }
+
+    // Only the trusted skinned-pack caller can select fine-detail validation.
+    // Keep the existing external static pack API and policy unchanged.
+    static func decode(_ data: Data, trianglePolicy: SceneMesh.TrianglePolicy) throws -> SceneMesh {
         if StaticMeshBinaryPack.recognizes(data) {
             return try StaticMeshBinaryPack.decode(data)
         }
         guard data.count <= maximumBytes else { throw StaticMeshPackError.tooLarge }
-        if data.starts(with: BinaryStaticMeshPack.signature) { return try BinaryStaticMeshPack.decode(data) }
+        if data.starts(with: BinaryStaticMeshPack.signature) {
+            return try BinaryStaticMeshPack.decode(data, trianglePolicy: trianglePolicy)
+        }
         let raw: Pack
         do { try AssetJSONShape.validate(data) }
         catch { throw StaticMeshPackError.malformed }
@@ -214,7 +222,7 @@ public enum StaticMeshPack {
         catch is AssetJSONArrayLimitError { throw StaticMeshPackError.invalidMesh }
         catch { throw StaticMeshPackError.malformed }
         guard (1...8).contains(raw.version) else { throw StaticMeshPackError.unsupportedVersion(raw.version) }
-        if raw.version >= 5 { return try decodeMultiMaterial(raw) }
+        if raw.version >= 5 { return try decodeMultiMaterial(raw, trianglePolicy: trianglePolicy) }
         guard let linearColor = raw.linearColor, raw.materials == nil, raw.submeshes == nil else {
             throw StaticMeshPackError.invalidMesh
         }
@@ -283,7 +291,7 @@ public enum StaticMeshPack {
         return result
     }
 
-    private static func decodeMultiMaterial(_ raw: Pack) throws -> SceneMesh {
+    private static func decodeMultiMaterial(_ raw: Pack, trianglePolicy: SceneMesh.TrianglePolicy) throws -> SceneMesh {
         guard raw.linearColor == nil, raw.baseColor == nil, raw.metallicRoughness == nil,
               raw.metallicRoughnessMap == nil, raw.normalMap == nil,
               raw.vertices.count <= SceneMesh.vertexLimit, raw.indices.count <= SceneMesh.indexLimit,
@@ -392,7 +400,8 @@ public enum StaticMeshPack {
             return result
         }
         guard let mesh = SceneMesh(vertices: vertices, indices: raw.indices.values,
-                                   materials: materials, submeshes: submeshes) else {
+                                   materials: materials, submeshes: submeshes,
+                                   trianglePolicy: trianglePolicy) else {
             throw StaticMeshPackError.invalidMesh
         }
         return mesh

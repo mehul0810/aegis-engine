@@ -211,3 +211,95 @@ extension SkinnedMeshPackTests {
         XCTAssertEqual(try SkinnedMeshPack.decode(bytes).binding.mesh, original.binding.mesh)
     }
 }
+
+extension SkinnedMeshPackTests {
+    private func detailPack(mesh: Data) throws -> Data {
+        var raw = try pack()
+        let rest = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+        var joints: [[String: Any]] = [["id": 1, "rest": rest]]
+        for id in 2...52 { joints.append(["id": id, "parent": 0, "rest": rest]) }
+        raw["joints"] = joints
+        raw["influences"] = Array(repeating: ["joints": [51, 0, 0, 0], "weights": [1, 0, 0, 0]], count: 3)
+        raw["mesh"] = mesh.base64EncodedString()
+        return try JSONSerialization.data(withJSONObject: raw, options: .sortedKeys)
+    }
+
+    private func detailGeometry(version: Int = 5, edge: Double = 0.0005, height: Double = 0.0003,
+                                offset: Double = 0,
+                                indices: [Int] = [0, 1, 2]) throws -> Data {
+        let vertices: [[Double]] = [[0,0,0,0,0,1,0,0], [edge,0,0,0,0,1,1,0], [offset,height,0,0,0,1,0,1]]
+        let object: [String: Any] = [
+            "version": version, "vertices": vertices, "indices": indices,
+            "materials": [["id": 7, "linearColor": [1, 0, 0]]],
+            "submeshes": [["indexStart": 0, "indexCount": 3, "material": 7]]
+        ]
+        return try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+    }
+
+    private func detailLimits(bytes: Int = 65536, joints: Int = 52, keys: Int = 2,
+                              tokens: Int = 10000) throws -> SkinnedMeshPack.Limits {
+        try XCTUnwrap(.init(maximumBytes: bytes, maximumJoints: joints, maximumKeyframes: keys,
+                            maximumJSONTokens: tokens, trianglePolicy: .fineDetail))
+    }
+
+    func testFineDetailRequiresExplicitSelectionAndPreserves52JointSkin() throws {
+        let limits = try detailLimits()
+        for version in 5...8 {
+            let geometry = try detailGeometry(version: version)
+            let data = try detailPack(mesh: geometry)
+            XCTAssertThrowsError(try StaticMeshPack.decode(geometry))
+            XCTAssertThrowsError(try SkinnedMeshPack.decode(data, limits: .production))
+            let source = try SkinnedMeshPack.decode(data, limits: limits)
+            let binding = source.binding
+            XCTAssertEqual(binding.skeleton.joints.count, 52)
+            XCTAssertEqual(binding.influences[0].jointIndices.x, 51)
+            XCTAssertEqual(binding.mesh.vertices[1].position.x, 0.0005)
+            XCTAssertEqual(binding.mesh.vertices[2].position.y, 0.0003)
+            XCTAssertThrowsError(try StaticMeshPack.encodeBinary(binding.mesh))
+            XCTAssertThrowsError(try SkinnedMeshPack.encode(binding: binding, clip: source.clip))
+            let encoded = try SkinnedMeshPack.encode(binding: binding, clip: source.clip, limits: limits)
+            XCTAssertThrowsError(try SkinnedMeshPack.decode(encoded))
+            let result = try SkinnedMeshPack.decode(encoded, limits: limits)
+            XCTAssertEqual(result.binding.mesh, binding.mesh)
+            XCTAssertEqual(result.binding.influences, binding.influences)
+            XCTAssertEqual(result.binding.skeleton.joints, binding.skeleton.joints)
+            XCTAssertEqual(result.clip.sample(at: 0.5)?.locals, source.clip.sample(at: 0.5)?.locals)
+            XCTAssertEqual(try SkinnedMeshPack.encode(binding: result.binding, clip: result.clip, limits: limits), encoded)
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            let binary = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(payload["mesh"] as? String)))
+            XCTAssertEqual(binary.prefix(8), Data("AEGMSHBN".utf8))
+            XCTAssertThrowsError(try StaticMeshPack.decode(binary))
+            var invalid = binary
+            invalid.replaceSubrange(18..<22, with: [0, 0, 192, 127]) // Float NaN in the first position.
+            XCTAssertThrowsError(try SkinnedMeshPack.decode(detailPack(mesh: invalid), limits: limits))
+            invalid = binary
+            invalid[18 + 3 * 48] = 3
+            XCTAssertThrowsError(try SkinnedMeshPack.decode(detailPack(mesh: invalid), limits: limits))
+        }
+    }
+
+    func testFineDetailRejectsDegeneracyAndPreservesBudgets() throws {
+        let limits = try detailLimits()
+        for mesh in try [detailGeometry(height: 0, offset: 0.0002), detailGeometry(height: 1e-11),
+                         detailGeometry(edge: 1e-6, height: 1e-6),
+                         detailGeometry(indices: [0, 0, 2]), detailGeometry(indices: [0, 1, 3])] {
+            XCTAssertThrowsError(try SkinnedMeshPack.decode(detailPack(mesh: mesh), limits: limits)) {
+                XCTAssertEqual($0 as? SkinnedMeshPack.Rejection, .invalidMesh)
+            }
+        }
+        let data = try detailPack(mesh: detailGeometry())
+        var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        raw["trianglePolicy"] = "fineDetail"
+        XCTAssertThrowsError(try SkinnedMeshPack.decode(JSONSerialization.data(withJSONObject: raw)))
+        let cases: [(SkinnedMeshPack.Limits, SkinnedMeshPack.Rejection)] = try [
+            (detailLimits(bytes: data.count - 1), .tooLarge), (detailLimits(tokens: 1), .tooLarge),
+            (detailLimits(joints: 51), .invalidRig), (detailLimits(keys: 1), .invalidClip)
+        ]
+        for (profile, expected) in cases {
+            XCTAssertThrowsError(try SkinnedMeshPack.decode(data, limits: profile)) {
+                XCTAssertEqual($0 as? SkinnedMeshPack.Rejection, expected)
+            }
+        }
+        XCTAssertNoThrow(try SkinnedMeshPack.decode(data, limits: detailLimits(bytes: data.count)))
+    }
+}
