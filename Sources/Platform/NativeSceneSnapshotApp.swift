@@ -43,9 +43,10 @@ public enum NativeSceneSnapshotApp {
     /// The validated configuration applies to this session and defaults to `.nativeLab`.
     public static func run(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
                            title: String, configuration: EngineConfiguration = .nativeLab,
+                           executionLimits: NativeSnapshotExecutionLimits? = nil,
                            snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         _ = runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier,
-                                       title: title, configuration: configuration,
+                                       title: title, configuration: configuration, executionLimits: executionLimits,
                                        snapshotProvider: snapshotProvider)
     }
 
@@ -55,11 +56,12 @@ public enum NativeSceneSnapshotApp {
     public static func runReportingStartupFailure(
         meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
         title: String, configuration: EngineConfiguration = .nativeLab,
+        executionLimits: NativeSnapshotExecutionLimits? = nil,
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
         runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier, title: title,
-                                   configuration: configuration, cadence: .fixed(.sixty),
+                                   configuration: configuration, executionLimits: executionLimits, cadence: .fixed(.sixty),
                                    device: device, snapshotProvider: snapshotProvider)
     }
 
@@ -67,12 +69,13 @@ public enum NativeSceneSnapshotApp {
     public static func runReportingStartupFailure(
         meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
         title: String, configuration: EngineConfiguration = .nativeLab,
+        executionLimits: NativeSnapshotExecutionLimits? = nil,
         cadence: NativeFrameCadence,
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
         runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier, title: title,
-                                   configuration: configuration, cadence: cadence, workingSet: nil,
+                                   configuration: configuration, executionLimits: executionLimits, cadence: cadence, workingSet: nil,
                                    device: device, snapshotProvider: snapshotProvider)
     }
 
@@ -81,12 +84,13 @@ public enum NativeSceneSnapshotApp {
     public static func runReportingStartupFailure(
         meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
         title: String, configuration: EngineConfiguration = .nativeLab,
+        executionLimits: NativeSnapshotExecutionLimits? = nil,
         cadence: NativeFrameCadence, workingSet: NativeSceneSnapshotWorkingSet?,
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
         runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier, title: title,
-                                   configuration: configuration, cadence: cadence, workingSet: workingSet,
+                                   configuration: configuration, executionLimits: executionLimits, cadence: cadence, workingSet: workingSet,
                                    device: device, input: nil, overlay: nil, snapshotProvider: snapshotProvider)
     }
 
@@ -95,13 +99,14 @@ public enum NativeSceneSnapshotApp {
     public static func runReportingStartupFailure(
         meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
         title: String, configuration: EngineConfiguration = .nativeLab,
+        executionLimits: NativeSnapshotExecutionLimits? = nil,
         cadence: NativeFrameCadence = .fixed(.sixty), workingSet: NativeSceneSnapshotWorkingSet? = nil,
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         input: NativeSceneInput?, overlay: NativeSceneOverlay? = nil,
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
         let delegate = SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier,
-                                           title: title, configuration: configuration,
+                                           title: title, configuration: configuration, executionLimits: executionLimits,
                                            cadence: cadence, workingSet: workingSet,
                                            device: device, input: input, overlay: overlay,
                                            snapshotProvider: snapshotProvider)
@@ -114,13 +119,14 @@ public enum NativeSceneSnapshotApp {
     public static func runReportingStartupFailure(
         meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
         title: String, configuration: EngineConfiguration = .nativeLab,
+        executionLimits: NativeSnapshotExecutionLimits? = nil,
         cadence: NativeFrameCadence = .fixed(.sixty), adaptive: NativeAdaptiveScene,
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         input: NativeSceneInput? = nil, overlay: NativeSceneOverlay? = nil,
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
         run(SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier, title: title,
-            configuration: configuration, cadence: cadence, adaptive: adaptive, device: device,
+            configuration: configuration, executionLimits: executionLimits, cadence: cadence, adaptive: adaptive, device: device,
             input: input, overlay: overlay, snapshotProvider: snapshotProvider))
     }
 
@@ -142,9 +148,11 @@ public enum NativeSceneSnapshotApp {
 /// Builds the generic native host's session runtime before AppKit creates its window. Kept
 /// independent of renderer construction so session policy can be verified without a window.
 func makeNativeSnapshotRuntime(configuration: EngineConfiguration,
-                               rendererSubsystem: EngineSubsystem) throws -> EngineRuntime {
-    guard let jobConfiguration = EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
-                                                               maximumQueuedJobs: 8) else {
+                               rendererSubsystem: EngineSubsystem,
+                               executionLimits: NativeSnapshotExecutionLimits? = nil) throws -> EngineRuntime {
+    guard let jobConfiguration = executionLimits?.jobs
+            ?? EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 8),
+          jobConfiguration.maximumConcurrentJobs <= ProcessInfo.processInfo.activeProcessorCount else {
         throw NativeHostStartupFailure(stage: .configuration,
                                        underlyingError: SnapshotHostError.invalidJobConfiguration)
     }
@@ -284,6 +292,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     private let viewIdentifier: SceneRenderIdentifier
     private let title: String
     private let configuration: EngineConfiguration
+    private let executionLimits: NativeSnapshotExecutionLimits?
     private let cadence: NativeFrameCadence
     private let workingSet: NativeSceneSnapshotWorkingSet?
     private let adaptive: NativeAdaptiveScene?
@@ -304,6 +313,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
 
     init(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier, title: String,
          configuration: EngineConfiguration = .nativeLab,
+         executionLimits: NativeSnapshotExecutionLimits? = nil,
          cadence: NativeFrameCadence = .fixed(.sixty),
          workingSet: NativeSceneSnapshotWorkingSet? = nil,
          adaptive: NativeAdaptiveScene? = nil,
@@ -314,6 +324,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         self.viewIdentifier = viewIdentifier
         self.title = title
         self.configuration = configuration
+        self.executionLimits = executionLimits
         self.cadence = cadence
         self.workingSet = workingSet
         self.adaptive = adaptive
@@ -335,8 +346,10 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
                 rendererOwner.stop()
             })
             let runtime = try makeNativeSnapshotRuntime(configuration: configuration,
-                                                        rendererSubsystem: rendererSubsystem)
-            let lifecycle = NativeHostLifecycle(runtime: runtime)
+                                                        rendererSubsystem: rendererSubsystem,
+                                                        executionLimits: executionLimits)
+            let lifecycle = NativeHostLifecycle(runtime: runtime,
+                maximumFramesInFlight: executionLimits?.maximumFramesInFlight ?? NativeFrameSubmissions.capacity)
             self.lifecycle = lifecycle
             do {
                 try lifecycle.start()
