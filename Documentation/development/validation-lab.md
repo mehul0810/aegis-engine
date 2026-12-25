@@ -223,3 +223,10 @@ See [release review requirements](../adr/0217-release-evidence.md).
 This inspection cannot authenticate private artifacts, transfer an approval
 to another revision, score a dependent system or change maturity. Use the
 separate lab and consumer commands above for evidence checks.
+
+## Audio/picture timing diagnostics (#197)
+
+The optional [A/V contact timing evaluator](av-timing.md) accepts a frozen
+profile and a bounded numeric event ledger from a separately instrumented
+consumer. Keep the result alongside the physical capture and independent
+review; it does not replace frame-ledger validation or qualify hardware.
