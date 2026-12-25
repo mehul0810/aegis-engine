@@ -31,8 +31,16 @@ static float4 skin_response(SkinSurface surface, constant Camera &camera, consta
     float4x4 rows = transpose(camera.viewProjection);
     float3 across = environment_normal(rows[0].xyz);
     float3 up = environment_normal(rows[1].xyz);
-    float dx = sample_mapped(map, s, p.uv + g.xy, &g).a - sample_mapped(map, s, p.uv - g.xy, &g).a;
-    float dy = sample_mapped(map, s, p.uv + g.zw, &g).a - sample_mapped(map, s, p.uv - g.zw, &g).a;
+    float4 neighbors = float4(sample_mapped(map, s, p.uv + g.xy, &g).a,
+                              sample_mapped(map, s, p.uv - g.xy, &g).a,
+                              sample_mapped(map, s, p.uv + g.zw, &g).a,
+                              sample_mapped(map, s, p.uv - g.zw, &g).a);
+    float dx = neighbors.x - neighbors.y;
+    float dy = neighbors.z - neighbors.w;
+    // Broaden unresolved highlights even when opposing slopes cancel.
+    // Use the existing taps and bound the influence of atlas discontinuities.
+    float4 residual = neighbors - texel.a;
+    float variance = min(0.025f, 0.25f * dot(residual, residual));
     float2 frequency = float2(map.get_width(),map.get_height()) * 2.45f;
     float4 footprint = g * frequency.xyxy;
     float amount = (1-smoothstep(.18f,.56f,max(length(footprint.xy),length(footprint.zw))))
@@ -49,16 +57,19 @@ static float4 skin_response(SkinSurface surface, constant Camera &camera, consta
         dx += .24f * tilt.x * amount;
         dy += .24f * tilt.y * amount;
         texel.rgb *= 1.0f - .16f*pit*amount;
+        // Keep the resolved pore floor more matte than the surrounding oil film.
+        texel.a = saturate(texel.a + .075f * pit * amount);
     }
     float3 slope = clamp(dx * across - dy * up, -0.22f, 0.22f);
     n = normalize(n + 0.25f * slope * smoothstep(0.12f, 0.55f, dot(v,n)));
     // Keep the broad skin lobe distinct from a fine oil film. Fade the
     // second lobe at unresolved roughness transitions, including atlas seams.
     float rough = clamp(texel.a + .035f, .39f, .85f);
+    rough = sqrt(rough * rough + variance);
     float oil = (1.0f - smoothstep(.36f, .58f, texel.a))
               * (1.0f - smoothstep(.06f, .25f, length(float2(dx,dy))));
     return shade_material_normal(p, camera, float2(0, rough), texel.rgb, n, visibility,
-                                 float3(0), float3(0), false, environment, float3(0), float2(.075f * oil, .29f), profile);
+                                 float3(0), float3(0), false, environment, float3(0), float2(.075f * oil, sqrt(.29f * .29f + variance)), profile);
 }
 
 fragment float4 portrait_skin(
@@ -122,7 +133,12 @@ fragment float4 portrait_eye(
     float footprint = max(length(g.xy), length(g.zw));
     float2 offset = g.xy * dot(slope,across) - g.zw * dot(slope,up);
     float resolved = (1 - smoothstep(.008f,.03f,footprint)) * smoothstep(.35f,.8f,dot(n,v));
-    float2 opticalUV = p.uv + offset * (.008f * resolved / max(footprint, 1e-6f));
+    // Single-interface refraction. Convert the transmitted tangent to a
+    // bounded atlas offset. The surface reflection stays on the unshifted lid.
+    float nv = saturate(dot(n, v));
+    constexpr float eta = 1.0f / 1.376f;
+    float transmitted = sqrt(1.0f - eta * eta * (1.0f - nv * nv));
+    float2 opticalUV = p.uv + offset * (.008f * resolved * eta / (transmitted * max(footprint, 1e-6f)));
     float4 pigment = sample_mapped(map, s, p.uv, &g);
     float3 albedo = sample_mapped(map, s, opticalUV, &g).rgb;
     // Attenuate bright scleral pigment beneath the lids. Keep dark iris
@@ -143,13 +159,23 @@ fragment float4 portrait_eye(
     float3 x = environment_normal(cross(abs(l.y) < 0.99f ? float3(0,1,0) : float3(1,0,0), l));
     float2 q = float2(dot(r,x),dot(r,cross(l,x)));
     float2 panel = q / float2(.104f,.078f);
-    float area = 1 - smoothstep(.52f,1.25f,length(panel));
-    float core = exp(-3.0f * dot(panel,panel));
+    // Integrate the reflected key over the pixel footprint. Broaden each
+    // axis separately and lower the peak so a small moving glint fades
+    // instead of flashing at the full intensity of a resolved reflection.
+    float2 px = dfdx(panel), py = dfdy(panel);
+    float2 variance = (px * px + py * py) / 12.0f;
+    float2 scale = rsqrt(1.0f + 6.0f * variance);
+    float2 filtered = panel * scale;
+    float energy = scale.x * scale.y;
+    float area = (1 - smoothstep(.52f,1.25f,length(filtered))) * energy;
+    float core = exp(-3.0f * dot(filtered,filtered)) * energy;
     // A dimmer return from the opposite side of the studio. Both
     // reflections move with the view and vanish when the key is off.
     float3 bounce = reflect(l,float3(1,0,0));
     float feather = pow(saturate(dot(r,bounce)),84.0f) * saturate(dot(n,v));
-    float strength = saturate(dot(l,r)) * saturate(dot(n,v)) * coat.x * pigment.a;
+    float film = 0.025f + 0.975f * pow(1.0f - nv, 5.0f);
+    float strength = saturate(dot(l,r)) * nv * coat.x * lid * min(2.0f, film / .025f);
+    albedo *= 1.0f - coat.x * lid * film;
     float3 glint = directionalLightRadiance(camera, float3(0)) *
         ((.30f * area + .48f * core) * strength + .025f * feather * coat.x * lid);
     // Keep the broad dielectric lobe below the tear-film highlight.
@@ -196,11 +222,15 @@ fragment float4 portrait_fiber(
     if (t2 > 1e-12f) {
         float th = dot(tangent * rsqrt(t2),h);
         float alignment = saturate(1-th*th);
+        // Paired offsets keep the secondary lobe invariant on mirrored cards.
+        float a = saturate(1.0f - (th + .16f) * (th + .16f));
+        float b = saturate(1.0f - (th - .16f) * (th - .16f));
+        float secondary = 0.5f * (pow(a, 18.0f) + pow(b, 18.0f));
         float sheen = pow(alignment,48.0f);
         float3 scatter = sqrt(saturate(strand.rgb)) * pow(alignment,9.0f);
         float visibility = saturate(dot(n,l)) * saturate(dot(n,h)) * smoothstep(.04f,.25f,dot(n,v));
         highlight = directionalLightRadiance(camera, float3(0)) * visibility * strand.a
-                  * (.017f * sheen + .032f * scatter);
+                  * (.017f * sheen + .024f * scatter + .008f * sqrt(saturate(strand.rgb)) * secondary);
     }
     return shade_material_normal(p, camera, factors, strand.rgb, n, 1.0f, float3(0), float3(0),
                                  false, environment, highlight);

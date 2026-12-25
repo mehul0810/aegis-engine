@@ -23,10 +23,11 @@ extension CharacterLabAsset {
         return u * u * (3 - 2 * u)
     }
 
-    func motorPlant(_ tick: Int, ankle: Int, scenario: CharacterLabScenario) throws -> FootPlant {
+    private typealias Step = (lift: Double, land: Double, end: V, yaw: Float, clearance: Float)
+
+    private func motorSteps(ankle: Int, scenario: CharacterLabScenario) -> (V, [Step]) {
         let left = ankle == 7
         let width = Float(left ? 10 : -10) * height / 175
-        typealias Step = (lift: Double, land: Double, end: V, yaw: Float, clearance: Float)
         let steps: [Step]
         var point = V(width, 0, 0)
         switch scenario {
@@ -48,6 +49,16 @@ extension CharacterLabAsset {
                     (78, 90, [2, 24, 252], .pi / 4, 7),
                 ]
             }
+        case .conversation:
+            // Six alternating level steps, with a double-support hold at either end.
+            point.z = -150
+            if left {
+                steps = [(6, 17, [width, 0, -120], 0, 6), (30, 41, [width, 0, -60], 0, 6),
+                         (54, 65, [width, 0, 0], 0, 6)]
+            } else {
+                steps = [(18, 29, [width, 0, -90], 0, 6), (42, 53, [width, 0, -30], 0, 6),
+                         (66, 77, [width, 0, 0], 0, 6)]
+            }
         case .recovery:
             if left {
                 steps = [(20, 31, [width + 6, 0, 37], 0, 10)]
@@ -57,6 +68,11 @@ extension CharacterLabAsset {
         default:
             steps = []
         }
+        return (point, steps)
+    }
+
+    func motorPlant(_ tick: Int, ankle: Int, scenario: CharacterLabScenario) throws -> FootPlant {
+        var (point, steps) = motorSteps(ankle: ankle, scenario: scenario)
         var yaw: Float = 0
         for step in steps {
             if Double(tick) <= step.lift { break }
@@ -75,12 +91,54 @@ extension CharacterLabAsset {
         return FootPlant(point: point, yaw: yaw, planted: true)
     }
 
-    func motorPose(tick: Int, scenario: CharacterLabScenario) throws -> Skeleton.Pose {
+    /// The support interval comes from the other shoe's actual schedule,
+    /// including the overlapping swings during the running section.
+    private func transferCM(frame: Int, left: FootPlant, right: FootPlant,
+                            neutral: Skeleton.Pose) throws -> V {
+        let time = Double(frame)
+        let stance = left.planted ? left : right
+        let support = motorSteps(ankle: left.planted ? 7 : 17, scenario: .movement).1
+        let swing = motorSteps(ankle: left.planted ? 17 : 7, scenario: .movement).1
+        guard let body = motorBody,
+              let metric = body.skeleton.pose(localTransforms: try neutral.locals.map(Self.metres)),
+              let sample = body.sample(metric) else { throw Failure.invalidPose }
+        let lateral = simd_quatf(angle: stance.yaw, axis: [0,1,0]).act(V(1, 0, 0))
+        let distance = simd_dot(SIMD3<Double>(stance.point) / 100 - sample.centerOfMass, SIMD3<Double>(lateral))
+        // Leave 0.01 mm for rounding when adding the shift to centimetre coordinates.
+        guard let step = swing.first(where: { $0.lift < time && time < $0.land }),
+              let window = SkeletalBody.SwingWindow(duration: 96, liftOff: step.lift, touchdown: step.land),
+              let shift = window.lateralTransfer(at: time,
+                stanceStart: support.last(where: { $0.land <= time })?.land ?? 0,
+                stanceEnd: support.first(where: { $0.lift >= time })?.lift ?? 96,
+                lateralDistanceMetres: distance, maximumMetres: 0.01999)
+        else { throw Failure.invalidPose }
+        return lateral * Float(shift * 100)
+    }
+
+    func motorPose(tick: Int, scenario: CharacterLabScenario, transfer: Bool = true, departing: Bool = false) throws -> Skeleton.Pose {
         let frame = ((tick % 96) + 96) % 96
+        func plant(_ ankle: Int) throws -> FootPlant {
+            let foot = try motorPlant(frame, ankle: ankle, scenario: scenario)
+            guard departing && scenario == .conversation else { return foot }
+            var point = foot.point
+            // Move each foot along its own path so the planted foot stays put.
+            point.z += 150
+            point.x -= 26 * easeMotor(point.z / 55)
+            return FootPlant(point: point, yaw: foot.yaw, planted: foot.planted)
+        }
+        let left = try plant(7), right = try plant(17)
+        var correction = V.zero
+        if scenario == .movement && transfer && left.planted != right.planted {
+            let neutral = try fittedMotorPose(frame: frame, scenario: scenario, left: left, right: right, correction: .zero)
+            correction = try transferCM(frame: frame, left: left, right: right, neutral: neutral)
+        }
+        return try fittedMotorPose(frame: frame, scenario: scenario, left: left, right: right, correction: correction)
+    }
+
+    private func fittedMotorPose(frame: Int, scenario: CharacterLabScenario, left: FootPlant,
+                                 right: FootPlant, correction: V) throws -> Skeleton.Pose {
         let t = Float(frame)
         let scale = height / 175
-        let left = try motorPlant(frame, ankle: 7, scenario: scenario)
-        let right = try motorPlant(frame, ankle: 17, scenario: scenario)
         func ramp(_ start: Float, _ end: Float) -> Float { easeMotor((t - start) / (end - start)) }
         let reach = scenario == .interaction ? ramp(5, 30) * (1 - ramp(62, 89)) : 0
         let brace = scenario == .recovery ? ramp(10, 26) * (1 - ramp(32, 65)) : 0
@@ -95,11 +153,16 @@ extension CharacterLabAsset {
             root.x += 9 * ramp(64, 90) + 0.18 * (right.point.y - left.point.y)
             root.z += feet.z
             root.y += 12 * (ramp(53, 64) + ramp(65, 77))
+        } else if scenario == .conversation {
+            root.z += (left.point.z + right.point.z) * 0.5
+            root.x += (left.point.x + right.point.x) * 0.5
+            root.x += 1.5 * sin((t - 6) * .pi / 12) * ramp(6, 12) * (1 - ramp(72, 78))
         } else if scenario == .recovery {
             root.z += 37 * ramp(10, 56) + 11 * brace
             root.x += 3 * ramp(18, 50)
         }
         root += V(2 * reach, -scale * (1.5 + 19 * flex + 16 * brace), 3 * reach - 7 * flex)
+        root += correction
         var locals = rig.restPose.locals
         func rotate(_ i: Int, _ q: simd_quatf, at translation: V? = nil) throws {
             guard let value = Skeleton.Transform(translation: translation ?? locals[i].translation, rotationXYZW: q.vector)

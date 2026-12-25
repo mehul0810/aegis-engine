@@ -60,12 +60,14 @@ final class CharacterLab {
         try self.init(pack: CharacterAssetPack(url: url), scenario: nil, ledger: nil)
     }
 
-    init(pack: CharacterAssetPack, scenario: CharacterLabScenario?, ledger: ResourceResidencyBudget?) throws {
+    init(pack: CharacterAssetPack, scenario: CharacterLabScenario?, ledger: ResourceResidencyBudget?, handle: Bool = false) throws {
         self.scenario = scenario
         self.pack = pack
         let base = CharacterLabAsset(pack: pack)
         let asset = scenario?.usesGuides == true ? try base.performanceRig() : base
-        let prop = try asset.furniture(scenario)
+        if let scenario, [.anatomy, .movement, .interaction, .recovery, .replay].contains(scenario),
+           asset.motorBody == nil { throw Failure.invalidPack }
+        let prop = try asset.furniture(handle ? .interaction : scenario)
         let meshCount = prop == nil ? 25 : 26
         guard let device = MTLCreateSystemDefaultDevice(),
             let origin = WorldPosition(meters: .zero),
@@ -87,8 +89,12 @@ final class CharacterLab {
                 let handle = binding.mesh.materials[0].handle
                 switch handle.rawValue {
                 case 0, 1, 7:
+                    // Separate curvature from scattering distance. ACL3's head,
+                    // exposed body and hand charts use authored patch radii in mm.
+                    let patch: Double = handle.rawValue == 0 ? 22 : (handle.rawValue == 1 ? 34 : 20)
+                    let radius = max(20, patch * Double(asset.height) / 175)
                     guard let profile = SkinDiffuseProfile(
-                        material: handle, radius: 22, lengths: [2.45, 1.05, 0.56])
+                        material: handle, radius: radius, lengths: [2.45, 1.05, 0.56])
                     else { throw Failure.invalidPack }
                     finishes[id] = .complexion(profile)
                 case 4: finishes[id] = .eye
@@ -299,7 +305,7 @@ final class CharacterLab {
         guard let facing = SceneRenderOrientation(xyzw: sweep.vector),
             let center = WorldPosition(meters: [0,0,sweepZ]),
             let stage = SceneRenderPose(position: center, orientation: facing,
-                                        scale: shot.population ? V(5, 1, 10) : V(repeating: 1))
+                                        scale: shot.population ? V(5, 1, 10) : V(shot.sweepScale, 1, shot.sweepScale))
         else { throw Failure.invalidCapture }
         visible[visible.count - 1] = SceneRenderInstance(
             identifier: backdrop, entityIdentifier: backdrop, meshIdentifier: backdrop,

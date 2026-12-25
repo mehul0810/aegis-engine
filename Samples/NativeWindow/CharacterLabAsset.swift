@@ -14,7 +14,10 @@ struct CharacterLabAsset {
     let joints: [V]
     let rig: Skeleton
     let bindings: [(SceneRenderIdentifier, SkinBinding)]
+    let motorBody: SkeletalBody?
     let motorPalm: V?
+    // One locomotion loop, then the three conversation roles.
+    var tissueLoops: [[SIMD2<Float>]] = []
 
     init(name: String, detailed: Bool, height: Float, joints: [V], rig: Skeleton,
          bindings: [(SceneRenderIdentifier, SkinBinding)]) {
@@ -24,6 +27,7 @@ struct CharacterLabAsset {
         self.joints = joints
         self.rig = rig
         self.bindings = bindings
+        motorBody = try? Self.motorBody(rig: rig, joints: joints, height: height)
         motorPalm = try? Self.findMotorPalm(joints: joints, bindings: bindings)
     }
 

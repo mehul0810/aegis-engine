@@ -168,6 +168,24 @@ final class SkeletalBodyTests: XCTestCase {
         }
     }
 
+    func testLateralTransferOnlyDuringSingleSupport() throws {
+        let swing = try XCTUnwrap(SkeletalBody.SwingWindow(duration: 32, liftOff: 4, touchdown: 24))
+        func shift(_ t: Double, _ distance: Double = 0.1, _ limit: Double = 0.02) -> Double? {
+            swing.lateralTransfer(at: t, stanceStart: 8, stanceEnd: 20,
+                                  lateralDistanceMetres: distance, maximumMetres: limit)
+        }
+        for time in [0.0, 4, 6, 8, 20, 22, 24, 32] { XCTAssertEqual(shift(time), 0) }
+        XCTAssertEqual(shift(14), 0.02)
+        XCTAssertEqual(shift(14, -0.01), -0.01)
+        XCTAssertEqual(shift(11), shift(17))
+        XCTAssertEqual(shift(14, -1), -0.02)
+        XCTAssertNil(shift(.nan))
+        XCTAssertNil(shift(10, .infinity))
+        XCTAssertNil(shift(10, 1, -1))
+        XCTAssertNil(swing.lateralTransfer(at: 10, stanceStart: 12, stanceEnd: 11,
+                                           lateralDistanceMetres: 0.1, maximumMetres: 0.02))
+    }
+
     func testWeightShiftIsHorizontalBoundedAndIndependentOfPriorSamples() throws {
         let skeleton = try rig()
         let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))

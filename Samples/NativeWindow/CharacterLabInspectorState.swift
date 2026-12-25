@@ -44,7 +44,10 @@ final class CharacterLabInspectorState {
     var detail: CharacterLab.Detail? { camera > 2 ? CharacterLab.Detail.allCases[camera - 3] : nil }
     var hero: CharacterLab { session.hero }
     var scenario: CharacterLabScenario { session.scenario }
-    var cameraCount: Int { session.count > 1 ? 1 : hero.model.detailed ? 6 : 3 }
+    var cameraCount: Int {
+        if scenario == .conversation { return 2 }
+        return session.count > 1 ? 1 : hero.model.detailed ? 6 : 3
+    }
     var canChangeWardrobe: Bool {
         FileManager.default.fileExists(atPath: file(hero.model.name, alternate: !alternate).path)
     }
@@ -186,6 +189,7 @@ final class CharacterLabInspectorState {
             yaw = min(1.25, max(-1.25, value))
         case .key(let key):
             switch key {
+            case "d": try session.cueDistraction(at: tick)
             case "p": try apply(.camera(camera == 1 ? 0 : 1))
             case "h": try apply(.camera(camera == 2 ? previousFraming : 2))
             case "e", "g", "f":
@@ -202,7 +206,9 @@ final class CharacterLabInspectorState {
             paused.toggle()
             last = nil
         case .step: try apply(.seek((tick + 1) % 96))
-        case .reset: tick = 0; yaw = 0.16; last = nil
+        case .reset:
+            if scenario == .conversation { try session.cueDistraction(at: nil) }
+            tick = 0; yaw = 0.16; last = nil
         case .seek(let frame):
             guard (0..<96).contains(frame) else { throw Failure.invalidPose }
             paused = true
@@ -293,6 +299,17 @@ extension CharacterLabWindow {
         }
         if state.codes.count >= 3 {
             try state.apply(.scenario(.conversation))
+            try state.apply(.key("p"))
+            guard state.camera == 1 else { throw failure }
+            let originalAttention = state.session.attention[1].map(\.pose)
+            try state.apply(.seek(93))
+            try state.apply(.key("d"))
+            let distracted = state.session.attention[1].map(\.pose)
+            guard distracted[95].targetID != 5, distracted[0].targetID == 5,
+                  distracted[5].targetID == 5, distracted[6].targetID == 1,
+                  distracted[2].eyes.y > originalAttention[2].eyes.y else { throw failure }
+            try state.apply(.key("r"))
+            guard state.session.attention[1].map(\.pose) == originalAttention else { throw failure }
             try state.apply(.scenario(.population))
             let first = state.hero
             try state.apply(.population(64))

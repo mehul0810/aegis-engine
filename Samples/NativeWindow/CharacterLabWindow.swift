@@ -152,7 +152,9 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
             else { window?.performClose(nil) }
         default:
             let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            if ["p", "h", "e", "g", "f", "l", ".", "r"].contains(key) { handle(.key(key)) }
+            if key == "d" && state.scenario == .conversation {
+                if !event.isARepeat { handle(.key(key)) }
+            } else if ["p", "h", "e", "g", "f", "l", ".", "r"].contains(key) { handle(.key(key)) }
             else { super.keyDown(with: event) }
         }
     }

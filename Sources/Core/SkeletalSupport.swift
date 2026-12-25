@@ -24,6 +24,19 @@ extension SkeletalBody {
             return ratio * ratio
         }
 
+        /// Intersect the swing with the opposite foot's stance. Flight and
+        /// double support contribute no lateral correction. Apply before IK.
+        public func lateralTransfer(at elapsed: Double, stanceStart: Double, stanceEnd: Double,
+                                    lateralDistanceMetres distance: Double, maximumMetres limit: Double) -> Double? {
+            guard elapsed.isFinite, stanceStart >= 0, stanceStart < stanceEnd, stanceEnd <= duration,
+                  distance.isFinite, limit.isFinite, limit >= 0 else { return nil }
+            let start = max(liftOff, stanceStart), end = min(touchdown, stanceEnd)
+            guard elapsed > start, elapsed < end, limit > 0 else { return 0 }
+            let phase = (elapsed - start) / (end - start)
+            let pulse = 4 * phase * (1 - phase)
+            return min(limit, max(-limit, distance)) * (pulse * pulse)
+        }
+
         /// Clamp before and after the step for continuous trajectory sampling.
         /// Only the open interval between 0 and 1 is airborne.
         public func phase(at elapsed: Double) -> Double? {

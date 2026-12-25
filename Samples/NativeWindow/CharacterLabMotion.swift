@@ -3,23 +3,45 @@ import Foundation
 import simd
 
 extension CharacterLabAsset {
+    static let restingVergence: Float = 0.018
+
+    static func gaitAmount(_ tick: Int) -> Float {
+        let t = Float(tick)
+        func ramp(_ v: Float) -> Float {
+            let u = min(1, max(0, v))
+            return u * u * (3 - 2 * u)
+        }
+        return ramp(t / 9) * ramp((57 - t) / 10)
+    }
+
+    // Short events need their exact sample even on a reduced pose cadence.
+    static func eyelidClosure(_ tick: Int) -> Float {
+        func ease(_ x: Float) -> Float {
+            let t = min(1, max(0, x))
+            return t * t * (3 - 2 * t)
+        }
+        let t = Float(tick % 96)
+        return ease((t - 17) / 2) * ease((23 - t) / 4)
+            + ease((t - 71) / 2) * ease((76 - t) / 3)
+    }
+
     /// Four seconds. Two strides settle into a breathing hold and a smile.
     /// Foot targets move backwards on the stance half of this treadmill cycle.
-    func pose(tick: Int) throws -> Skeleton.Pose {
+    func pose(tick: Int, articulateArms: Bool = false, stanceShiftCM: Float? = nil) throws -> Skeleton.Pose {
         let t = Float(tick % 96)
         func ease(_ value: Float) -> Float {
             let v = min(1, max(0, value))
             return v * v * (3 - 2 * v)
         }
         let phase = t * (.pi / 12)
-        let gait = ease(t / 9) * ease((57 - t) / 10)
+        let gait = Self.gaitAmount(tick % 96)
         let turn = sin(t * (.pi / 48))
         // Sample each event from the absolute tick so a scrub and a replay
         // have the same eyelid seal and the same lead into each glance.
         func pulse(_ start: Float, _ peak: Float, _ end: Float) -> Float {
             ease((t - start) / (peak - start)) * ease((end - t) / (end - peak))
         }
-        let blink = pulse(17, 19, 23) + pulse(71, 73, 76)
+        let blink = Self.eyelidClosure(tick)
         let smile = ease((t - 50) / 13) * ease((94 - t) / 14)
         let glance = 0.115 * pulse(4, 6, 16) - 0.092 * pulse(39, 41, 50)
         let lookDown = pulse(16, 20, 31)
@@ -44,7 +66,7 @@ extension CharacterLabAsset {
         let drop: Float = 1.3 + 2.5 * step * step
         // Positive sweep lifts the +X shoe. Transfer weight to the
         // opposite leg, then absorb the stop without moving the foot IK.
-        let lateral = -1.65 * sweep + 0.65 * turn
+        let lateral = -1.65 * sweep + 0.65 * turn + (stanceShiftCM ?? 0) / scale
         try set(0, y, -0.073 * step,
                 delta: scale * V(lateral, -drop - 0.55 * settle, 0.45 * settle))
         try set(1, y, 0.098 * step + 0.038 * turn, pitch: 0.018 * settle)
@@ -53,7 +75,7 @@ extension CharacterLabAsset {
         try set(4, x, 0.033 * sin(phase / 2) + 0.046 * smile)
         for base in [5, 15] {
             let side: Float = base == 5 ? 1 : -1
-            let gaze = -0.13 * turn - 0.018 * side + glance
+            let gaze = -0.13 * turn - Self.restingVergence * side + glance
             try set(base + 6, y, gaze, pitch: 0.067 * lookDown)
             // Both controls reach the original fitted endpoint at closure.
             let upper = blink + (1 - blink) * 0.11 * lookDown
@@ -72,7 +94,7 @@ extension CharacterLabAsset {
             let side: Float = base == 5 ? 1 : -1
             let ankle = joints[base + 2]
             let lift = max(0, side * sweep)
-            let foot = V(
+            let foot = stanceShiftCM != nil ? V(side * scale * 10, ankle.y, 0) : V(
                 side * scale * (11 - 2 * gait), ankle.y + scale * 7 * lift * lift,
                 ankle.z + scale * 18 * step * side)
             guard let location = rig.globalMatrices(for: pose)?[base + 3].columns.3 else {
@@ -83,7 +105,10 @@ extension CharacterLabAsset {
                 simd_length(joints[base + 4] - joints[base + 3]) + simd_length(joints[base + 5] - joints[base + 4])
             let armSwing = side * gait * sin(phase - 0.23)
             let swing = V(side * 10, -49, 7 - 16 * armSwing + 1.5 * settle)
-            let wrist = shoulder + simd_normalize(swing) * (reach * 0.952)
+            // Flex the leading elbow during forward swing, then extend it
+            // smoothly on the return. Keep the unextended rig's take intact.
+            let lead = articulateArms ? ease(-armSwing) : 0
+            let wrist = shoulder + simd_normalize(swing) * (reach * (0.952 - 0.105 * lead))
             guard
                 let leg = rig.fitting(
                     pose, tip: base + 2, to: foot, bendDirection: [0.09 * side, 0, 1],

@@ -2,7 +2,7 @@ import AegisCore
 import simd
 
 extension CharacterLabAsset {
-    private func metres(_ local: Skeleton.Transform) throws -> Skeleton.Transform {
+    static func metres(_ local: Skeleton.Transform) throws -> Skeleton.Transform {
         guard let transform = Skeleton.Transform(translation: local.translation / 100, rotationXYZW: local.rotationXYZW)
         else { throw Failure.invalidPose }
         return transform
@@ -11,39 +11,53 @@ extension CharacterLabAsset {
     /// The existing ACL palette uses cm. Bind a metre-space copy for the
     /// engine's mass and balance API. These are authored diagnostic masses,
     /// not a measured body composition or a calibrated anatomical reference.
-    private func motorBody() throws -> SkeletalBody {
+    static func motorBody(rig: Skeleton, joints: [V], height: Float) throws -> SkeletalBody {
+        guard joints.count >= 21, rig.joints.count >= 21 else { throw Failure.invalidPack }
         let bones = try rig.joints.map {
             Skeleton.Joint(id: $0.id, parentIndex: $0.parentIndex, restLocal: try metres($0.restLocal))
         }
+        // Geometrically similar authored presets, normalized to 70 kg at 175 cm.
+        // Winter table 3.1 supplies fractions, not an individual measurement.
+        let scale = Double(height) / 175
+        let total = 70 * scale * scale * scale
         var masses = [SkeletalBody.Segment]()
-        func add(_ index: Int, _ kilograms: Double, _ center: V) {
-            masses.append(.init(jointID: bones[index].id, kilograms: kilograms, localCenter: center / 100))
+        func add(_ index: Int, _ fraction: Double, _ center: V) {
+            masses.append(.init(jointID: bones[index].id, kilograms: total * fraction, localCenter: center / 100))
         }
-        add(0, 10, (joints[1] - joints[0]) / 2)
-        add(1, 12, (joints[2] - joints[1]) / 2)
-        add(2, 12, (joints[3] - joints[2]) / 2)
-        add(4, 6, .zero)
+        // Distribute the trunk over the fitted spine rather than a single rigid link.
+        let lengths = (0..<3).map { simd_distance(joints[$0], joints[$0 + 1]) }
+        let trunk = lengths.reduce(0, +)
+        guard trunk > 0, joints[4].y > joints[3].y else { throw Failure.invalidPack }
+        for i in 0..<3 {
+            guard joints[i + 1].y > joints[i].y else { throw Failure.invalidPack }
+            add(i, 0.497 * Double(lengths[i]) / Double(trunk), (joints[i + 1] - joints[i]) / 2)
+        }
+        add(4, 0.081, .zero)
         for base in [5, 15] {
-            for (offset, kg) in [(0, 7.0), (1, 3.0), (3, 2.0), (4, 1.5)] {
-                let i = base + offset
-                add(i, kg, (joints[i + 1] - joints[i]) / 2)
-            }
-            add(base + 2, 1, [0, -4, 5])
-            add(base + 5, 0.5, [0, -4, 4])
+            let hip = joints[base], knee = joints[base + 1], ankle = joints[base + 2]
+            guard hip.y > knee.y, knee.y > ankle.y, ankle.y > 0 else { throw Failure.invalidPack }
+            add(base, 0.100, (knee - hip) * 0.433)
+            add(base + 1, 0.0465, (ankle - knee) * 0.433)
+            // ACL lacks metatarsal and knuckle joints. Keep these offsets authored.
+            add(base + 2, 0.0145, [0, -ankle.y / 2, Float(scale) * 5])
+            let elbow = joints[base + 4]
+            add(base + 3, 0.028, (elbow - joints[base + 3]) * 0.436)
+            add(base + 4, 0.016, (joints[base + 5] - elbow) * 0.430)
+            add(base + 5, 0.006, [0, -4, 4] * Float(scale))
         }
         let markers = [7, 17].map { i in
             SkeletalBody.Landmark(id: UInt32(i), jointID: bones[i].id, localPoint: [0, -joints[i].y / 100, 0],
                                   localAxis: [0, 1, 0])
         }
-        guard let skeleton = Skeleton(id: rig.id ^ 0x4d45545245, joints: bones, maximumJoints: 32),
+        guard let skeleton = Skeleton(id: rig.id ^ 0x4d45545245, joints: bones, maximumJoints: PerformanceJoint.count),
               let body = SkeletalBody(version: 1, skeletonID: skeleton.id, skeleton: skeleton, source: .authored,
-                                      kilograms: 70, segments: masses, landmarks: markers)
+                                      kilograms: total, segments: masses, landmarks: markers)
         else { throw Failure.invalidPose }
         return body
     }
 
     func auditMotor(scenario: CharacterLabScenario) throws -> [String: Double] {
-        let body = try motorBody()
+        guard let body = motorBody else { throw Failure.invalidPose }
         let shoes = bindings.map(\.1).filter { $0.mesh.materials[0].handle.rawValue == 3 }
         var rail: Float = 0, penetration: Float = 0, finalYaw: Float = 0
         var drift: Float = 0, vertical: Float = 0, hand: Float = 0, release: Float = 0
@@ -51,14 +65,37 @@ extension CharacterLabAsset {
         var contacts = 0, airborne = 0, held = 0
         var largestAdvance: Float = 0, lowest: Float = .infinity, highest: Float = -.infinity
         var previous: V?
+        var peakTransfer = 0.0, shifted = 0, lateralGain = 0.0
+        var worstGain = Double.infinity
         let start = try motorPose(tick: 0, scenario: scenario)
         guard try motorPose(tick: 96, scenario: scenario).locals == start.locals else { throw Failure.invalidPose }
         for tick in 0..<96 {
             let pose = try motorPose(tick: tick, scenario: scenario)
             guard let palette = rig.skinningMatrices(for: pose),
-                  let metric = body.skeleton.pose(localTransforms: try pose.locals.map(metres)),
+                  let metric = body.skeleton.pose(localTransforms: try pose.locals.map(Self.metres)),
                   let sample = body.sample(metric) else { throw Failure.invalidPose }
             let root = pose.locals[0].translation
+            if scenario == .movement {
+                let baseline = try motorPose(tick: tick, scenario: scenario, transfer: false)
+                let delta = root - baseline.locals[0].translation
+                let mm = Double(simd_length(SIMD2(delta.x, delta.z))) * 10
+                let left = try motorPlant(tick, ankle: 7, scenario: scenario)
+                let right = try motorPlant(tick, ankle: 17, scenario: scenario)
+                guard mm <= 20, left.planted != right.planted || mm == 0 else { throw Failure.invalidPose }
+                peakTransfer = max(peakTransfer, mm)
+                if mm > 0.001 {
+                    guard let neutral = body.skeleton.pose(localTransforms: try baseline.locals.map(Self.metres)),
+                          let original = body.sample(neutral) else { throw Failure.invalidPose }
+                    let foot = left.planted ? left : right
+                    let side = SIMD3<Double>(simd_quatf(angle: foot.yaw, axis: [0,1,0]).act([1,0,0]))
+                    let target = SIMD3<Double>(foot.point) / 100
+                    let gain = abs(simd_dot(original.centerOfMass - target, side))
+                        - abs(simd_dot(sample.centerOfMass - target, side))
+                    worstGain = min(worstGain, gain)
+                    lateralGain += gain
+                    shifted += 1
+                }
+            }
             if let previous { largestAdvance = max(largestAdvance, simd_distance(previous, root)) }
             if tick == 95 {
                 let facing = simd_quatf(vector: pose.locals[0].rotationXYZW).act([0, 0, 1])
@@ -136,6 +173,11 @@ extension CharacterLabAsset {
             guard airborne > 0, travel > 280, previous.y - start.locals[0].translation.y > 20,
                   abs(finalYaw - 45) <= 0.1, penetration < 0.1
             else { throw Failure.invalidPose }
+            guard shifted > 0, lateralGain > 0, worstGain >= 0 else { throw Failure.invalidPose }
+            metrics["shiftedTicks"] = Double(shifted)
+            metrics["peakPelvisTransferMM"] = peakTransfer
+            metrics["worstLateralCOMGainMM"] = worstGain * 1000
+            metrics["meanLateralCOMGainMM"] = lateralGain * 1000 / Double(shifted)
             metrics.merge(try auditSearch()) { old, _ in old }
             metrics["maxShoePenetrationMM"] = Double(penetration) * 10
             metrics["finalTurnDegrees"] = Double(finalYaw)
@@ -149,7 +191,23 @@ extension CharacterLabAsset {
         case .recovery:
             guard minMargin < 0, travel > 30, excursion > 12 else { throw Failure.invalidPose }
         case .anatomy:
-            guard excursion > 15 else { throw Failure.invalidPose }
+            guard excursion > 15, let rest = body.sampleWithSegments(body.skeleton.restPose)
+            else { throw Failure.invalidPose }
+            metrics["authoredMassKG"] = body.kilograms
+            metrics["restCenterHeightCM"] = rest.sample.centerOfMass.y * 100
+            for i in [0,1,2,3,4,5,6,7,8,9,10,15,16,17,18,19,20] {
+                let p = rest.sample.globals[i].columns.3
+                metrics["joint\(i)XCM"] = Double(p.x) * 100
+                metrics["joint\(i)YCM"] = Double(p.y) * 100
+                metrics["joint\(i)ZCM"] = Double(p.z) * 100
+            }
+            for segment in rest.segments {
+                let key = "segment\(segment.jointID - 1)"
+                metrics[key + "KG"] = segment.kilograms
+                metrics[key + "XCM"] = segment.centerMetres.x * 100
+                metrics[key + "YCM"] = segment.centerMetres.y * 100
+                metrics[key + "ZCM"] = segment.centerMetres.z * 100
+            }
         default: throw Failure.invalidPose
         }
         return metrics
@@ -190,7 +248,7 @@ extension CharacterLabAsset {
 
     /// Distance from the rail axis to the skinned hand and forearm triangles.
     /// Testing the entire XZ projection is conservative for cap-straddling faces.
-    private func railIntrusion(_ palette: [simd_float4x4]) throws -> Float {
+    func railIntrusion(_ palette: [simd_float4x4]) throws -> Float {
         typealias P = SIMD2<Float>
         let rail = motorHandleCM
         var least: Float = .infinity
@@ -246,6 +304,20 @@ extension CharacterLabAsset {
             }
         }
         guard scored + pruned == samples.count * 3 else { throw Failure.invalidPose }
-        return ["searchEvaluated": Double(scored), "searchPruned": Double(pruned)]
+        // Independent two-take control. Both feet are down at tick zero.
+        // Keep each take in its own stage frame and inspect the actual playback.
+        let clips = [clip, try take(.anatomy)]
+        let starts = clips.indices.map { PoseSearch.Sample(clip: $0, timeSeconds: 0, contact: .both) }
+        var library = try PoseSearch(skeleton: rig, clips: clips, samples: starts,
+                                     featureJoints: [6,7,16,17], horizonSeconds: 0.25)
+        for (advance, expected) in [(Float(0), 1), (Float(15), 0)] {
+            let match = try library.select(displacementXZ: [0,advance], contact: .both,
+                                           trajectoryWeight: 1, fadeSeconds: 0)
+            guard match.clip == expected, library.advance(seconds: 0.25),
+                  library.player.pose.locals == clips[expected].sample(at: 0.25)?.locals
+            else { throw Failure.invalidPose }
+        }
+        return ["searchEvaluated": Double(scored), "searchPruned": Double(pruned),
+                "matchedTakes": Double(clips.count)]
     }
 }

@@ -156,7 +156,7 @@ enum PopulationCheck {
         }
     }
 
-    private static func usage() throws -> (cpu: Double, peak: Int64) {
+    static func usage() throws -> (cpu: Double, peak: Int64) {
         var sample = rusage()
         guard getrusage(RUSAGE_SELF, &sample) == 0, sample.ru_maxrss > 0 else { throw Failure.measurement }
         let seconds = Double(sample.ru_utime.tv_sec + sample.ru_stime.tv_sec)
@@ -165,6 +165,10 @@ enum PopulationCheck {
     }
 
     static func run(_ args: [String]) throws {
+        if args.first == "--connected" {
+            try ConnectedPopulation.run(Array(args.dropFirst()))
+            return
+        }
         let persistence = args.count == 2 && ["--record", "--restore"].contains(args[0])
             && !args[1].isEmpty && !args[1].hasPrefix("-")
         let scan = args == ["--scan"]

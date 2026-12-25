@@ -1,11 +1,52 @@
 """Black-box native checks using a local Character Lab --detail --wardrobe cook."""
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
+
+
+def check_anatomy(metrics, entry):
+    # The cook catalog is a transport oracle, not independent anatomy evidence.
+    points = entry["landmarksCM"]
+    names = {0: "pelvis", 1: "spine-3", 2: "spine-1", 3: "neck", 4: "head"}
+    for base, side in ((5, "l-"), (15, "r-")):
+        for offset, joint in enumerate(("upper-leg", "knee", "ankle", "shoulder", "elbow", "hand")):
+            names[base + offset] = side + joint
+    def vector(key):
+        return [metrics[key + axis + "CM"] for axis in "XYZ"]
+    for i, name in names.items():
+        assert math.dist(vector(f"joint{i}"), points[name]) <= 0.01, name
+    total = metrics["authoredMassKG"]
+    assert abs(total - 70 * (entry["preset"][0] / 175) ** 3) <= 1e-5
+    parts = [i for i in names if i != 3]
+    assert abs(sum(metrics[f"segment{i}KG"] for i in parts) - total) <= 1e-5
+    def segment(i, fraction, expected):
+        assert math.dist(vector(f"segment{i}"), expected) <= .01, i
+        assert abs(metrics[f"segment{i}KG"] - fraction * total) <= 1e-5, i
+
+    lengths = [math.dist(points[names[i]], points[names[i+1]]) for i in range(3)]
+    for i, length in enumerate(lengths):
+        a, b = points[names[i]], points[names[i+1]]
+        segment(i, .497 * length / sum(lengths), [(x+y)/2 for x, y in zip(a,b)])
+    segment(4, .081, points["head"])
+    scale = entry["preset"][0] / 175
+    for base in (5, 15):
+        x, y, z = points[names[base+2]]
+        segment(base+2, .0145, (x, y/2, z + 5*scale))
+        x, y, z = points[names[base+5]]
+        segment(base+5, .006, (x, y - 4*scale, z + 4*scale))
+        for offset, fraction, center in ((0, .1, .433), (1, .0465, .433),
+                                         (3, .028, .436), (4, .016, .430)):
+            i = base + offset
+            start, end = points[names[i]], points[names[i + 1]]
+            expected = [a + (b - a) * center for a, b in zip(start, end)]
+            segment(i, fraction, expected)
+    assert 0 < metrics["restCenterHeightCM"] < entry["preset"][0]
 
 
 def verify(demo, cast):
@@ -31,7 +72,9 @@ def verify(demo, cast):
         return result
 
     subject = cast / "F00.acl"
-    for args in [(), ("bad",), ("population", "--actors", "65"), ("population", "--actors", "0"),
+    for args in [(), ("bad",), ("movement", "--view", "listener"), ("conversation", "--view", "bad"),
+                 ("conversation", "--frames", "exchange", "--view", "listener"),
+                 ("population", "--frames", "exchange"), ("population", "--actors", "65"), ("population", "--actors", "0"),
                  ("movement", "--actors", "4"), ("replay", "--light", "night", "--light", "studio"),
                  ("anatomy", "--light", "unknown"), ("sustained", "--cycles", "61"),
                  ("sustained", "--cycles", "0"), ("replay", "--record", "x", "--restore", "y")]:
@@ -39,16 +82,64 @@ def verify(demo, cast):
     report = invoke("--character-lab-controls", subject)
     assert b"shared-actions=passed catalog=3 wardrobe=swapped" in report
     print(report.decode().strip(), flush=True)
+    catalog = json.loads((cast / "catalog.json").read_text())
+    # A valid checksum cannot make a knee above its hip a valid rest fit.
+    with tempfile.TemporaryDirectory() as tmp:
+        inverted = bytearray(subject.read_bytes())
+        hip_y = struct.unpack_from("<f", inverted, 12 + 5 * 12 + 4)[0]
+        struct.pack_into("<f", inverted, 12 + 6 * 12 + 4, hip_y + 1)
+        inverted[-32:] = sha256(inverted[:-32]).digest()
+        invalid = Path(tmp) / "F00.acl"
+        invalid.write_bytes(inverted)
+        invoke("--character-lab-check", invalid, "--scenario", "anatomy", reject=True)
+        take(subject, "anatomy")
     for actor in ("M00", "F00", "M01"):
         for suffix in ("", "-alt"):
             file = cast / (actor + suffix + ".acl")
+            anatomy = take(file, "anatomy")
+            entry = catalog[file.stem]
+            assert anatomy["assetSHA256"] == entry["sha256"]
+            check_anatomy(anatomy["metrics"], entry)
             course = take(file, "movement")["metrics"]
             grip = take(file, "interaction")["metrics"]
             assert course["maxStanceDriftMM"] <= 5 and course["maxShoePenetrationMM"] < 1
+            assert 0 < course["peakPelvisTransferMM"] <= 20 and course["shiftedTicks"] > 0
+            assert course["meanLateralCOMGainMM"] > 0 and course["worstLateralCOMGainMM"] >= 0
+            assert course["matchedTakes"] == 2
             assert course["searchEvaluated"] + course["searchPruned"] == 270
             assert grip["maxPalmErrorMM"] <= 5 and grip["holdTicks"] == 33
             assert grip["maxRailPenetrationMM"] < 1
             print(file.stem, json.dumps(dict(movement=course, interaction=grip), sort_keys=True), flush=True)
+    weather = take(subject, "environment")["metrics"]
+    assert 0 < weather["dryingWetness"] < weather["rainStopWetness"] <= 1
+    assert 0 < weather["effortAtRest"] < weather["effortAtStop"] <= 1
+    assert .001 < weather["armCorrectiveProbeMM"] <= 4.01
+    for side in ("left", "right"):
+        assert .001 < weather[side + "TissueMM"] <= 2
+    speaking = take(subject, "conversation")["metrics"]
+    assert speaking["blinkClosures"] == 3
+    route = take(subject, "conversation", "--frames", "exchange")
+    assert route["exchange"] and route["routeActorIndex"] == 1
+    assert route["routeAssetSHA256"] == route["castSHA256"][1] == catalog["M00"]["sha256"]
+    assert route["frameCount"] == 720 and len(route["pixelsSHA256"]) == 720
+    assert route["metrics"]["routePalmErrorMM"] <= 5
+    assert route["metrics"]["routeRailIntrusionMM"] < 1
+    assert route["metrics"]["routeStanceDriftMM"] <= 5
+    assert route["metrics"]["routeRootStepCM"] < 8
+    listener = take(subject, "conversation", "--view", "listener")
+    assert listener["listenerView"] and listener["metrics"] == speaking
+    assert (listener["width"], listener["height"]) == (640, 896)
+    assert listener["pixelsSHA256"]["12"] != listener["pixelsSHA256"]["18"]
+    for fit in ("", "fit1.", "fit2."):
+        assert speaking[fit + "distractionActorTicks"] == 36
+        assert speaking[fit + "ankleDriftMM"] < 1
+        assert 10 < speaking[fit + "standingShiftMM"] < 12
+        assert .001 < speaking[fit + "foreheadMM"] < 1
+        for side in ("left", "right"):
+            assert .001 < speaking[fit + side + "DeltoidMM"] < 3
+    for side in ("left", "right"):
+        assert .001 < speaking[side + "CheekMM"] <= 2.5
+    assert take(subject, "population")["metrics"]["blinkCadenceChecks"] == 288
     with tempfile.TemporaryDirectory() as tmp:
         slot = Path(tmp) / "private-sentinel"
         saved = take(subject, "replay", "--record", slot)

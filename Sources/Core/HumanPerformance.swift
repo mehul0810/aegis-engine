@@ -62,3 +62,56 @@ public struct PinnedSurfaceGuide: Sendable {
         return true
     }
 }
+
+/// Pose-space response for two links in one coordinate frame. The rest
+/// vectors point from proximal to distal. Axial twist alone does not flex
+/// the joint. The consumer owns the tissue mask and displacement units.
+public struct LimbFlexion: Sendable {
+    private let upper, lower: SIMD3<Float>
+    private let restCosine: Float
+
+    public init?(proximal: SIMD3<Float>, distal: SIMD3<Float>) {
+        guard simd_length_squared(proximal).isNormal, simd_length_squared(distal).isNormal else { return nil }
+        upper = simd_normalize(proximal)
+        lower = simd_normalize(distal)
+        restCosine = simd_dot(upper, lower)
+        guard restCosine > 0 else { return nil }
+    }
+
+    /// Zero at extension, saturated at a right angle. The rotation is
+    /// relative to the neutral pose, expressed in the upper link frame.
+    public func activation(relativeRotation: SIMD4<Float>) -> Float? {
+        guard abs(simd_length_squared(relativeRotation) - 1) < 1e-5 else { return nil }
+        let direction = simd_quatf(vector: relativeRotation).act(lower)
+        let t = min(1, max(0, (restCosine - simd_dot(upper, direction)) / restCosine))
+        return t * t * (3 - 2 * t)
+    }
+}
+
+/// Bake normalized, bilateral tissue response for a repeating animation.
+/// One warmup cycle makes seeking independent of the last displayed pose.
+/// The caller supplies activation rather than skeleton or material identities.
+public enum SoftTissueResponse {
+    public static func loop(activation: [SIMD2<Float>], ticksPerSecond: Int,
+                            angularFrequency: Float) -> [SIMD2<Float>]? {
+        guard (2...4096).contains(activation.count), (1...240).contains(ticksPerSecond),
+              (1...120).contains(angularFrequency),
+              Float(activation.count) * angularFrequency >= 20 * Float(ticksPerSecond),
+              activation.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) })
+        else { return nil }
+        // At least 20 time constants suppress the initial transient.
+        var response = DampedResponse3()
+        var result = [SIMD2<Float>]()
+        result.reserveCapacity(activation.count)
+        for cycle in 0...1 {
+            for value in activation {
+                guard response.advance(toward: [value.x, value.y, 0], angularFrequency: angularFrequency,
+                                       seconds: 1 / Float(ticksPerSecond)) else { return nil }
+                if cycle == 1 {
+                    result.append(simd_clamp(SIMD2(response.value.x, response.value.y), .zero, .one))
+                }
+            }
+        }
+        return result
+    }
+}

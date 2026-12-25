@@ -11,8 +11,12 @@ import simd
 @MainActor
 final class CharacterLabSession {
     typealias Failure = CharacterLabAsset.Failure
+    let exchange: Bool
     let scenario: CharacterLabScenario
     let labs: [CharacterLab]
+    private(set) var attention = [[CharacterLabAttention.Frame]]()
+    private var cueTick: Int?
+    private var focusHeights: SIMD3<Float>?
     let count: Int
     let replay: [Skeleton.Pose]
     let ledger: ResourceResidencyBudget
@@ -36,13 +40,15 @@ final class CharacterLabSession {
 
     init(url: URL, scenario: CharacterLabScenario, count requested: Int? = nil,
          ledger: ResourceResidencyBudget, save: CharacterLabAsset.SaveMode = .memory,
-         replacing prior: CharacterLabSession? = nil) throws {
+         replacing prior: CharacterLabSession? = nil, exchange: Bool = false) throws {
+        guard !exchange || (scenario == .conversation && prior == nil) else { throw Failure.invalidPack }
+        self.exchange = exchange
         let n = requested ?? (scenario == .population ? 4 : scenario == .conversation ? 3 : 1)
         guard scenario == .population ? [4,16,32,64].contains(n) : n == (scenario == .conversation ? 3 : 1)
         else { throw Failure.invalidPack }
         // Conversation and population use the same extended rig. Reuse a
         // resident renderer only after checking the selected bytes again.
-        func load(_ source: URL) throws -> CharacterLab {
+        func load(_ source: URL, handle: Bool = false) throws -> CharacterLab {
             let pack = try CharacterAssetPack(url: source)
             if let prior, prior.ledger === ledger, prior.count > 1, n > 1,
                let resident = prior.labs.first(where: {
@@ -50,7 +56,7 @@ final class CharacterLabSession {
                }) {
                 return resident
             }
-            return try CharacterLab(pack: pack, scenario: scenario, ledger: ledger)
+            return try CharacterLab(pack: pack, scenario: scenario, ledger: ledger, handle: handle)
         }
         let first = try load(url)
         var models = [first]
@@ -60,18 +66,45 @@ final class CharacterLabSession {
             for code in codes where code != url.deletingPathExtension().lastPathComponent && models.count < min(4,n) {
                 let candidate = directory.appendingPathComponent(code + ".acl")
                 if (code.hasSuffix("-alt") || (first.model.detailed && code == "M01")) && !FileManager.default.fileExists(atPath: candidate.path) { continue }
-                let item = try load(candidate)
+                let item = try load(candidate, handle: exchange && models.count == 1)
                 guard item.model.name == String(code.prefix(3)), item.model.detailed == first.model.detailed,
                       item.renderer.device.registryID == first.renderer.device.registryID
                 else { throw Failure.invalidPack }
                 models.append(item)
             }
         }
+        guard !exchange || models.count == 3 else { throw Failure.invalidPack }
         self.ledger = ledger
         self.scenario = scenario
         count = n
         labs = models
         replay = scenario == .replay ? try first.model.replay(save) : []
+        try updateFocus(cue: cueTick)
+    }
+
+    // A custom fit can change after a renderer is reused. Refresh the
+    // bounded attention loop only when an actual eye height changes.
+    func cueDistraction(at tick: Int?) throws {
+        guard scenario == .conversation, tick.map({ (0..<96).contains($0) }) ?? true else {
+            throw Failure.invalidPose
+        }
+        try updateFocus(cue: tick)
+    }
+
+    private func updateFocus(cue: Int?) throws {
+        guard scenario == .conversation else { return }
+        var heights = SIMD3<Float>.zero
+        for i in 0..<3 {
+            let lab = labs[i % labs.count]
+            let eye = lab.model.joints[11]
+            heights[i] = (lab.sculpt?.move(eye, hair: false) ?? eye).y * lab.heightScale
+        }
+        guard heights != focusHeights || cue != cueTick else { return }
+        let next = CharacterLabAttention.bake(eyeHeightsCM: heights, cueTick: cue)
+        guard next.count == 3, next.allSatisfy({ $0.count == 96 }) else { throw Failure.invalidPose }
+        cueTick = cue
+        attention = next
+        focusHeights = heights
     }
 
     private func placement(_ index: Int, aspect: Float, light: CharacterLabLight, tick: Int, yaw: Float) -> CharacterLabShot {
@@ -83,9 +116,8 @@ final class CharacterLabSession {
         shot.population = scenario == .population
         shot.stage = index == 0
         if scenario == .conversation {
-            let side = Float(index - 1)
-            shot.placement = [side * 0.74, 0, abs(side) * 0.24]
-            shot.heading = -side * 0.68
+            shot.placement = CharacterLabAsset.conversationPlacement(index)
+            shot.heading = CharacterLabAttention.heading(index)
             shot.target = [0,1.34,0]
             shot.eyeOffset = [0,0.28,max(2.4, 4.0/aspect)]
         } else {
@@ -102,13 +134,20 @@ final class CharacterLabSession {
         return shot
     }
 
+    // Avoid interpolating a partially closed lid into the open frames on
+    // either side of the blink. The cache still holds at most two keys.
+    static func requiresBlinkKey(tick: Int, index: Int, timing: CharacterFidelity.Sample) -> Bool {
+        func blinking(_ t: Int) -> Bool { CharacterLabAsset.eyelidClosure((t + index * 17) % 96) > 0 }
+        return blinking(tick) || blinking(Int(timing.firstTick)) || blinking(Int(timing.lastTick))
+    }
+
     private func sample(lab: CharacterLab, tick: Int, index: Int, shot: CharacterLabShot) throws -> Skeleton.Pose {
         let model = lab.model
         switch scenario {
         case .movement, .anatomy, .interaction, .recovery:
             return try model.motorPose(tick: tick, scenario: scenario)
         case .conversation, .environment:
-            return try model.performancePose(tick: tick, actor: index, scenario: scenario)
+            return try model.performancePose(tick: tick, actor: index, scenario: scenario, attention: attention)
         case .population:
             let distance = Double(simd_distance(shot.placement, (shot.target ?? .zero) + shot.eyeOffset))
             let observation = SimulationRelevance(id: UInt64(index+1), critical: index == 0, visible: true,
@@ -123,6 +162,7 @@ final class CharacterLabSession {
                 cache[index, default: [:]][tick] = pose
                 return pose
             }
+            if Self.requiresBlinkKey(tick: tick, index: index, timing: timing) { return try key(tick) }
             let a = try key(Int(timing.firstTick))
             if timing.firstTick == timing.lastTick { return a }
             guard let pose = try model.rig.blendedPose(from: a, to: key(Int(timing.lastTick)), weight: timing.blend)
@@ -136,7 +176,8 @@ final class CharacterLabSession {
     func draw(tick: Int, yaw: Float, light: CharacterLabLight, portrait: Bool,
               hand: Bool = false, detail: CharacterLab.Detail? = nil, pass: MTLRenderPassDescriptor,
               finish: (SceneSnapshotFrame) throws -> Void) throws {
-        guard (0..<96).contains(tick), let target = pass.colorAttachments[0].texture else { throw Failure.invalidCapture }
+        guard (0..<(exchange ? 720 : 96)).contains(tick), let target = pass.colorAttachments[0].texture else { throw Failure.invalidCapture }
+        try updateFocus(cue: cueTick)
         let aspect = Float(target.width) / Float(target.height)
         var gpu = 0.0, available = true, draws = 0, cpu = 0.0
         // One shared colour/depth pair for the entire conversation. Resolve
@@ -147,9 +188,24 @@ final class CharacterLabSession {
         tiers.removeAll(keepingCapacity: true)
         for index in 0..<count {
             let lab = labs[index % labs.count]
-            let shot = placement(index, aspect: aspect, light: light, tick: tick, yaw: yaw)
+            var shot = placement(index, aspect: aspect, light: light, tick: tick, yaw: yaw)
+            if exchange {
+                // The studio normally curves upward at z = -1 m. Keep the
+                // approach at -1.5 m and the full shoe length on its flat floor.
+                shot.sweepScale = 2.25
+                shot.target = [0, 0.99, 0]
+                shot.eyeOffset = [0, 0.21, 4.18 + 1.5 * CharacterLabExchange.ramp(tick, 572, 672)]
+            }
+            if scenario == .conversation && portrait {
+                // Use the same camera for every draw in the shared depth buffer.
+                guard let focusHeights else { throw Failure.invalidPose }
+                shot.target = [0, focusHeights.y / 100 - 0.045, 0.06]
+                shot.eyeOffset = [0, 0.01, 0.91]
+            }
             let start = ProcessInfo.processInfo.systemUptime
-            let pose = try sample(lab: lab, tick: tick, index: index, shot: shot)
+            let social = try sample(lab: lab, tick: tick % 96, index: index, shot: shot)
+            let pose = exchange && index == 1
+                ? try CharacterLabExchange.pose(lab.model, tick: tick, social: social) : social
             cpu += (ProcessInfo.processInfo.systemUptime - start) * 1000
             if index == 0 { lastPose = pose }
             destination.colorAttachments[0].loadAction = index == 0 ? .clear : .load

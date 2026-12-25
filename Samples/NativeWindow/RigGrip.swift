@@ -72,10 +72,13 @@ struct RigGrip {
     func relax(_ locals: inout [Skeleton.Transform], tick: Float) throws {
         let weight = RigMotion.ease((360-tick)/25) + RigMotion.ease((tick-419)/11)
         guard weight > 0 else { return }
+        // Briefly extend the index independently before opening for the bar.
+        let point = RigMotion.ease((tick-316)/16) * RigMotion.ease((352-tick)/12)
         for i in 0..<4 {
             let j = Self.start + 2*i
             let fan = simd_quatf(angle: (1.5-Float(i))*0.055*weight, axis: [1,0,0])
-            let curl = (0.28-0.065*Float(i))*weight
+            let relaxed = 0.28 - 0.065 * Float(i)
+            let curl = (relaxed + point * ((i == 3 ? 0 : 0.43) - relaxed)) * weight
             let bend = simd_quatf(angle: -curl, axis: [0,0,1])
             let tip = simd_quatf(angle: -1.35*curl, axis: [0,0,1])
             guard let p = Skeleton.Transform(translation: locals[j].translation, rotationXYZW: (fan*bend).vector),
@@ -133,6 +136,7 @@ struct RigGripCheck: Encodable {
     var maximumWristAngle: Float = 0
     var closingLead: Float = 0, openingLead: Float = 0
     var relaxedSpread: Float = 0
+    var pointingLead: Float = 0
     var closePixels = 0, gameplayPixels = 0
     var released = false
 
@@ -141,7 +145,7 @@ struct RigGripCheck: Encodable {
             guard thumb.rejectedUncoupledPose, thumb.contacts == heldSamples, thumb.padError <= 0.001,
                   thumb.releaseClearance >= 0.015, thumb.closePixels >= 50 else { return false }
         }
-        return closingLead >= 0.2 && openingLead >= 0.2 && relaxedSpread >= 0.008 &&
+        return pointingLead >= 0.5 && closingLead >= 0.2 && openingLead >= 0.2 && relaxedSpread >= 0.008 &&
         heldSamples >= 22 && maximumPadError <= 0.001 && maximumPalmError <= 0.001 &&
         maximumPenetration <= 0.001 && maximumTipStretch <= 0.0001 &&
         maximumWristAngle <= 0.6 && closePixels >= 500 && gameplayPixels >= 3 && solveP99MS > 0 && solveP99MS <= 0.25 && (cup?.passed ?? (turnRadians >= 0.349)) && released
@@ -226,6 +230,12 @@ struct RigGripCheck: Encodable {
             guard palm else { throw RenderError.resources }
             heldSamples += 1
             turnRadians = max(turnRadians, abs(bar.headingRadians))
+        }
+        if motion.sampleTime == 336 {
+            let curls = (0..<4).map { i in
+                simd_quatf(vector: motion.pose.locals[RigGrip.start+2*i+1].rotationXYZW).angle
+            }
+            pointingLead = min(curls[0], curls[1], curls[2]) - curls[3]
         }
         if motion.sampleTime == 376 || motion.sampleTime == 409 {
             let angles = (0..<4).map { i in

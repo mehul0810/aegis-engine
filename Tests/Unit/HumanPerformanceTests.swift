@@ -3,6 +3,46 @@ import XCTest
 import simd
 
 final class HumanPerformanceTests: XCTestCase {
+    func testTissueLagReleaseAndLoopBoundary() throws {
+        func bake(_ values: [SIMD2<Float>]) -> [SIMD2<Float>]? {
+            SoftTissueResponse.loop(activation: values, ticksPerSecond: 24, angularFrequency: 18)
+        }
+        var input = [SIMD2<Float>](repeating: .zero, count: 96)
+        for i in 12..<32 { input[i].x = 1 }
+        let output = try XCTUnwrap(bake(input))
+        XCTAssertEqual(output.count, 96)
+        XCTAssertTrue(output.allSatisfy { $0.y == 0 && (0...1).contains($0.x) })
+        XCTAssertTrue(output[12].x > 0 && output[12].x < 0.5)
+        XCTAssertGreaterThan(output[31].x, 0.99)
+        XCTAssertGreaterThan(output[32].x, 0.5)
+        XCTAssertLessThan(output[95].x, 1e-6)
+        let shifted = try XCTUnwrap(bake(Array(input[24...] + input[..<24])))
+        for i in output.indices {
+            XCTAssertEqual(shifted[i].x, output[(i + 24) % 96].x, accuracy: 1e-5)
+        }
+        XCTAssertNil(bake(Array(input.prefix(8))))
+        XCTAssertNil(bake(Array(repeating: .zero, count: 4097)))
+        input[20].y = .nan
+        XCTAssertNil(bake(input))
+        input[20].y = 0
+        XCTAssertEqual(bake(input), output)
+    }
+
+    func testFlexionIgnoresTwistAndRejectsInvalidLinks() throws {
+        let link = SIMD3<Float>(1, 0, 0)
+        let driver = try XCTUnwrap(LimbFlexion(proximal: link * 3, distal: link * 2))
+        let full = simd_quatf(angle: .pi / 2, axis: [0,0,1]).vector
+        XCTAssertEqual(driver.activation(relativeRotation: [0,0,0,1]), 0)
+        XCTAssertEqual(driver.activation(relativeRotation: simd_quatf(angle: 1, axis: link).vector), 0)
+        XCTAssertEqual(try XCTUnwrap(driver.activation(relativeRotation: full)), 1, accuracy: 1e-5)
+        XCTAssertEqual(driver.activation(relativeRotation: full), driver.activation(relativeRotation: -full))
+        XCTAssertNil(driver.activation(relativeRotation: [.nan,0,0,1]))
+        XCTAssertNil(driver.activation(relativeRotation: .zero))
+        XCTAssertNil(LimbFlexion(proximal: .zero, distal: link))
+        XCTAssertNil(LimbFlexion(proximal: link, distal: -link))
+        XCTAssertEqual(driver.activation(relativeRotation: [0,0,0,1]), 0)
+    }
+
     func testSpeechInterruptionKeepsExpressionAndRestoresAtExactCursor() throws {
         let track = try XCTUnwrap(FacialPerformance(
             expressions: [.init(tick: 0, gaze: [0.5, 0], smile: 0.7),

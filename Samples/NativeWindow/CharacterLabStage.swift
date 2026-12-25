@@ -64,6 +64,7 @@ struct CharacterLabShot {
     var stage = true
     var ensemble = false
     var population = false
+    var sweepScale: Float = 1
     var light = CharacterLabLight.studio
     var wetness: Float = 0
 }

@@ -11,7 +11,9 @@ extension CharacterLabAsset {
     }
 
     enum PerformanceJoint: Int, CaseIterable {
-        case jaw = 27, hair, fabric, leftArm, rightArm
+        case jaw = 27, hair, fabric, leftArm, rightArm, leftTissue, rightTissue, leftCheek, rightCheek
+        case leftDeltoid, rightDeltoid, forehead
+        static let count = jaw.rawValue + allCases.count
     }
 
     /// Preserve every original joint index. Split an existing influence
@@ -25,19 +27,29 @@ extension CharacterLabAsset {
             let parent: Int
             let pivot: V
             switch control {
+            case .leftDeltoid, .rightDeltoid:
+                parent = control == .leftDeltoid ? 8 : 18
+                pivot = joints[parent]
+            case .forehead:
+                parent = 4
+                pivot = (joints[14] + joints[24]) * 0.5 + V(0, 1.6, 0)
             case .jaw:
                 parent = 4
                 pivot = V(0, joints[11].y - 2.1, joints[4].z - 2)
+            case .leftCheek, .rightCheek:
+                parent = 4
+                let left = control == .leftCheek
+                pivot = joints[left ? 11 : 21] + V(left ? 1 : -1, -3.3, 0)
             case .hair: parent = 4; pivot = joints[4]
             case .fabric: parent = 1; pivot = joints[1]
-            case .leftArm: parent = 8; pivot = (joints[8] + joints[9]) * 0.5
-            case .rightArm: parent = 18; pivot = (joints[18] + joints[19]) * 0.5
+            case .leftArm, .leftTissue: parent = 8; pivot = (joints[8] + joints[9]) * 0.5
+            case .rightArm, .rightTissue: parent = 18; pivot = (joints[18] + joints[19]) * 0.5
             }
             guard let rest = Skeleton.Transform(translation: pivot - joints[parent]) else { throw Failure.invalidPack }
             bones.append(.init(id: UInt32(control.rawValue + 1), parentIndex: parent, restLocal: rest))
             positions.append(pivot)
         }
-        guard let extended = Skeleton(id: rig.id ^ 0x41434c5f50455246, joints: bones, maximumJoints: 32)
+        guard let extended = Skeleton(id: rig.id ^ 0x41434c5f534f4654, joints: bones, maximumJoints: PerformanceJoint.count)
         else { throw Failure.invalidPack }
 
         func ramp(_ value: Float) -> Float {
@@ -51,6 +63,19 @@ extension CharacterLabAsset {
                 return (.hair, ramp((eye.y + 8 - p.y) / 14))
             }
             if (slot == 0 || slot == 1) && p.y > joints[3].y {
+                // Depress a curved band above the brows, tapering before the temples.
+                let brow = p - positions[PerformanceJoint.forehead.rawValue]
+                let band = ramp(1 - abs(brow.y + 0.025 * p.x * p.x) / 0.74)
+                if band > 0 && brow.z > -2 {
+                    return (.forehead, band * ramp((5 - abs(p.x)) / 2) * ramp((brow.z + 2) / 1.5))
+                }
+                // Keep the cheek off the lid, mouth seam and jaw mask.
+                let cheek: PerformanceJoint = p.x > 0 ? .leftCheek : .rightCheek
+                let delta = p - positions[cheek.rawValue]
+                let field = ramp(1 - abs(delta.x) / 2.6) * ramp(1 - abs(delta.y) / 1.65)
+                if field > 0 && delta.z > -3 {
+                    return (cheek, field * ramp((delta.z + 3) / 2))
+                }
                 let seam = eye.y - (name.hasPrefix("M") ? 7.7 : 6.8)
                 let lower = ramp((seam + 0.5 - p.y) / 1.1)
                 return (.jaw, lower * ramp((p.z - joints[4].z) / 7) * ramp((7 - abs(p.x)) / 4))
@@ -62,9 +87,21 @@ extension CharacterLabAsset {
                 return (.fabric, width * band * ramp((p.z - joints[1].z) / 5))
             }
             let arm: PerformanceJoint = p.x > 0 ? .leftArm : .rightArm
-            let centre = positions[arm.rawValue]
-            let weight = ramp(1 - abs(p.y - centre.y) / 10) * ramp((p.z - centre.z) / 3)
-            return (arm, weight)
+            let shoulder = arm == .leftArm ? 8 : 18
+            let axis = joints[shoulder + 1] - joints[shoulder]
+            let delta = p - joints[shoulder]
+            let u = simd_dot(delta, axis) / simd_length_squared(axis)
+            let radial = delta - u * axis
+            // Reserve the proximal cap for shoulder lift, clear of the elbow mask.
+            if u < 0.08 {
+                let cap = ramp(1 - abs(u) / 0.08) * ramp((abs(p.x) - abs(joints[shoulder].x) + 1) / 4)
+                return (arm == .leftArm ? .leftDeltoid : .rightDeltoid, cap)
+            }
+            let belly = ramp(1 - abs(u - 0.5) / 0.42)
+            if radial.z < 0 {
+                return (arm == .leftArm ? .leftTissue : .rightTissue, belly * ramp(-radial.z / 3))
+            }
+            return (arm, belly * ramp(radial.z / 3))
         }
 
         var parts = [(SceneRenderIdentifier, SkinBinding)]()
@@ -89,7 +126,9 @@ extension CharacterLabAsset {
             else { throw Failure.invalidPack }
             parts.append((id, bound))
         }
-        return CharacterLabAsset(name: name, detailed: detailed, height: height, joints: positions,
-                                 rig: extended, bindings: parts)
+        var result = CharacterLabAsset(name: name, detailed: detailed, height: height, joints: positions,
+                                       rig: extended, bindings: parts)
+        result.tissueLoops = try result.bakeTissue()
+        return result
     }
 }

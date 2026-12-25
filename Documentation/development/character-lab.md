@@ -20,7 +20,8 @@ swift build -c release -j 2
 | --- | --- |
 | Up or Down | Cycle available subjects in the current directory |
 | Left or Right | Orbit the camera |
-| P | Switch between full body and portrait |
+| P | Switch between full body and portrait. In Conversation, switch between the group and the central participant. |
+| D | In Conversation, place a distraction at the current frame. Press R to clear it. |
 | H | Follow the hand or return to the previous framing |
 | E, G or F | Inspect the eye, hairline or fingertips on a detailed model. Press the same key to return |
 | L | Switch between the studio key and a light from the side |
@@ -110,7 +111,7 @@ no save files. These checks cover the clip player only.
 | Scenario | What the check exercises | What remains open |
 | --- | --- | --- |
 | `portrait` | Posed skin, eyes, hair and lashes in the chosen light at 640 × 896 | Calibrated likeness, continuous mouth interior, hairline and tear film |
-| `anatomy` | Knee and hip flexion with a 70 kg authored segment profile | Independent measurements, coupled limits and reference-based volume |
+| `anatomy` | Knee and hip flexion with a fit-specific authored mass profile | Independent measurements, coupled limits and reference-based volume |
 | `movement` | Walk, brief unsupported phase, two 12 cm steps, 45° turn, 90 indexed samples | Capture library, general terrain adaptation and dynamic balance |
 | `interaction` | Two-link reach, 33-tick palm hold and release on a 30 mm rail | Finger closure, load transfer, attachment and other props |
 | `recovery` | Negative support margin, corrective steps and a stable final stance | Impacts, falls, active ragdolls and get-up transitions |
@@ -120,7 +121,115 @@ no save files. These checks cover the clip player only.
 | `replay` | Fade interrupted at tick 34, rejection before restore and exact local state | Game-wide saves, world persistence and cross-device replay |
 | `sustained` | 1–60 cycles of 96 serial offscreen frames with thermal state sampled at both ends | Interactive presentation, thermal soak and sustained device qualification |
 
-Except for the portrait, these checks render at 1920 × 1080. Pixel
+### Anatomy and movement assumptions
+
+The sample assigns 70 kg at 175 cm and scales by the cube of the stature
+ratio. This is a geometric convention for the fictional presets. It cannot
+estimate a person's mass or distinguish two body compositions of equal
+height. Segment fractions and proximal limb centre ratios follow
+[Winter, Body Segment Parameters, table 3.1](https://people.stfx.ca/smackenz/courses/HK474/Readings/Winter%202005%20Ch_3%20Body%20Segment%20Parameters.pdf).
+The ACL helpers approximate the published endpoints. Spine length apportions
+trunk mass. Head, foot and hand offsets remain authored. The binding retains
+each side's fitted joints and uses the existing metre-space body sampler.
+Invalid rest ordering prevents motor scenario setup.
+
+The scenario script checks 17 joint centres and 16 segment centres within
+0.1 mm and masses within 0.00001 kg. The catalog and mesh share a cook.
+This verifies transport and arithmetic only. Independent measurements,
+clothing clearance and reference-based anatomy remain open under #199.
+The motion search adds a two-take control to the 90-sample test. It checks
+stationary and forward requests with both feet down and samples the
+winning take after a quarter second. The course is still authored.
+
+### Appearance and secondary motion
+
+The detailed head, body and hand charts use authored curvature radii with
+the existing RGB diffusion table. Conversation uses horizontal partner
+distance for convergence, gaze-following lids, asymmetric brow motion and
+layered mouth controls. No new optical model or recorded speech is involved.
+The extended rigs use elbow flexion relative to the fitted upper arm and
+forearm to drive a masked displacement under 4 mm. This is a surface
+corrective. Rear arm and sleeve vertices receive a separate delayed
+compression under 2 mm. Two additional cheek controls follow the smile,
+jaw and rounded lip cues with a 2.5 mm probe limit. Neither the joint
+offsets nor the strongest-weight probes establish anatomical volume,
+clothing clearance or measured fat mechanics.
+
+The 36-joint performance rig keeps the original ACL joint indices. At
+setup it samples four 96-tick takes and bakes two channels of damped
+response per tick (3,072 bytes of Float payload per fit). Scrubbing uses
+the absolute tick with no persistent spring state. The ordinary rig skips
+this setup. The portrait material uses roughness variation from the four
+existing taps, a single-interface pigment offset under the eye highlight,
+and symmetric secondary hair lobes for mirrored UVs. These remain
+approximations rather than a layered optical or hair simulation.
+
+Weather drives a local wetting and drying response on the guide take.
+It changes hair and garment deflection after rain stops. Treadmill effort
+drives a damped breathing accent. These four-second loops have no persistent
+save data. Population poses keep exact keys when a blink touches the
+current sample or either interpolation endpoint. The cadence audit checks
+96 ticks at strides 2, 4 and 6. It does not measure pixel ghosting.
+
+During movement the pelvis shifts toward the planted foot before leg IK.
+The shift follows the overlap of swing and opposite stance, with zero
+correction during flight or double support. The 20 mm cap applies to the
+horizontal correction only. IK still adjusts pelvis height for reach.
+The audit solves the same 96 ticks with and without transfer. On shifted
+ticks it reports mean and worst reduction in lateral distance from the
+authored centre of mass to the planted ankle along the shoe’s local
+side axis. A negative gain means greater separation on that tick.
+This geometric comparison does not measure contact forces or prove balance.
+
+### Conversation
+
+The three-person take runs for 96 ticks at 24 Hz. Press P for the centre
+participant. Pause and scrub to a frame, then press D to place a repeating
+nine-tick interruption. It replaces the previous manual cue. The actors
+respond at different rates. Frame stepping and backward seeks use the same
+cached poses for attention. Reset clears the manual cue. This is an authored
+exchange with a movable event, without microphone input or generated speech.
+
+The existing conversation controller resolves up to three candidates per
+actor per tick. The lab warms it for two cycles before retaining one cycle.
+It rebuilds the attention table when the cue or fitted eye heights change.
+Joint rotations share the turn between eyes, head and torso. Convergence
+uses the target distance. Standing sway moves the pelvis before the two
+legs solve against fixed ankle targets. The drift metric measures ankle
+centres relative to frame zero and does not measure shoe penetration.
+
+The extended rig keeps existing indices and splits a parent influence only
+when a weight slot is free. A shoulder cap follows the speaking gesture and
+a curved forehead band follows brow lift. Probe travel is measured against
+the parent transform on the same weighted vertex. These probes cannot
+establish muscle volume, anatomical accuracy or wrinkle-map quality.
+The eyelids follow pitch until a full blink takes precedence. Bilabial
+keys briefly narrow the mouth corners. The portrait shader filters the
+corneal key reflection by its pixel footprint and varies roughness at
+resolved pore floors. These are approximations.
+
+For every tick in the group and close views run the following separately
+with fresh evidence directories if writing PNGs.
+
+```sh
+"$demo" --character-lab-check "$CAST/F00.acl" --scenario conversation --frames all
+"$demo" --character-lab-check "$CAST/F00.acl" --scenario conversation --view listener --frames all
+```
+
+For a 30-second route, run
+`"$demo" --character-lab-check "$CAST/F00.acl" --scenario conversation --frames exchange`.
+Use three distinct detailed cast entries. The middle actor approaches,
+joins the repeating exchange, reaches for the existing rail, holds for
+33 ticks, releases and walks past it. The CLI checks all 720 poses before
+rendering. The limits are 5 mm of horizontal ankle error during the
+standing interval, 5 mm of palm error during the hold, less than 1 mm of
+rail intrusion on the tested mesh slots and less than 8 cm of root travel
+per tick. These are fixture checks. They do not test all clothing or
+person-to-person collisions. The camera pulls back on departure. The
+last-to-first cut is a reset check, not a seamless loop. With PNG evidence
+enabled, use an empty directory and allow several GB of disk space.
+
+Except for the portrait and conversation listener, these checks render at 1920 × 1080. Pixel
 checkpoints sample the take. The motor audit evaluates all 96 poses.
 Stance error must be at most 5 mm, sole height and stair intrusion below
 1 mm, the designated palm error at most 5 mm and projected rail intrusion
