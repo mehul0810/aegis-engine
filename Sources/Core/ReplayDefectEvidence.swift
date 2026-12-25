@@ -94,17 +94,61 @@ public struct ReplayDefectEvidence: Sendable {
         self.traces = traces.withUnsafeBufferPointer { Array($0) }
     }
 
+    public struct CaptureRequest: Sendable {
+        public let frame: UInt32
+        public let scope: UInt16
+        public let mode: CaptureMode
+        public let format: PixelFormat
+        public let region: Region
+
+        public init(frame: UInt32, scope: UInt16, mode: CaptureMode, format: PixelFormat, region: Region) {
+            self.frame = frame
+            self.scope = scope
+            self.mode = mode
+            self.format = format
+            self.region = region
+        }
+    }
+
+    public enum RecordingFailure: Error, Equatable { case readback }
+
+    /// Synchronous, off the render thread. The caller owns readback and resource cleanup.
+    /// A disabled recording returns nil. Failed recordings never return partial evidence.
+    public static func record(enabled: Bool, session: ReplaySession, requests: [CaptureRequest],
+                              traces: [Trace], readback: (CaptureRequest) -> Data?) throws -> Self? {
+        guard enabled else { return nil }
+        try validateSchedule(requests, timeline: session.timeline) { ($0.frame, $0.scope) }
+        try validateTraces(traces, timeline: session.timeline, complete: true)
+        let captures = try requests.map { request in
+            guard let pixels = readback(request),
+                  let capture = Capture(frame: request.frame, scope: request.scope, mode: request.mode,
+                                        format: request.format, region: request.region, pixels: pixels)
+            else { throw RecordingFailure.readback }
+            return capture
+        }
+        return try Self(session: session, captures: captures, traces: traces)
+    }
+
+    private static func validateSchedule<T>(_ items: [T], timeline: ReplayTimeline,
+                                            key: (T) -> (UInt32, UInt16)) throws {
+        guard items.count <= maximumCaptures else { throw Failure.bounds }
+        var prior: (UInt32, UInt16)?
+        for item in items {
+            let current = key(item)
+            guard current.0 > 0, current.0 <= UInt32(timeline.frames.count), current.1 > 0,
+                  prior.map({ $0 < current }) ?? true else { throw Failure.malformed }
+            prior = current
+        }
+    }
+
     private static func validate(captures: [Capture], traces: [Trace], timeline: ReplayTimeline,
                                  complete: Bool) throws {
-        guard captures.count <= maximumCaptures, traces.count <= maximumTraceEvents else { throw Failure.bounds }
-        var previousCapture: Capture?
-        for capture in captures {
-            guard capture.frame <= UInt32(timeline.frames.count) else { throw Failure.malformed }
-            if let prior = previousCapture {
-                guard (prior.frame, prior.scope) < (capture.frame, capture.scope) else { throw Failure.malformed }
-            }
-            previousCapture = capture
-        }
+        try validateSchedule(captures, timeline: timeline) { ($0.frame, $0.scope) }
+        try validateTraces(traces, timeline: timeline, complete: complete)
+    }
+
+    private static func validateTraces(_ traces: [Trace], timeline: ReplayTimeline, complete: Bool) throws {
+        guard traces.count <= maximumTraceEvents else { throw Failure.bounds }
         var previousTrace: Trace?
         for trace in traces {
             guard trace.frame > 0, trace.frame <= UInt32(timeline.frames.count), trace.subsystem != 0,

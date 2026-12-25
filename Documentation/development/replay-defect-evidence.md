@@ -3,7 +3,7 @@
 Issue [#91](https://github.com/mehul0810/aegis-engine/issues/91) — implementation
 candidate, not qualification.
 
-ReplayDefectEvidence wraps the existing authenticated-by-checksum ReplaySession
+ReplayDefectEvidence wraps the existing checksummed ReplaySession
 format. It does not replace its virtual input stream, engine/asset identities,
 seed, fixed-step schedule, overload decisions or state checkpoint comparator.
 Consumers retain their own initial state and replay input lifecycle.
@@ -55,9 +55,23 @@ selecting their schedule is off real-time paths, with caller-owned readback
 admission, memory and duration limits; this API does not create or retain
 GPU resources. Refusal leaves the caller's live session unchanged.
 
+## Opt-in recording
+
+Call `ReplayDefectEvidence.record(enabled:session:requests:traces:readback:)`
+off the render thread with an authorized schedule ordered by frame then scope.
+Disabled recording returns nil without invoking readback. Enabled recording
+requires at least one capture or trace. The schedule and expected traces are
+validated before any readback. The synchronous callback supplies one tightly
+packed crop at a time. Return nil to cancel or signal unavailable pixels.
+Nil or incorrect byte counts throw `RecordingFailure.readback`, stop later
+requests and discard all partial observations. Retry with a fresh call.
+The caller must release its own resources on every path and bound callback
+latency. Disabling this helper cannot undo work already done by the caller.
+This helper neither starts a renderer nor verifies the declared capture mode.
+
 Regression source includes synthetic crop and trace values, zero-step
 frames, round-trip, first mismatch, malformed record and corruption controls.
-Tests/builds were not run for this draft. Actual capture integration,
+Native readback integration,
 restarted independent consumer with authorized defect route, image tolerance
 and scope selection, physical presentation and measured overhead remain
 outstanding. No capability promotion or closure.

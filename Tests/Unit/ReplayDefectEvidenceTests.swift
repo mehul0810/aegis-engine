@@ -90,4 +90,56 @@ final class ReplayDefectEvidenceTests: XCTestCase {
         altered.append(contentsOf: SHA256.hash(data: altered))
         XCTAssertThrowsError(try Evidence(data: altered, expectedEngineID: engine, expectedAssetID: assets))
     }
+
+    func testRecordingAdmissionFailureAndRetry() throws {
+        let session = try session()
+        let region = try capture(frame: 1).region
+        func request(_ frame: UInt32, _ scope: UInt16 = 1) -> Evidence.CaptureRequest {
+            .init(frame: frame, scope: scope, mode: .headlessReadback, format: .rgba8Linear, region: region)
+        }
+        let schedule = [request(1), request(2), request(3)]
+        var calls = [UInt32]()
+        let pixels = Data(repeating: 4, count: 8)
+        func read(_ item: Evidence.CaptureRequest) -> Data? {
+            calls.append(item.frame)
+            return pixels
+        }
+        XCTAssertNil(try Evidence.record(enabled: false, session: session, requests: schedule,
+                                         traces: [], readback: read))
+        for invalid in [[request(0)], [request(1, 0)], [request(2), request(1)],
+                        [request(1), request(1)], [request(1), request(4)]] {
+            XCTAssertThrowsError(try Evidence.record(enabled: true, session: session, requests: invalid,
+                                                      traces: [], readback: read))
+        }
+        let atLimit = (1...Evidence.maximumCaptures).map { request(1, UInt16($0)) }
+        XCTAssertThrowsError(try Evidence.record(enabled: true, session: session,
+                                                  requests: atLimit + [request(2)], traces: [], readback: read)) {
+            XCTAssertEqual($0 as? Evidence.Failure, .bounds)
+        }
+        let bad = Evidence.Trace(frame: 1, tick: 0, ordinal: 1, subsystem: 1, code: 1, phase: .presentation)
+        XCTAssertThrowsError(try Evidence.record(enabled: true, session: session, requests: schedule,
+                                                  traces: [bad], readback: read))
+        XCTAssertTrue(calls.isEmpty)
+        for failure in [nil, Data(), Data(count: 9)] {
+            calls.removeAll()
+            XCTAssertThrowsError(try Evidence.record(enabled: true, session: session, requests: schedule,
+                                                      traces: []) { item in
+                calls.append(item.frame)
+                return item.frame == 2 ? failure : pixels
+            }) { XCTAssertEqual($0 as? Evidence.RecordingFailure, .readback) }
+            XCTAssertEqual(calls, [1, 2])
+        }
+        calls.removeAll()
+        let maximum = try Evidence.record(enabled: true, session: session, requests: atLimit,
+                                          traces: [], readback: read)
+        XCTAssertEqual(maximum?.captures.count, Evidence.maximumCaptures)
+        XCTAssertEqual(calls.count, Evidence.maximumCaptures)
+        calls.removeAll()
+        let retry = try XCTUnwrap(Evidence.record(enabled: true, session: session, requests: schedule,
+                                                   traces: [], readback: read))
+        XCTAssertEqual(calls, [1, 2, 3])
+        let direct = try Evidence(session: session, captures: [capture(frame: 1), capture(frame: 2),
+                                                              capture(frame: 3)], traces: [])
+        XCTAssertEqual(try retry.encoded(), try direct.encoded())
+    }
 }
