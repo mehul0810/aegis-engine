@@ -404,6 +404,13 @@ def add_adaptive_produced_frame_ledger(bundle: Path, *,
         if ADAPTIVE_FRAME_EVENT_FIXTURE.suffix == ".json" else [
             json.loads(line) for line in ADAPTIVE_FRAME_EVENT_FIXTURE.read_text(encoding="utf-8").splitlines()
         ]
+    # The fixture contains a post-window sample at 244.5 seconds. Leave
+    # enough room between route starts for the declared drain to finish.
+    for run_name in reporter.RUN_NAMES:
+        manifest_path = bundle / run_name / "run.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["capturedAtUTC"] = f"2026-12-03T10:{5 * reporter.RUN_NAMES.index(run_name):02d}:00Z"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     for run_name in run_names:
         run_root = bundle / run_name
         manifest_path = run_root / "run.json"
@@ -1920,6 +1927,44 @@ class PhysicalMacReportTests(unittest.TestCase):
             add_adaptive_produced_frame_ledger(bundle, reuse_capture_id=True)
             with self.assertRaisesRegex(reporter.BundleError, "unique producer captureId"):
                 reporter.build_report(bundle)
+
+    def test_adaptive_report_rejects_reused_input_digest_despite_unique_capture_ids(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle, bind_resources=True)
+            original = bundle / "run-01/frame-ledger/producer-evidence.json"
+            changed = bundle / "run-03/frame-ledger/producer-evidence.json"
+            binding_path = bundle / "run-03/resource-binding.json"
+            first = json.loads(original.read_bytes())
+            third = json.loads(changed.read_bytes())
+            binding = json.loads(binding_path.read_bytes())
+            self.assertNotEqual(first["captureId"], third["captureId"])
+            saved = third["inputSha256"]
+            third["inputSha256"] = binding["inputSha256"] = first["inputSha256"]
+            changed.write_text(json.dumps(third), encoding="utf-8")
+            binding_path.write_text(json.dumps(binding), encoding="utf-8")
+            with self.assertRaisesRegex(reporter.BundleError, "unique producer inputSha256"):
+                reporter.build_report(bundle)
+            third["inputSha256"] = binding["inputSha256"] = saved
+            changed.write_text(json.dumps(third), encoding="utf-8")
+            binding_path.write_text(json.dumps(binding), encoding="utf-8")
+            self.assertEqual(len(reporter.build_report(bundle)["runs"]), 3)
+
+    def test_adaptive_report_rejects_overlap_with_post_window_visual_drain(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle)
+            path = bundle / "run-02/run.json"
+            manifest = json.loads(path.read_bytes())
+            for stamp in ("2026-12-03T10:04:00Z", "2026-12-03T10:04:04.499999Z"):
+                with self.subTest(stamp=stamp):
+                    manifest["capturedAtUTC"] = stamp
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    with self.assertRaisesRegex(reporter.BundleError, "overlap or are out of order"):
+                        reporter.build_report(bundle)
+            manifest["capturedAtUTC"] = "2026-12-03T10:04:04.5Z"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(len(reporter.build_report(bundle)["runs"]), 3)
 
     def test_reporter_rejects_mixed_frame_ledger_schema_versions_explicitly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:

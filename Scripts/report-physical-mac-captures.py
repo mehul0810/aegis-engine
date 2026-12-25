@@ -2094,6 +2094,7 @@ def build_report(bundle: Path) -> dict[str, Any]:
     runs: list[dict[str, Any]] = []
     run_ids: set[str] = set()
     previous_start: datetime | None = None
+    minimum_separation = WARMUP_SECONDS + MEASURED_SECONDS
     for name in RUN_NAMES:
         run_root = root / name
         if not run_root.is_dir() or run_root.is_symlink():
@@ -2105,11 +2106,17 @@ def build_report(bundle: Path) -> dict[str, Any]:
             raise BundleError("runId values must be unique")
         run_ids.add(run["runId"])
         route_start = _parse_route_start_utc(run["capturedAtUTC"])
-        minimum_separation = WARMUP_SECONDS + MEASURED_SECONDS
         if previous_start is not None and (route_start - previous_start).total_seconds() < minimum_separation:
             raise BundleError(f"{name} route starts overlap or are out of order; "
                               f"capturedAtUTC must be at least {minimum_separation} seconds after the previous run")
         previous_start = route_start
+        # A v2 sample can complete after the measurement window. The next
+        # capture cannot start while the preceding run still owns that work.
+        minimum_separation = max(
+            WINDOW_END,
+            max((sample["sampledAtSeconds"] for sample in run.get("visualSamples", [])),
+                default=WINDOW_END),
+        )
         runs.append(run)
     adaptive_capture_required = any(
         run["hostProfile"] == "m1_max_32gb"
@@ -2136,11 +2143,11 @@ def build_report(bundle: Path) -> dict[str, Any]:
             capture_ids = [run["frameLedgerEvidence"]["captureId"] for run in runs]
             if len(set(capture_ids)) != len(capture_ids):
                 raise BundleError("each adaptive run must have a unique producer captureId")
-        else:
-            # Fixed v1 has no capture UUID. Reject exact reuse of the recorded stream.
-            inputs = {run["frameLedgerEvidence"]["inputSha256"] for run in runs}
-            if len(inputs) != len(runs):
-                raise BundleError("each fixed run must have a unique producer inputSha256")
+        # A capture UUID alone cannot establish separate source event streams.
+        # Keep the v1 duplicate-stream guard for both ledger versions.
+        inputs = {run["frameLedgerEvidence"]["inputSha256"] for run in runs}
+        if len(inputs) != len(runs):
+            raise BundleError("each run must have a unique producer inputSha256")
         scopes = {run["frameLedgerEvidence"]["evidenceScope"] for run in runs}
         if len(scopes) != 1:
             raise BundleError("all three producer sidecars must use the same evidenceScope")
