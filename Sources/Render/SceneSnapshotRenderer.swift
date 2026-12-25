@@ -550,7 +550,14 @@ public final class SceneSnapshotRenderer {
                   height: scaler.inputHeight, worldOrigin: view.worldOrigin, cameraCutEpoch: cameraCutEpoch)
         else { throw invalid }
 
-        var compatible = !reset && previous?.owner === frameIdentity &&
+        let clear = pass.colorAttachments[0].clearColor
+        let clearColor = SIMD4<Double>(clear.red, clear.green, clear.blue, clear.alpha)
+        guard (0..<4).allSatisfy({ clearColor[$0].isFinite }) else { throw invalid }
+        let scene = History.SceneSignature(clearColor: clearColor, visibilityMask: view.visibilityMask,
+            lightIdentifiers: (snapshot.lightsByView[viewIdentifier] ?? []).map { $0.light.identifier },
+            explicitAtmosphere: snapshot.atmospheres[viewIdentifier] != nil,
+            directionalLight: view.directionalLight != nil, diffuseProbe: view.diffuseIrradianceProbe != nil)
+        var compatible = !reset && previous?.owner === frameIdentity && previous?.scene == scene &&
             snapshot.frameIdentifier > 0 && previous?.frame == snapshot.frameIdentifier - 1 &&
             TemporalHistoryContract.frameDecision(previous: previous?.key, current: key) == .framesCompatible
         var placements = [SceneRenderIdentifier: History.Placement]()
@@ -590,7 +597,8 @@ public final class SceneSnapshotRenderer {
             draws.append(draw)
         }
         compatible = compatible && previous?.placements.count == placements.count
-        let history = History(owner: frameIdentity, frame: snapshot.frameIdentifier, key: key, placements: placements)
+        let history = History(owner: frameIdentity, frame: snapshot.frameIdentifier, key: key,
+                              scene: scene, placements: placements)
         let vp = try encodeTemporalInput(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: pass,
                                          frame: frame, jitter: jitter)
         let command = try frame.beginEncoding(for: self)

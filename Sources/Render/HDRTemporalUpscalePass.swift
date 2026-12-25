@@ -31,6 +31,17 @@ public final class HDRTemporalUpscalePass {
     }
 
     struct SnapshotHistory {
+        // Discrete scene inputs that must not inherit the previous color
+        // history solely because the mesh placements and camera still match.
+        struct SceneSignature: Equatable {
+            let clearColor: SIMD4<Double>
+            let visibilityMask: UInt64
+            let lightIdentifiers: [SceneRenderIdentifier]
+            let explicitAtmosphere: Bool
+            let directionalLight: Bool
+            let diffuseProbe: Bool
+        }
+
         struct Placement {
             let entity, mesh: SceneRenderIdentifier
             let model: simd_float4x4
@@ -39,6 +50,7 @@ public final class HDRTemporalUpscalePass {
         let owner: SceneSnapshotRendererIdentity
         let frame: UInt64
         let key: TemporalHistoryFrameKey
+        let scene: SceneSignature
         let placements: [SceneRenderIdentifier: Placement]
     }
     private var snapshotHistory: SnapshotHistory?

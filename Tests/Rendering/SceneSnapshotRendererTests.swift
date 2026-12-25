@@ -3006,6 +3006,47 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         try check(22, 2, 0.5, -step/10, distant: true)
     }
 
+    func testTemporalSnapshotResetsOnDiscreteSceneInputsWithoutRosterChange() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXTemporalScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Temporal unavailable") }
+        let scaler = try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
+            outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20)
+        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: [
+            SceneRenderMesh(identifier: identifier(1), mesh: makeQuad(color: [1, 0, 0]))
+        ])
+        func target(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> any MTLTexture {
+            let info = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 640, height: 360, mipmapped: false)
+            info.storageMode = .private
+            info.usage = [.renderTarget, usage]
+            return try XCTUnwrap(device.makeTexture(descriptor: info))
+        }
+        let pass = makePass(color: try target(.rgba16Float, scaler.requiredInputUsage),
+                            depth: try target(.depth32Float, scaler.requiredDepthUsage))
+        pass.depthAttachment.storeAction = .store
+        let item = makeInstance(1, mesh: 1, x: 0, mask: 1)
+        func check(_ frameID: UInt64, mask: UInt64 = 1, red: Double = 0, reset: Bool) throws {
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(red, 0, 0, 1)
+            let view = makeView(1, mask: mask, aspectRatio: Float(640)/360)
+            let snapshot = makeSnapshot(frameIdentifier: frameID, views: [view], instances: [item])
+            let frame = try renderer.beginFrame()
+            _ = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
+                frame: frame, scaler: scaler, cameraCutEpoch: 0)
+            XCTAssertEqual(scaler.lastReset, reset)
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed)
+        }
+        try check(1, reset: true)
+        try check(2, reset: false)
+        try check(3, red: 0.5, reset: true)
+        try check(4, red: 0.5, reset: false)
+        // Both masks retain the same instance; semantic visibility changes nevertheless reset.
+        try check(5, mask: 3, red: 0.5, reset: true)
+        try check(6, mask: 3, red: 0.5, reset: false)
+        XCTAssertThrowsError(try check(7, mask: 3, red: .nan, reset: true))
+        try check(7, mask: 3, red: 0.5, reset: true)
+    }
+
     private func makeTexturedQuad(baseColor: SceneMesh.BaseColor,
                                   metallicRoughnessMap: SceneMesh.LinearTexture? = nil,
                                   normalMap: SceneMesh.LinearTexture? = nil,
