@@ -211,6 +211,40 @@ class DemoArgumentsTest(unittest.TestCase):
             run("--restore", interrupted, 1)
             self.assertEqual((interrupted / "checkpoint.pending").read_bytes(), pending)
 
+    def test_district_replay_and_fault_recovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            page = Path(folder) / "private-district"
+
+            def run(*args, status=0):
+                result = subprocess.run([DEMO, "--living-world-check", "--district", *args],
+                                        timeout=20, capture_output=True, text=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertNotIn(str(page), result.stderr)
+                if status:
+                    self.assertNotIn("96 district ticks", result.stdout)
+                return result.stdout
+
+            baseline = run()
+            self.assertRegex(baseline, r"96 district ticks, 4 seasons, [0-9]+ crossings, 1 detour, 1 repair")
+            run("--restore", page, status=1)
+            run("--record", page)
+            run("--record", page, status=1)
+            self.assertEqual(run("--restore", page), "resumed from tick 3\n" + baseline)
+            slots = sorted(page.iterdir(), key=lambda p: int.from_bytes(p.read_bytes()[:8], "big"))
+            self.assertEqual(len(slots), 2)
+            old, new = (p.read_bytes() for p in slots)
+            # A checksum-valid but inconsistent incident must not be trusted.
+            body = new[:-32].replace(b'"reports":1', b'"reports":9')
+            self.assertNotEqual(body, new[:-32])
+            slots[1].write_bytes(body + sha256(body).digest())
+            run("--restore", page, status=1)
+            slots[1].write_bytes(new[:-1])
+            self.assertEqual(run("--restore", page), "resumed from tick 2\n" + baseline)
+            slots[0].write_bytes(old[:-1])
+            run("--restore", page, status=1)
+            slots[1].write_bytes(new)
+            self.assertEqual(run("--restore", page), "resumed from tick 3\n" + baseline)
+
     def test_living_world_fresh_process_and_failed_restore(self):
         with tempfile.TemporaryDirectory() as folder:
             page = Path(folder) / "district"

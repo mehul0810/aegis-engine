@@ -781,6 +781,10 @@ enum LivingWorldCheck {
     }
 
     private static func execute(_ arguments: [String]) async throws {
+        if arguments.first == "--district" {
+            try DistrictSimulation.run(Array(arguments.dropFirst()))
+            return
+        }
         let modes = ["--record", "--record-resolved", "--restore", "--record-transfer", "--restore-transfer",
                      "--record-protected-transfer", "--restore-protected-transfer"]
             + ReturnMode.allCases.map(\.rawValue)

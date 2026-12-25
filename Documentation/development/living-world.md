@@ -361,3 +361,57 @@ Truncating the newest committed generation gives the same fallback.
 An intact outbound group fails the return check. Only the region state is
 persisted here. The route and crossing tick are reconstructed by replay.
 This process-exit test does not establish power-loss or disk-full recovery.
+
+## Headless district simulation
+
+Run from the repository root with SwiftPM and a new disposable directory.
+
+```sh
+swift build -c release -j 2
+demo="$(swift build -c release --show-bin-path)/aegis-demo"
+work="$(mktemp -d)"
+"$demo" --living-world-check --district
+"$demo" --living-world-check --district --record "$work/block"
+"$demo" --living-world-check --district --restore "$work/block"
+python3 Scripts/test-demo-arguments.py "$demo" -k district
+```
+
+[DistrictSimulation](../../Samples/NativeWindow/DistrictSimulation.swift) owns the synthetic rules.
+[DistrictCheck](../../Samples/NativeWindow/DistrictCheck.swift) compares a storm, reversed inputs,
+a dry control and a storm with witnesses starting away from the road. The three individually
+simulated residents are a sample of the aggregate population. The cars, response unit and herd
+use discrete locations. One tick represents one hour. Each 24-hour cycle represents one season.
+
+| Priority | Behavior | Observable consequence |
+| --- | --- | --- |
+| P0 | Persistent lives | A witness remembers the incident. A companion learns of it and retains trust after reload. |
+| P0 | Dormant simulation | A supplier page advances only at delivery time, consuming one event per visit. |
+| P0 | Relevance | Near, regional and distant observation intervals are 1, 3 and 8 ticks. Residents queued at tick start get immediate detail. |
+| P0 | Traffic | Two vehicles share an exclusive crossing with pedestrians. Wet occupancy takes longer. |
+| P0 | Pedestrians | Companions seek cover together but queue and clear the crossing individually. |
+| P0 | Event propagation | Only a witness reports damage. One nearby companion learns it through conversation. |
+| P1 | Routines | Home, market and forest schedules resume after shelter or utility interruptions. |
+| P1 | Environment | Rain drives shelter and wildlife movement. Wetness delays clearing a lane. |
+| P1 | Physical changes | A damaged barrier interrupts power beyond the initial incident. Repairs persist. |
+| P1 | Navigation | A road closure redirects a car through the bypass. Reopening restores the shorter path. |
+| P1 | Social behavior | Trust changes the companion's route. A distant third resident stays uninformed. |
+| P1 | Economy | Stock, demand and rotating buyer grants determine purchases and income. |
+| P1 | Emergency response | A report sends one crew from the forest around the closure to clear the junction. |
+| P1 | Wildlife | The herd seeks water, consumes seasonal forage, retreats from people and changes size. |
+| P1 | Interiors | Utility availability and business hours gate market attendance. Occupancy and daylight control lighting state. |
+| P2 | Seasons | Daylight, summer water demand and forage growth vary across four compressed seasons. |
+| P2 | Infrastructure | A powered pump serves households before the market. Peak demand can exhaust it even with power. |
+| P2 | Demographics | Construction attracts households and workers, increasing utility demand. |
+| P2 | World evolution | Income funds building and upkeep. The isolated control accumulates deterioration. |
+| P2 | Coupled consequences | Removing witnesses prevents dispatch. The resulting outage suppresses sales, repairs and growth. |
+
+The fixed route accepts only exact reference checkpoints at ticks 2 and 3. It exercises
+an interrupted publication, restores the junction's active and waiting rosters and compares
+every subsequent state through tick 96. The Python test additionally checks refusal to
+overwrite, semantic tampering, truncation, fallback and recovery across fresh processes.
+The reference oracle is specific to this fixture. It is unsuitable as general save validation.
+
+The graph has six sites. Only the home–junction link uses signal permits. The other links
+model connectivity without collision geometry. The pump, wildlife, shop lighting and
+construction are simulation values. There is no visual, audio, continuous physics, crowd
+scale, hardware performance or independent consumer qualification in this check.
