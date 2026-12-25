@@ -160,6 +160,48 @@ struct SceneSnapshotVisibilityIndex: Sendable {
         rootNode = root
     }
 
+    private init(items: [IndexedItem], orderedItemIndices: [Int], nodes: [Node], rootNode: Int?) {
+        self.items = items
+        self.orderedItemIndices = orderedItemIndices
+        self.nodes = nodes
+        self.rootNode = rootNode
+        alwaysVisibleSourceIndices = []
+    }
+
+    /// Refit an unchanged indexed roster in linear time, retaining leaf order.
+    /// Invalid bounds or changed roster require rebuild or conservative scan.
+    /// No implicit occlusion, no in-place mutation of an in-flight query.
+    func refitted(items input: [SceneSnapshotVisibilityItem]) -> Self? {
+        guard alwaysVisibleSourceIndices.isEmpty, input.count == items.count else { return nil }
+        var updated = [IndexedItem]()
+        updated.reserveCapacity(input.count)
+        for (old, item) in zip(items, input) {
+            guard item.sourceIndex == old.sourceIndex,
+                  let bounds = Bounds.sphere(center: item.center, radius: item.radiusMeters) else { return nil }
+            updated.append(.init(sourceIndex: item.sourceIndex, center: item.center,
+                                 radiusMeters: item.radiusMeters, bounds: bounds))
+        }
+        var refreshed = nodes
+        // Children were appended after their parent; reverse order makes
+        // both refreshed child bounds available without re-sorting leaves.
+        for index in refreshed.indices.reversed() {
+            let node = nodes[index]
+            let bounds: Bounds
+            if node.isLeaf {
+                var leaf = updated[orderedItemIndices[node.itemRange.lowerBound]].bounds
+                for position in node.itemRange.dropFirst() {
+                    leaf = .enclosing(leaf, updated[orderedItemIndices[position]].bounds)
+                }
+                bounds = leaf
+            } else {
+                bounds = .enclosing(refreshed[node.leftChild].bounds, refreshed[node.rightChild].bounds)
+            }
+            refreshed[index] = Node(bounds: bounds, itemRange: node.itemRange,
+                                    leftChild: node.leftChild, rightChild: node.rightChild)
+        }
+        return Self(items: updated, orderedItemIndices: orderedItemIndices, nodes: refreshed, rootNode: rootNode)
+    }
+
     func query(_ frustum: SceneSnapshotCameraFrustum) -> SceneSnapshotVisibilityQuery {
         var visible = alwaysVisibleSourceIndices
         var nodeTests = 0

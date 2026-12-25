@@ -163,6 +163,35 @@ final class SceneSnapshotVisibilityIndexTests: XCTestCase {
         XCTAssertNil(SceneSnapshotVisibilityIndex(items: tooMany))
     }
 
+    func testDynamicRefitMatchesScanAndDoesNotMutatePriorFrame() throws {
+        let original = (0..<128).map { index in
+            SceneSnapshotVisibilityItem(sourceIndex: index,
+                center: [Float(index) * 0.2 - 1, 0, 0.5], radiusMeters: 0.1)
+        }
+        let frustum = SceneSnapshotCameraFrustum(viewProjection: matrix_identity_float4x4)
+        let index = try XCTUnwrap(SceneSnapshotVisibilityIndex(items: original))
+        let prior = index.query(frustum)
+        let moved = original.map { item in
+            SceneSnapshotVisibilityItem(sourceIndex: item.sourceIndex,
+                center: item.center - SIMD3<Float>(5, 0, 0), radiusMeters: item.radiusMeters * 2)
+        }
+        let refit = try XCTUnwrap(index.refitted(items: moved))
+        let scanned = moved.filter { frustum.intersectsSphere(center: $0.center, radiusMeters: $0.radiusMeters) }
+            .map(\.sourceIndex)
+        XCTAssertEqual(refit.query(frustum).sourceIndices, scanned)
+        XCTAssertNotEqual(prior.sourceIndices, scanned)
+        XCTAssertEqual(index.query(frustum), prior)
+        XCTAssertEqual(refit.nodeCount, index.nodeCount)
+        XCTAssertEqual(refit.estimatedStorageBytes, index.estimatedStorageBytes)
+        XCTAssertNil(index.refitted(items: Array(moved.dropLast())))
+        XCTAssertNil(index.refitted(items: Array(moved.reversed())))
+        var invalid = moved
+        invalid[0] = .init(sourceIndex: 0, center: [.nan, 0, 0], radiusMeters: 1)
+        XCTAssertNil(index.refitted(items: invalid))
+        let empty = try XCTUnwrap(SceneSnapshotVisibilityIndex(items: []))
+        XCTAssertEqual(empty.refitted(items: [])?.query(frustum).sourceIndices, [])
+    }
+
     func testVersionedLODHysteresisHoldsAndReleasesTransitions() throws {
         let policy = try XCTUnwrap(SceneSnapshotLODSelectionPolicy(maximumProjectedErrorPixels: 10,
                                                                    hysteresisFraction: 0.1))

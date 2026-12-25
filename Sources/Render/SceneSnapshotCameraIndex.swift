@@ -1,6 +1,6 @@
 import AegisCore
 
-/// Reusable CPU broad phase for the same active instance set viewed by moving cameras.
+/// Reusable CPU broad phase for an active instance set viewed by moving cameras.
 /// An index keeps a copy-on-write reference to the source instance array, never GPU resources.
 /// Build outside the frame loop. Drop it when the active set or local origin changes.
 public final class SceneSnapshotCameraIndex {
@@ -17,7 +17,8 @@ public final class SceneSnapshotCameraIndex {
     init?(snapshot: RenderSceneSnapshot, view: SceneRenderView, renderer: SceneSnapshotRendererIdentity,
           blendSources: Set<SceneRenderIdentifier> = [],
           meshBoundingRadii: [SceneRenderIdentifier: Double],
-          lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]) {
+          lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration],
+          refitting previous: SceneSnapshotCameraIndex? = nil) {
         guard snapshot.instances.count <= Self.maximumInstances else { return nil }
         var items: [SceneSnapshotVisibilityItem] = []
         items.reserveCapacity(snapshot.instances.count)
@@ -31,7 +32,20 @@ public final class SceneSnapshotCameraIndex {
                   let scale = SceneSnapshotSubmissionPlan.validatedScale(pose, local: local) else { return nil }
             items.append(.init(sourceIndex: index, center: local, radiusMeters: radius * Double(scale)))
         }
-        guard let hierarchy = SceneSnapshotVisibilityIndex(items: items) else { return nil }
+        let candidate: SceneSnapshotVisibilityIndex?
+        if let previous {
+            guard previous.renderer === renderer, previous.origin == view.worldOrigin,
+                  previous.axisLimit == view.maximumAxisOffsetMeters,
+                  previous.instances.count == snapshot.instances.count,
+                  zip(previous.instances, snapshot.instances).allSatisfy({
+                      $0.0.identifier == $0.1.identifier && $0.0.entityIdentifier == $0.1.entityIdentifier
+                          && $0.0.meshIdentifier == $0.1.meshIdentifier
+                  }) else { return nil }
+            candidate = previous.hierarchy.refitted(items: items)
+        } else {
+            candidate = SceneSnapshotVisibilityIndex(items: items)
+        }
+        guard let hierarchy = candidate else { return nil }
         self.hierarchy = hierarchy
         self.renderer = renderer
         instances = snapshot.instances

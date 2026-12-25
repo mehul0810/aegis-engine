@@ -492,6 +492,19 @@ public final class SceneSnapshotRenderer {
                                         blendSources: blendSources, meshBoundingRadii: meshBoundingRadii, lodGroups: lodGroups)
     }
 
+    /// Refits the previous camera index for the same ordered actor/mesh roster
+    /// and local frame. Drop the old index only after this succeeds. A changed
+    /// roster, origin or renderer uses makeCameraIndex or the normal scan.
+    /// The immutable previous index remains safe for earlier frames.
+    public func refitCameraIndex(_ previous: SceneSnapshotCameraIndex, snapshot: RenderSceneSnapshot,
+                                 viewIdentifier: SceneRenderIdentifier) -> SceneSnapshotCameraIndex? {
+        guard snapshot.instances.count <= budget.maximumInstances,
+              let view = snapshot.views.first(where: { $0.identifier == viewIdentifier }) else { return nil }
+        return SceneSnapshotCameraIndex(snapshot: snapshot, view: view, renderer: frameIdentity,
+                                        blendSources: blendSources, meshBoundingRadii: meshBoundingRadii,
+                                        lodGroups: lodGroups, refitting: previous)
+    }
+
     /// Encodes one view. Multiple views may use separate command buffers or separate encoders
     /// in one not-yet-committed command buffer; each view uses its own compatible target.
     /// A nil projected-error budget preserves full detail. Values from 0 through 64 pixels
