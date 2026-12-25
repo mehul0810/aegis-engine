@@ -1,0 +1,137 @@
+import AegisMetal
+import Foundation
+import Metal
+import simd
+
+func runProductionPipelineReport() throws {
+    guard let device = MTLCreateSystemDefaultDevice(),
+          let queue = device.makeCommandQueue() else {
+        throw RenderError.badCommand("Metal device unavailable")
+    }
+    func percentile(_ values: [Double], _ p: Double) -> Double {
+        let sorted = values.sorted()
+        guard !sorted.isEmpty else { return 0 }
+        let idx = min(max(Int(ceil(p * Double(sorted.count))) - 1, 0), sorted.count - 1)
+        return sorted[idx]
+    }
+    func makePerspective(_ fovY: Float, _ aspect: Float, _ near: Float, _ far: Float) -> simd_float4x4 {
+        let f = 1 / tan(fovY * 0.5)
+        let q = far / (near - far)
+        return simd_float4x4(columns: (
+            SIMD4(f / aspect, 0, 0, 0),
+            SIMD4(0, f, 0, 0),
+            SIMD4(0, 0, q, -1),
+            SIMD4(0, 0, q * near, 0)
+        ))
+    }
+    func makeBuf<T>(_ array: [T]) -> any MTLBuffer {
+        array.withUnsafeBytes {
+            device.makeBuffer(bytes: $0.baseAddress!, length: max($0.count, 16), options: .storageModeShared)!
+        }
+    }
+
+    let w = 1280, h = 720
+    let config = ProductionFramePipeline.Configuration(width: w, height: h, shadowResolution: 2_048, iblLUTSize: 128)!
+    let pipeline = try ProductionFramePipeline(device: device, configuration: config)
+    let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: w, height: h, mipmapped: false)
+    outDesc.usage = [.renderTarget, .shaderRead]
+    outDesc.storageMode = .private
+    let outTex = device.makeTexture(descriptor: outDesc)!
+
+    // 65,536 instances (matching PERFORMANCE.md CPU scan/sort baseline at 65,536 instances!)
+    let instanceCount = 65_536
+    let cullPlan = GPUCullPlan(instanceCount: instanceCount, batchCount: 1, maximumBytes: 64 * 1_024 * 1_024)!
+    let n = SIMD3<Float>(0, 0, 1)
+    let verts: [ProductionFramePipeline.Vertex] = [
+        .init(position: SIMD3(-0.2, -0.2, 0), normal: n),
+        .init(position: SIMD3(0.2, -0.2, 0), normal: n),
+        .init(position: SIMD3(0.2, 0.2, 0), normal: n),
+        .init(position: SIMD3(-0.2, 0.2, 0), normal: n),
+    ]
+    let indices: [UInt32] = [0, 1, 2, 0, 2, 3]
+    var instances: [ProductionFramePipeline.Instance] = []
+    instances.reserveCapacity(instanceCount)
+    var bounds: [GPUCullPlan.InstanceBound] = []
+    bounds.reserveCapacity(instanceCount)
+    for i in 0..<instanceCount {
+        let gx = Float((i % 256) - 128) * 0.6
+        let gy = Float((i / 256) - 128) * 0.6
+        let gz: Float = i < 32_768 ? -12.0 : 40.0 // half in front, half behind camera
+        let model = simd_float4x4(columns: ([1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [gx, gy, gz, 1]))
+        instances.append(.init(model: model, tint: SIMD3(0.85, 0.88, 0.92), materialIndex: 0))
+        bounds.append(.init(center: SIMD3(gx, gy, gz), radius: 0.35, batchIndex: 0))
+    }
+    let materials: [ProductionFramePipeline.Material] = [.init(baseColor: SIMD3(0.7, 0.72, 0.75), metallic: 0.25, roughness: 0.45)]
+
+    // 256 dynamic local lights via ClusteredLightGrid (8× the old 32-light cap!)
+    let clusterCfg = ClusteredLightGrid.Configuration(clustersX: 16, clustersY: 9, clustersZ: 24, nearMeters: 0.1, farMeters: 200)!
+    let proj = makePerspective(.pi / 3, Float(w) / Float(h), 0.1, 200)
+    let view = matrix_identity_float4x4
+    let camera = ProductionFramePipeline.CameraUniform(
+        view: view, viewProjection: proj * view, eyeWorld: .zero, sunIntensity: 2.5, iblIntensity: 0.8)
+    let frustum = GPUCullPlan.FrustumPlanes(viewProjection: camera.viewProjection)
+
+    var lights: [ProductionFramePipeline.LocalLight] = []
+    var lightBounds: [ClusteredLightGrid.LightBounds] = []
+    for i in 0..<256 {
+        let x = Float((i % 16) - 8) * 2.5
+        let y = Float(((i / 16) % 16) - 8) * 1.6
+        let z = Float(-8.0 - Float(i % 8) * 1.5)
+        let color = i.isMultiple(of: 2) ? SIMD3<Float>(1.0, 0.75, 0.45) : SIMD3<Float>(0.45, 0.72, 1.0)
+        lights.append(.init(viewPosition: SIMD3(x, y, z), rangeMeters: 5.0, linearColor: color, intensity: 1.8))
+        lightBounds.append(.init(viewPosition: SIMD3(x, y, z), radiusMeters: 5.0)!)
+    }
+    let grid = ClusteredLightGrid.build(configuration: clusterCfg, lights: lightBounds, projectionScale: SIMD2(proj[0][0], proj[1][1]))!
+    let cParams = ProductionFramePipeline.ClusterGridParams(configuration: clusterCfg, width: w, height: h)
+
+    let vertexBuf = makeBuf(verts)
+    let indexBuf = makeBuf(indices)
+    let instBuf = makeBuf(instances)
+    let matBuf = makeBuf(materials)
+    let boundsBuf = makeBuf(bounds)
+    let offsetsBuf = makeBuf([UInt32(0)])
+    let capsBuf = makeBuf([UInt32(instanceCount)])
+    let visibleBuf = device.makeBuffer(length: cullPlan.visibleIndexBufferBytes, options: .storageModeShared)!
+    let countsBuf = device.makeBuffer(length: 16, options: .storageModeShared)!
+    let indirectBuf = makeBuf([MTLDrawIndexedPrimitivesIndirectArguments(indexCount: 6, instanceCount: 0, indexStart: 0, baseVertex: 0, baseInstance: 0)])
+    let rangesBuf = makeBuf(grid.ranges)
+    let indicesBuf = makeBuf(grid.lightIndices)
+    let lightsBuf = makeBuf(lights)
+    let batches = [ProductionFramePipeline.BatchDraw(batchBaseOffset: 0, batchIndex: 0, indexType: .uint32)]
+
+    func encodeOnce() -> (any MTLCommandBuffer, Double) {
+        let start = ProcessInfo.processInfo.systemUptime
+        let cmd = queue.makeCommandBuffer()!
+        let ok = pipeline.encodeFrame(
+            command: cmd, camera: camera, frustum: frustum, cullPlan: cullPlan,
+            vertexBuffer: vertexBuf, indexBuffer: indexBuf, instancesBuffer: instBuf,
+            materialsBuffer: matBuf, boundsBuffer: boundsBuf, batchBaseOffsetsBuffer: offsetsBuf,
+            batchCapacitiesBuffer: capsBuf, visibleIndicesBuffer: visibleBuf, batchCountsBuffer: countsBuf,
+            indirectArgsBuffer: indirectBuf, batches: batches, clusterParams: cParams,
+            clusterRangesBuffer: rangesBuf, clusterLightIndicesBuffer: indicesBuf,
+            localLightsBuffer: lightsBuf, output: outTex)
+        precondition(ok)
+        let cpuMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        precondition(cmd.status == .completed)
+        return (cmd, cpuMs)
+    }
+
+    for _ in 0..<5 { _ = encodeOnce() }
+    var cpuSamples: [Double] = []
+    var gpuSamples: [Double] = []
+    for _ in 0..<40 {
+        let (cmd, cpuMs) = encodeOnce()
+        cpuSamples.append(cpuMs)
+        gpuSamples.append((cmd.gpuEndTime - cmd.gpuStartTime) * 1000)
+    }
+    let surviving = indirectBuf.contents().bindMemory(to: MTLDrawIndexedPrimitivesIndirectArguments.self, capacity: 1)[0].instanceCount
+    print("ProductionFramePipeline benchmark (offscreen, synthetic)")
+    print("Device: \(device.name); Resolution: \(w)x\(h); Instances: \(instanceCount) (surviving: \(surviving)); Local lights: \(lights.count); Index: UInt32; ToneMap: Bloom+AgX")
+    print(String(format: "CPU encode p50/p95: %.4f / %.4f ms (historical CPU scan/sort @ 65,536: 2.3555 / 2.4590 ms)",
+                 percentile(cpuSamples, 0.5), percentile(cpuSamples, 0.95)))
+    print(String(format: "GPU p50/p95/p99: %.4f / %.4f / %.4f ms",
+                 percentile(gpuSamples, 0.5), percentile(gpuSamples, 0.95), percentile(gpuSamples, 0.99)))
+    print("Logical pipeline texture bytes: \(pipeline.logicalTextureBytes); clustered grid bytes: \(grid.logicalBytes)")
+}

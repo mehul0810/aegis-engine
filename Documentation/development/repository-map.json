@@ -255,11 +255,6 @@
       "entry": "Samples/PinnedScene/Sources/PinnedScene/main.swift",
       "notes": "The sample owns a local checkpoint example. The engine has no reusable save or migration module."
     },
-    "Shaders/Lighting": {
-      "status": "Implemented elsewhere",
-      "entry": "Shaders/Geometry/Street.metal",
-      "notes": "Current street lighting is in the geometry shader; this folder has no independent shader library."
-    },
     "Shaders/Materials": {
       "status": "Implemented elsewhere",
       "entry": "Shaders/Geometry/Street.metal",

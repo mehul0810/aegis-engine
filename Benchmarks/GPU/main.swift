@@ -27,6 +27,7 @@ func run() throws {
     if args == ["--mixed-temporal-gpu-report"] { try runMixedTemporalGPUReport(); return }
     if args == ["--mixed-temporal-overlap-check"] { try runMixedTemporalOverlap(); return }
     if args == ["--mixed-metalfx-reference"] { try runMixedMetalFXReference(); return }
+    if args == ["--production-pipeline-report"] { try runProductionPipelineReport(); return }
     if args == ["--mixed-metalfx-motion"] || args == ["--mixed-metalfx-motion", "--stratified"] {
         try runMixedFXMotion(stratified: args.count == 2)
         return

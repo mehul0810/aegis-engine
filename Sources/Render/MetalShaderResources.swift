@@ -32,6 +32,7 @@ enum MetalShaderResources {
         case reliefProfile = "ReliefProfile"
         case skinDeformation = "SkinDeformation"
         case street = "Street"
+        case productionForward = "ProductionForward"
         case portrait = "Portrait"
         case streetMotion = "StreetMotion"
         case contactOcclusion = "ContactOcclusion"
@@ -39,13 +40,15 @@ enum MetalShaderResources {
         case sceneTrace = "SceneTrace"
         case sceneTraceResolve = "SceneTraceResolve"
         case toneMap = "ToneMap"
+        case cullInstances = "CullInstances"
 
         static let maximumBytes = 256 * 1024
 
         var directory: String {
             switch self {
-            case .boxVolume, .cutout, .reliefProfile, .skinDeformation, .street, .streetMotion, .portrait: "Geometry"
+            case .boxVolume, .cutout, .reliefProfile, .skinDeformation, .street, .productionForward, .streetMotion, .portrait: "Geometry"
             case .contactOcclusion, .proceduralSky, .sceneTrace, .sceneTraceResolve, .toneMap: "PostProcessing"
+            case .cullInstances: "Compute"
             }
         }
 
@@ -57,6 +60,7 @@ enum MetalShaderResources {
             case .reliefProfile: "dcc441842c208162243bc2b47159fad218972e209641708eb67a6562af6adf4d"
             case .skinDeformation: "e3188759fa4813a9b294f62952fde621de48e42361821653abb71d104a610198"
             case .street: SceneSnapshotShaderLibraryLoader.sourceSHA256
+            case .productionForward: "c57823eb7f990225f60305310022c51b4dba660763d5169e05cdf542d7d81209"
             case .portrait: "8d6e7665b72909e9e5a00460a9e0f5bb29d6b26d7f1ae505841b63cc10357a8f"
             case .streetMotion: "06241d428231dc36ac74d5409e74d0eb0d944b73de13d4d1a8c4f36471d6223f"
             case .contactOcclusion: "834b740a6bf53f65730f84f1bb6b778ac3df788d1e064eb457d85db0c8f9000e"
@@ -64,6 +68,7 @@ enum MetalShaderResources {
             case .sceneTrace: "773272699e4fe40116231325593f541c18be121c5b59bf34880b306c73254b54"
             case .sceneTraceResolve: "83342fb026b6f0096519111ca540a9c0b0de19cae750b92d83d666ef54685eeb"
             case .toneMap: "7dc2c0b4b5f9bd9080e5755d7f7cdd3ddb5cd1c37f5247f9eabb62ab3dd3c468"
+            case .cullInstances: "7d3ccd106c78675f2fefecb81b4a84f03f666f43a70610d24f21b704a9f68bd6"
             }
         }
 

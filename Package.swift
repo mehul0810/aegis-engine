@@ -37,7 +37,7 @@ let package = Package(
                           "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
                           "CAPABILITIES.json", "CONTRIBUTING.md", "GEMINI.md", "PERFORMANCE.md", "README.md",
                           "ROADMAP.md", "SECURITY.md", "TESTING.md"],
-                sources: ["Sources/Render"], resources: [.copy("Shaders/Geometry"), .copy("Shaders/PostProcessing")]),
+                sources: ["Sources/Render"], resources: [.copy("Shaders/Geometry"), .copy("Shaders/PostProcessing"), .copy("Shaders/Compute")]),
         .target(name: "AegisMetal4Support", path: "Sources/Metal4Support", publicHeadersPath: "include"),
         .target(name: "AegisPlatform", dependencies: ["AegisCore", "AegisMetal", "AegisMetal4Support"], path: "Sources/Platform"),
         .executableTarget(name: "AegisDemo", dependencies: ["AegisAssets", "AegisPlatform", "AegisPhysics"],
