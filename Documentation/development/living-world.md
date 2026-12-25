@@ -415,3 +415,73 @@ The graph has six sites. Only the home–junction link uses signal permits. The 
 model connectivity without collision geometry. The pump, wildlife, shop lighting and
 construction are simulation values. There is no visual, audio, continuous physics, crowd
 scale, hardware performance or independent consumer qualification in this check.
+
+## Headless population scale
+
+Build the release demo, then run the paired benchmark in fresh processes on an
+otherwise idle machine. No window, GPU or display callback is required.
+
+```sh
+swift build -c release -j 2
+demo="$(swift build -c release --show-bin-path)/aegis-demo"
+python3 Scripts/test-population-scale.py "$demo"
+```
+
+Use `--living-world-check --population` for the indexed run and append
+`--scan` for the full-scan reference. The reference tests eligibility on
+every slot. The candidate enumerates only due slots with PopulationCadence.
+Both run the same actions and maintain the same stable IDs. Three pairs run
+in scan/indexed, indexed/scan and scan/indexed order. All six must agree on
+the final digest. Preserve failed samples. Timing is local evidence only.
+
+| Band | Count | Work |
+| --- | ---: | --- |
+| Nearby, included in active | 50 | Per-tick stimulus, memory, grid path, local avoidance, Jolt movement and two-joint clip sampling |
+| Other active | 450 | Per-tick routine and movement on a 32-block commuter loop, roster changes on cell boundaries |
+| Background | 10,000 | Each slot due once per 60 ticks, with periodic event catch-up |
+| Regional | 100,000 | Each slot due once per 600 ticks, with periodic event catch-up |
+| Vehicles, additional | 100 | Per-tick planar motion, braking, lane signals and avoidance |
+
+The 50 nearby people are pinned in four physically separate plazas of 13,
+13, 12 and 12 capsules. This respects the existing maximum of 16 per world.
+The ten vehicle lanes are separate from the plazas. There is no shared
+vehicle/pedestrian collision scene or behavioral claim for a city of 100,000
+fully active actors. Nearby actors use a diagnostic clip and unobstructed
+sight. Other active people use aggregate positions, without Jolt bodies.
+The scheduled distance and delivery counters are separate from capsule motion.
+
+One tick represents 1/60 second. After 120 warmup ticks, measure 600 ticks
+without pacing. Each tick includes schedule selection, exchanges, actions,
+movement, physics and validation of due counts. Process user plus system CPU
+comes from Darwin getrusage. FrameStatistics reports nearest-rank p95.
+The indexed limit is 4 ms at p95. Report elapsed wall time independently.
+Peak process RSS is Darwin ru_maxrss in bytes, including startup, state,
+scratch storage, verification and any requested checkpoint work up to the
+sample. The limit is 512 MiB. Setup, hashing, checkpoint I/O and reporting
+are outside the timed tick loop. This is a CPU simulation budget, not a
+rendered frame target or sustained thermal test.
+
+The work counters include warmup. Require 600,040 scheduled visits,
+36,000 nearby decisions and poses, 72,000 vehicle updates and 12 active
+exchanges. Validate the expected last due tick, action, cumulative distance,
+event count and roster membership of each identity. Sleeping rows reflect
+their last due tick. The digest covers slot-ordered records, final character
+positions, vehicle position, speed and direction delay, and selected totals.
+It does not certify full engine determinism.
+
+### Background recovery
+
+```sh
+work="$(mktemp -d)"
+"$demo" --living-world-check --population --record "$work/background"
+"$demo" --living-world-check --population --restore "$work/background"
+```
+
+The fixed background fixture writes 10,000 six-byte records with an eight-byte
+header inside the existing checkpoint store. Each process rebuilds the
+reference before decoding. Only its exact canonical page is accepted. Restore
+clears the destination arrays, compares all recovered fields, then advances
+the background band alone through ticks 721–780 without membership exchanges.
+The test compares the post-resume digest and rejects truncation, a changed
+payload with a valid checksum, and overwriting an existing destination. It
+does not restore the physics worlds or provide a general regional save format.

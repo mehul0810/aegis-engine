@@ -781,6 +781,10 @@ enum LivingWorldCheck {
     }
 
     private static func execute(_ arguments: [String]) async throws {
+        if arguments.first == "--population" {
+            try PopulationCheck.run(Array(arguments.dropFirst()))
+            return
+        }
         if arguments.first == "--district" {
             try DistrictSimulation.run(Array(arguments.dropFirst()))
             return
