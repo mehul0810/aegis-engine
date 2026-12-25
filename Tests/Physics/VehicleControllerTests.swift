@@ -1,4 +1,4 @@
-import AegisPhysics
+@testable import AegisPhysics
 import XCTest
 import simd
 
@@ -73,8 +73,8 @@ final class VehicleControllerTests: XCTestCase {
             XCTAssertEqual(try fresh.bodyMotion(of: restored), saved, "impulse \(i)")
         }
     }
-    private func fixture(capacity: Int = 2) throws -> (PhysicsWorld, PhysicsBody, VehicleController) {
-        let world = try PhysicsWorld(maxBodies: capacity)
+    private func fixture(capacity: Int = 2, scheduling: PhysicsScheduling = .serial) throws -> (PhysicsWorld, PhysicsBody, VehicleController) {
+        let world = try PhysicsWorld(maxBodies: capacity, scheduling: scheduling)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [100, 0.5, 100], motion: .stationary)
         let chassis = try world.createBox(position: [0, 0.8, 0], halfExtent: [0.8, 0.2, 1.2],
                                           motion: .dynamic, mass: 1_000)
@@ -192,6 +192,54 @@ final class VehicleControllerTests: XCTestCase {
         for car in cars {
             XCTAssertGreaterThan(try world.bodyMotion(of: car.chassis).linearVelocity.y, 0)
             XCTAssertTrue(car.controller.wheels.allSatisfy { $0.drivetrain.angularVelocity > 0 })
+        }
+    }
+
+    func testFullVehicleBatchReleasesAndRecoversSharedWorkerWithoutLosingTicks() throws {
+        let count = VehicleController.maximumBatchCount
+        let grant = PhysicsWorld.rigidStepScratchBoundBytes
+        let policy = PhysicsScheduling.adaptive(maxWorkers: 1, minimumActiveBodies: 2)
+        func fleet(_ scheduling: PhysicsScheduling) throws -> (PhysicsWorld, [VehicleController.Entry]) {
+            let (world, first, template) = try fixture(capacity: count + 1, scheduling: scheduling)
+            let cars = try (0..<count).map { index in
+                let center = SIMD3<Float>(Float(index % 8) * 4, 0.8, Float(index / 8) * 5)
+                let body = index == 0 ? first : try world.createBox(position: center, halfExtent: [0.8, 0.2, 1.2],
+                                                                   motion: .dynamic, mass: 1_000)
+                return VehicleController.Entry(id: UInt64(index), chassis: body, controller: template,
+                                               input: .init(throttle: 0.25))
+            }
+            return (world, cars)
+        }
+        var (world, cars) = try fleet(policy)
+        guard world.reservedWorkers == 1 else {
+            throw XCTSkip("No initial worker reservation available for the vehicle pressure test")
+        }
+        var (serial, reference) = try fleet(.serial)
+        for tick in 1...180 {
+            guard policy.currentLimit == 1 else { throw XCTSkip("Host power or CPU policy prevents helper recovery") }
+            let limit = (61...120).contains(tick) ? 0 : 1
+            if tick == 120 || tick == 180 {
+                let reserved = world.reservedWorkers
+                XCTAssertThrowsError(try VehicleController.step(&cars, in: world, seconds: 1 / 60,
+                    sharedWorkerLimit: limit, scratchBudgetBytes: grant - 1,
+                    frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000)) {
+                    XCTAssertEqual($0 as? PhysicsError, .capacityReached)
+                }
+                XCTAssertEqual(world.reservedWorkers, reserved)
+            }
+            let result = try VehicleController.step(&cars, in: world, seconds: 1 / 60,
+                sharedWorkerLimit: limit, scratchBudgetBytes: grant,
+                frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000)
+            XCTAssertEqual(result.contacts, count * 4)
+            XCTAssertEqual(result.workers, tick <= 60 || tick == 180 ? 1 : 0, "tick \(tick)")
+            XCTAssertEqual(world.reservedWorkers, tick < 120 || tick == 180 ? 1 : 0, "tick \(tick)")
+            try VehicleController.apply(&reference, in: serial, seconds: 1 / 60,
+                                        frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000)
+            try serial.step(seconds: 1 / 60)
+            for (actual, expected) in zip(cars, reference) {
+                XCTAssertEqual(try world.bodyMotion(of: actual.chassis), try serial.bodyMotion(of: expected.chassis))
+                XCTAssertEqual(actual.controller.wheels.map(\.localPose), expected.controller.wheels.map(\.localPose))
+            }
         }
     }
 
