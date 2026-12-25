@@ -114,6 +114,8 @@ final class NativeCadenceController {
     }
 
     func invalidate() {
+        // Old 120 Hz headroom is not evidence for a new display/lifecycle.
+        requestedFPS = min(requestedFPS, 60)
         began = nil
         window = nil
         busy = 0
@@ -122,6 +124,9 @@ final class NativeCadenceController {
 
     // Discard in-flight samples without polling all hardware facts on every resize tick.
     func drawableResized() {
+        // Immediately drop a promoted request, but retain the one-second
+        // poll boundary so drag-resizes do not query hardware each draw.
+        requestedFPS = min(requestedFPS, 60)
         window = nil
         busy = 0
         spare = 0
@@ -161,12 +166,11 @@ final class NativeCadenceController {
     }
 
     func apply(to view: MTKView) {
-        let previousSample = began
         let fps = update(at: CACurrentMediaTime()) {
             let report = NativeHardwareReport(device: view.device, screen: view.window?.screen)
             return report.cadenceLimits(device: view.device)
         }
-        if began != previousSample, view.preferredFramesPerSecond != fps { view.preferredFramesPerSecond = fps }
+        if view.preferredFramesPerSecond != fps { view.preferredFramesPerSecond = fps }
     }
 }
 

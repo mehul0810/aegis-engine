@@ -196,7 +196,10 @@ final class NativeFrameCadenceTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(controller.requestedFPS, 120)
                 if reset == "screen" { controller.invalidate() }
                 if reset == "resize" { controller.drawableResized() }
-                let next: Double = reset == "screen" ? 4.1 : reset == "resize" ? 5 : 9
+                if reset != "pause" { XCTAssertEqual(controller.requestedFPS, 60) }
+                // Resize cannot preserve a 120 Hz request even within its
+                // existing hardware polling interval.
+                let next: Double = reset == "pause" ? 9 : 4.1
                 XCTAssertEqual(controller.update(at: next) { available }, 60, reset)
             }
         }

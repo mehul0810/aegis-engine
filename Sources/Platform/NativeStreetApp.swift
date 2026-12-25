@@ -807,27 +807,36 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
+    func windowDidResignKey(_ notification: Notification) { view?.clearInput(); resetCadence(apply: false) }
+    func windowDidBecomeKey(_ notification: Notification) { resetCadence() }
     private func checkReplayBinding() {
         guard let replayWindow, let view, !drainingReplayCapture else { return }
         do { try replayWindow.validate(view) } catch { replayCaptureRun?.interrupt(.displayBindingChanged) }
     }
 
-    func windowDidChangeBackingProperties(_ notification: Notification) { checkReplayBinding() }
-    func applicationDidChangeScreenParameters(_ notification: Notification) { checkReplayBinding() }
+    func windowDidChangeBackingProperties(_ notification: Notification) { checkReplayBinding(); resetCadence() }
+    func applicationDidChangeScreenParameters(_ notification: Notification) { checkReplayBinding(); resetCadence() }
+    private func resetCadence(apply: Bool = true) {
+        adaptiveCadence?.invalidate()
+        if apply, let view { adaptiveCadence?.apply(to: view) }
+    }
+    func windowDidEnterFullScreen(_ notification: Notification) { checkReplayBinding(); resetCadence() }
+    func windowDidExitFullScreen(_ notification: Notification) { checkReplayBinding(); resetCadence() }
+    func windowDidDeminiaturize(_ notification: Notification) { checkReplayBinding(); resetCadence() }
     func windowDidMove(_ notification: Notification) { checkReplayBinding() }
     func windowDidChangeOcclusionState(_ notification: Notification) {
+        if window?.occlusionState.contains(.visible) != true { resetCadence(apply: false) }
         guard let window, replayWindow != nil, !drainingReplayCapture,
               !window.occlusionState.contains(.visible) else { return }
         replayCaptureRun?.interrupt(.windowOccluded)
     }
     func windowDidChangeScreen(_ notification: Notification) {
         checkReplayBinding()
-        adaptiveCadence?.invalidate()
-        if let view { adaptiveCadence?.apply(to: view) }
+        resetCadence()
         reportPresentationCapabilities()
     }
     func windowDidMiniaturize(_ notification: Notification) {
+        resetCadence(apply: false)
         // A late presentation can settle a pending frame but cannot restore a continuous visible run.
         guard let capture = explicitScene?.diagnosticCapture, session.resource != nil, !drainingReplayCapture else { return }
         capture.recordSegmentBreak()
