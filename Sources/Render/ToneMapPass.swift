@@ -105,6 +105,27 @@ public final class ToneMapPass {
         encode(source: source, output: output, command: command, exposureOverride: exposureOverride, profiler: nil)
     }
 
+    /// Chains `HDRBloomPass` -> `ToneMapPass` (e.g. `.agx(...)` or `.pbrNeutral(...)`) on one command buffer.
+    @discardableResult
+    public func encodeWithBloom(sourceHDR: any MTLTexture,
+                                bloomPass: HDRBloomPass,
+                                scratchHalfA: any MTLTexture,
+                                scratchHalfB: any MTLTexture,
+                                compositedHDR: any MTLTexture,
+                                output: any MTLTexture,
+                                bloomSettings: HDRBloomPass.Settings = .cinematic,
+                                command: any MTLCommandBuffer,
+                                exposureOverride: Exposure? = nil) -> Bool {
+        guard bloomPass.encode(sceneHDR: sourceHDR,
+                               scratchHalfA: scratchHalfA,
+                               scratchHalfB: scratchHalfB,
+                               outputHDR: compositedHDR,
+                               settings: bloomSettings,
+                               command: command) else { return false }
+        return encode(source: compositedHDR, output: output,
+                      command: command, exposureOverride: exposureOverride)
+    }
+
     /// Attach the existing resolve pass to a serial offscreen measurement.
     public func encode(source: any MTLTexture, output: any MTLTexture,
                        command: any MTLCommandBuffer, exposureOverride: Exposure? = nil,

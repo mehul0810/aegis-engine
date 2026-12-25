@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import simd
 
 /// Split-sum specular IBL metadata and deterministic GGX DFG BRDF LUT generator.
@@ -51,6 +52,26 @@ public struct IBLSpecEnvironment: Sendable {
             }
         }
         return table
+    }
+
+    /// Uploads the split-sum GGX DFG BRDF LUT into a shared `rg16Float` Metal texture
+    /// ready for direct sampling in PBR fragment shaders.
+    public func makeBRDFLUTTexture(device: any MTLDevice, sampleCount: Int = 64) -> (any MTLTexture)? {
+        let table = generateBRDFLUT(sampleCount: sampleCount)
+        let halfData = table.flatMap { [Float16($0.x), Float16($0.y)] }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg16Float, width: lutSize, height: lutSize, mipmapped: false)
+        descriptor.usage = .shaderRead
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        texture.label = "AEGIS IBL BRDF LUT"
+        let bytesPerRow = lutSize * 2 * MemoryLayout<Float16>.stride
+        halfData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            texture.replace(region: MTLRegionMake2D(0, 0, lutSize, lutSize), mipmapLevel: 0,
+                            withBytes: base, bytesPerRow: bytesPerRow)
+        }
+        return texture
     }
 
     private static func radicalInverseVdC(_ bitsIn: UInt32) -> Float {

@@ -3,8 +3,8 @@ import Foundation
 import simd
 
 /// Bounded macOS spatial audio backend powered by `AVAudioEngine` and `AVAudioEnvironmentNode`.
-/// Supports listener pose updates, distance-attenuated 3D voices, and explicit voice caps
-/// without introducing external dependencies or modifying core simulation determinism.
+/// Supports listener pose updates, distance-attenuated 3D voices, PCM buffer scheduling/playback,
+/// gain/pitch control, and explicit voice caps without introducing external dependencies.
 public final class SpatialAudioEngine: @unchecked Sendable {
     public struct ListenerPose: Equatable, Sendable {
         public let position: SIMD3<Float>
@@ -40,6 +40,10 @@ public final class SpatialAudioEngine: @unchecked Sendable {
 
     public var activeVoiceCount: Int {
         lock.withLock { players.count }
+    }
+
+    public var running: Bool {
+        lock.withLock { isStarted }
     }
 
     public init(limits: Limits = .standard) {
@@ -89,7 +93,7 @@ public final class SpatialAudioEngine: @unchecked Sendable {
 
     /// Allocates and connects a bounded 3D voice node positioned in world space.
     /// Returns false if the voice cap has been reached or the ID is already active.
-    public func registerVoice(id: UInt64, position: SIMD3<Float>) -> Bool {
+    public func registerVoice(id: UInt64, position: SIMD3<Float>, format: AVAudioFormat? = nil) -> Bool {
         guard position.x.isFinite, position.y.isFinite, position.z.isFinite else { return false }
         return lock.withLock {
             guard players.count < limits.maximumVoices, players[id] == nil else { return false }
@@ -97,7 +101,7 @@ public final class SpatialAudioEngine: @unchecked Sendable {
             player.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
             player.renderingAlgorithm = .HRTFHQ
             engine.attach(player)
-            engine.connect(player, to: environment, format: nil)
+            engine.connect(player, to: environment, format: format)
             players[id] = player
             return true
         }
@@ -108,6 +112,59 @@ public final class SpatialAudioEngine: @unchecked Sendable {
         lock.withLock {
             players[id]?.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
         }
+    }
+
+    /// Clamps linear voice gain into `[0, 1]`.
+    public func setVolume(_ gain: Float, for id: UInt64) {
+        guard gain.isFinite else { return }
+        let clamped = min(max(gain, 0), 1)
+        lock.withLock {
+            players[id]?.volume = clamped
+        }
+    }
+
+    /// Schedules a PCM buffer on a registered 3D voice without blocking the render thread.
+    @discardableResult
+    public func scheduleBuffer(_ buffer: AVAudioPCMBuffer,
+                               for id: UInt64,
+                               at when: AVAudioTime? = nil,
+                               options: AVAudioPlayerNodeBufferOptions = []) -> Bool {
+        lock.withLock {
+            guard let player = players[id] else { return false }
+            player.scheduleBuffer(buffer, at: when, options: options, completionHandler: nil)
+            return true
+        }
+    }
+
+    /// Starts playback on a registered voice (requires `start()` to have been called for output).
+    @discardableResult
+    public func play(id: UInt64) -> Bool {
+        lock.withLock {
+            guard let player = players[id], isStarted else { return false }
+            player.play()
+            return true
+        }
+    }
+
+    public func pause(id: UInt64) {
+        lock.withLock {
+            players[id]?.pause()
+        }
+    }
+
+    /// Registers or updates a voice, schedules a one-shot PCM buffer at `gain`, and starts playback if running.
+    @discardableResult
+    public func playOneShot(id: UInt64,
+                            position: SIMD3<Float>,
+                            buffer: AVAudioPCMBuffer,
+                            gain: Float) -> Bool {
+        guard gain.isFinite else { return false }
+        if !registerVoice(id: id, position: position, format: buffer.format) {
+            updateVoice(id: id, position: position)
+        }
+        setVolume(gain, for: id)
+        guard scheduleBuffer(buffer, for: id, options: .interrupts) else { return false }
+        return play(id: id)
     }
 
     public func unregisterVoice(id: UInt64) {

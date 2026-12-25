@@ -1,9 +1,8 @@
 import Metal
 import simd
 
-/// Bounded compute pass wrapper for `GPUCullPlan` (`Shaders/Compute/CullInstances.metal`).
-/// Dispatches frustum + LOD-mask culling on the GPU and writes surviving instance indices
-/// per batch without CPU scanning/sorting at 65k+ instances.
+/// Complete bounded GPU-driven frustum culling and indirect draw pipeline matching `GPUCullPlan`.
+/// Runs counter reset -> frustum/LOD culling with per-batch capacity clamping -> indirect arg finalize.
 public final class GPUCullPass {
     public struct Parameters: Equatable, Sendable {
         public let instanceCount: UInt32
@@ -19,48 +18,81 @@ public final class GPUCullPass {
         }
     }
 
-    private let pipeline: any MTLComputePipelineState
+    private let resetPipeline: any MTLComputePipelineState
+    private let cullPipeline: any MTLComputePipelineState
+    private let finalizePipeline: any MTLComputePipelineState
 
     public init(device: any MTLDevice, library: any MTLLibrary) throws {
-        guard let function = library.makeFunction(name: "aegis_cull_instances") else {
+        guard let resetFn = library.makeFunction(name: "aegis_reset_cull_counts"),
+              let cullFn = library.makeFunction(name: "aegis_cull_instances"),
+              let finalizeFn = library.makeFunction(name: "aegis_finalize_indirect_args") else {
             throw NSError(domain: "AegisGPUCullPass", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Missing aegis_cull_instances kernel"])
+                          userInfo: [NSLocalizedDescriptionKey: "Missing GPU cull kernels in CullInstances.metal"])
         }
-        pipeline = try device.makeComputePipelineState(function: function)
+        resetPipeline = try device.makeComputePipelineState(function: resetFn)
+        cullPipeline = try device.makeComputePipelineState(function: cullFn)
+        finalizePipeline = try device.makeComputePipelineState(function: finalizeFn)
     }
 
-    /// Encodes one GPU culling dispatch using caller-owned buffers sized for `plan`.
+    /// Encodes reset -> cull -> finalize in one compute encoder with strict buffer-size validation.
+    /// `indirectArgsBuffer` is ready for direct `drawIndexedPrimitives(..., indirectBuffer:)` submission.
     @discardableResult
     public func encode(command: any MTLCommandBuffer,
                        plan: GPUCullPlan,
                        frustum: GPUCullPlan.FrustumPlanes,
                        boundsBuffer: any MTLBuffer,
                        batchBaseOffsetsBuffer: any MTLBuffer,
+                       batchCapacitiesBuffer: any MTLBuffer,
                        visibleIndicesBuffer: any MTLBuffer,
                        batchCountsBuffer: any MTLBuffer,
+                       indirectArgsBuffer: any MTLBuffer,
                        activeLODMask: UInt32 = .max) -> Bool {
+        let batchUIntBytes = plan.batchCount * MemoryLayout<UInt32>.stride
         guard boundsBuffer.length >= plan.instanceBoundsBytes,
               visibleIndicesBuffer.length >= plan.visibleIndexBufferBytes,
-              batchBaseOffsetsBuffer.length >= plan.batchCount * MemoryLayout<UInt32>.stride,
-              batchCountsBuffer.length >= plan.batchCount * MemoryLayout<UInt32>.stride,
+              batchBaseOffsetsBuffer.length >= batchUIntBytes,
+              batchCapacitiesBuffer.length >= batchUIntBytes,
+              batchCountsBuffer.length >= batchUIntBytes,
+              indirectArgsBuffer.length >= plan.indirectArgumentsBytes,
               let encoder = command.makeComputeCommandEncoder() else { return false }
 
         var params = Parameters(instanceCount: plan.instanceCount, batchCount: plan.batchCount,
                                 activeLODMask: activeLODMask)
         var planes = frustum
-        encoder.label = "AEGIS GPU frustum cull"
-        encoder.setComputePipelineState(pipeline)
+        encoder.label = "AEGIS GPU frustum cull & indirect args"
+
+        func dispatch1D(_ pipeline: any MTLComputePipelineState, count: Int) {
+            let width = min(max(pipeline.threadExecutionWidth, 1), max(count, 1))
+            encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        }
+
+        // 1. Reset counters and indirect instance counts
+        encoder.setComputePipelineState(resetPipeline)
+        encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
+        encoder.setBuffer(batchCountsBuffer, offset: 0, index: 1)
+        encoder.setBuffer(indirectArgsBuffer, offset: 0, index: 2)
+        dispatch1D(resetPipeline, count: plan.batchCount)
+
+        // 2. Cull instances with per-batch capacity bounds
+        encoder.setComputePipelineState(cullPipeline)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
         encoder.setBytes(&planes, length: MemoryLayout<GPUCullPlan.FrustumPlanes>.stride, index: 1)
         encoder.setBuffer(boundsBuffer, offset: 0, index: 2)
         encoder.setBuffer(batchBaseOffsetsBuffer, offset: 0, index: 3)
-        encoder.setBuffer(visibleIndicesBuffer, offset: 0, index: 4)
-        encoder.setBuffer(batchCountsBuffer, offset: 0, index: 5)
+        encoder.setBuffer(batchCapacitiesBuffer, offset: 0, index: 4)
+        encoder.setBuffer(visibleIndicesBuffer, offset: 0, index: 5)
+        encoder.setBuffer(batchCountsBuffer, offset: 0, index: 6)
+        dispatch1D(cullPipeline, count: plan.instanceCount)
 
-        let threadWidth = min(max(pipeline.threadExecutionWidth, 1), plan.instanceCount)
-        let threadsPerGroup = MTLSize(width: threadWidth, height: 1, depth: 1)
-        let grid = MTLSize(width: plan.instanceCount, height: 1, depth: 1)
-        encoder.dispatchThreads(grid, threadsPerThreadgroup: threadsPerGroup)
+        // 3. Finalize clamped indirect instance counts
+        encoder.setComputePipelineState(finalizePipeline)
+        encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
+        encoder.setBuffer(batchCapacitiesBuffer, offset: 0, index: 1)
+        encoder.setBuffer(batchCountsBuffer, offset: 0, index: 2)
+        encoder.setBuffer(indirectArgsBuffer, offset: 0, index: 3)
+        dispatch1D(finalizePipeline, count: plan.batchCount)
+
         encoder.endEncoding()
         return true
     }

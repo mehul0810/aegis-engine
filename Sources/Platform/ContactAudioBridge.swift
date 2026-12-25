@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import simd
 
@@ -55,8 +56,9 @@ public final class ContactAudioBridge: @unchecked Sendable {
 
     /// Evaluates a contact event and returns the normalized gain `[0, 1]` if admitted to a
     /// spatial voice, or `nil` if suppressed by impulse threshold, cooldown, or voice cap.
+    /// When `buffer` is supplied, schedules and triggers spatial playback at that gain.
     @discardableResult
-    public func handle(_ event: ContactEvent) -> Float? {
+    public func handle(_ event: ContactEvent, buffer: AVAudioPCMBuffer? = nil) -> Float? {
         guard event.timestampSeconds.isFinite,
               event.position.x.isFinite, event.position.y.isFinite, event.position.z.isFinite,
               let gain = policy.normalizedGain(for: event.impulse) else { return nil }
@@ -65,12 +67,18 @@ public final class ContactAudioBridge: @unchecked Sendable {
                event.timestampSeconds - last < policy.cooldownSeconds {
                 return nil
             }
-            let admitted = audio.registerVoice(id: event.sourceID, position: event.position)
+            let admitted = audio.registerVoice(id: event.sourceID, position: event.position,
+                                               format: buffer?.format)
             if !admitted {
                 audio.updateVoice(id: event.sourceID, position: event.position)
                 if lastTriggerByID[event.sourceID] == nil {
                     return nil
                 }
+            }
+            audio.setVolume(gain, for: event.sourceID)
+            if let buffer {
+                _ = audio.scheduleBuffer(buffer, for: event.sourceID, options: .interrupts)
+                _ = audio.play(id: event.sourceID)
             }
             lastTriggerByID[event.sourceID] = event.timestampSeconds
             return gain

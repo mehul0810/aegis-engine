@@ -1,6 +1,7 @@
 import AegisAssets
 import AegisMetal
 import AegisPlatform
+import AVFoundation
 import Metal
 import simd
 import XCTest
@@ -179,5 +180,106 @@ final class AAAProductionUpgradesTests: XCTestCase {
         XCTAssertEqual(params.activeLODMask, 3)
         XCTAssertEqual(SceneSnapshotSkinLimits.lab.maximumVertices, 4_096)
         XCTAssertEqual(SceneSnapshotSkinLimits.hero.maximumVertices, 131_072)
+    }
+
+    func testGPUCullPassResetsClampsAndPopulatesIndirectArgs() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("Metal device unavailable") }
+        let shaderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Shaders/Compute/CullInstances.metal")
+        let source = try String(contentsOf: shaderURL, encoding: .utf8)
+        let library = try device.makeLibrary(source: source, options: nil)
+        let pass = try GPUCullPass(device: device, library: library)
+
+        let plan = try XCTUnwrap(GPUCullPlan(instanceCount: 4, batchCount: 2, maximumBytes: 65_536))
+        let frustum = GPUCullPlan.FrustumPlanes(viewProjection: matrix_identity_float4x4)
+        let bounds: [GPUCullPlan.InstanceBound] = [
+            .init(center: SIMD3(0, 0, 0.5), radius: 0.1, batchIndex: 0), // visible (batch 0)
+            .init(center: SIMD3(0.1, 0, 0.5), radius: 0.1, batchIndex: 0), // visible, clamped by cap=1
+            .init(center: SIMD3(0, 0, 0.5), radius: 0.1, batchIndex: 1), // visible (batch 1)
+            .init(center: SIMD3(9, 0, 0.5), radius: 0.1, batchIndex: 1)  // culled
+        ]
+        let offsets: [UInt32] = [0, 1]
+        let capacities: [UInt32] = [1, 3]
+        let initialCounts: [UInt32] = [99, 77] // verify reset clears stale counters
+        let initialIndirect = [
+            MTLDrawIndexedPrimitivesIndirectArguments(indexCount: 3, instanceCount: 42, indexStart: 0, baseVertex: 0, baseInstance: 0),
+            MTLDrawIndexedPrimitivesIndirectArguments(indexCount: 3, instanceCount: 19, indexStart: 0, baseVertex: 0, baseInstance: 0)
+        ]
+
+        func buf<T>(_ array: [T]) -> any MTLBuffer {
+            array.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)! }
+        }
+        let boundsBuf = buf(bounds)
+        let offsetsBuf = buf(offsets)
+        let capsBuf = buf(capacities)
+        let countsBuf = buf(initialCounts)
+        let visibleBuf = device.makeBuffer(length: plan.visibleIndexBufferBytes, options: .storageModeShared)!
+        let indirectBuf = buf(initialIndirect)
+
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertTrue(pass.encode(command: command, plan: plan, frustum: frustum,
+                                  boundsBuffer: boundsBuf, batchBaseOffsetsBuffer: offsetsBuf,
+                                  batchCapacitiesBuffer: capsBuf, visibleIndicesBuffer: visibleBuf,
+                                  batchCountsBuffer: countsBuf, indirectArgsBuffer: indirectBuf))
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+
+        let outArgs = indirectBuf.contents().bindMemory(to: MTLDrawIndexedPrimitivesIndirectArguments.self, capacity: 2)
+        XCTAssertEqual(outArgs[0].instanceCount, 1) // clamped to capacity 1
+        XCTAssertEqual(outArgs[1].instanceCount, 1) // 1 visible, 1 culled
+        let outVisible = visibleBuf.contents().bindMemory(to: UInt32.self, capacity: 4)
+        XCTAssertTrue(outVisible[0] == 0 || outVisible[0] == 1)
+        XCTAssertEqual(outVisible[1], 2)
+    }
+
+    func testIBLSpecEnvironmentUploadsRG16FloatTexture() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let env = try XCTUnwrap(IBLSpecEnvironment(lutSize: 32, cubeFaceSize: 64, mipLevels: 4))
+        let texture = try XCTUnwrap(env.makeBRDFLUTTexture(device: device, sampleCount: 16))
+        XCTAssertEqual(texture.pixelFormat, .rg16Float)
+        XCTAssertEqual(texture.width, 32)
+        XCTAssertEqual(texture.height, 32)
+    }
+
+    func testSpatialAudioEngineBufferScheduling() throws {
+        let engine = SpatialAudioEngine(limits: .init(maximumVoices: 2)!)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+        buffer.frameLength = 480
+        XCTAssertTrue(engine.registerVoice(id: 7, position: SIMD3(1, 0, -2), format: format))
+        engine.setVolume(0.5, for: 7)
+        XCTAssertTrue(engine.scheduleBuffer(buffer, for: 7))
+        XCTAssertFalse(engine.play(id: 7)) // engine not started yet
+        engine.pause(id: 7)
+        engine.unregisterVoice(id: 7)
+    }
+
+    func testToneMapPassEncodeWithBloomAgX() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("Metal device unavailable") }
+        let exposure = try XCTUnwrap(ToneMapPass.Exposure(stops: 0))
+        let toneMap = try ToneMapPass(device: device, style: .agx(exposure: exposure))
+        let bloom = try HDRBloomPass(device: device)
+        func makeTex(_ format: MTLPixelFormat, _ w: Int, _ h: Int, _ usage: MTLTextureUsage) -> any MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+            d.usage = usage
+            d.storageMode = .private
+            return device.makeTexture(descriptor: d)!
+        }
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertTrue(toneMap.encodeWithBloom(
+            sourceHDR: makeTex(.rgba16Float, 64, 64, [.shaderRead]),
+            bloomPass: bloom,
+            scratchHalfA: makeTex(.rgba16Float, 32, 32, [.shaderRead, .shaderWrite]),
+            scratchHalfB: makeTex(.rgba16Float, 32, 32, [.shaderRead, .shaderWrite]),
+            compositedHDR: makeTex(.rgba16Float, 64, 64, [.shaderRead, .shaderWrite]),
+            output: makeTex(.bgra8Unorm_srgb, 64, 64, [.renderTarget]),
+            command: command))
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
     }
 }
