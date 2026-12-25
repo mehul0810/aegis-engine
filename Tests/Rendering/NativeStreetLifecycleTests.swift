@@ -753,6 +753,19 @@ final class NativeStreetLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testClosingReplayBeforeQuitKeepsWindowCloseReason() {
+        let host = Application(layout: .testStreet, title: "Replay close fixture", presentation: nil,
+                               decoration: nil, pointLight: nil)
+        var stops = 0
+        let replay = NativeReplayCaptureRun { stops += 1 }
+        host.replayCaptureRun = replay
+        host.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+        guard case .interrupted(.windowClosed)? = replay.result else { return XCTFail("Expected window closure") }
+        XCTAssertEqual(stops, 1)
+    }
+
+    @MainActor
     func testQuitInterruptsReplayWithoutApprovingTermination() {
         let host = Application(layout: .testStreet, title: "Replay quit fixture", presentation: nil,
                                decoration: nil, pointLight: nil)
@@ -765,7 +778,7 @@ final class NativeStreetLifecycleTests: XCTestCase {
         XCTAssertEqual(host.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
         XCTAssertEqual(stops, 1)
         XCTAssertTrue(replies.isEmpty)
-        guard case .incomplete(nil)? = replay.result else { return XCTFail("Expected interrupted capture") }
+        guard case .interrupted(.quitRequested)? = replay.result else { return XCTFail("Expected interrupted capture") }
     }
 
     @MainActor

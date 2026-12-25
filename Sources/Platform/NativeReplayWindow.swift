@@ -43,6 +43,11 @@ struct NativeReplayWindow {
         pixels = CGSize(width: target.outputWidth, height: target.outputHeight)
     }
 
+    func matches(_ report: NativeHardwareReport.Display) -> Bool {
+        report.displayID == displayID && report.modeWidthPixels == mode.pixelWidth
+            && report.modeHeightPixels == mode.pixelHeight && report.modeRefreshHz == mode.refreshHz
+    }
+
     func validate(_ view: MTKView) throws {
         guard let window = view.window, let current = window.screen,
               let number = current.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,

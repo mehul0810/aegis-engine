@@ -34,6 +34,16 @@ final class NativeReplayReadback: @unchecked Sendable {
         return true
     }
 
+    /// Only after pixels(for:) converted the selected slot and before handing it back.
+    func copyConvertedRGBA() -> Data {
+        var pixels = Data(capacity: width * height * 4)
+        for y in 0..<height {
+            let source = buffer.contents().advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
+            pixels.append(source, count: width * 4)
+        }
+        return pixels
+    }
+
     /// Decode BGRA in-place once after successful GPU completion, excluding alignment padding.
     func pixels(for frame: NativeFrameDiagnosticCollector.FrameIdentity) -> NativeFrameDiagnosticCollector.FixedPixelSample {
         var hash = SHA256()

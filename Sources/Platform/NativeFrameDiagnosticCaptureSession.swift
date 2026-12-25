@@ -474,7 +474,18 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     }
 
     /// Direct SDR staging counts only. Staging bytes exclude driver overhead and ledger metadata.
+    package struct ReplaySample: Sendable {
+        package let frameID: UInt64
+        package let routeFrameID: UInt64
+
+        package init(frameID: UInt64, routeFrameID: UInt64) {
+            self.frameID = frameID
+            self.routeFrameID = routeFrameID
+        }
+    }
+
     package struct PixelWindow: Sendable {
+        package let sample: VisualSample?
         package let requested: Int
         package let attached: Int
         package let capacityMisses: Int
@@ -492,7 +503,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         private let session: NativeFrameDiagnosticCaptureSession
         package let measuredStart: CFTimeInterval
 
-        package init(metadata: Metadata, expectedFrames: Int) throws {
+        package init(metadata: Metadata, expectedFrames: Int, sample: ReplaySample? = nil) throws {
             guard metadata.evidenceScope == .synthetic, metadata.hostProfile == .synthetic else {
                 throw InitializationError.invalidMetadataOrLimits
             }
@@ -500,7 +511,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             session = try NativeFrameDiagnosticCaptureSession(
                 metadata: metadata, routeStartHostTime: measuredStart - NativeFrameDiagnosticCollector.measuredWindowStart,
                 maximumRequests: expectedFrames, observingDirectSDRFrame: nil,
-                samplingReplayResources: true, captureAllDirectSDRFrames: true)
+                samplingReplayResources: true, captureAllDirectSDRFrames: true, sample: sample)
         }
 
         package func submit(_ input: NativeStreetFrameInput, cpuStart: CFTimeInterval,
@@ -525,7 +536,24 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         package func finish() -> FinalizationResult { session.finish() }
     }
 
+    struct ReplayStart {
+        let hostTime: CFTimeInterval
+        let utc: Date
+
+        init(host: () -> CFTimeInterval = { CACurrentMediaTime() }, wall: () -> Date = { Date() }) throws {
+            let before = host()
+            utc = wall()
+            let after = host()
+            guard before > 0, after.isFinite, after >= before, after - before <= 0.001,
+                  utc.timeIntervalSince1970.isFinite else { throw InitializationError.invalidMetadataOrLimits }
+            hostTime = before + (after - before) / 2
+        }
+    }
+
+    private var replayStartUTC: Date?
+
     public struct Report: Sendable {
+        let replayStartUTC: Date?
         private let value: NativeFrameDiagnosticCollector.Report
         package let frameResources: FrameResources?
         package let resourceWindow: ResourceWindow?
@@ -533,9 +561,10 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         public let visualSamples: [VisualSample]
         private let observationRequired: Bool
 
-        fileprivate init(_ value: NativeFrameDiagnosticCollector.Report, frameResources: FrameResources?,
+        fileprivate init(_ value: NativeFrameDiagnosticCollector.Report, replayStartUTC: Date?, frameResources: FrameResources?,
                          observationRequired: Bool, resourceWindow: ResourceWindow?, pixelWindow: PixelWindow?,
                          visualSamples: [VisualSample]) {
+            self.replayStartUTC = replayStartUTC
             self.visualSamples = visualSamples
             self.value = value
             self.frameResources = frameResources
@@ -597,11 +626,23 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         return overflow ? UInt64.max : total
     }
 
+    convenience init(metadata: Metadata, replayStart: ReplayStart, observingDirectSDRFrame: UInt64?,
+                     samplingReplayResources: Bool, captureAllDirectSDRFrames: Bool, sample: ReplaySample?) throws {
+        try self.init(metadata: metadata, routeStartHostTime: replayStart.hostTime,
+                      observingDirectSDRFrame: observingDirectSDRFrame, samplingReplayResources: samplingReplayResources,
+                      captureAllDirectSDRFrames: captureAllDirectSDRFrames, sample: sample)
+        replayStartUTC = replayStart.utc
+    }
+
     convenience init(metadata: Metadata, routeStartHostTime: CFTimeInterval,
                      maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests,
                      observingDirectSDRFrame: UInt64?, samplingReplayResources: Bool = false,
-                     captureAllDirectSDRFrames: Bool = false) throws {
+                     captureAllDirectSDRFrames: Bool = false, sample: ReplaySample? = nil) throws {
         try self.init(metadata: metadata, routeStartHostTime: routeStartHostTime, maximumRequests: maximumRequests)
+        if let sample {
+            guard captureAllDirectSDRFrames, sample.frameID > 0, sample.frameID <= UInt64(maximumRequests),
+                  sample.routeFrameID > 0 else { throw InitializationError.invalidMetadataOrLimits }
+        }
         if samplingReplayResources { resourceSeries = NativeReplayResourceSeries() }
         if observingDirectSDRFrame != nil || captureAllDirectSDRFrames {
             let target = metadata.target
@@ -613,7 +654,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                 replayObserver = NativeReplayFrameObserver(routeFrameID: step)
             } else {
                 pixelStream = NativeReplayPixelStream(width: target.outputWidth, height: target.outputHeight,
-                                                      maximumRequests: maximumRequests)
+                                                      maximumRequests: maximumRequests, sample: sample)
             }
         }
     }
@@ -936,8 +977,9 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                 return .alreadyFinalized
             }
             callbackAdmission.markFinalized()
-            return .finalized(Report(value, frameResources: resources, observationRequired: replayObserver != nil,
-                                     resourceWindow: window, pixelWindow: pixels, visualSamples: samples))
+            return .finalized(Report(value, replayStartUTC: replayStartUTC, frameResources: resources, observationRequired: replayObserver != nil,
+                                     resourceWindow: window, pixelWindow: pixels,
+                                     visualSamples: pixels?.sample.map { [$0] } ?? samples))
         }
     }
 

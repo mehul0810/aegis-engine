@@ -523,7 +523,13 @@ private final class Driver: NSObject, MTKViewDelegate {
 
 package enum NativeReplayCaptureCloseout: Sendable {
     case complete(NativeFrameDiagnosticCaptureSession.Report)
-    case incomplete(NativeFrameDiagnosticCaptureSession.Report?)
+    case incomplete(NativeFrameDiagnosticCaptureSession.Report)
+    case interrupted(Interruption)
+
+    package enum Interruption: String, Sendable {
+        case displayBindingChanged, windowOccluded, windowClosed, quitRequested
+        case closeoutUnavailable, drainTimedOut, finalizationConflict, loopEnded
+    }
 }
 
 /// Owns the result of one opt-in window run. Interruption cannot be replaced by a late report.
@@ -542,10 +548,10 @@ final class NativeReplayCaptureRun {
         closing = true
         let outcome = await closeout()
         guard !Task.isCancelled else { return }
-        finish(outcome ?? .incomplete(nil))
+        finish(outcome ?? .interrupted(.closeoutUnavailable))
     }
 
-    func interrupt() { finish(.incomplete(nil)) }
+    func interrupt(_ reason: NativeReplayCaptureCloseout.Interruption) { finish(.interrupted(reason)) }
 
     private func finish(_ outcome: NativeReplayCaptureCloseout) {
         guard result == nil else { return }
@@ -804,7 +810,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
     private func checkReplayBinding() {
         guard let replayWindow, let view, !drainingReplayCapture else { return }
-        do { try replayWindow.validate(view) } catch { replayCaptureRun?.interrupt() }
+        do { try replayWindow.validate(view) } catch { replayCaptureRun?.interrupt(.displayBindingChanged) }
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) { checkReplayBinding() }
@@ -813,7 +819,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard let window, replayWindow != nil, !drainingReplayCapture,
               !window.occlusionState.contains(.visible) else { return }
-        replayCaptureRun?.interrupt()
+        replayCaptureRun?.interrupt(.windowOccluded)
     }
     func windowDidChangeScreen(_ notification: Notification) {
         checkReplayBinding()
@@ -830,12 +836,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         session.resource?.closeRuntimeAdmission()
         reportSaveIntervals()
-        replayCaptureRun?.interrupt()
+        replayCaptureRun?.interrupt(.windowClosed)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if let replayCaptureRun {
-            if !drainingReplayCapture { replayCaptureRun.interrupt() }
+            if !drainingReplayCapture { replayCaptureRun.interrupt(.quitRequested) }
             return .terminateCancel
         }
         if terminationComplete { return .terminateNow }
@@ -946,7 +952,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   + "lagSteps=\(timing.maximumLagSteps) drawsWithoutTaggedSubmission=\(timing.drawsWithoutTaggedSubmission) "
                   + "missingPresentationCallbacks=\(missingCallbacks)")
         }
-        guard case .finalized(let report)? = drained else { return .incomplete(nil) }
+        let report: NativeFrameDiagnosticCaptureSession.Report
+        switch drained {
+        case .finalized(let value)?: report = value
+        case nil, .timedOut?: return .interrupted(.drainTimedOut)
+        case .alreadyFinalizing?, .alreadyFinalized?: return .interrupted(.finalizationConflict)
+        }
         if let schedule, !schedule.submittedSchedule || report.renderedFrames != schedule.expectedMeasuredSteps {
             return .incomplete(report)
         }
@@ -1346,7 +1357,9 @@ extension NativeStreetApp {
         replayInputs: [NativeStreetSceneInput], metadata: NativeFrameDiagnosticCaptureSession.Metadata,
         frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval,
         observingDirectSDRFrame: UInt64? = nil, samplingReplayResources: Bool = false,
-        captureAllDirectSDRFrames: Bool = false
+        captureAllDirectSDRFrames: Bool = false, sample: NativeFrameDiagnosticCaptureSession.ReplaySample? = nil,
+        expectedDisplay: NativeHardwareReport.Display? = nil,
+        acceptsReplayInput: (@MainActor @Sendable (NativeStreetSceneInput) -> Bool)? = nil
     ) throws -> NativeReplayCaptureCloseout {
         guard !replayInputs.isEmpty else { throw RenderError.badCommand("A replay capture requires scripted inputs") }
         guard replayInputs.count == Int(NativeFrameDiagnosticCollector.measuredWindowEnd) * frameRate.rawValue,
@@ -1358,11 +1371,15 @@ extension NativeStreetApp {
             throw RenderError.badCommand("Observed frame must be in the replay trace")
         }
         let binding = try NativeReplayWindow(target: metadata.target, rate: frameRate, screen: NSScreen.main)
-        let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime(),
+        if let expectedDisplay, !binding.matches(expectedDisplay) {
+            throw RenderError.badCommand("Replay display changed after hardware inspection")
+        }
+        let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, replayStart: .init(),
                                                               observingDirectSDRFrame: observingDirectSDRFrame,
                                                               samplingReplayResources: samplingReplayResources,
-                                                              captureAllDirectSDRFrames: captureAllDirectSDRFrames)
-        let replay = try scene.replayingForWindowProbe(replayInputs, capture: capture)
+                                                              captureAllDirectSDRFrames: captureAllDirectSDRFrames, sample: sample)
+        let replay = try scene.replayingForWindowProbe(replayInputs, capture: capture,
+                                                         acceptsReplayInput: acceptsReplayInput)
         let app = NSApplication.shared
         guard !app.isRunning else { throw RenderError.badCommand("Replay capture requires a standalone AppKit loop") }
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: nil,
@@ -1384,7 +1401,7 @@ extension NativeStreetApp {
         }
         defer { closeout.cancel() }
         if run.result == nil { app.run() }
-        return run.result ?? .incomplete(nil)
+        return run.result ?? .interrupted(.loopEnded)
     }
 
     /// Diagnostic entry point for a standalone CLI. Verifies presentation by the window server

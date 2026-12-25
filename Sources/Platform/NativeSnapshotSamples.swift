@@ -67,6 +67,13 @@ extension NativeFrameDiagnosticCaptureSession {
                     p[i + 2] = blue
                 }
             }
+            return encodeRGBA(pixels, width: width, height: height, withinWindow)
+        }
+
+        static func encodeRGBA(_ pixels: Data, width: Int, height: Int,
+                               _ withinWindow: () -> Bool) -> (png: Data, hash: String)? {
+            guard (1...3840).contains(width), (1...2160).contains(height),
+                  pixels.count == width * height * 4 else { return nil }
             let png = NSMutableData()
             guard withinWindow(), let provider = CGDataProvider(data: pixels as CFData),
                   let space = CGColorSpace(name: CGColorSpace.sRGB),
