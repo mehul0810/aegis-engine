@@ -60,4 +60,21 @@ final class CookedGeometryTests: XCTestCase {
             XCTAssertEqual($0 as? PhysicsError, .capacityReached)
         }
     }
+    func testMalformedTopologyDoesNotReportFullWorldInsteadOfInvalidInput() throws {
+        let world = try PhysicsWorld(maxBodies: 1)
+        let ground = try world.createStaticMesh(position: .zero, vertices: floor, indices: triangles)
+        for bad: [UInt32] in [[0, 1, .max], [0, 1, 1], [0, 1, 2, 0, 2, 9]] {
+            XCTAssertThrowsError(try world.createStaticMesh(position: .zero, vertices: floor, indices: bad)) {
+                XCTAssertEqual($0 as? PhysicsError, .invalidInput)
+            }
+        }
+        XCTAssertEqual(try world.raycast(from: [0, 1, 0], displacement: [0, -2, 0],
+            filter: .stationary)?.body, ground)
+        try world.remove(ground)
+        let collinear: [SIMD3<Float>] = [[0, 0, 0], [1, 1, 1], [2, 2, 2]]
+        XCTAssertThrowsError(try world.createStaticMesh(position: .zero, vertices: collinear, indices: [0, 1, 2])) {
+            XCTAssertEqual($0 as? PhysicsError, .invalidInput)
+        }
+        _ = try world.createStaticMesh(position: .zero, vertices: floor, indices: triangles)
+    }
 }

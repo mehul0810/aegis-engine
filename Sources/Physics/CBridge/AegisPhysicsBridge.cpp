@@ -767,6 +767,22 @@ uint64_t aegis_physics_try_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVe
                          Vec3::sZero(), Vec3::sZero(), out_capacity);
     }
     if (!indices || index_count < 3 || index_count > 12288 || index_count % 3) return 0;
+    // Validate caller topology before allocating native vertex/triangle lists
+    // or reserving an admission. Use double products to avoid underflow in
+    // tiny but finite Float-authored triangles. Jolt still validates its own
+    // supported geometry after this exact-degeneracy preflight.
+    for (uint32_t i = 0; i < index_count; i += 3) {
+        const uint32_t a = indices[i], b = indices[i+1], c = indices[i+2];
+        if (a >= count || b >= count || c >= count || a == b || b == c || a == c) return 0;
+        const double ux = double(points[b].x) - points[a].x;
+        const double uy = double(points[b].y) - points[a].y;
+        const double uz = double(points[b].z) - points[a].z;
+        const double vx = double(points[c].x) - points[a].x;
+        const double vy = double(points[c].y) - points[a].y;
+        const double vz = double(points[c].z) - points[a].z;
+        if (uy * vz - uz * vy == 0 && uz * vx - ux * vz == 0 && ux * vy - uy * vx == 0)
+            return 0;
+    }
     auto cook = [&]() -> ShapeSettings::ShapeResult {
         VertexList vertices;
         vertices.reserve(count);
@@ -776,7 +792,6 @@ uint64_t aegis_physics_try_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVe
         triangles.reserve(index_count / 3);
         for (uint32_t i = 0; i < index_count; i += 3) {
             uint32_t a = indices[i], b = indices[i+1], c = indices[i+2];
-            if (a >= count || b >= count || c >= count) return {};
             triangles.emplace_back(a, b, c, 0);
         }
         aegis::JoltAdmissionScope deepCook(aegis::JoltAdmissionScope::Mode::forward);
