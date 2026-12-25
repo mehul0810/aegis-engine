@@ -1,0 +1,112 @@
+import AegisMetal
+import AegisPlatform
+import Metal
+import simd
+import XCTest
+
+final class AAAProductionUpgradesTests: XCTestCase {
+    func testSceneMeshIndexFormatSelectsAndValidatesUInt32() {
+        XCTAssertEqual(SceneMeshIndexFormat.recommended(forVertexCount: 65_536), .uint16)
+        XCTAssertEqual(SceneMeshIndexFormat.recommended(forVertexCount: 65_537), .uint32)
+        XCTAssertNil(SceneMeshIndexFormat.recommended(forVertexCount: -1))
+        XCTAssertEqual(SceneMeshIndexFormat.uint16.metalType, .uint16)
+        XCTAssertEqual(SceneMeshIndexFormat.uint32.metalType, .uint32)
+        XCTAssertEqual(SceneMeshIndexFormat.uint32.byteCount(indexCount: 300, maximumBytes: 1_200), 1_200)
+        XCTAssertNil(SceneMeshIndexFormat.uint32.byteCount(indexCount: 4, maximumBytes: 1_200))
+        XCTAssertNil(SceneMeshIndexFormat.uint32.byteCount(indexCount: 300, maximumBytes: 1_199))
+    }
+
+    func testSceneMeshUInt32BufferRejectsOutOfRangeIndex() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        XCTAssertNotNil(SceneMeshIndexFormat.makeUInt32Buffer(
+            device: device, indices: [0, 1, 70_000], vertexCount: 70_001, maximumBytes: 64))
+        XCTAssertNil(SceneMeshIndexFormat.makeUInt32Buffer(
+            device: device, indices: [0, 1, 70_001], vertexCount: 70_001, maximumBytes: 64))
+    }
+
+    func testProductionRendererBudgetPresetAndCeilings() {
+        let standard = SceneSnapshotRendererBudget.standard
+        let prod = SceneSnapshotRendererBudget.production
+        XCTAssertEqual(standard.maximumMeshes, 128)
+        XCTAssertEqual(prod.maximumMeshes, 1_024)
+        XCTAssertEqual(prod.maximumResourceBytes, 1_073_741_824)
+        XCTAssertGreaterThanOrEqual(SceneSnapshotRendererBudget.maximumMeshCount, 4_096)
+        XCTAssertGreaterThanOrEqual(SceneSnapshotRendererBudget.maximumResourceBytes, 4_294_967_296)
+    }
+
+    func testBlockTextureUploadBC7AndASTC4KByteCounts() {
+        XCTAssertEqual(BlockTextureUpload.maximumDimension, 4_096)
+        XCTAssertEqual(BlockTextureUpload.Map.colorBC7.compressedFormat, .bc7_rgbaUnorm_srgb)
+        XCTAssertEqual(BlockTextureUpload.Map.linearBC7.compressedFormat, .bc7_rgbaUnorm)
+        XCTAssertEqual(BlockTextureUpload.Map.astc4x4SRGB.compressedFormat, .astc_4x4_srgb)
+        XCTAssertEqual(BlockTextureUpload.Map.astc4x4Linear.compressedFormat, .astc_4x4_ldr)
+        // 4096×4096 level 0 = 1024×1024 blocks × 16 bytes = 16 MiB
+        XCTAssertEqual(BlockTextureUpload.Map.colorBC7.compressedByteCount(width: 4_096, height: 4_096, levels: 1),
+                       16 * 1_024 * 1_024)
+        // Full chain down to 4×4 (11 levels: 4096 -> 4)
+        let fullChain = BlockTextureUpload.Map.astc4x4SRGB.compressedByteCount(width: 4_096, height: 4_096, levels: 11)
+        XCTAssertNotNil(fullChain)
+        XCTAssertNil(BlockTextureUpload.Map.astc4x4SRGB.compressedByteCount(width: 4_096, height: 4_096, levels: 12))
+    }
+
+    func testStreetDirectionalShadowSupportsHighResolutions() {
+        let low = StreetDirectionalShadow(center: .zero, radius: 16)
+        XCTAssertEqual(low?.mapResolution, 512)
+        XCTAssertEqual(low?.allocatedLogicalTextureBytes, 512 * 512 * 4)
+
+        let hi = StreetDirectionalShadow(center: .zero, radius: 16, resolution: 4_096)
+        XCTAssertEqual(hi?.mapResolution, 4_096)
+        XCTAssertEqual(hi?.allocatedLogicalTextureBytes, 4_096 * 4_096 * 4)
+
+        let cascade = StreetDirectionalShadow(center: .zero, radius: 16, anchor: .viewTarget,
+                                              farRadius: 48, resolution: 2_048)
+        XCTAssertEqual(cascade?.allocatedLogicalTextureBytes, 2 * 2_048 * 2_048 * 4)
+        XCTAssertNil(StreetDirectionalShadow(center: .zero, radius: 16, resolution: 777))
+    }
+
+    func testClusteredLightGridAssignsOver32Lights() throws {
+        let config = try XCTUnwrap(ClusteredLightGrid.Configuration(
+            clustersX: 16, clustersY: 9, clustersZ: 24, nearMeters: 0.1, farMeters: 100.0))
+        let lights = (0..<128).compactMap { i -> ClusteredLightGrid.LightBounds? in
+            ClusteredLightGrid.LightBounds(viewPosition: SIMD3(0, 0, -Float(1 + i % 20)), radiusMeters: 2.0)
+        }
+        let grid = try XCTUnwrap(ClusteredLightGrid.build(
+            configuration: config, lights: lights, projectionScale: SIMD2(1.0, 1.77)))
+        XCTAssertEqual(grid.ranges.count, config.clusterCount)
+        XCTAssertGreaterThan(grid.lightIndices.count, 32)
+        XCTAssertGreaterThan(grid.logicalBytes, 0)
+        XCTAssertNotNil(grid.range(x: 8, y: 4, z: 10))
+        XCTAssertNil(grid.range(x: 16, y: 0, z: 0))
+    }
+
+    func testGPUCullPlanAndFrustumIntersection() throws {
+        let plan = try XCTUnwrap(GPUCullPlan(instanceCount: 65_536, batchCount: 256,
+                                             maximumBytes: 16 * 1_024 * 1_024))
+        XCTAssertGreaterThan(plan.totalLogicalBytes, 0)
+        XCTAssertNil(GPUCullPlan(instanceCount: 65_536, batchCount: 256, maximumBytes: 1024))
+
+        let identity = matrix_identity_float4x4
+        let frustum = GPUCullPlan.FrustumPlanes(viewProjection: identity)
+        XCTAssertTrue(frustum.intersectsSphere(center: SIMD3(0, 0, 0.5), radius: 0.1))
+        XCTAssertFalse(frustum.intersectsSphere(center: SIMD3(5, 0, 0.5), radius: 0.1))
+    }
+
+    func testSpatialAudioEngineVoiceBounds() {
+        let engine = SpatialAudioEngine(limits: .init(maximumVoices: 2)!)
+        XCTAssertEqual(engine.activeVoiceCount, 0)
+        XCTAssertTrue(engine.registerVoice(id: 1, position: SIMD3(1, 0, -2)))
+        XCTAssertTrue(engine.registerVoice(id: 2, position: SIMD3(-1, 0, -3)))
+        XCTAssertFalse(engine.registerVoice(id: 3, position: .zero))
+        XCTAssertEqual(engine.activeVoiceCount, 2)
+        engine.unregisterVoice(id: 1)
+        XCTAssertEqual(engine.activeVoiceCount, 1)
+        engine.stop()
+        XCTAssertEqual(engine.activeVoiceCount, 0)
+    }
+
+    func testAgXToneMapPipelineCompiles() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let exposure = try XCTUnwrap(ToneMapPass.Exposure(stops: 0))
+        _ = try ToneMapPass(device: device, style: .agx(exposure: exposure))
+    }
+}

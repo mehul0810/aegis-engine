@@ -23,8 +23,10 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
         var blendMeters: Float { min(2, splitMeters * 0.2) }
     }
     public static let resolution = 512
-    /// Logical depth32Float storage; driver alignment and other resources are additional.
+    public static let supportedResolutions: Set<Int> = [512, 1024, 2048, 4096]
+    /// Logical depth32Float storage for the default 512² map; driver alignment and other resources are additional.
     public static let logicalTextureBytes = resolution * resolution * 4
+    public let mapResolution: Int
     public let center: SIMD3<Float>
     public let radius: Float
     public let biasMeters: Float
@@ -34,7 +36,7 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
     public let cullStaticCasters: Bool
 
     public var allocatedLogicalTextureBytes: Int {
-        Self.logicalTextureBytes * mapCount
+        mapResolution * mapResolution * 4 * mapCount
     }
 
     var mapCount: Int {
@@ -50,12 +52,15 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
     /// A far radius adds a second nested map and requires the view-target anchor.
     /// The camera-depth anchor fits both maps from its slice settings and the active view.
     public init?(center: SIMD3<Float>, radius: Float, biasMeters: Float? = nil, filtering: Filtering = .hard,
-                 anchor: Anchor = .fixed, farRadius: Float? = nil, cullStaticCasters: Bool = false) {
+                 anchor: Anchor = .fixed, farRadius: Float? = nil, cullStaticCasters: Bool = false,
+                 resolution: Int = StreetDirectionalShadow.resolution) {
         let bias = biasMeters ?? radius * 0.0125
-        guard (-1024...1024).contains(center.x), (-1024...1024).contains(center.y),
+        guard Self.supportedResolutions.contains(resolution),
+              (-1024...1024).contains(center.x), (-1024...1024).contains(center.y),
               (-1024...1024).contains(center.z), (4...32).contains(radius),
               (0...0.5).contains(bias) else { return nil }
         if let farRadius, anchor != .viewTarget || !(2 * radius...64).contains(farRadius) { return nil }
+        self.mapResolution = resolution
         self.center = center
         self.radius = radius
         self.biasMeters = bias
@@ -94,7 +99,7 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
         let x = Self.lightRight
         let y = Self.lightUp
         let z = Self.sun
-        let texel = 2 * radius / Float(Self.resolution)
+        let texel = 2 * radius / Float(mapResolution)
         let snappedX = (simd_dot(x, target) / texel).rounded() * texel
         let snappedY = (simd_dot(y, target) / texel).rounded() * texel
         // Keep the light-axis range fixed so the compare bias retains meter units.
@@ -129,9 +134,9 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
             let corner = end * cornerSlope
             // The enclosure depends on projection and interval, so yaw and pitch cannot resize it.
             let sphere = sqrt(halfDepth * halfDepth + corner * corner)
-            let radius = ceil(sphere * (1 + 4 / Float(Self.resolution)) * 4) * 0.25
+            let radius = ceil(sphere * (1 + 4 / Float(mapResolution)) * 4) * 0.25
             let center = eye + forward * ((start + end) * 0.5)
-            let texel = 2 * radius / Float(Self.resolution)
+            let texel = 2 * radius / Float(mapResolution)
             func snap(_ axis: SIMD3<Float>) -> Float { (simd_dot(axis, center) / texel).rounded() * texel }
             // Leave room toward the sun for off-camera casters outside the receiver slice.
             let casterPadding: Float = 24

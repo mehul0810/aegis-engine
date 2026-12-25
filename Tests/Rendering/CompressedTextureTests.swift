@@ -153,6 +153,7 @@ final class CompressedTextureTests: XCTestCase {
                     let chord = simd_distance(normal(before), normal(after))
                     difference = 2 * asin(min(1, chord / 2)) * 180 / .pi
                 case .scalar: difference = abs(before.x - after.x)
+                default: difference = simd_reduce_max(simd_abs(before - after))
                 }
                 XCTAssertTrue(difference.isFinite)
                 error = max(error, difference)
@@ -190,6 +191,9 @@ final class CompressedTextureTests: XCTestCase {
                     case .scalar:
                         stone = [135 + grain, 0, 0, 255]
                         joint = [222, 0, 0, 255]
+                    default:
+                        stone = [142 + grain, 90 + grain, 55 + grain, 255]
+                        joint = [75, 69, 64, 255]
                     }
                     var colorBits: UInt32 = 0, channelBits: UInt64 = 0
                     for i in 0..<16 {

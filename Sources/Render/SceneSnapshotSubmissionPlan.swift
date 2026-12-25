@@ -47,11 +47,11 @@ public struct SceneRenderMesh: Sendable {
 }
 
 public struct SceneSnapshotRendererBudget: Equatable, Sendable {
-    public static let maximumMeshCount = 1_024
+    public static let maximumMeshCount = 4_096
     public static let maximumInstanceCount = SceneRenderSnapshotBudget.maximumInstanceCount
-    public static let maximumTextureCount = 16_384
-    public static let maximumDrawCallCount = 16_384
-    public static let maximumResourceBytes = 1_073_741_824
+    public static let maximumTextureCount = 32_768
+    public static let maximumDrawCallCount = 32_768
+    public static let maximumResourceBytes = 4_294_967_296
 
     public let maximumMeshes: Int
     public let maximumInstances: Int
@@ -71,6 +71,16 @@ public struct SceneSnapshotRendererBudget: Equatable, Sendable {
         maximumResourceBytes: 256 * 1_024 * 1_024,
         maximumTextures: 2_048,
         maximumDrawCalls: 4_096
+    )!
+
+    /// Higher-ceiling preset for AAA-scale districts with dense static/dynamic geometry
+    /// and 2K–4K compressed texture sets (1 GiB logical renderer budget).
+    public static let production = SceneSnapshotRendererBudget(
+        maximumMeshes: 1_024,
+        maximumInstances: 65_536,
+        maximumResourceBytes: 1_073_741_824,
+        maximumTextures: 16_384,
+        maximumDrawCalls: 16_384
     )!
 
     public init?(maximumMeshes: Int, maximumInstances: Int, maximumResourceBytes: Int,

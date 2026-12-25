@@ -82,3 +82,72 @@ fragment float4 tone_map_display(float4 position [[position]],
     float3 result = min(mix(scaled, float3(compressed), bleach), headroom);
     return float4(float3(half3(result)), 1);
 }
+
+// AgX filmic display transform (Troy Sobotka Rec.709 inset / log2 / 6th-order sigmoid / outset).
+static float3 agx_default_contrast_approx(float3 x) {
+    float3 x2 = x * x;
+    float3 x4 = x2 * x2;
+    return + 15.5f     * x4 * x2
+           - 40.14f    * x4 * x
+           + 31.96f    * x4
+           - 6.868f    * x2 * x
+           + 0.4298f   * x2
+           + 0.1191f   * x
+           - 0.00232f;
+}
+
+fragment float4 tone_map_agx(float4 position [[position]],
+                             texture2d<float, access::read> radiance [[texture(0)]],
+                             constant float& exposure [[buffer(0)]]) {
+    constexpr float3x3 agxInset = float3x3(
+        float3(0.842479062253094f,  0.0423282422610123f, 0.0423756549057051f),
+        float3(0.0784335999999992f, 0.878468636469772f,  0.0784336f),
+        float3(0.0792237451477643f, 0.0791661274605434f, 0.879142973793104f)
+    );
+    constexpr float3x3 agxOutset = float3x3(
+        float3( 1.19687900512017f,   -0.0528968517574562f, -0.0529716355144438f),
+        float3(-0.0980208811401368f,  1.15190312990417f,   -0.0980434501171241f),
+        float3(-0.0990297440797205f, -0.0989611768448433f,  1.15107367264116f)
+    );
+    constexpr float minEV = -12.47393f;
+    constexpr float maxEV = 4.026069f;
+
+    const float3 sample = radiance.read(uint2(position.xy)).rgb;
+    const float3 finiteSample = select(float3(0.0f), sample, isfinite(sample));
+    float3 color = max(finiteSample, float3(0.0f)) * exposure;
+    color = agxInset * color;
+    color = max(color, float3(1e-10f));
+    color = (log2(color) - minEV) / (maxEV - minEV);
+    color = clamp(color, 0.0f, 1.0f);
+    color = agx_default_contrast_approx(color);
+    color = agxOutset * color;
+    color = pow(max(color, float3(0.0f)), float3(2.2f));
+    return float4(clamp(color, 0.0f, 1.0f), 1.0f);
+}
+
+// Soft-knee HDR bloom prefilter kernel. settings = (threshold, knee, intensity, reserved).
+kernel void hdr_bloom_prefilter(texture2d<float, access::read> radiance [[texture(0)]],
+                                texture2d<float, access::write> output [[texture(1)]],
+                                constant float4& settings [[buffer(0)]],
+                                uint2 id [[thread_position_in_grid]]) {
+    const uint2 outSize(output.get_width(), output.get_height());
+    if (any(id >= outSize)) return;
+    const uint2 inSize(radiance.get_width(), radiance.get_height());
+    const uint2 base = min(id * 2u, inSize - 1u);
+    float3 avg = 0.0f;
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            const uint2 coord = min(base + uint2(dx, dy), inSize - 1u);
+            const float3 s = radiance.read(coord).rgb;
+            avg += max(select(float3(0.0f), s, isfinite(s)), float3(0.0f));
+        }
+    }
+    avg *= 0.25f;
+    const float brightness = max(avg.r, max(avg.g, avg.b));
+    const float threshold = settings.x;
+    const float knee = max(settings.y, 1e-4f);
+    float soft = clamp(brightness - threshold + knee, 0.0f, 2.0f * knee);
+    soft = (soft * soft) / (4.0f * knee);
+    const float contribution = max(soft, brightness - threshold) / max(brightness, 1e-5f);
+    output.write(float4(avg * contribution * settings.z, 1.0f), id);
+}

@@ -5,6 +5,16 @@ import simd
 /// A single pose stream on the snapshot renderer's serial encoding thread.
 /// A temporal scaler can keep the identity of a generation, never a borrowed slot.
 final class SceneSnapshotSkin {
+    struct Limits: Equatable, Sendable {
+        let maximumVertices: Int
+        let maximumJoints: Int
+
+        /// Historical single-mesh lab ceiling (4,096 vertices, 256 joints).
+        static let lab = Limits(maximumVertices: 4_096, maximumJoints: 256)
+        /// Production hero-character ceiling (131,072 vertices, 256 joints).
+        static let hero = Limits(maximumVertices: 131_072, maximumJoints: 256)
+    }
+
     final class Generation {}
 
     struct Sample {
@@ -39,8 +49,11 @@ final class SceneSnapshotSkin {
     var logicalBytes: Int { pass.logicalBufferBytes }
 
     init(identifier: SceneRenderIdentifier, binding: SkinBinding, deformation: StreetMeshSkin.Deformation,
-         queue: any MTLCommandQueue, budgetBytes: Int, ledger: ResourceResidencyBudget?) throws {
-        guard binding.mesh.vertices.count <= 4096, binding.skeleton.joints.count <= 256 else {
+         queue: any MTLCommandQueue, budgetBytes: Int, ledger: ResourceResidencyBudget?,
+         limits: Limits = .lab) throws {
+        guard limits.maximumVertices > 0, limits.maximumJoints > 0,
+              binding.mesh.vertices.count <= limits.maximumVertices,
+              binding.skeleton.joints.count <= limits.maximumJoints else {
             throw SceneSnapshotRendererError.invalidBudget
         }
         self.identifier = identifier

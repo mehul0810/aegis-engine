@@ -19,6 +19,7 @@ public final class ToneMapPass {
     public enum Style: Equatable, Sendable {
         case reference
         case pbrNeutral(exposure: Exposure)
+        case agx(exposure: Exposure)
     }
 
     public static let sceneFormat = MTLPixelFormat.rgba16Float
@@ -80,6 +81,12 @@ public final class ToneMapPass {
         case let .pbrNeutral(value):
             exposure = value
             fragment = display == nil ? "tone_map_pbr_neutral" : "tone_map_display"
+            let strictMath = MTLCompileOptions()
+            strictMath.fastMathEnabled = false
+            options = strictMath
+        case let .agx(value):
+            exposure = value
+            fragment = display == nil ? "tone_map_agx" : "tone_map_display"
             let strictMath = MTLCompileOptions()
             strictMath.fastMathEnabled = false
             options = strictMath
