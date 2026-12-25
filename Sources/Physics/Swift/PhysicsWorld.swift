@@ -217,6 +217,13 @@ public final class PhysicsWorld: @unchecked Sendable {
                            indices: [UInt32], rotation: SIMD4<Float>, surface: PhysicsSurface) throws -> PhysicsBody {
         guard (3...2048).contains(vertices.count), (3...12288).contains(indices.count),
               indices.count.isMultiple(of: 3) else { throw PhysicsError.invalidInput }
+        // Refuse malformed topology before converting vertex arrays or asking
+        // the native world to reserve cooking capacity.
+        for offset in stride(from: 0, to: indices.count, by: 3) {
+            let a = indices[offset], b = indices[offset + 1], c = indices[offset + 2]
+            guard a < UInt32(vertices.count), b < UInt32(vertices.count), c < UInt32(vertices.count),
+                  a != b, b != c, a != c else { throw PhysicsError.invalidInput }
+        }
         return try cook(position, vertices, indices, rotation, 1, surface, replacing: old)
     }
 
