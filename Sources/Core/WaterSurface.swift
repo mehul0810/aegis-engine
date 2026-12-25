@@ -80,6 +80,31 @@ public struct WaterSurface: Sendable {
     /// normals and forces independently of the render origin or visual detail level.
     public func sample(at point: WorldPosition, clock: EnvironmentTransition,
                        elapsedMilliseconds time: UInt64) -> Sample? {
+        guard let geometry = geometry(at: point, clock: clock, elapsedMilliseconds: time, current: flow)
+        else { return nil }
+        return geometry.wetSample(meanDepth: depth)
+    }
+
+    /// Shared geometric evaluation for the constant-depth and authored shoreline
+    /// paths. Dry/bed decisions stay separate from the wave phase and current.
+    struct Geometry {
+        let position: WorldPosition
+        let normal: SIMD3<Double>
+        let velocity: SIMD3<Double>
+        let verticalOffset: Double
+        let heightAbovePoint: Double
+
+        func wetSample(meanDepth: Double) -> Sample? {
+            let actualDepth = meanDepth + verticalOffset
+            guard actualDepth.isFinite, actualDepth > 0 else { return nil }
+            return Sample(position: position, normal: normal, velocity: velocity,
+                          depth: actualDepth, heightAbovePoint: heightAbovePoint)
+        }
+    }
+
+    func geometry(at point: WorldPosition, clock: EnvironmentTransition,
+                  elapsedMilliseconds time: UInt64, current: SIMD2<Double>) -> Geometry? {
+        guard simd_length(current) <= 50 else { return nil }
         let local = point.meters - center.meters
         guard abs(local.x) <= halfExtent.x, abs(local.z) <= halfExtent.y, local.y.isFinite,
               let tide = clock.sample(elapsedMilliseconds: time).tideOffsetMeters(amplitude: tideAmplitude)
@@ -100,13 +125,12 @@ public struct WaterSurface: Sendable {
             offset += wave.amplitude * sin(phase)
             slope += wave.gradient * factor
             // Along the current, dh/dt = partial_t h + flow dot grad(h).
-            vertical += factor * (simd_dot(flow, wave.gradient) - 1_000 * turn)
+            vertical += factor * (simd_dot(current, wave.gradient) - 1_000 * turn)
         }
         let normal = simd_normalize(SIMD3<Double>(-slope.x, 1, -slope.y))
         guard let position = WorldPosition(meters: [point.meters.x, center.meters.y + offset, point.meters.z]),
-              abs((position.meters.y - center.meters.y) - offset) <= 0.001,
-              depth + offset > 0 else { return nil }
-        return Sample(position: position, normal: normal, velocity: [flow.x, vertical, flow.y],
-                      depth: depth + offset, heightAbovePoint: offset - local.y)
+              abs((position.meters.y - center.meters.y) - offset) <= 0.001 else { return nil }
+        return Geometry(position: position, normal: normal, velocity: [current.x, vertical, current.y],
+                        verticalOffset: offset, heightAbovePoint: offset - local.y)
     }
 }
