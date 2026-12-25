@@ -342,6 +342,74 @@ class BridgeTests(unittest.TestCase):
             bridge["consumer"](*args)
 
 
+    def test_mapped_consumer_keeps_lab_and_scope_separate(self):
+        helper = runpy.run_path(str(Path(__file__).with_name("test-capabilities.py")))
+        name = "recovery"
+        catalog = lab["CATALOG"][name]
+        q = helper["synthetic_qualification"](catalog["capability"])
+        q["workload"].update(lab["consumer_gate"](name))
+        t = q["tierResults"][0]
+        capture = dict(engine=engine, consumer="2"*40, scope=q["supportedScope"],
+                       budget=q["acceptanceBudgets"], hardware=t["hardwareReport"]["report"],
+                       capturedAtUTC=t["capturedAtUTC"], workload=q["workload"],
+                       tier=t["tier"], outputMode=t["outputMode"])
+        payload = encode(capture)
+        t["runEvidenceSha256"] = digest(payload)
+        t.pop("resultSha256")
+        t["resultSha256"] = helper["canonical_digest"](t)
+        for evidence in q["evidence"]:
+            if "workloadId" in evidence:
+                evidence.update(workloadId=q["workload"]["id"], workloadVersion=q["workload"]["version"])
+            if evidence["role"] == "runtime_run":
+                evidence.update(sha256=digest(payload), resultSha256=t["resultSha256"])
+        entry = encode(dict(id=catalog["capability"], maturityLevel=3, qualification=q))
+        args = (entry, payload, engine, "2"*40, q["acceptanceBudgets"]["sha256"], digest(entry))
+        candidate = bridge["consumer"](*args, scenario=name)
+        report = bridge["report"](fixture([row(name, "failed")]), engine, binary,
+                                  mapped_games=[candidate])
+        result = next(item for item in report["rows"] if item["id"] == name)
+        self.assertEqual((result["lab"], result["consumer"]), ("fail", "pass"))
+        self.assertEqual(result["workloadId"], q["workload"]["id"])
+        self.assertEqual(result["entrySHA256"], digest(entry))
+        self.assertFalse(report["promotion"])
+        self.assertEqual(report["performance"], "unsupported")
+        self.assertTrue(all(item["consumer"] == "missing" for item in report["rows"]
+                            if item["id"] != name))
+        for other in ("temporal", "crossing", "unknown"):
+            with self.assertRaises(ValueError):
+                bridge["consumer"](*args, scenario=other)
+        with self.assertRaises(ValueError):
+            bridge["report"](fixture([row(name, "failed")]), engine, binary,
+                             mapped_games=[candidate, candidate])
+        for field, value in (("tier", "wrong"), ("outputMode", "wrong"),
+                             ("workload", {"id": "unknown"})):
+            altered = encode(dict(capture, **{field: value}))
+            altered_q = copy.deepcopy(q)
+            altered_tier = altered_q["tierResults"][0]
+            altered_tier["runEvidenceSha256"] = digest(altered)
+            altered_tier.pop("resultSha256")
+            altered_tier["resultSha256"] = helper["canonical_digest"](altered_tier)
+            for evidence in altered_q["evidence"]:
+                if evidence["role"] == "runtime_run":
+                    evidence.update(sha256=digest(altered), resultSha256=altered_tier["resultSha256"])
+            altered_entry = encode(dict(id=catalog["capability"], maturityLevel=3, qualification=altered_q))
+            with self.assertRaisesRegex(ValueError, "capture workload or tier mismatch"):
+                bridge["consumer"](altered_entry, altered, engine, "2"*40,
+                                   altered_q["acceptanceBudgets"]["sha256"], digest(altered_entry), scenario=name)
+
+    def test_mapped_cli_rejects_duplicate_scenario_before_opening_paths(self):
+        command = ["report", "lab", "--binary-sha256", binary]
+        for _ in range(2):
+            command += ["--mapped-consumer", "recovery", "/private/missing", "/private/capture",
+                        "2"*40, "3"*64, "4"*64]
+        output = io.StringIO()
+        with patch.object(sys, "argv", command), patch.dict(lab, checkout_revision=Mock(return_value=engine)), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(bridge["main"](), 2)
+        self.assertEqual(json.loads(output.getvalue()),
+                         dict(schemaVersion=1, status="rejected", check="mapped-consumer"))
+
+
 class RuntimeAuditTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
