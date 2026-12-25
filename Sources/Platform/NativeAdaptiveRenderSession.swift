@@ -75,7 +75,13 @@ public final class NativeAdaptiveRenderSession {
                 let time = (previous.command.gpuEndTime - previous.command.gpuStartTime) * 1000
                 if time.isFinite && time > 0 { lastGPUTimeMS = time }
                 feedback = .init(generation: previous.generation, gpuMilliseconds: lastGPUTimeMS, bottleneck: bottleneck)
-            } else { abandon(underPressure: pressure) }
+            } else {
+                // The outer selection owns the current timestamp and output.
+                // Reject the failed route without advancing the policy clock
+                // through a nested selection (or reusing the failed scaler).
+                scaler = nil
+                policy.rejectReconstruction(underPressure: pressure)
+            }
         }
         previous = nil
         guard let next = policy.select(width: output.width, height: output.height, feedback: feedback,

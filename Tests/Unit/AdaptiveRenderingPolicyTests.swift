@@ -27,6 +27,24 @@ final class AdaptiveRenderingPolicyTests: XCTestCase {
         XCTAssertEqual(d.route, .spatial)
     }
 
+    func testFailureRefusalSelectsNativeAtCurrentTimestamp() throws {
+        var p = try XCTUnwrap(AdaptiveRenderingPolicy(environment: environment(), available: [.spatial],
+            targetFPS: 30, allowSpatialTrial: true))
+        var d = try XCTUnwrap(p.select(width: 3840, height: 2160, feedback: nil, atUptime: 1))
+        for i in 2...5 {
+            d = try XCTUnwrap(p.select(width: 3840, height: 2160,
+                feedback: .init(generation: d.generation, gpuMilliseconds: 40), atUptime: Double(i)))
+        }
+        XCTAssertEqual(d.route, .spatial)
+        // A failed completed command produces no timing. Reject before
+        // selecting, using the caller's one timestamp for the new frame.
+        p.rejectReconstruction()
+        d = try XCTUnwrap(p.select(width: 3840, height: 2160, feedback: nil, atUptime: 6))
+        XCTAssertEqual(d.route, .native)
+        XCTAssertEqual(d.internalSize, d.output)
+        XCTAssertNotNil(p.select(width: 3840, height: 2160, feedback: nil, atUptime: 7))
+    }
+
     func testNativeStartTwoThirdsFloorCooldownAndRecovery() throws {
         var policy = try XCTUnwrap(AdaptiveRenderingPolicy(environment: environment(),
             available: [.native, .spatial], targetFPS: 30, allowSpatialTrial: true))
