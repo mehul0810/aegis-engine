@@ -49,11 +49,8 @@ package struct SceneTracePrimaryAudit {
                       maximumAxisOffsetMeters: view.maximumAxisOffsetMeters) else {
                 throw SceneSnapshotRendererError.invalidPose
             }
-            let skin: Bool
-            switch input.surface {
-            case .standard: skin = false
-            case .skin: skin = true
-            case .glazing: throw SceneSnapshotRendererError.invalidView
+            if case .glazing = input.surface {
+                throw SceneSnapshotRendererError.invalidView
             }
             let rotation = simd_quatf(vector: pose.orientation.xyzw)
             func position(_ index: UInt16) -> SIMD3<Double> {
@@ -61,6 +58,7 @@ package struct SceneTracePrimaryAudit {
                 return SIMD3<Double>(translation + rotation.act(pose.scale * vertex))
             }
             for part in input.mesh.submeshes {
+                let skin = input.surface.skinProfile(for: part.material) != nil
                 for index in stride(from: part.indexRange.lowerBound, to: part.indexRange.upperBound, by: 3) {
                     guard output.count < 32_768 else { throw SceneSnapshotRendererError.invalidBudget }
                     let a = position(input.mesh.indices[index]), b = position(input.mesh.indices[index+1])

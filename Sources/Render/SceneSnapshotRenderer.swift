@@ -31,7 +31,7 @@ public final class SceneSnapshotRenderer {
     public let colorPixelFormat: MTLPixelFormat
     /// The selected shader-library path, or nil when the renderer has no meshes.
     public let shaderLibrarySelection: SceneSnapshotShaderLibrarySelection?
-    /// Planned vertex, index, texture-mip and three-frame transform bytes.
+    /// Planned vertex, index, texture-mip, skin response-table and three-frame transform bytes.
     /// Driver metadata and pipeline-state allocations are not included.
     public let logicalResourceByteCount: Int
 
@@ -169,11 +169,15 @@ public final class SceneSnapshotRenderer {
         for input in meshInputs {
             switch input.surface {
             case .standard: break
-            case .skin(let profile):
-                guard input.mesh.materials.contains(where: {
-                    $0.handle == profile.material && $0.variantV1 == .metallicRoughnessTextured &&
-                    $0.resolvedMetallicRoughness?.metallic == 0
-                }) else { throw SceneSnapshotRendererError.invalidBudget }
+            case .skin, .skinSet:
+                let profiles = input.surface.skinProfiles
+                guard (1...8).contains(profiles.count), Set(profiles.map(\.material)).count == profiles.count,
+                      profiles.allSatisfy({ profile in
+                          input.mesh.materials.contains(where: {
+                              $0.handle == profile.material && $0.variantV1 == .metallicRoughnessTextured &&
+                                  $0.resolvedMetallicRoughness?.metallic == 0
+                          })
+                      }) else { throw SceneSnapshotRendererError.invalidBudget }
             case .glazing(let absorption):
                 guard !hasShell, budget.allowsGlazing, (0...1).contains(absorption),
                       input.mesh.submeshes.count == 1, input.mesh.materials.count == 1,
@@ -381,7 +385,8 @@ public final class SceneSnapshotRenderer {
                 statistics.requests += 1
                 let response: SnapshotMaterialPipelineKey.Response
                 switch meshInput.surface {
-                case .skin(let profile) where profile.material == material.handle: response = .skin
+                case .skin, .skinSet:
+                    response = meshInput.surface.skinProfile(for: material.handle) == nil ? .standard : .skin
                 case .glazing: response = .glazing
                 default: response = .standard
                 }
@@ -809,7 +814,7 @@ public final class SceneSnapshotRenderer {
                 encoder.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD3<Float>>.stride, index: 7)
                 var clearcoat = material.clearcoat
                 encoder.setFragmentBytes(&clearcoat, length: MemoryLayout<SIMD2<Float>>.stride, index: 8)
-                if case .skin(let profile) = mesh.surface, profile.material == submesh.material {
+                if let profile = mesh.surface.skinProfile(for: submesh.material) {
                     profile.samples.withUnsafeBytes { bytes in
                         encoder.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 9)
                     }
@@ -1166,6 +1171,13 @@ public final class SceneSnapshotRenderer {
                   let nextVertices = add(total, vertexBytes),
                   let nextIndices = add(nextVertices, indexBytes) else { return nil }
             total = nextIndices
+            // Include the retained, immutable response tables in the
+            // same logical residency budget as other material resources.
+            for profile in meshInput.surface.skinProfiles {
+                guard let bytes = multiply(profile.samples.count, MemoryLayout<SIMD4<Float>>.stride),
+                      let next = add(total, bytes) else { return nil }
+                total = next
+            }
             if mesh.hasNormalMap {
                 guard let tangentBytes = multiply(mesh.vertices.count, MemoryLayout<SIMD4<Float>>.stride),
                       let next = add(total, tangentBytes) else { return nil }
