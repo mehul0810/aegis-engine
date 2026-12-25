@@ -1105,7 +1105,8 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         let two = try output([second,wall,first])
         XCTAssertEqual(two.statistics.drawCalls, 3)
         XCTAssertEqual(two.pixels, try output([first, second, wall]).pixels)
-        XCTAssertLessThan(two.pixels[(16*32+16)*4+2], one.pixels[(16*32+16)*4+2])
+        let centerBlueIndex = (16 * 32 + 16) * 4 + 2
+        XCTAssertLessThan(two.pixels[centerBlueIndex], one.pixels[centerBlueIndex])
         XCTAssertThrowsError(try output([first,makeInstance(8, mesh: 1, x: 0, mask: .max, z: -4),wall]))
         let capped = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
                                                meshes: [shell,back], budget: budget(2))
