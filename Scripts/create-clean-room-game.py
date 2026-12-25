@@ -23,6 +23,9 @@ TEMPLATE = CONSUMER / "Recipe"
 SCENE = EXAMPLES / "SceneDocumentConsumer"
 SOURCES = Path("Sources/CleanRoomGame")
 ORIGIN = 1_000_000_000_000
+REGIONAL_SOURCES = ("Play.swift", "ResumeState.swift", "LiveSave.swift", "LiveTools.swift",
+                    "FootTools.swift", "Streetscape.swift", "Actors.swift", "CourierMotion.swift",
+                    "CourierArms.swift", "CourierFigure.swift")
 # The reviewed lock also binds Package.swift through SwiftPM's originHash.
 # Refresh only with a reviewed recipe update and a real resolved build.
 RECIPE_LOCK_SHA256 = "e10369959d80708c30ea233e323aebca41bb7f329d42b0a041de03457bc237d1"
@@ -71,8 +74,11 @@ def read_file(path, maximum=16384, *, directory=None):
 
 
 def checked_pins(root, *, regional=False):
-    manifest = read_file(root / "Package.swift")
-    raw = read_file(root / "Package.resolved")
+    return checked_pin_bytes(read_file(root / "Package.swift"), read_file(root / "Package.resolved"),
+                             regional=regional)
+
+
+def checked_pin_bytes(manifest, raw, *, regional=False):
     if hashlib.sha256(raw).hexdigest() != (REGIONAL_LOCK_SHA256 if regional else RECIPE_LOCK_SHA256):
         raise ValueError("template.unreviewed_lock")
     lock = json.loads(raw)
@@ -123,6 +129,82 @@ def verify_project(name, staged):
         compare(None, name, staged)
     except OSError:
         raise ValueError("verification.unreadable_or_unsafe_entry") from None
+
+
+def audit_provenance(name, expected_sha256):
+    """Read-only, no tool invocation: verify a pristine tree against an externally retained receipt hash."""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", name):
+        raise ValueError("destination.expected_simple_leaf_name")
+    if not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+        raise ValueError("provenance.expected_sha256")
+
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("provenance.duplicate_key")
+        return fields
+
+    def read_tree(directory, entries, prefix=""):
+        # Open all intermediates by descriptor; O_NOFOLLOW on a nested
+        # leaf alone would otherwise follow an attacker-selected parent.
+        remaining = set(entries)
+        with os.scandir(directory) as listing:
+            for entry in listing:
+                if entry.name not in remaining:
+                    raise ValueError("provenance.unexpected_entry")
+                remaining.remove(entry.name)
+                expected = entries[entry.name]
+                key = prefix + entry.name
+                if isinstance(expected, dict):
+                    fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                 | os.O_NONBLOCK, dir_fd=directory)
+                    try:
+                        read_tree(fd, expected, key + "/")
+                    finally:
+                        os.close(fd)
+                elif hashlib.sha256(read_file(entry.name, directory=directory)).hexdigest() != expected:
+                    raise ValueError("provenance.changed_file")
+        if remaining:
+            raise ValueError("provenance.missing_entry")
+
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        raw = read_file("provenance.json", directory=fd)
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError("provenance.anchor_mismatch")
+        receipt = json.loads(raw, object_pairs_hook=unique)
+        if (not isinstance(receipt, dict) or set(receipt) != {"schemaVersion", "scope", "pins", "filesSHA256"}
+                or type(receipt["schemaVersion"]) is not int or receipt["schemaVersion"] != 1
+                or receipt["scope"] not in ("engine_owned_headless_drive", "engine_owned_regional_drive")):
+            raise ValueError("provenance.invalid_receipt")
+        regional = receipt["scope"] == "engine_owned_regional_drive"
+        leaves = ("mesh-9.json", "scene.json", "Game.swift", "RouteGoal.swift")
+        if regional:
+            leaves += REGIONAL_SOURCES + ("handoff.txt",)
+        root_leaves = ("assets.json", "drive.json", "Package.swift", "Package.resolved")
+        files = receipt["filesSHA256"]
+        expected_paths = set(root_leaves) | {f"{SOURCES}/{leaf}" for leaf in leaves}
+        if (not isinstance(files, dict) or set(files) != expected_paths
+                or not all(isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) for v in files.values())):
+            raise ValueError("provenance.invalid_file_set")
+        tree = {leaf: files[leaf] for leaf in root_leaves}
+        tree["provenance.json"] = expected_sha256
+        tree["Sources"] = {"CleanRoomGame": {leaf: files[f"{SOURCES}/{leaf}"] for leaf in leaves}}
+        read_tree(fd, tree)
+        manifest = read_file("Package.swift", directory=fd)
+        lock = read_file("Package.resolved", directory=fd)
+        spec_raw = read_file("drive.json", 512, directory=fd)
+        for leaf, content in (("Package.swift", manifest), ("Package.resolved", lock), ("drive.json", spec_raw)):
+            if hashlib.sha256(content).hexdigest() != files[leaf]:
+                raise ValueError("provenance.changed_file")
+        pins = checked_pin_bytes(manifest, lock, regional=regional)
+        if pins != receipt["pins"] or recipe(spec_raw.decode("utf-8"))["schemaVersion"] != (2 if regional else 1):
+            raise ValueError("provenance.invalid_recipe_or_pins")
+        return {"schemaVersion": 1, "scope": receipt["scope"], "pins": pins,
+                "provenanceSHA256": expected_sha256, "verifiedFileCount": len(files),
+                "evidence": "pristine_source_bytes_only"}
+    finally:
+        os.close(fd)
 
 
 def create(name, spec, cli, *, verify=False, package_output=None, with_previews=False):
@@ -177,7 +259,7 @@ def create(name, spec, cli, *, verify=False, package_output=None, with_previews=
         game = template / "RegionalDrive.swift" if regional else CONSUMER / SOURCES / "main.swift"
         (sources / "Game.swift").write_bytes(read_file(game))
         if regional:
-            for leaf in ("Play.swift", "ResumeState.swift", "LiveSave.swift", "LiveTools.swift", "FootTools.swift", "Streetscape.swift", "Actors.swift", "CourierMotion.swift", "CourierArms.swift", "CourierFigure.swift"):
+            for leaf in REGIONAL_SOURCES:
                 (sources / leaf).write_bytes(read_file(template / leaf))
             # Only this bounded integer crosses the configuration boundary.
             (sources / "handoff.txt").write_bytes(str(spec["handoffZMeters"]).encode("ascii"))
@@ -207,32 +289,42 @@ def create(name, spec, cli, *, verify=False, package_output=None, with_previews=
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", help="New project name in this directory, e.g. Drive")
-    parser.add_argument("--recipe", required=True, help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20} '
+    parser.add_argument("--recipe", help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20} '
                         'or {"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4} for save/resume')
-    parser.add_argument("--scene-cli", type=Path, required=True, help="Trusted built aegis-scene executable")
+    parser.add_argument("--scene-cli", type=Path, help="Trusted built aegis-scene executable")
     parser.add_argument("--with-previews", action="store_true",
                         help="For --package with recipe 2, check Metal playback and export four offscreen PNGs.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--package", metavar="OUTPUT", help="Verify a pristine project, build a fresh copy "
                       "and test a local ad-hoc signed app in a new output directory.")
+    mode.add_argument("--audit-provenance", metavar="EXPECTED_SHA256",
+                      help="Read-only verify a pristine tree using an independently retained receipt hash.")
     mode.add_argument("--verify", action="store_true",
                         help="Compare an unbuilt project with fresh generation. Do not publish or execute it.")
     args = parser.parse_args()
     try:
-        result = create(args.destination, recipe(args.recipe), args.scene_cli.resolve(),
-                        verify=args.verify, package_output=args.package, with_previews=args.with_previews)
+        if args.audit_provenance is not None:
+            if args.recipe is not None or args.scene_cli is not None or args.with_previews:
+                raise ValueError("provenance.audit_requires_no_generation_inputs")
+            result = audit_provenance(args.destination, args.audit_provenance)
+        else:
+            if args.recipe is None or args.scene_cli is None:
+                raise ValueError("generation.requires_recipe_and_scene_cli")
+            result = create(args.destination, recipe(args.recipe), args.scene_cli.resolve(),
+                            verify=args.verify, package_output=args.package, with_previews=args.with_previews)
     except FileExistsError:
         code = "destination.exists_choose_an_unused_name"
     except subprocess.TimeoutExpired:
         code = "scene.edit_v1_timeout"
-    except json.JSONDecodeError:
+    except (UnicodeDecodeError, json.JSONDecodeError):
         code = "invalid_json_check_recipe_and_fixtures"
     except ValueError as error:
         code = str(error)
     except OSError as error:
         code = f"filesystem.error_{error.errno}"
     else:
-        status = "packaged" if args.package else "verified" if args.verify else "created"
+        status = ("audited" if args.audit_provenance is not None else "packaged" if args.package
+                  else "verified" if args.verify else "created")
         print(json_bytes({"status": status, **result}).decode(), end="")
         return
     print(json.dumps({"status": "failed", "code": code}))
