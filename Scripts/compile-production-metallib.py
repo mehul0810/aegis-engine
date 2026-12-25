@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_SHADERS = [
     ROOT / "Shaders/Geometry/ProductionForward.metal",
+    ROOT / "Shaders/Geometry/ProductionForwardV2.metal",
     ROOT / "Shaders/Compute/CullInstances.metal",
     ROOT / "Shaders/Compute/HiZPyramid.metal",
     ROOT / "Shaders/Compute/BatchedSkinning.metal",

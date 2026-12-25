@@ -5,6 +5,8 @@
 Accepted. Supersedes the hosted runner placement in
 [ADR 0092](0092-defensive-quality-gates.md). The sanitizer scope is unchanged.
 
+> Note: Co-numbered with [ADR 0265: Serial adaptive rendering policy](0265-serial-adaptive-rendering-policy.md). Filenames are preserved to avoid breaking existing cross-references.
+
 ## Context
 
 Every push and pull request scheduled three hosted Mac jobs. The developer

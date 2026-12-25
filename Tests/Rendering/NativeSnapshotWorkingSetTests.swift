@@ -126,15 +126,19 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertEqual(handle.resource?.colorPixelFormat, .rgba16Float)
         let blue = try view(horizon: [0, 0, 1])
         let red = try view(horizon: [1, 0, 0])
-        var snapshot = blue
+        final class MutableState<T>: @unchecked Sendable {
+            var value: T
+            init(_ value: T) { self.value = value }
+        }
+        let snapshotBox = MutableState(blue)
         var now = 1.0, calls = 0
         var failures = [String]()
-        var skip = false
+        let skipBox = MutableState(false)
         var driver: SnapshotDriver? = SnapshotDriver(renderer: handle, submissions: lifecycle.submissions,
             viewIdentifier: try XCTUnwrap(.init(rawValue: 1)), workingSet: nil, snapshotProvider: { aspect, _, _ in
                 XCTAssertEqual(aspect, 1)
                 calls += 1
-                return skip ? nil : snapshot
+                return skipBox.value ? nil : snapshotBox.value
             }, failureClock: { now }, failureSink: { failures.append($0) })
         try driver?.enableAdaptive(controls)
         func output(_ side: Int) throws -> any MTLTexture {
@@ -170,19 +174,19 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertNotEqual(reference[0], reference[128 * 256 + 128])
         XCTAssertGreaterThan(Int(reference[0] & 255) - Int((reference[0] >> 16) & 255), 100)
         for _ in 0..<3 { _ = try await draw(target) }
-        snapshot = red
+        snapshotBox.value = red
         let lowered = try await draw(target)
         let supported = MTLFXSpatialScalerDescriptor.supportsDevice(device)
         XCTAssertEqual(lowered.input, supported ? SIMD2(192, 192) : SIMD2(256, 256))
         XCTAssertEqual(lowered.output, SIMD2(256, 256))
         let corner = pixels()[0]
         XCTAssertGreaterThan(Int((corner >> 16) & 255) - Int(corner & 255), 100)
-        snapshot = blue
+        snapshotBox.value = blue
         controls.resetFeedback()
-        skip = true
+        skipBox.value = true
         driver?.draw(output: target)
         XCTAssertEqual(controls.lastSubmission?.input, lowered.input)
-        skip = false
+        skipBox.value = false
         let cut = try await draw(target)
         XCTAssertNil(cut.previousGPUTimeMS)
         XCTAssertEqual(pixels(), reference)
