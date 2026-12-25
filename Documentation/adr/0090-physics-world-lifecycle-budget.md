@@ -356,6 +356,22 @@ joint, checks both owner and solver counts, steps the original pair,
 retries and removes both joints and all three bodies. This does not
 change the fatal boundary for scratch exhaustion inside a running solver.
 
+## Collision chain admission
+
+Construct the single-subgroup filter and insert all memberships before
+changing any body. Allocation refusal rolls back those new memberships.
+Swift reports `capacityReached` on allocation or group token exhaustion.
+The original C entry point still returns zero. On creation and release, invalidate all affected contact caches in a
+separate checked scope before changing collision groups or waking bodies.
+The pinned manager sets the invalid flag before its reset list grows. If
+growth fails, stop the world and report `simulationFailed`. Rebuild instead
+of retrying. The isolated test refuses each of the first two list allocations
+during creation and verifies no published filters, refused stepping and teardown.
+A release-time refusal retains both original groups and prevents another tick.
+The isolated control verifies filter allocation refusal beside a live
+chain, checks all four bodies, steps, retries and tears down both chains.
+This does not establish recovery from a failure during publication.
+
 ## Capsule character admission
 
 The bridge reserves both the owning records and Jolt's non-owning collision

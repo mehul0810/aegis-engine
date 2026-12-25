@@ -1685,9 +1685,34 @@ int aegis_physics_remove_joint(AegisPhysicsWorld *world, uint64_t joint) {
 static std::atomic<uint32_t> next_chain{1};
 
 uint32_t aegis_physics_make_chain(AegisPhysicsWorld *world, const uint64_t *tokens, uint32_t count) {
+    return aegis_physics_try_make_chain(world, tokens, count, nullptr);
+}
+
+// The pinned BodyManager sets an invalid flag before appending to its reset list.
+// A refused append cannot be retried safely. Stop before publishing any group changes.
+static bool invalidateChainContacts(AegisPhysicsWorld *world, uint32_t group) {
+    try {
+        aegis::JoltAdmissionScope admission;
+        auto &interface = world->system.GetBodyInterface();
+        for (const auto &entry : world->chainMembership)
+            if (entry.second == group)
+                interface.InvalidateContactCache(world->bodies.at(entry.first).native);
+        return true;
+    } catch (const std::bad_alloc &) {
+        world->failed = true;
+        return false;
+    }
+}
+
+uint32_t aegis_physics_try_make_chain(AegisPhysicsWorld *world, const uint64_t *tokens, uint32_t count,
+                                      int32_t *out_status) {
+    if (out_status) *out_status = 0;
     if (!world || !tokens || count < 2 || count > 64) return 0;
     std::lock_guard guard(world->mutex);
-    if (world->failed) return 0;
+    if (world->failed) {
+        if (out_status) *out_status = -1;
+        return 0;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         auto it = world->bodies.find(tokens[i]);
         if (it == world->bodies.end() || it->second.motion != 1 ||
@@ -1697,28 +1722,43 @@ uint32_t aegis_physics_make_chain(AegisPhysicsWorld *world, const uint64_t *toke
     uint32_t group = next_chain.load(std::memory_order_relaxed);
     while (group != UINT32_MAX &&
            !next_chain.compare_exchange_weak(group, group + 1, std::memory_order_relaxed)) {}
-    if (group == UINT32_MAX) return 0;
-    try {
-        Ref<GroupFilterTable> filter = new GroupFilterTable(1);
-        for (uint32_t i = 0; i < count; ++i) world->chainMembership.emplace(tokens[i], group);
-        auto &interface = world->system.GetBodyInterface();
-        for (uint32_t i = 0; i < count; ++i) {
-            BodyID id = world->bodies.at(tokens[i]).native;
-            interface.SetCollisionGroup(id, CollisionGroup(filter, group, 0));
-            interface.InvalidateContactCache(id);
-            interface.ActivateBody(id);
-        }
-        return group;
-    } catch (const std::bad_alloc &) {
-        for (uint32_t i = 0; i < count; ++i) world->chainMembership.erase(tokens[i]);
+    if (group == UINT32_MAX) {
+        if (out_status) *out_status = 1;
         return 0;
     }
+    Ref<GroupFilterTable> filter;
+    try {
+        // Only preparation can unwind. Publish no body changes until all owners exist.
+        aegis::JoltAdmissionScope admission;
+        filter = new GroupFilterTable(1);
+        for (uint32_t i = 0; i < count; ++i) world->chainMembership.emplace(tokens[i], group);
+    } catch (const std::bad_alloc &) {
+        for (uint32_t i = 0; i < count; ++i) world->chainMembership.erase(tokens[i]);
+        if (out_status) *out_status = 1;
+        return 0;
+    }
+    if (!invalidateChainContacts(world, group)) {
+        if (out_status) *out_status = -1;
+        return 0;
+    }
+    auto &interface = world->system.GetBodyInterface();
+    for (uint32_t i = 0; i < count; ++i) {
+        BodyID id = world->bodies.at(tokens[i]).native;
+        interface.SetCollisionGroup(id, CollisionGroup(filter, group, 0));
+        interface.ActivateBody(id);
+    }
+    return group;
 }
 
 int aegis_physics_release_chain(AegisPhysicsWorld *world, uint32_t group) {
+    return aegis_physics_try_release_chain(world, group) == 1;
+}
+
+int aegis_physics_try_release_chain(AegisPhysicsWorld *world, uint32_t group) {
     if (!world || !group) return 0;
     std::lock_guard guard(world->mutex);
     if (world->failed) return 0;
+    if (!invalidateChainContacts(world, group)) return -1;
     bool found = false;
     auto &interface = world->system.GetBodyInterface();
     for (auto it = world->chainMembership.begin(); it != world->chainMembership.end();) {
@@ -1727,7 +1767,6 @@ int aegis_physics_release_chain(AegisPhysicsWorld *world, uint32_t group) {
         if (body == world->bodies.end()) return 0;
         BodyID id = body->second.native;
         interface.SetCollisionGroup(id, CollisionGroup());
-        interface.InvalidateContactCache(id);
         interface.ActivateBody(id);
         it = world->chainMembership.erase(it);
         found = true;

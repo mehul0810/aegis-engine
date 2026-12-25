@@ -10,7 +10,7 @@
 #include <Jolt/Jolt.h>
 static thread_local unsigned denyRequest, backedRequests;
 // Only count the synchronous configure/release pair on its owner thread.
-static thread_local bool trackingPool, testingJoint;
+static thread_local bool trackingPool, testingAdmission;
 static thread_local int poolBalance;
 static bool denied();
 static bool denyUpdate(size_t n);
@@ -136,7 +136,7 @@ static thread_local unsigned rebuildFallbacks;
 static thread_local uint64_t cloneRefusalToken;
 static bool denied() {
     ++backedRequests;
-    if ((trackingPool || testingJoint) && !aegis::JoltAdmissionScope::checking()) return false;
+    if ((trackingPool || testingAdmission) && !aegis::JoltAdmissionScope::checking()) return false;
     if (aegis::JoltPrepaidStorage::serving() && !aegis::JoltAdmissionScope::checking()) {
         ++rebuildFallbacks;
         return false;
@@ -821,12 +821,12 @@ static bool jointAdmission(unsigned request) {
     };
     const auto first = link(a, b, 0.5f);
     if (!first || !c) return false;
-    testingJoint = true;
+    testingAdmission = true;
     denyRequest = request;
     int32_t capacity = -1;
     const auto refused = aegis_physics_try_add_joint(world, b, c, {1.5f, 0, 0}, {1, 0, 0}, {0, 1, 0},
                                                      0.5f, -0.5f, 0.5f, &capacity);
-    testingJoint = false;
+    testingAdmission = false;
     const bool injected = denyRequest == 0;
     denyRequest = 0;
     if (!injected || refused || capacity != 1 || world->joints.size() != 1 || world->system.GetConstraints().size() != 1
@@ -837,8 +837,85 @@ static bool jointAdmission(unsigned request) {
         && aegis_physics_remove(world, c) && aegis_physics_remove(world, b) && aegis_physics_remove(world, a);
 }
 
+static bool chainAdmission(bool refuseRelease) {
+    int32_t status = 0;
+    AegisPhysicsWorldOwner owner(aegis_physics_create(4, {}, &status));
+    auto *world = owner.get();
+    if (!world || JPH::Allocate == JPH::testAllocate) return false;
+    uint64_t bodies[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        bodies[i] = aegis_physics_add_sphere(world, {float(i), 0, 0}, 0.25f, 1, 1, 0.2f, 0);
+        if (!bodies[i]) return false;
+    }
+    const auto first = aegis_physics_make_chain(world, bodies, 2);
+    if (!first) return false;
+    testingAdmission = true;
+    denyRequest = 1;
+    int32_t capacity = -1;
+    const auto refused = aegis_physics_try_make_chain(world, bodies + 2, 2, &capacity);
+    testingAdmission = false;
+    const bool injected = denyRequest == 0;
+    denyRequest = 0;
+    if (!injected || refused || capacity != 1 || world->chainMembership.size() != 2
+        || aegis::JoltAdmissionScope::checking()) return false;
+    auto &interface = world->system.GetBodyInterface();
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto &group = interface.GetCollisionGroup(world->bodies.at(bodies[i]).native);
+        if (i < 2 ? group.GetGroupID() != first || !group.GetGroupFilter() : group.GetGroupFilter() != nullptr)
+            return false;
+    }
+    if (aegis_physics_step(world, 1.0f / 60)) return false;
+    const auto retry = aegis_physics_try_make_chain(world, bodies + 2, 2, &capacity);
+    if (capacity != 0) return false;
+    if (!retry || retry == first) return false;
+    if (refuseRelease) {
+        // The second chain filled the two retained reset-list slots after step.
+        testingAdmission = true;
+        denyRequest = 1;
+        const int released = aegis_physics_try_release_chain(world, first);
+        testingAdmission = false;
+        const bool deniedGrowth = denyRequest == 0;
+        denyRequest = 0;
+        if (!deniedGrowth || released != -1 || !world->failed || world->chainMembership.size() != 4) return false;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto &group = interface.GetCollisionGroup(world->bodies.at(bodies[i]).native);
+            if (group.GetGroupID() != (i < 2 ? first : retry)) return false;
+        }
+        return aegis_physics_step(world, 1.0f / 60) != 0;
+    }
+    if (!aegis_physics_release_chain(world, first) || !aegis_physics_release_chain(world, retry)) return false;
+    for (auto body : bodies) if (!aegis_physics_remove(world, body)) return false;
+    return true;
+}
+
+static bool chainCacheRefusal(unsigned request) {
+    int32_t status = 0;
+    AegisPhysicsWorldOwner owner(aegis_physics_create(2, {}, &status));
+    auto *world = owner.get();
+    if (!world || JPH::Allocate == JPH::testAllocate) return false;
+    const uint64_t bodies[] = {aegis_physics_add_sphere(world, {}, 0.25f, 1, 1, 0.2f, 0),
+                               aegis_physics_add_sphere(world, {1, 0, 0}, 0.25f, 1, 1, 0.2f, 0)};
+    testingAdmission = true;
+    denyRequest = request;
+    const auto result = aegis_physics_try_make_chain(world, bodies, 2, &status);
+    testingAdmission = false;
+    const bool injected = denyRequest == 0;
+    denyRequest = 0;
+    if (!injected || result || status != -1 || !world->failed || aegis::JoltAdmissionScope::checking()) return false;
+    status = 0;
+    if (aegis_physics_try_make_chain(world, bodies, 2, &status) || status != -1
+        || aegis_physics_make_chain(world, bodies, 2)) return false;
+    for (auto body : bodies)
+        if (world->system.GetBodyInterface().GetCollisionGroup(world->bodies.at(body).native).GetGroupFilter()) return false;
+    return aegis_physics_step(world, 1.0f / 60) != 0;
+}
+
 int main() {
     if (!nullAdmission()) return 18;
+    if (!chainCacheRefusal(2) || !chainCacheRefusal(3) || active_worlds.load()) return 30;
+    std::puts("Both cache growth refusals stopped the world before group changes and released all slots");
+    if (!chainAdmission(true) || !chainAdmission(false) || active_worlds.load()) return 29;
+    std::puts("Collision filter refusal preserved the existing chain and both ungrouped bodies, retry passed");
     if (!jointAdmission(1) || !jointAdmission(2) || active_worlds.load()) return 28;
     std::puts("Joint creation and list growth refused, prior joint retained and retry stepped");
     std::puts("Seven null allocation refusals recovered with the original world");
