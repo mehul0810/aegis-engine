@@ -6,6 +6,9 @@ import Foundation
 /// by one caller. Serialize access and run off the frame loop. No concurrent writers.
 public struct CheckpointStore: Sendable {
     public enum Failure: Error { case invalid, unavailable, exhausted }
+    /// The expected last-good generation, bytes or directory no longer match.
+    public enum ReplacementFailure: Error, Equatable { case stale }
+
     /// Storage limits during publication, separate from generation exhaustion.
     public enum WriteLimit: Error, Equatable { case outOfSpace, fileTooLarge }
     public static let maximumPayload = 64 * 1024
@@ -13,6 +16,25 @@ public struct CheckpointStore: Sendable {
     private static let checksum = 32
     private let path: String
     private let directory: FileHandle
+    fileprivate struct DirectoryIdentity: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+    }
+    private let identity: DirectoryIdentity
+
+    /// An exact last-good storage observation, obtained only from this API.
+    /// It binds the generation and payload to the private directory identity.
+    /// Reopen and reload after process restart; this is not a portable token.
+    public struct Snapshot: Equatable, Sendable {
+        public let generation: UInt64
+        public let payload: Data
+        fileprivate let directoryIdentity: DirectoryIdentity
+    }
+
+    private enum PriorExpectation {
+        case unchecked
+        case exact(Snapshot?)
+    }
 
     /// Copies share one directory descriptor until the last store is released.
     public init(directory: URL) throws {
@@ -20,6 +42,12 @@ public struct CheckpointStore: Sendable {
         guard directory.isFileURL, !path.utf8.contains(0) else { throw Failure.unavailable }
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw Failure.unavailable }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            close(fd)
+            throw Failure.unavailable
+        }
+        identity = DirectoryIdentity(device: info.st_dev, inode: info.st_ino)
         self.path = path
         self.directory = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
@@ -83,6 +111,42 @@ public struct CheckpointStore: Sendable {
     /// Nil only for a new directory. Schema decoding and migration belong to the caller.
     public func load() throws -> Data? { try latest()?.payload }
 
+    /// Return the selected valid generation, or nil only for a new directory.
+    /// A checksum-valid payload is not proof of schema validity.
+    public func loadSnapshot() throws -> Snapshot? {
+        try latest().map { snapshot($0) }
+    }
+
+    private func snapshot(_ record: Record) -> Snapshot {
+        Snapshot(generation: record.generation, payload: record.payload, directoryIdentity: identity)
+    }
+
+    private func checkPrior(_ expectation: PriorExpectation, current: Record?) throws {
+        guard case let .exact(expected) = expectation else { return }
+        if let expected {
+            guard expected.directoryIdentity == identity, let current,
+                  expected.generation == current.generation, expected.payload == current.payload
+            else { throw ReplacementFailure.stale }
+        } else {
+            guard current == nil else { throw ReplacementFailure.stale }
+        }
+    }
+
+    /// Replace exactly the observed last-good generation. A nil expectation
+    /// means the directory must still be empty. Separate old/new validators
+    /// allow a caller-owned, versioned schema migration without weakening
+    /// validation of either generation. Serialize all access as with save.
+    @discardableResult
+    public func replace(_ payload: Data, replacing expected: Snapshot?,
+                        validatePrevious: (Data) throws -> Void,
+                        validateReplacement: (Data) throws -> Void,
+                        beforePublish: () throws -> Void = {}) throws -> Snapshot {
+        let record = try publish(payload, expectation: .exact(expected),
+                                 validatePrevious: validatePrevious, validateReplacement: validateReplacement,
+                                 beforePublish: beforePublish, interruptWrite: nil)
+        return snapshot(record)
+    }
+
     /// Validate the previous payload with the caller's schema before replacing any slot.
     /// The cancellation check runs after synchronization, before atomic publication.
     public func save(_ payload: Data, validate: (Data) throws -> Void,
@@ -116,12 +180,28 @@ public struct CheckpointStore: Sendable {
     package func save(_ payload: Data, validate: (Data) throws -> Void,
                       beforePublish: () throws -> Void,
                       interruptWrite: ((FileHandle, Data) throws -> Never)?) throws {
+        _ = try publish(payload, expectation: .unchecked, validatePrevious: validate,
+                        validateReplacement: validate, beforePublish: beforePublish,
+                        interruptWrite: interruptWrite)
+    }
+
+    private func publish(_ payload: Data, expectation: PriorExpectation,
+                         validatePrevious: (Data) throws -> Void,
+                         validateReplacement: (Data) throws -> Void,
+                         beforePublish: () throws -> Void,
+                         interruptWrite: ((FileHandle, Data) throws -> Never)?) throws -> Record {
         guard (1...Self.maximumPayload).contains(payload.count) else { throw Failure.invalid }
-        try validate(payload)
+        try validateReplacement(payload)
         let previous = try latest()
-        if let previous { try validate(previous.payload) }
+        try checkPrior(expectation, current: previous)
+        if let previous { try validatePrevious(previous.payload) }
         guard previous?.generation != UInt64.max else { throw Failure.exhausted }
         let next = (previous?.generation ?? 0) + 1
+        // Prepare the bounded receipt before publication. Do not allocate a
+        // detachable snapshot after the committed rename has succeeded.
+        let acknowledged: Data
+        if case .exact = expectation { acknowledged = payload.withUnsafeBytes { Data($0) } }
+        else { acknowledged = payload }
         var data = withUnsafeBytes(of: next.bigEndian) { Data($0) }
         data.append(payload)
         data.append(contentsOf: SHA256.hash(data: data))
@@ -146,10 +226,16 @@ public struct CheckpointStore: Sendable {
             throw Self.publicationError(error)
         }
         try beforePublish()
+        // Guard a changed last-good generation after the caller's
+        // cancellation/checkpoint boundary, before overwriting a slot.
+        // This is not an inter-process lock; exclusive serialized ownership
+        // remains mandatory through the subsequent atomic rename.
+        if case .exact = expectation { try checkPrior(expectation, current: latest()) }
         try checkDirectory()
         guard renameat(root, staging, root, file(Int(next % 2))) == 0 else {
             throw Self.publicationError(errno)
         }
         published = true
+        return Record(generation: next, payload: acknowledged)
     }
 }

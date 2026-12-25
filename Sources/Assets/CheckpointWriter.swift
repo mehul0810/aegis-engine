@@ -40,6 +40,27 @@ public final class CheckpointWriter {
             }
         }
     }
+
+    /// Submit a versioned replacement against an exact loaded snapshot. The
+    /// writer's current validator checks the new payload; the caller supplies
+    /// the old-schema validator. Admission, cancellation, and stale comparison
+    /// run under the same existing one-operation scheduler. A successful handle
+    /// means publication committed; reload with loadSnapshot to acknowledge the
+    /// new generation on the serialized storage owner.
+    public func submitReplacement(_ payload: Data, replacing expected: CheckpointStore.Snapshot?,
+                                  validatePrevious: @escaping @Sendable (Data) throws -> Void)
+        throws -> EngineJobHandle<Void> {
+        try publication.submit {
+            guard (1...CheckpointStore.maximumPayload).contains(payload.count) else {
+                throw CheckpointStore.Failure.invalid
+            }
+            let snapshot = payload.withUnsafeBytes { Data($0) }
+            return { [validate] store in
+                _ = try store.replace(snapshot, replacing: expected, validatePrevious: validatePrevious,
+                                  validateReplacement: validate, beforePublish: { try Task.checkCancellation() })
+            }
+        }
+    }
 }
 
 /// Shared admission for raw and regional saves. Build the snapshot only after
