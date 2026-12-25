@@ -82,6 +82,8 @@ Each run contains:
 
 The manifest shape is documented in [physical-mac-capture.schema.json](physical-mac-capture.schema.json). CSV column names and bounds are enforced by the report script. Bundle paths must remain relative, regular files; symlinks, missing fields, unknown frame references, mismatched route/build evidence, missing resources, and inconsistent pixel hashes are rejected.
 
+Keep the route input identical across runs. Each fixed v1 ledger must declare a distinct `inputSha256` for its recorded event stream, which includes measured timings. Adaptive v2 uses distinct `captureId` values. If a ledger was copied, restore the original from that run or repeat the capture. These checks catch accidental reuse and cannot authenticate independent execution.
+
 Ledger mode uses `frameLedgerPath` in all three runs to select the frame-ledger producer output. The reporter reads rendered and presentation rows from that directory and checks the producer sidecar, route-frame identity CSV, digests, counts, clock domains, protocol, target and source/hardware/route/workload identities. Physical frozen profiles require a producer ledger declaring `evidenceScope: "physical"` for every run. Missing scope yields `missing_evidence`. Synthetic scope or a machine model beginning with `VirtualMac` or `Synthetic` yields `invalid_evidence`. Legacy root-level CSV bundles remain available in diagnostic mode. The producer scope and machine model are declarations. The reporter checks their consistency and does not independently attest the hardware.
 
 All interactive event timestamps use the same host monotonic clock measured from route start. The manifest records the measurement window as route seconds 60–240; frame, presentation, and resource samples must stay inside that window and cover its beginning and end. `captureEvidence` records accepted submissions, received and missing callbacks, invalid timestamps/pairs, pause boundaries, exclusions, interval count, rendered frame count, and offscreen sample count. The reporter reconciles each counter with its corresponding CSV and rejects missing callbacks, invalid samples, excluded submissions, pause boundaries, and counter/stream disagreement. In ledger mode, zero offscreen samples mean those optional diagnostic metrics are unavailable: the report emits a zero sample count, `offscreenTimingAvailable: false`, and null offscreen CPU/GPU distributions. Zero offscreen samples are not qualification evidence. If the ledger declares a positive count, a matching root-level `offscreen.csv` is required; the manifest, producer sidecar, and row count must agree.
@@ -89,6 +91,42 @@ All interactive event timestamps use the same host monotonic clock measured from
 The workload fingerprint is the stable scene ID plus SHA-256 of the included canonical settings JSON. The report requires non-empty `contentVersion`, `renderMode`, target cadence and dimensions, at least one explicit `qualityOptions` entry, and `reconstructionSettings` (`null` for native output, or a non-empty object with a method for reconstructed output). It recomputes the settings hash and requires the three runs to match it, the model identifier, macOS version, GPU, memory, display ID, display mode and refresh, source build, route trace, and target configuration.
 
 `cpu_ms` measures host wall time from the start of per-frame render work through command-buffer commit; it excludes GPU completion waits and presentation. `gpu_ms` measures the submitted Metal command buffer's GPU start-to-end duration. Offscreen timings use the same definitions but remain a separate data lane. Pixel digests cover decoded RGBA8 channel bytes in top-to-bottom row order, with no row padding, color transform, or alpha premultiplication; they do not hash PNG encoding, compression, or metadata.
+
+## Prepare a fixed native current-device replay
+
+For a fixed direct SDR diagnostic, stage a private copy of one finished run
+under `run-01`, `run-02` or `run-03`. Place the original `capture-events.jsonl`,
+`resource-samples.csv`, `resource-binding.json` and `pixels` directory directly
+at the run root, alongside the exact hardware report, settings and route.
+Keep the originals. Run the frame-ledger producer on this event stream into
+a new `frame-ledger` directory there.
+
+For recorder build `streamed-sector-native-sdr-readback-v2`, also copy
+`capture/route-start.json` to the run root. Use its `capturedAtUTC` in
+`run-input.json`. Preparation and subsequent reporting check this UTC instant
+and the sidecar's event digest against the manifest and v1 producer ledger.
+This binds the declared start to that recording without attesting the wall clock.
+
+Use the same `run-input.json` fields listed below. Supply the actual route
+start in UTC, physical model and verified source cleanliness. Never infer
+these from file dates or a successful process exit. Stop writers first.
+
+```sh
+python3 Scripts/report-physical-mac-captures.py --prepare-current-device-run "$CAPTURES/run-01"
+```
+
+This command requires a physical v1 `current_device` ledger, one fresh
+presentation per measured tick in order and no skipped route steps.
+Frame 1 corresponds to `route-3601` at 60 Hz. The settings must bind
+`qualityOptions.sampleFrameID` and `qualityOptions.sampleRouteFrameID`.
+For frame 180 at 60 Hz the expected route step is 3780 and the two files
+are `pixels/visual-samples/fixed-180.internal.png` and
+`pixels/visual-samples/fixed-180.output.png`. The command verifies the
+resource binding, requires identical internal and output hashes on every
+frame of the shared SDR surface, checks both decoded images against the selected frame,
+and derives the counts and image paths. It creates a new `run.json` only
+after validation. Preparation leaves performance unverified. Other v1
+recorders can continue supplying their own full manifests.
 
 ## Prepare an adaptive run
 

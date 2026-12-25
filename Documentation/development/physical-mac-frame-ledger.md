@@ -329,6 +329,16 @@ A finalized ledger is saved under `capture/capture-events.jsonl` when available.
 Pass it to the producer above with a fresh destination. Never combine inputs
 from separate invocations.
 
+The attended recorder build `streamed-sector-native-sdr-readback-v2` saves
+`capture/route-start.json` alongside the event stream on finalization, even
+when the diagnostic is incomplete. This does not change the v1 ledger schema.
+The sidecar records schema version 1, `capturedAtUTC` and `inputSha256` of the
+original JSONL bytes. Use this time for the start of warm-up. The schedule
+uses the midpoint of two monotonic readings around a single system clock
+read. A reversed interval or one wider than 1 ms stops startup. This limits
+sampling uncertainty but cannot verify system clock accuracy. Preparation
+and offline replay checks provide no attended start time.
+
 The recorder selects the first measured objective action before launch.
 The bundled trace puts it at measured frame 180, route step 3780.
 Both IDs enter the settings digest. The hash worker copies the selected
