@@ -2125,6 +2125,11 @@ def build_report(bundle: Path) -> dict[str, Any]:
             capture_ids = [run["frameLedgerEvidence"]["captureId"] for run in runs]
             if len(set(capture_ids)) != len(capture_ids):
                 raise BundleError("each adaptive run must have a unique producer captureId")
+        else:
+            # Fixed v1 has no capture UUID. Reject exact reuse of the recorded stream.
+            inputs = {run["frameLedgerEvidence"]["inputSha256"] for run in runs}
+            if len(inputs) != len(runs):
+                raise BundleError("each fixed run must have a unique producer inputSha256")
         scopes = {run["frameLedgerEvidence"]["evidenceScope"] for run in runs}
         if len(scopes) != 1:
             raise BundleError("all three producer sidecars must use the same evidenceScope")

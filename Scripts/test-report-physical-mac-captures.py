@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -308,7 +309,7 @@ def add_frame_ledger(bundle: Path, evidence_scope: str = "physical",
 def add_produced_frame_ledger(bundle: Path) -> None:
     """Run the actual JSONL producer against the synthetic fixture for each bundle run."""
     fixture_events = [json.loads(line) for line in FRAME_EVENT_FIXTURE.read_text(encoding="utf-8").splitlines()]
-    for run_name in reporter.RUN_NAMES:
+    for index, run_name in enumerate(reporter.RUN_NAMES):
         run_root = bundle / run_name
         manifest_path = run_root / "run.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -340,6 +341,9 @@ def add_produced_frame_ledger(bundle: Path) -> None:
                 event["internalHeight"] = capture["internalHeight"]
                 event["outputWidth"] = capture["outputWidth"]
                 event["outputHeight"] = capture["outputHeight"]
+                # Shift the synthetic host clock without changing durations or pixels.
+                for key in ("cpuStartSeconds", "cpuEndSeconds"):
+                    event[key] += index / 1024
                 if event["frameId"] == 1:
                     event["internalPixelSha256"] = frame_one["internal_pixel_sha256"]
                     event["outputPixelSha256"] = frame_one["output_pixel_sha256"]
@@ -1430,6 +1434,22 @@ class PhysicalMacReportTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn("complete producer frame-ledger has rendered frames without a presentation callback",
                                   result.stderr)
+
+    def test_fixed_report_rejects_reused_event_stream_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_produced_frame_ledger(bundle)
+            original = bundle / "run-03/frame-ledger"
+            saved = bundle / "run-03/original-ledger"
+            original.rename(saved)
+            shutil.copytree(bundle / "run-01/frame-ledger", original)
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle)],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 2, result.stdout[:200])
+            self.assertIn("unique producer inputSha256", result.stderr)
+            original.rename(bundle / "run-03/copied-ledger")
+            saved.rename(original)
+            self.assertEqual(len(reporter.build_report(bundle)["runs"]), 3)
 
     def test_actual_frame_ledger_producer_and_reporter_accept_zero_offscreen_samples(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
