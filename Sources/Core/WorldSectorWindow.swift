@@ -80,6 +80,13 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         return resident.request.origin.relative(to: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
     }
 
+    /// A qualified resident lookup using a shared local precision contract.
+    public func localOrigin(for request: Request, in frame: WorldPosition.LocalFrame) -> SIMD3<Float>? {
+        guard let resident = residents[Key(id: request.id, generationID: request.generationID)],
+              resident.request == request else { return nil }
+        return frame.localPosition(of: resident.request.origin)
+    }
+
     /// Composes the sector's world origin with a caller-owned floating origin.
     public func localOrigin(for id: ID, relativeTo origin: WorldPosition,
                             maximumAxisOffsetMeters: Double) -> SIMD3<Float>? {
