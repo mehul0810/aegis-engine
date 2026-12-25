@@ -35,7 +35,7 @@ struct NativeFrameSubmissionMetrics: Equatable, Sendable {
     let peakPendingCount: Int
 }
 
-/// Three reusable admission slots owned by one native driver. Stop cancels reservations and
+/// Up to three reusable admission slots owned by one native driver. Stop cancels reservations and
 /// rejects new work; commit-in-progress and committed work remain counted until failure or GPU
 /// completion.
 final class NativeFrameSubmissions: @unchecked Sendable {
@@ -60,7 +60,7 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     private let completionGroup = DispatchGroup()
     private let retirementSignal = EngineRetirementSignal()
     private let owner = Owner()
-    private var slots = Array(repeating: Slot.free, count: capacity)
+    private var slots: [Slot]
     private var serial: UInt64 = 0
     private var closed = false
     private var submittedCount: UInt64 = 0
@@ -71,6 +71,12 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     private var peakPendingCount = 0
     private var completionObserverRegistered = false
     private var completionObserverRegistrationCount = 0
+
+    init(maximumInFlight: Int = NativeFrameSubmissions.capacity) {
+        // Public configuration validates this value before host startup.
+        precondition((1...Self.capacity).contains(maximumInFlight))
+        slots = Array(repeating: .free, count: maximumInFlight)
+    }
 
     func reserve() -> Ticket? {
         lock.withLock {

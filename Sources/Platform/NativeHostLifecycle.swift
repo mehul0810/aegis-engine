@@ -13,7 +13,7 @@ enum NativeHostShutdownResult: Equatable, Sendable {
 @MainActor
 final class NativeHostLifecycle {
     let runtime: EngineRuntime
-    let submissions = NativeFrameSubmissions()
+    let submissions: NativeFrameSubmissions
     private var shutdownReport: EngineRuntimeShutdownReport?
 
     private var completedShutdown: NativeHostShutdownResult? {
@@ -23,8 +23,9 @@ final class NativeHostLifecycle {
         }
     }
 
-    init(runtime: EngineRuntime) {
+    init(runtime: EngineRuntime, maximumFramesInFlight: Int = NativeFrameSubmissions.capacity) {
         self.runtime = runtime
+        submissions = NativeFrameSubmissions(maximumInFlight: maximumFramesInFlight)
     }
 
     func start() throws {
