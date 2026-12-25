@@ -1338,6 +1338,9 @@ public final class SceneSnapshotFrame {
         }
     }
 
+    // Device identity for bounded custom passes; the command remains private.
+    var customEncodingDevice: (any MTLDevice)? { renderer?.device }
+
     /// The current Metal submission status, or `.notEnqueued` after abandonment.
     public var status: MTLCommandBufferStatus { resources.commandStatus }
 
