@@ -54,6 +54,7 @@ public final class EntitySimulation {
         public let candidatesExamined: Int
         public let activeEntities: [ActiveEntity]
         fileprivate let ownerID: UUID
+        package let detailAttemptID: UInt64
     }
 
     public struct TickResult: Sendable {
@@ -72,6 +73,9 @@ public final class EntitySimulation {
     private let queryOwnerID = UUID()
     private let registry: EntityRegistry
     private var stepping = false
+    private var currentDetailAttempt: UInt64?
+    private var lastAcceptedDetailAttempt: UInt64?
+    private var detailAttemptCounter: UInt64 = 0
 
     public init(capacity: Int, maximumCellsPerTick: Int, maximumCandidatesPerTick: Int,
                 maximumMutationsPerTick: Int, maximumQueuedDestructions: Int) throws {
@@ -155,10 +159,13 @@ public final class EntitySimulation {
                     state: State(pose: item.transform, cell: cell, activation: .active), localPosition: local))
             }
         }
+        guard detailAttemptCounter < UInt64.max else { throw Error.tickCounterExhausted }
+        detailAttemptCounter += 1
         let tick = Tick(index: completedTicks, seconds: seconds, candidatesExamined: candidateCount,
-                        activeEntities: entities, ownerID: queryOwnerID)
+                        activeEntities: entities, ownerID: queryOwnerID, detailAttemptID: detailAttemptCounter)
         stepping = true
-        defer { stepping = false }
+        currentDetailAttempt = tick.detailAttemptID
+        defer { stepping = false; currentDetailAttempt = nil }
         let mutations = try update(tick)
         guard mutations.count <= maximumMutationsPerTick else { throw Error.tooManyMutations }
         var seenEntities = Set<SimulationEntity>()
@@ -176,7 +183,19 @@ public final class EntitySimulation {
             switch $0 { case .destroyed: .destroyed; case .staleTarget: .staleTarget }
         }
         completedTicks += 1
+        lastAcceptedDetailAttempt = tick.detailAttemptID
         return TickResult(tick: tick, deferredResults: results)
+    }
+
+    // Detail receipts are tied to the actual accepted attempt, not simply
+    // the tick index (which is reused after a rejected mutation batch).
+    package func detailTickIsOpen(_ tick: Tick) -> Bool {
+        stepping && tick.ownerID == queryOwnerID && tick.detailAttemptID == currentDetailAttempt
+    }
+
+    package func detailTickWasAccepted(_ tick: Tick) -> Bool {
+        !stepping && tick.ownerID == queryOwnerID && tick.detailAttemptID == lastAcceptedDetailAttempt
+            && completedTicks > 0 && tick.index == completedTicks - 1
     }
 
     private func set(_ state: State, for handle: EntityHandle) {
