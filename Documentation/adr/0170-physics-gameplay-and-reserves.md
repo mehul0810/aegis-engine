@@ -92,6 +92,19 @@ compares final body and controller positions within 0.0001 metres. The reported
 timing and scratch peak describe the first world. This measures synthetic
 simulation time and scratch usage, not sustained wall-clock load or process RSS.
 
+## Concurrent contact replay
+
+The same opt-in suite also runs two waves of two independent serial-solver
+worlds. Each replays 600 fixed ticks with 64 dynamic bodies, a floor and a
+capsule. Both worlds share a two-arena scratch budget. Reject a third
+reservation before each wave and require zero reserved bytes after each
+teardown. Compare contact counts at every tick to a separate serial replay,
+reject discarded events, foreign bodies or mismatched ticks and compare
+final positions to the same 0.0001 metre per-axis tolerance. The measured
+loop intervals must overlap. This checks concurrent world lifetime and
+contact delivery without claiming simultaneous CPU execution, process
+memory recovery or deterministic contact ordering.
+
 ## Shared ledger observation
 
 `PhysicsScratchBudget.snapshot` samples its limit, current and peak reserved
