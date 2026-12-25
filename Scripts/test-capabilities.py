@@ -511,6 +511,27 @@ class CapabilityRegistryTests(unittest.TestCase):
         run_evidence["resultSha256"] = tier["resultSha256"]
         self.assertEqual(validator.validate_document(candidate), [])
 
+    def test_native_hardware_report_v2_optional_interpolation_support(self) -> None:
+        _, qualification = self._level_three_candidate()
+        report = qualification["tierResults"][0]["hardwareReport"]["report"]
+        report["schemaVersion"] = 2
+        report["gpu"].update({
+            "supportsMetal4Family": True,
+            "supportsMetal4FXSpatial": False,
+            "supportsMetal4FXTemporal": True,
+        })
+        for fields in ({}, {"supportsMetalFXFrameInterpolation": True,
+                            "supportsMetal4FXFrameInterpolation": False}):
+            report["gpu"].update(fields)
+            errors = []
+            validator._validate_native_hardware_report(report, "report", errors)
+            self.assertEqual(errors, [])
+        report["gpu"]["supportsMetalFXFrameInterpolation"] = "true"
+        errors = []
+        validator._validate_native_hardware_report(report, "report", errors)
+        self.assertTrue(any("supportsMetalFXFrameInterpolation: expected a boolean" in error
+                            for error in errors))
+
     def test_release_requires_both_qualification_and_release_dossier(self):
         doc, q = self._level_three_candidate()
         entry = doc["capabilities"][-1]
