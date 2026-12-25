@@ -28,7 +28,7 @@ public final class ToneMapPass {
 
     /// Linear headroom is relative to SDR white. The caller owns the
     /// display color space, the capability check and the SDR fallback.
-    public struct DisplayTarget: Sendable {
+    public struct DisplayTarget: Equatable, Sendable {
         public static let sRGB = DisplayTarget(format: .bgra8Unorm_srgb, headroom: 1)
         public let format: MTLPixelFormat
         public let headroom: Float
@@ -42,7 +42,9 @@ public final class ToneMapPass {
         /// A missing, nonfinite or SDR reading always selects the sRGB attachment.
         public static func select(availableHeadroom: Float?) -> Self {
             guard let value = availableHeadroom, value.isFinite, value > 1 else { return .sRGB }
-            return Self(extendedLinearHeadroom: min(value, 8)) ?? .sRGB
+            guard let target = Self(extendedLinearHeadroom: min(value, 8)), target.headroom > 1
+            else { return .sRGB }
+            return target
         }
 
         public init?(extendedLinearHeadroom: Float) {
@@ -100,6 +102,24 @@ public final class ToneMapPass {
     public func encode(source: any MTLTexture, output: any MTLTexture,
                        command: any MTLCommandBuffer, exposureOverride: Exposure? = nil,
                        profiler: SerialRenderPassProfiler?) -> Bool {
+        encodeResolved(source: source, output: output, command: command,
+                       exposureOverride: exposureOverride, profiler: profiler, headroomOverride: nil)
+    }
+
+    /// Reuse the same extended-format pipeline at a freshly validated lower
+    /// headroom without compiling a new pipeline or changing attachment format.
+    func encodeDisplay(source: any MTLTexture, output: any MTLTexture,
+                       command: any MTLCommandBuffer, exposure: Exposure,
+                       target: DisplayTarget) -> Bool {
+        guard let display, target.format == display.format,
+              target.headroom <= display.headroom else { return false }
+        return encodeResolved(source: source, output: output, command: command,
+                              exposureOverride: exposure, profiler: nil, headroomOverride: target.headroom)
+    }
+
+    private func encodeResolved(source: any MTLTexture, output: any MTLTexture,
+                                command: any MTLCommandBuffer, exposureOverride: Exposure?,
+                                profiler: SerialRenderPassProfiler?, headroomOverride: Float?) -> Bool {
         guard exposureOverride == nil || exposure != nil else { return false }
         // Extended output shares the input pixel format. Require distinct,
         // non-view attachments rather than sampling the active color target.
@@ -130,7 +150,7 @@ public final class ToneMapPass {
         if var multiplier = (exposureOverride ?? exposure)?.multiplier {
             render.setFragmentBytes(&multiplier, length: MemoryLayout<Float>.size, index: 0)
         }
-        if var headroom = display?.headroom {
+        if var headroom = headroomOverride ?? display?.headroom {
             render.setFragmentBytes(&headroom, length: MemoryLayout<Float>.size, index: 1)
         }
         render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
