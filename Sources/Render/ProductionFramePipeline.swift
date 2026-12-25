@@ -374,6 +374,10 @@ public final class ProductionFramePipeline {
         output: any MTLTexture,
         activeLODMask: UInt32 = .max,
         renderShadows: Bool = false,
+        shadowFrustum: GPUCullPlan.FrustumPlanes? = nil,
+        shadowVisibleIndicesBuffer: (any MTLBuffer)? = nil,
+        shadowBatchCountsBuffer: (any MTLBuffer)? = nil,
+        shadowIndirectArgsBuffer: (any MTLBuffer)? = nil,
         exposureOverride: ToneMapPass.Exposure? = nil
     ) -> Bool {
         guard !batches.isEmpty,
@@ -394,9 +398,30 @@ public final class ProductionFramePipeline {
                               indirectArgsBuffer: indirectArgsBuffer,
                               activeLODMask: activeLODMask) else { return false }
 
-        // 2. Optional directional shadow depth pass using the same indirect draw list.
+        // 2. Optional directional shadow depth pass with dedicated light-frustum culling when supplied.
         if renderShadows, let shadowMap, shadowMap.pixelFormat == .depth32Float,
            shadowMap.usage.contains(.renderTarget) {
+            let sVisible: any MTLBuffer
+            let sIndirect: any MTLBuffer
+            if let shadowFrustum, let shadowVisibleIndicesBuffer,
+               let shadowBatchCountsBuffer, let shadowIndirectArgsBuffer {
+                guard cullPass.encode(command: command,
+                                      plan: cullPlan,
+                                      frustum: shadowFrustum,
+                                      boundsBuffer: boundsBuffer,
+                                      batchBaseOffsetsBuffer: batchBaseOffsetsBuffer,
+                                      batchCapacitiesBuffer: batchCapacitiesBuffer,
+                                      visibleIndicesBuffer: shadowVisibleIndicesBuffer,
+                                      batchCountsBuffer: shadowBatchCountsBuffer,
+                                      indirectArgsBuffer: shadowIndirectArgsBuffer,
+                                      activeLODMask: activeLODMask) else { return false }
+                sVisible = shadowVisibleIndicesBuffer
+                sIndirect = shadowIndirectArgsBuffer
+            } else {
+                sVisible = visibleIndicesBuffer
+                sIndirect = indirectArgsBuffer
+            }
+
             let shadowPass = MTLRenderPassDescriptor()
             shadowPass.depthAttachment.texture = shadowMap
             shadowPass.depthAttachment.loadAction = .clear
@@ -410,7 +435,7 @@ public final class ProductionFramePipeline {
             sEnc.setVertexBytes(&lvp, length: MemoryLayout<simd_float4x4>.stride, index: 0)
             sEnc.setVertexBuffer(vertexBuffer, offset: 0, index: 1)
             sEnc.setVertexBuffer(instancesBuffer, offset: 0, index: 2)
-            sEnc.setVertexBuffer(visibleIndicesBuffer, offset: 0, index: 3)
+            sEnc.setVertexBuffer(sVisible, offset: 0, index: 3)
             for batch in batches {
                 var baseOffset = batch.batchBaseOffset
                 sEnc.setVertexBytes(&baseOffset, length: MemoryLayout<UInt32>.stride, index: 4)
@@ -419,7 +444,7 @@ public final class ProductionFramePipeline {
                                            indexType: batch.indexType,
                                            indexBuffer: indexBuffer,
                                            indexBufferOffset: batch.indexBufferOffset,
-                                           indirectBuffer: indirectArgsBuffer,
+                                           indirectBuffer: sIndirect,
                                            indirectBufferOffset: indirectOffset)
             }
             sEnc.endEncoding()

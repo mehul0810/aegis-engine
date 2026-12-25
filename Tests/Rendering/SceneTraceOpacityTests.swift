@@ -60,7 +60,7 @@ final class SceneTraceOpacityTests: XCTestCase {
         XCTAssertEqual(Float(glass.x), 0.25*2*0.04/1.04, accuracy: 0.001)
         XCTAssertEqual(glass.z, control.z)
         let nearlyClear = try draw(layers, [id(1):0.0001], reflections: true)[8*17+8]
-        XCTAssertLessThan(nearlyClear.x, 0.00001)
+        XCTAssertLessThan(Float(nearlyClear.x), 0.00001)
         // Compare identical coverage through the same half-float conversion.
         // The transmitted component is 0.9999, not a fully clear 1.0.
         let transmitted = try draw(layers, [id(1):0.0001])[8*17+8]

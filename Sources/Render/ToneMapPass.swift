@@ -126,6 +126,41 @@ public final class ToneMapPass {
                       command: command, exposureOverride: exposureOverride)
     }
 
+    /// Encodes optional 3D LUT color grading (`tone_map_lut3d`) over a tone-mapped target.
+    @discardableResult
+    public static func encodeLUT3D(device: any MTLDevice,
+                                   source: any MTLTexture,
+                                   lut: any MTLTexture,
+                                   output: any MTLTexture,
+                                   blend: Float = 1.0,
+                                   command: any MTLCommandBuffer) throws -> Bool {
+        guard lut.textureType == .type3D,
+              source.width == output.width, source.height == output.height,
+              blend.isFinite else { return false }
+        let library = try device.makeLibrary(source: MetalShaderResources.Source.toneMap.load(), options: nil)
+        let desc = MTLRenderPipelineDescriptor()
+        desc.label = "AEGIS 3D LUT Grade"
+        desc.vertexFunction = library.makeFunction(name: "tone_map_vertex")
+        desc.fragmentFunction = library.makeFunction(name: "tone_map_lut3d")
+        desc.colorAttachments[0].pixelFormat = output.pixelFormat
+        let lutPipeline = try device.makeRenderPipelineState(descriptor: desc)
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = output
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        var factor = min(max(blend, 0), 1)
+        encoder.label = "AEGIS 3D LUT Grade"
+        encoder.setRenderPipelineState(lutPipeline)
+        encoder.setFragmentTexture(source, index: 0)
+        encoder.setFragmentTexture(lut, index: 1)
+        encoder.setFragmentBytes(&factor, length: MemoryLayout<Float>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return true
+    }
+
     /// Attach the existing resolve pass to a serial offscreen measurement.
     public func encode(source: any MTLTexture, output: any MTLTexture,
                        command: any MTLCommandBuffer, exposureOverride: Exposure? = nil,
