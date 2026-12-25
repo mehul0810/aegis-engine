@@ -7,6 +7,19 @@ public struct CaptionCatalog: Sendable {
         case en, es, ja, ar
     }
 
+    public enum ReadingDirection: Sendable, Equatable {
+        case leftToRight, rightToLeft
+    }
+
+    /// The language of the returned text, not necessarily the requested one.
+    /// This lets mixed-language overlays choose a direction per caption.
+    public struct ResolvedCaption: Sendable, Equatable {
+        public let text: String
+        public let language: Language
+
+        public var direction: ReadingDirection { language.readingDirection }
+    }
+
     private enum Form: String, Sendable {
         case zero, one, two, few, many, other
     }
@@ -18,6 +31,7 @@ public struct CaptionCatalog: Sendable {
 
     private let entries: [Key: [Form: String]]
     public let fallback: Language
+    public let availableLanguages: Set<Language>
     public let byteCount: Int
 
     public init?(tsv: Data, fallback: Language) {
@@ -41,16 +55,25 @@ public struct CaptionCatalog: Sendable {
               table.values.allSatisfy({ $0[.other] != nil }) else { return nil }
         self.fallback = fallback
         entries = table
+        availableLanguages = Set(table.keys.map(\.language))
         byteCount = tsv.count
     }
 
     /// Return the authored form verbatim. No format strings or substitution.
     /// A missing language/key pair uses the fallback's own plural rule.
     public func caption(_ id: UInt32, language: Language, count: UInt32? = nil) -> String? {
+        resolvedCaption(id, language: language, count: count)?.text
+    }
+
+    /// Resolve text and its actual source language together. Preserves the
+    /// existing fallback and cardinal-form rules for callers of caption().
+    public func resolvedCaption(_ id: UInt32, language: Language, count: UInt32? = nil) -> ResolvedCaption? {
         var selected = language
         if entries[Key(language: language, id: id)] == nil { selected = fallback }
         guard let forms = entries[Key(language: selected, id: id)] else { return nil }
-        guard let n = count else { return forms[.other] }
+        guard let n = count else {
+            return forms[.other].map { ResolvedCaption(text: $0, language: selected) }
+        }
         let form: Form
         switch selected {
         case .en: form = n == 1 ? .one : .other
@@ -69,6 +92,6 @@ public struct CaptionCatalog: Sendable {
                 }
             }
         }
-        return forms[form] ?? forms[.other]
+        return (forms[form] ?? forms[.other]).map { ResolvedCaption(text: $0, language: selected) }
     }
 }
