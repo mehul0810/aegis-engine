@@ -520,3 +520,26 @@ shader set without requiring GPU access.
 
 Native presentation, general game generation, packaged distribution, independent
 agent qualification and production hardware tiers remain open.
+
+## Independent source-only handoff audit
+
+Before transferring a freshly created fixture to another worker, retain the
+SHA-256 of its exact `provenance.json` bytes outside the editable candidate.
+An independently anchored pristine-tree audit is available without Swift,
+a scene CLI or a build:
+
+```sh
+python3 "$engine/Scripts/create-clean-room-game.py" Courier \
+  --audit-provenance "$REVIEWED_PROVENANCE_SHA256"
+```
+
+The audit is read-only, accepts only a simple child directory name, checks
+the exact receipt byte anchor, closed recipe-specific file set, reviewed
+SwiftPM lock and pin, and every pristine file digest. It opens nested
+directories by descriptor without following symlinks; links, missing or extra
+entries and changed bytes fail before any build or project execution. The
+output labels itself `pristine_source_bytes_only`. The caller must retain the
+trusted anchor independently; a self-reported candidate digest alone is not
+provenance. It checks source identity/consistency, not game correctness or
+rights, and does not replace the regeneration, build, packaging or independent
+consumer gates in #90/#15. No test/build executed for this source draft.
