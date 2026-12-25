@@ -51,11 +51,46 @@ for 360 steps. The JSON result reports the first arrival, driving state and
 goal. Both drives should finish all 417 steps, and the closer goal should
 have a smaller `arrivalStep`.
 
+By default, generated packages use the exact engine and Jolt revisions in the
+checked-in recipe template. To target another already published AEGIS commit,
+pass its full lowercase SHA. The generator rewrites only the AEGIS manifest
+and lock pins and recalculates SwiftPM's `originHash`; it rejects branches,
+short SHAs and other input. It validates the lock structure but does not check
+that a supplied commit is reachable from the public remote. Confirm the
+revision is published before asking SwiftPM to resolve it.
+
+Run this example from the engine root.
+
+```sh
+(
+set -eu
+engine="$PWD"
+swift build -c release -j 2 --product aegis-scene
+cli="$(swift build -c release --show-bin-path)/aegis-scene"
+work="$(mktemp -d)"
+cd "$work"
+revision="$(git -C "$engine" rev-parse HEAD)"
+spec="$(cat "$engine/Examples/CleanRoomGame/Recipe/drive.json")"
+python3 "$engine/Scripts/create-clean-room-game.py" PinnedDrive \
+  --scene-cli "$cli" --recipe "$spec" --engine-revision "$revision"
+python3 "$engine/Scripts/create-clean-room-game.py" PinnedDrive --verify \
+  --scene-cli "$cli" --recipe "$spec" --engine-revision "$revision"
+swift build --package-path PinnedDrive -c release -j 2 \
+  --force-resolved-versions --product CleanRoomGame
+PinnedDrive/.build/release/CleanRoomGame
+)
+```
+
+The example uses the checked-out commit. For a publishable independent
+consumer, use a reviewed commit already available from the configured remote;
+a local or uncommitted source tree is not included by the generated package.
+
 ## Save and resume a regional delivery
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
-same goal range and 512-byte limit. Both versions reject extra or duplicate
-keys. Version 2 pins AEGIS to `d554379039a222f4429949230b4bb9e9de28da8e`
+same goal range and 512-byte limit. It also accepts an optional
+[`vehicleSHA256`](#replace-the-regional-vehicle). Both versions reject unknown
+or duplicate keys. Version 2 pins AEGIS to `d554379039a222f4429949230b4bb9e9de28da8e`
 with the same Jolt revision as version 1. From the engine root run
 
 ```sh
@@ -257,6 +292,62 @@ a scene result, and reuse the slot after completion. While driving use
 the ordinary scene encoder. The same deformed vertices feed directional
 shadows and colour. This path does not produce skinned motion history.
 
+### Replace the regional vehicle
+
+To replace the coupe without editing Swift, cook one original or licensed
+rigid vehicle with the [static mesh compiler](static-mesh.md). Keep its
+source and rights record in the game. Use metres, +Y up, −Z forward and a
+ground-centred pivot. The route keeps its original collision proxy,
+controls and checkpoints. The mesh changes appearance only.
+
+From the engine root, set `VEHICLE_GLTF` to the absolute path of the input
+in the supported glTF subset. The following example requires Metal for the
+four offscreen previews.
+
+```sh
+(
+set -eu
+engine="$PWD"
+swift build -c release -j 2 --product aegis-scene
+swift build -c release -j 2 --product aegis-benchmark
+bin="$(swift build -c release --show-bin-path)"
+cd "$(mktemp -d)"
+"$bin/aegis-benchmark" --compile-static-gltf "$VEHICLE_GLTF" vehicle.mesh
+digest="$(shasum -a 256 vehicle.mesh | cut -d ' ' -f 1)"
+spec="$(printf '{"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4,"vehicleSHA256":"%s"}' "$digest")"
+generate_van_project() {
+    python3 -B "$engine/Scripts/create-clean-room-game.py" Van --recipe "$spec" \
+        --scene-cli "$bin/aegis-scene" --engine-revision e7cfbecc15c0f1d88ca3f868956a3fe30dfd57e8 "$@"
+}
+generate_van_project
+generate_van_project --verify
+generate_van_project --package Review --with-previews
+game="$PWD/Review/CleanRoomGame.app/Contents/MacOS/CleanRoomGame"
+"$game" --inspect-vehicle
+"$game" --save Trip
+"$game" --resume Trip
+echo "$PWD/Review"
+)
+```
+
+Keep the same regular, single-link `vehicle.mesh` in the working directory
+for generation, verification and packaging. The brief accepts only its
+64-character lowercase SHA-256. The generator checks 1–786,432 bytes,
+the digest and the decoded mesh through `aegis-scene validate` using
+`Van/vehicle-scene.json` and mesh ID 10. The separate goal keeps ID 9.
+The vehicle may use up to 2 MiB of logical mesh data. The pack format's
+own vertex, material and index limits also apply.
+
+`--verify` checks reproducibility. The generated executable checks fit on
+every launch, including before it creates a save. Each vertex must be within
+2.35 m of the Y axis and between −0.05 and 2.5 m high. `--inspect-vehicle`
+checks registration with the courier under an 8 MiB logical table budget.
+Packaging requires this check and records the digest, counts and logical
+sizes in `receipt.json` under `vehicle`. These counts exclude GPU allocations.
+If launch reports `resources`, check the mesh dimensions and digest, then
+recook and regenerate in a new directory. A missing or changed required
+resource fails closed. Omitting the field from a fresh brief keeps the coupe.
+
 ### Inspect the four stages and two stride samples
 
 To inspect the same four stages without opening a window, use a fresh
@@ -348,6 +439,9 @@ source project and any real saves.
 ## Verify before the first build
 
 Run `--verify` with the original recipe, trusted checkout and scene CLI.
+Keep the generator revision alongside the engine pin. For projects from
+older templates, use their original generator or regenerate in a fresh
+directory before comparing them.
 The generator stages a fresh copy in the trusted parent directory and
 compares every file, including the manifest, lock and receipt. It does
 not run SwiftPM or execute files from the project. Success returns
@@ -370,6 +464,15 @@ If you have already built or edited it, keep that directory and regenerate
 from the same recipe in a fresh directory. The command never executes a
 submitted manifest. It compares the whole tree to trusted regeneration
 and compiles only the regenerated copy.
+
+If you supplied `--engine-revision`, repeat the same option and SHA for
+`--verify` and `--package`. Regional packaging checks the engine revision
+against [the reviewed shader inventories](../../Scripts/clean_room_package.py)
+before building. It supports the default regional pin and
+`e7cfbecc15c0f1d88ca3f868956a3fe30dfd57e8`. For
+`package.unreviewed_regional_revision`, regenerate with a supported pin or
+review the new revision's shader changes before adding its inventory.
+The packager checks the actual checkout and shader bytes after the build.
 
 From the engine root, the following example creates the regional app and
 runs its command-line entry point. Use the version 1 recipe instead for
@@ -517,6 +620,11 @@ append `--require-metal` to exercise the regional preview package,
 reject swapped stages and independently verify stride-cycle readback and
 PNG output after the second move. Default packaging verifies the pinned
 shader set without requiring GPU access.
+To repeat the regional checks alone with the newer reviewed shader set,
+append `--regional-revision e7cfbecc15c0f1d88ca3f868956a3fe30dfd57e8`.
+Use `--vehicle-fixture` for a separate regional run that registers a
+diagnostic triangle, rejects a substituted pack before saving and verifies
+recovery after restoration.
 
 Native presentation, general game generation, packaged distribution, independent
 agent qualification and production hardware tiers remain open.

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Synthetic checks only. No display or hardware qualification."""
+import hashlib
 import json
 from pathlib import Path
 import runpy
+import struct
 import tempfile
 import unittest
 
@@ -35,6 +37,35 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result["longestOverLimitRun"], 0)
         self.assertEqual(result["firstWorstFrame"], 2)
         self.assertEqual(result["peakResidentBytes"], 1000)
+
+    def test_bound_header_is_required_exactly_once_and_independent_of_lap_data(self):
+        legacy = self.score()
+        body = self.trace.read_bytes()
+        header = dict(schemaVersion=1, candidateSHA256="a"*64, session=1)
+        line = (json.dumps(header) + "\n").encode()
+
+        def bound():
+            return evaluate(self.profile, self.trace, 15, 1000, candidate="a"*64, session=1)
+
+        for prefix in (b"", line + line, line.replace(b'"session": 1', b'"session": 2'),
+                       line.replace(b'"session": 1', b'"session": true'),
+                       line.replace(b'"schemaVersion": 1', b'"schemaVersion": 1.0'),
+                       line.replace(b"a"*64, b"b"*64), line.replace(b"{", b'{"extra":1,'),
+                       line.replace(b"{", b'{"session":1,'), b" "*32768 + line):
+            self.trace.write_bytes(prefix + body)
+            with self.subTest(prefix=prefix[:60]), self.assertRaises(ValueError):
+                bound()
+
+        self.trace.write_bytes(line + body)
+        for kwargs in ({}, dict(candidate="a"*64), dict(session=1)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                evaluate(self.profile, self.trace, 15, 1000, **kwargs)
+        result = bound()
+        stamps = b"".join(struct.pack(">d", t) for row in self.rows for t in row["timestamps"])
+        self.assertEqual(result["frameTimesSHA256"], hashlib.sha256(stamps).hexdigest())
+        self.assertEqual(result["captureSHA256"], hashlib.sha256(line + body).hexdigest())
+        for key in legacy.keys() - {"captureSHA256"}:
+            self.assertEqual(result[key], legacy[key])
 
     def test_interlap_stalls_and_growth(self):
         for index, row in enumerate(self.rows):

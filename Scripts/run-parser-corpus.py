@@ -127,7 +127,8 @@ def run_suite(suite: dict[str, str], deadline: float, built: bool = False) -> di
         "format": suite["format"],
         "parserEdition": suite["parserEdition"],
         "testSuite": suite["testSuite"],
-        "command": ["swift", "test", *(["--skip-build"] if built else []), "--filter", suite["testSuite"]],
+        "command": ["swift", "test", "--jobs", "2", *(["--skip-build"] if built else []),
+                    "--filter", suite["testSuite"]],
     }
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -167,6 +168,10 @@ def run_suite(suite: dict[str, str], deadline: float, built: bool = False) -> di
         except subprocess.TimeoutExpired:
             timed_out = True
             stop_process(process)
+        except BaseException:
+            # Swift runs in a separate session and cannot receive the parent's interrupt.
+            stop_process(process)
+            raise
 
         diagnostic = read_diagnostic_tail(output)
 
@@ -239,5 +244,10 @@ def main() -> int:
     ) else 1
 
 
+def terminate(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     raise SystemExit(main())

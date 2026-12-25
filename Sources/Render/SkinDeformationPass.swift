@@ -22,10 +22,26 @@ package final class SkinDeformationPass {
         case invalidBudget, invalidSlot, slotBusy, wrongCommand, invalidPose
     }
 
+    private enum Submission {
+        case direct(any MTLCommandBuffer)
+        case snapshot(SceneSnapshotFrame.Observation)
+
+        var busy: Bool {
+            let status: MTLCommandBufferStatus
+            switch self {
+            case .direct(let command): status = command.status
+            case .snapshot(let frame):
+                if frame.wasAbandoned { return false }
+                status = frame.status
+            }
+            return status != .completed && status != .error
+        }
+    }
+
     private struct Slot {
         let palette: any MTLBuffer
         let output: Output
-        var command: (any MTLCommandBuffer)?
+        var submission: Submission?
     }
 
     // Matches the native submission ring. Each slot owns a palette and both output buffers.
@@ -138,23 +154,59 @@ package final class SkinDeformationPass {
         }
     }
 
+    // Same indices, weights, UVs and storage. The caller stages every part
+    // before changing any shared bytes on the serial encoding thread.
+    func checkRestVertices(_ vertices: [SceneMesh.Vertex]) throws -> SIMD3<Float> {
+        guard !slots.contains(where: { $0.submission?.busy == true }) else {
+            throw SceneSnapshotRendererError.frameResourcesBusy
+        }
+        let mesh = skin.mesh
+        guard vertices.count == mesh.vertices.count,
+              zip(mesh.vertices, vertices).allSatisfy({ $0.tangent == nil && $1.tangent == nil && $0.uv == $1.uv }),
+              SceneMesh(vertices: vertices, indices: mesh.indices, materials: mesh.materials,
+                        submeshes: mesh.submeshes) != nil else { throw SceneSnapshotRendererError.invalidPose }
+        return vertices.reduce(.zero) { simd_max($0, simd_abs($1.position)) }
+    }
+
+    func installRestVertices(_ vertices: [SceneMesh.Vertex]) {
+        let output = positions.contents().bindMemory(to: Vertex.self, capacity: vertices.count)
+        for (i, v) in vertices.enumerated() {
+            output[i] = Vertex(point: SIMD4(v.position, 1), normal: SIMD4(v.normal, 0),
+                               texcoord: SIMD4(v.uv.x, v.uv.y, 0, 0))
+        }
+    }
+
     /// After a successful encode the caller must submit the command. A slot becomes
     /// available again when Metal reports completion or failure.
     /// Release a slot only when its command was never submitted.
     package func abandonUnsubmitted(_ command: any MTLCommandBuffer) {
         guard command.status == .notEnqueued else { return }
-        for index in slots.indices where slots[index].command === command {
-            slots[index].command = nil
+        for index in slots.indices {
+            if case .direct(let owner) = slots[index].submission, owner === command {
+                slots[index].submission = nil
+            }
         }
     }
 
     package func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer) throws -> Output {
+        try encode(pose: pose, slot: slot, command: command, owner: .direct(command)) { _ in true }
+    }
+
+    // The frame owns the retaining command. Keeping it here too would
+    // keep discarded target generations alive after explicit abandonment.
+    func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer,
+                frame: SceneSnapshotFrame.Observation, accepts: ([simd_float4x4]) -> Bool) throws -> Output {
+        try encode(pose: pose, slot: slot, command: command, owner: .snapshot(frame), accepts: accepts)
+    }
+
+    private func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer,
+                        owner: Submission, accepts: ([simd_float4x4]) -> Bool) throws -> Output {
         guard grid.accepts(command) else { throw Rejection.wrongCommand }
         guard slots.indices.contains(slot) else { throw Rejection.invalidSlot }
-        if let previous = slots[slot].command, previous.status != .completed, previous.status != .error {
-            throw Rejection.slotBusy
+        guard slots[slot].submission?.busy != true else { throw Rejection.slotBusy }
+        guard let palette = deformation.palette(skin: skin, pose: pose), accepts(palette) else {
+            throw Rejection.invalidPose
         }
-        guard let palette = deformation.palette(skin: skin, pose: pose) else { throw Rejection.invalidPose }
         let buffers = slots[slot]
         let count = skin.mesh.vertices.count
         let vertexBytes = count * MemoryLayout<Vertex>.stride
@@ -179,7 +231,7 @@ package final class SkinDeformationPass {
                     }
                 }
             }) != nil else { throw RenderError.resources }
-        slots[slot].command = command
+        slots[slot].submission = owner
         return buffers.output
     }
 }

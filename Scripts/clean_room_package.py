@@ -20,8 +20,11 @@ from package_inputs import (ASSETS, METAL, check_deployment_floor, resource_mani
 from phase_runner import PhaseError, run_phase
 
 PRODUCT = "CleanRoomGame"
-# SHA-256 of the sorted path-to-digest map from the regional engine pin.
-SHADER_MANIFEST = "e4a2df780dff76ecba8ba28b7fadf198142f694cc8023f726df3c8861b093132"
+# Bind each regional shader inventory to its reviewed engine checkout.
+SHADER_MANIFESTS = {
+    "d554379039a222f4429949230b4bb9e9de28da8e": "e4a2df780dff76ecba8ba28b7fadf198142f694cc8023f726df3c8861b093132",
+    "e7cfbecc15c0f1d88ca3f868956a3fe30dfd57e8": "b00a8cf81c6cd135f38af79a8e9f345c3cb3c632df4cd0bdd2b2ca24735d4d32",
+}
 ASSET_FILES = {
     f"{ASSETS}/Scenes/street-v1.json": "612343ebe0e8512b2ed242de384c61799e1f9b5c928b25fc2f2c943ae3ea8a46",
     f"{ASSETS}/Scenes/rig-lab-v1.json": "ea36d91129f0eedc276645bdb45b14b356c374f5c5caff94d1d73de0b68197fd",
@@ -74,6 +77,23 @@ def smoke(executable, spec, cwd):
 
 
 STAGES = ("approach", "driving", "handoff", "delivered")
+
+
+def inspect_vehicle(executable, cwd, digest):
+    raw = run_phase("vehicle registration", [executable, "--inspect-vehicle"], cwd=cwd,
+                    env={"PATH": os.defpath}, timeout=5, capture_stdout=True, max_stdout_bytes=4096)
+    limits = {"sourceBytes": 768 * 1024, "logicalBytes": 2 * 1024 * 1024,
+              "tableBytes": 8 * 1024 * 1024, "tableBudgetBytes": 8 * 1024 * 1024,
+              "vertices": 4096, "triangles": 4096, "materials": 16, "submeshes": 64}
+    try:
+        report = json.loads(raw, object_pairs_hook=unique_fields)
+        require(type(report) is dict and report.keys() == limits.keys() | {"sha256"}
+                and report["sha256"] == digest and report["tableBytes"] <= report["tableBudgetBytes"]
+                and all(type(report[key]) is int and 0 < report[key] <= limit for key, limit in limits.items()),
+                "invalid_vehicle_report")
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("package.invalid_vehicle_report") from None
+    return report
 
 
 def validate_render_report(raw, control):
@@ -154,9 +174,14 @@ def package(project, output, spec, receipt, *, with_previews=False):
     """Consume only a newly generated private tree, never the submitted directory."""
     start = time.monotonic()
     regional = spec["schemaVersion"] == 2
+    if regional:
+        revision = receipt["pins"]["aegis-engine"]
+        require(revision in SHADER_MANIFESTS, "unreviewed_regional_revision")
     bundle = ("RegionalDrive" if regional else "AuthoredDrive") + "_CleanRoomGame.bundle"
     bundles = (bundle, ASSETS, METAL) if regional else (bundle, ASSETS)
     names = ["scene.json", "mesh-9.json"] + (["handoff.txt"] if regional else [])
+    if "vehicleSHA256" in spec:
+        names.append("vehicle.mesh")
     expected = dict(ASSET_FILES)
     for name in names:
         expected[f"{bundle}/{name}"] = receipt["filesSHA256"][f"Sources/{PRODUCT}/{name}"]
@@ -185,7 +210,7 @@ def package(project, output, spec, receipt, *, with_previews=False):
                 shaders = resource_manifest(root / ".build/checkouts/aegis-engine", components=("Shaders",),
                                             names=("Geometry", "PostProcessing"))
                 digest = hashlib.sha256(json.dumps(shaders, sort_keys=True).encode()).hexdigest()
-                require(digest == SHADER_MANIFEST, "unreviewed_shaders")
+                require(digest == SHADER_MANIFESTS[revision], "unreviewed_shaders")
                 expected.update({f"{METAL}/{path}": value for path, value in shaders.items()})
             staged = root / app.name
             stage_application(products, staged, expected, bundles=bundles, executable=PRODUCT,
@@ -207,6 +232,8 @@ def package(project, output, spec, receipt, *, with_previews=False):
         with tempfile.TemporaryDirectory(dir=output.parent) as runtime:
             result = smoke(executable.resolve(), spec, runtime)
             extra = {}
+            if "vehicleSHA256" in spec:
+                extra["vehicle"] = inspect_vehicle(executable.resolve(), runtime, spec["vehicleSHA256"])
             if with_previews:
                 extra["previews"] = capture_previews(executable.resolve(), runtime, output / "previews", result)
         return {"schemaVersion": 1, "scope": "local_headless_app",

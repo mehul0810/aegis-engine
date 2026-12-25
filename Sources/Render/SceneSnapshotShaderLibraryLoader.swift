@@ -55,18 +55,19 @@ enum SceneSnapshotShaderLibraryLoader {
     static let maximumLibraryBytes = 8 * 1024 * 1024
     static let maximumManifestBytes = 4 * 1024
     static let schemaVersion = 1
-    static let shaderABI = 19
+    static let shaderABI = 21
     static let metalTarget = "air64-apple-macos14.0"
     static let language = "metal3.1"
     // Update these pins alongside the offline builder when shader sources or its Metal toolchain change.
-    static let sourceSHA256 = "903f98c9e7005d7348ba40b69dc5ddffa4b997e311fe672d8c56057fa55c6af5"
-    static let librarySHA256 = "a539e5ccde46d0adc50bc7ab1e586646c79c5b08f87a1831b5e7285841f17841"
+    static let sourceSHA256 = "94cb835f93456efc289e17227e116590299d13414f9a76d85ac0678e4bce0f26"
+    static let librarySHA256 = "25768c4a2ea585d9541c13213a9a0ac416ea852bb05249f5370c39c1c6e09b97"
     static let requiredFunctions = [
-        "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_blend", "street_snapshot_vertex_tangent", "street_rain_vertex", "street_glass_vertex"],
+        "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_blend", "street_snapshot_vertex_tangent", "street_rain_vertex", "street_glass_vertex", "street_snapshot_motion_vertex"],
         "fragment": [
             "street_snapshot_fragment", "street_snapshot_fragment_hdr", "street_snapshot_fragment_material",
             "street_snapshot_fragment_textured", "street_snapshot_fragment_textured_hdr",
-            "street_snapshot_fragment_material_textured", "street_snapshot_fragment_material_mapped", "street_rain_fragment", "street_glass_fragment", "street_snapshot_fragment_shell", "street_snapshot_fragment_diffuse_skin",
+            "street_snapshot_fragment_material_textured", "street_snapshot_fragment_material_mapped", "street_rain_fragment", "street_glass_fragment", "street_snapshot_fragment_shell", "street_snapshot_fragment_diffuse_skin", "street_snapshot_motion_fragment",
+            "street_snapshot_receiver_material", "street_snapshot_receiver_textured", "street_snapshot_receiver_mapped",
         ],
     ]
 

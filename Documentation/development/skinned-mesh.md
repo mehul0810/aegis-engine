@@ -403,6 +403,17 @@ metallic/roughness and tangent normals use those gradients with the
 existing mip chains. Static draws, disabled deformation, directional
 shadows and the analytic environment keep their existing sampling paths.
 
+Under a diffuse probe, a visible sleeve could turn black when either the
+smooth normal or the normal map pointed behind the camera. The mapped
+skinned pass derives a camera-facing plane from the deformed triangle.
+It uses that plane for a reversed shading normal and blends back to the
+authored normal over the first quarter of the plane's view cosine. This
+applies separately to the base and clearcoat. A degenerate plane keeps
+the existing normals. No light is added. Static, unmapped and snapshot
+draws keep their previous shading. The shared shader source and optional
+library need matching digests. The [ABI 21 bindings](../adr/0132-snapshot-metal-library-artifact.md#abi-21-posed-shadow-receivers)
+have not changed.
+
 The replay compares all three deformation slots at rest. It requires the
 same initial pose, camera, placements and exact image bytes on interrupted
 and endpoint resets within the run. The Metal test uses a tilted checker
@@ -422,8 +433,37 @@ has four fingers and an opposed thumb on each rigid hand. Palm landmarks
 remain the reach contract. The [optional grip study](#rotating-handle-and-finger-contact)
 articulates the four right fingers on the level course.
 
-The study paints complexion, roughness and tangent-space microdetail,
-with separate iris, sclera, lid edge, mouth and enamel surfaces. Clearcoat
+The nose and eye sockets use a larger share of the 32 head columns.
+The cheek and chin contours use the [Courtyard adult](courtyard-house.md#courtyard-heads-and-potted-plant)
+as a shape reference. The rig keeps its own geometry, skinning and UVs.
+The cheek tapers off below the eye and the jaw has a recess behind the
+animated lips. Each nostril is a dark surface fitted below the nose tip.
+The 320 × 144 pigment map follows the same angle and adds eye folds,
+stubble and variation along the hairline. The eyelids sample the socket
+in bind space. The lashes follow the lid anchors, with less travel at
+the corners. At mesh construction the brow follows the triangulated
+forehead. Each brow triangle is sampled at quarter intervals at rest,
+at the take's 3 mm lift and where the path crosses the ridge. Missing
+support, intersection or a depth gap over 2.5 mm at any sample rejects
+the study. The same check uses a 1.2 mm limit on the rigid nostril
+surfaces. These samples do not bound every point between keys.
+The sclera darkens near the corners and upper lid. The face has
+regional roughness. Hands and ears share the fine normal detail
+with a separate roughness map. Directional texture detail breaks up
+highlights on an opaque crown and nine overlapping locks. The jacket has
+a mapped seam and fabric normals. The collar, cuffs and trousers share
+a ribbed normal map. The sleeve tops and the surrounding jacket
+band follow the chest. The mesh builder requires the top rings to sit
+at least 1 mm inside the band at their height. This check covers the
+two open sleeve ends. It cannot guarantee a sealed collar or eliminate
+clipping through every pose.
+
+The ordinary study has 2,637 vertices, 11,730 indices and 13 materials.
+Check its single-mesh table against 1 MiB and the nearby observer
+fixture against the existing 8 MiB limit. These are logical registration
+estimates. The default walk export uses the original plain figure.
+
+The iris, sclera, lid edge, mouth and enamel use separate surfaces. Clearcoat
 approximates the wet interfaces. The shared opaque pass has no corneal
 refraction, tissue subsurface transport or transparent strand rendering.
 These original proportions and surface controls are diagnostic targets,
@@ -441,10 +481,18 @@ the jaw at tick 334 from the front and sides. For example, use a new
 output file for each view.
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --photo 334 35 0 0.8 --study --portrait --performance --phonemes --diffusion > speech.png
+    python3 -B Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal -k test_study_portrait
+
+For matched portraits, keep the level course, `--curb`, `--study`,
+`--portrait`, `--performance`, `--phonemes`, `--volume` and `--diffusion`.
+Use pitch 0 and scale 0.85. Compare tick 370 at yaw 0, −35 and 45
+degrees. Repeat yaw 0 under overcast, interior and rain lighting. The
+CLI regression checks changes and repeatability. Judge the shapes and
+surface response separately in the saved views.
 
 The orbital contour, lid edges, brow taper and lip shapes belong to the
-lab mesh. The blink pixel check below covers the tracked frontal view.
-It cannot certify arbitrary angles or continuous skin around the eyes.
+lab mesh. The blink check below samples three views. It cannot certify
+arbitrary angles or continuous skin around the eyes.
 
 ### Direct-light diffusion on one convex patch
 
@@ -487,6 +535,12 @@ control, with peak displacement of 8 mm at tick 334. It compares separate
 body and expression digests across playback variants. At close range a
 matched draw with the irises hidden must change at least 20 pixels with
 eyes open and no pixels above three code values at either blink peak.
+The portrait replay reports `visibleIrisPixels` for the tracked camera
+and `turnedIrisPixels` at −35° and 45° using the photo orbit with pitch
+0 and scale 0.85. Each view checks ticks 80, 84 and 346 in order. The
+two additional views cost twelve serial offscreen draws over the entire
+take. The interactive loop does no extra draws. Without a portrait
+performance the turned list is empty.
 
 These controls are a joint-driven articulation example. Audio synchronization,
 anatomical jaw and tongue motion, arbitrary face rigs and blendshape import
@@ -572,6 +626,152 @@ current-only rejection policy on that mask. This is an oracle-assisted
 comparison at 24-tick intervals. It does not produce a visibility buffer,
 resolve hidden mesh surfaces, or enable temporal accumulation. The normal
 skinned path keeps drawing the current pose only.
+
+### Walking past the storefront
+
+Use the original diagnostic figure, storefront and follow camera. This
+offscreen check needs macOS 14.4 or newer with reactive MetalFX. It
+reports `unsupported` when that comparison is unavailable. The existing
+[fixed study](../adr/0267-snapshot-skin-motion.md) retains its direct
+rendering fallback.
+
+```sh
+swift build -c release --jobs 2
+work=$(mktemp -d)
+mkdir "$work/linear" "$work/volume"
+demo=.build/release/aegis-demo
+AEGIS_WEATHER_EVIDENCE_DIR="$work/linear" "$demo" --rig-clip-check --locomotion --course level --study --storefront --snapshot-skin
+AEGIS_WEATHER_EVIDENCE_DIR="$work/volume" "$demo" --rig-clip-check --locomotion --course level --study --storefront --snapshot-skin --volume
+```
+
+The lab walks the figure parallel to the opaque shop, using the level
+clip at ticks 72 through 88 and the same frozen lighting on every pass.
+The custom HDR targets use the storefront's daylight horizon. Check at
+least 1,000 clear native pixels per frame against that linear color within
+0.001 per channel and check (1260, 20) within 0.01 in each reconstruction.
+The camera translates 18 cm with unchanged orientation. Each mode saves
+native, baseline, masked and corrected PNGs at ticks 72, 80 and 88 in a
+fresh directory. Omit the environment variable to measure without saving.
+The images use the fixed study's filmic display transform.
+
+Two separate renderers reconstruct 640 × 360 to 1280 × 720 with the
+same eight jitter phases. The baseline runs ordinary temporal MetalFX.
+The second scaler exposes both the depth-masked output and the result
+after local correction. Both runs must have byte-identical input color,
+depth and motion. The first frame
+and cut must have zero vectors over 0.05 input pixels. After the walk,
+replay 72 and 73 with a new cut epoch. Both frames must reproduce the
+original temporal outputs and motion exactly.
+
+A third renderer first draws the empty shop for a native depth control,
+then draws unjittered native color and depth with the actor. Classify actor samples
+by comparing the full and empty native depths. For each visible background
+sample, project its position into the previous camera. Count it as revealed
+only if the prior actor was closer by more than 0.0002 in projected depth
+and removing the actor cleared that obstruction within the same tolerance.
+This nearest-pixel test ignores clear sky and samples outside the prior view.
+Each of 16 transitions needs over 5,000 actor samples, at least 20 revealed
+samples and over 20 actor motion samples differing from camera-only
+projection by more than 0.25 input pixels. Predict camera motion from
+the actual input depth and exclude samples that disagree with the
+nearest native actor depth by more than 0.0002.
+
+Read the JSON verdicts separately. A successful run can report a rejected
+candidate. The comparison uses mean absolute RGB error after mapping each
+nonnegative linear channel x to x/(1+x), clamping negatives to zero.
+Aggregate by pixel across the 16 transitions for the whole image, actor
+and revealed background. Reject an increase over baseline above 0.002 in
+any region. Correction must also match or improve the masked result on
+revealed background. An inactive comparison is inconclusive.
+
+The three renderer budgets are 32 MiB each. Scaler texture limits are
+9 and 17 MiB. Color and depth targets use 13,824,000 logical bytes and
+one staging buffer uses 18,432,000 bytes. The check retains only the
+previous depth pair and bounded current readbacks, plus two sets of
+digests. Serial GPU command times include unequal diagnostic copies.
+They exclude CPU analysis and do not measure presentation or comparative
+renderer speed. This exercise cannot establish production character
+quality, general ghosting control or qualification on another device.
+
+### Posed shadow comparison
+
+Add `--skin-shadow` to the storefront walk. Use fresh directories.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/linear" "$work/volume"
+demo=.build/release/aegis-demo
+AEGIS_WEATHER_EVIDENCE_DIR="$work/linear" "$demo" --rig-clip-check --locomotion --course level --study --storefront --snapshot-skin --skin-shadow
+AEGIS_WEATHER_EVIDENCE_DIR="$work/volume" "$demo" --rig-clip-check --locomotion --course level --study --storefront --snapshot-skin --skin-shadow --volume
+```
+
+All three renderers use the [posed directional map](../adr/0269-snapshot-skin-shadow.md).
+A fourth renderer with the same 32 MiB limit supplies the direct unshadowed
+control. Compare each `walk-*-native.png` with its `walk-*-unshadowed.png`.
+The test uses the linear HDR values before tone mapping. All 17 native
+depth images must match the corresponding controls exactly, as must the
+character colors at samples closer than the empty scene. Count other
+pixels where any channel falls by more than 0.01. Reject brightening
+over 0.001 in any channel.
+
+Use the independent CPU skin calculation from the rig replay. Project each
+triangle along the view sun onto the authored y=0 pavement and then through
+the unjittered camera. Test pixel centers within the projected triangles,
+excluding the visible character. Limit the sum of triangle bounding boxes
+to four image areas per frame. Require at least 500 darkened pixels and
+at least 0.90 intersection over union with the projected mask each frame.
+Intersect camera rays with the pavement. At least ten darkened samples
+must fall within 20 cm of the posed stance ankle in three dimensions.
+
+The `shadow` report gives per-frame counts and overlap. Its `shadowError`
+compares the three reconstructions at currently darkened pixels across
+all 17 ticks. Read the separate `newlyLit` comparison below for surfaces
+the shadow has moved away from. For matched
+command times compare `nativeGPUms` with `shadow.unshadowedGPUms` after
+dropping the latter's first entry. Both then cover ticks 73 through 88.
+The captures use one flat receiver and a diagnostic figure. They leave
+photorealism, unrestricted shadow coverage and display performance open.
+
+#### Newly lit pavement
+
+The same `--skin-shadow` run compares two ordinary MetalFX histories.
+The additional unshadowed renderer uses a separate 32 MiB budget and a
+9 MiB scaler texture limit. Sharing the direct control renderer would
+break pose history. Require identical input motion and depth between
+these two histories, identical jitter phases and exact cut replay.
+Compare `walk-*-baseline.png` with `walk-*-unshadowed-baseline.png`.
+
+At each previous native pixel, subtract the shadowed RGB from the
+unshadowed RGB after mapping nonnegative x to x/(1+x). Retain the mean
+channel loss when it reaches 0.02. Refuse more than 32,768 samples.
+Project each retained point into the next camera and use the nearest
+pixel. Require depth agreement within 0.0002, visible background and
+exact equality between the two current native colors. Both native samples
+must unproject inside the pavement bounds and within 2 mm of y=0. Count observations
+per previous pixel. Two samples can round to the same destination.
+
+`shadow.newlyLit.signal` sums the prior native losses on this subset.
+`residual` sums the positive part of the mean mapped channel loss between
+the two current ordinary temporal outputs there. Require 16 transitions
+with at least ten observations each and at least 500 in total. Report
+`inconclusive` for insufficient support. Otherwise reject a residual
+above 20% of the signal. Zero and half-strength controls check the
+decision. A rejection remains visible even if the separate masked and
+corrected reconstruction verdicts pass. Jitter, spatial filtering near
+edges and history reuse can all affect this ratio. It cannot attribute
+an error to a specific internal MetalFX operation.
+
+For a control, reset one additional ordinary scaler (9 MiB texture
+limit) before every draw, alternating the two direct renderers. Use
+the same jitter and require identical depth and HDR input bytes to
+each corresponding history. Verify the scaler reset, exactly zero
+motion vectors and byte-identical output at startup and the
+cut. Compare `walk-*-reset.png` with `walk-*-unshadowed-reset.png`.
+The same observations, signal and threshold yield `resetResidual`,
+`resetRatio` and `resetVerdict`. This tests whether the error can
+occur without prior frames. Reset also clears motion and can change
+the reconstruction filter. Do not subtract the control from the
+ordinary result or use it to override a rejection.
 
 ### One nearby observer
 

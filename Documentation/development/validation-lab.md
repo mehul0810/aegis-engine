@@ -224,13 +224,15 @@ shows its precise workload, scope, exclusions, review time, frozen budget
 digest and runtime or offline capture digests. Without a requested pair the
 status is `recorded`. With both commits supplied it is `match` or
 `different-pins`. Level 4 retains the receipt and adds
-`releaseSHA256`, `packageSHA256` and either `hardwareByTier` for runtime
+`dossierVersion`, `releaseSHA256`, `packageSHA256` and either `hardwareByTier` for runtime
 or `offlineHostSHA256` for offline tools. Lower levels without
 receipts report `absent`. Status 2 signals a rejected request or registry.
 Without a release scope, status 0 means the inventory was read successfully.
 
 For a combined candidate, repeat `--release-scope ID` with both pins supplied.
 Status 1 identifies gaps in the requested set. The gap
+`unbound-runtime-receipts` requires [new runtime evidence](../adr/0266-bound-runtime-evidence.md)
+collected against the frozen package and profile. The gap
 `missing-offline-release-dossier` requires the [offline contract](../adr/0217-release-evidence.md#offline-tools).
 For `mixed-release-workloads`, assess the tool and runtime separately.
 For `different-offline-hosts`, collect matching physical host evidence

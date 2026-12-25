@@ -42,8 +42,8 @@ SwiftPM dependencies are pinned in `Package.resolved`. Verify the source and lic
 The current workflow uses only `actions/checkout` at `11d5960a326750d5838078e36cf38b85af677262` (v4), disables persisted checkout credentials, and grants only `contents: read`. The standard-library checker recognizes only the repository's canonical workflow subset. It rejects lines or structures outside that subset rather than interpreting general YAML:
 
 - Two-space block mappings and step sequences with unquoted keys, no duplicate keys, and LF line endings. Whole-line comments are supported; the checkout pin may carry an inline version comment.
-- Top-level `name`, `on`, `permissions`, and `jobs`. Only bare `push` and `pull_request` events are supported. Permissions must explicitly declare read/none scopes, with top-level `contents: read`; an optional read-only job mapping is supported.
-- Each job supports `name`, `runs-on` (versioned hosted macOS), `timeout-minutes`, `permissions`, and `steps`. Steps may contain a name and either a shell command or the inventoried, SHA-pinned checkout with exactly `with.persist-credentials: false`. Shell commands are opaque simple scalars or indented literal/folded blocks.
+- Top-level `name`, `on`, `permissions`, and `jobs`. The only allowed trigger is the bare `pull_request` event. Permissions must explicitly declare read/none scopes, with top-level `contents: read`. An optional read-only job mapping is supported.
+- Each job supports `name`, `runs-on` (only `ubuntu-24.04`), `timeout-minutes`, `permissions`, and `steps`. Steps may contain a name and either a shell command or the inventoried, SHA-pinned checkout with exactly `with.persist-credentials: false`. Shell commands are opaque simple scalars or indented literal/folded blocks.
 - Flow collections, YAML tags, aliases and anchors, other actions and reusable workflows, and fields outside the recognized schema require a deliberate policy change. This check does not review shell behavior, validate general GitHub syntax, enforce branch protection, or guard against a PR changing the checker itself; changes to the checker and workflow still require review.
 
 `Scripts/test-security-policy.py` verifies the checked-in workflow and deterministic format and policy fixtures. Module boundaries and inventory pins are checked separately by `Scripts/check-security-policy.py`.
@@ -56,10 +56,18 @@ The current workflow uses only `actions/checkout` at `11d5960a326750d5838078e36c
 
 | Gate | Status | Evidence |
 | --- | --- | --- |
-| Bounded versioned parser corpus | Required in CI | Scripts/run-parser-corpus.py; reports the versioned scene and asset suites, aggregate pass/fail totals, and skipped formats within a fixed 300-second budget. |
-| Swift tests, malformed-input and budget regressions | Required in CI | `swift test`; includes bounded JSON/binary fixtures and physics input checks. |
-| AddressSanitizer for Core, asset, and physics test targets | Required in CI on `macos-26` | Separate `swift test --sanitize=address --jobs 2 --filter 'AegisCoreTests|AegisPhysicsTests'` job; this covers `Tests/Security` and the C++ physics bridge. The hosted paravirtual Metal renderer tests stay in normal CI and are not counted as sanitizer coverage. If the runner/toolchain cannot provide AddressSanitizer, the selected sanitizer job fails with the toolchain diagnostic; it is not skipped. |
-| Release build, Metal source compilation, offscreen reference checks, and clean-room consumer | Required in CI | Listed in `.github/workflows/verify.yml`. Offscreen results are not physical-device or interactive-window proof. |
-| Native interactive sample and physical Apple Silicon performance qualification | Hardware/manual qualification | Needed for visible behavior and hardware performance claims; hosted CI success alone does not satisfy it. |
+| Repository, policy, manifest and portable regression checks | Required in GitHub Actions | [Portable suite](../../Scripts/verify-portable.sh) on Ubuntu 24.04. SwiftPM inspects manifests. |
+| Bounded versioned parser corpus | Required locally on macOS | `Scripts/run-parser-corpus.py` reports the versioned scene and asset suites, aggregate pass/fail totals and skipped formats within a shared 300-second budget. |
+| Swift tests, malformed-input and budget regressions | Required locally on macOS | The tests phase runs SwiftPM tests, isolated Jolt registration checks, packaging and PNG comparisons. |
+| AddressSanitizer for Core, asset and physics test targets | Required locally on macOS | The sanitizer phase selects `AegisCoreTests|AegisPhysicsTests`, covering `Tests/Security` and the C++ bridge. Missing toolchain support fails the phase. |
+| Release build, Metal source compilation, offscreen references and clean-room consumer | Required locally on macOS | The release phase checks a separate release build, pinned consumer and candidate archive. |
+| Native interactive sample and physical Apple Silicon performance qualification | Hardware/manual qualification | Required separately for visible behavior and performance claims. |
 
-AddressSanitizer adds CI time and is intended to catch memory errors exercised by the deterministic test suite. A full-suite sanitizer attempt on the hosted paravirtual Metal runner reported during an existing renderer test, so the issue #8 sanitizer gate is limited to the parser/security and physics targets. Renderer tests still run in the normal CI job; this does not establish renderer sanitizer coverage or classify that hosted report. This change does not add a fuzzer or claim exhaustive input coverage.
+Run the [native suite](../../Scripts/verify-macos.py) on a trusted, clean Mac
+checkout and record the phase results at the same revision. A green Ubuntu
+job alone leaves native verification outstanding. See the [test instructions](../../TESTING.md#native-checks-on-a-local-mac)
+and [runner decision](../adr/0265-local-native-verification.md).
+The earlier full-suite AddressSanitizer attempt on a hosted paravirtual
+Metal runner reported during a renderer test. Renderer tests remain in the
+ordinary Swift suite. The narrower sanitizer result cannot classify that
+report or establish renderer sanitizer coverage.

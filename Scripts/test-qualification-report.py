@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -144,6 +145,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([r["gaps"] for r in rows], [
             ["different-pins", "dependency-below-level-three"],
             ["missing-release-dossier"], ["absent", "missing-release-dossier"]])
+        with patch.dict(report["rows"][1], dossierVersion=1):
+            self.assertIn("unbound-runtime-receipts", check(report, ["b"])[0]["gaps"])
         for names in ([], ["unknown"], ["b", "b"]):
             with self.assertRaises(ValueError):
                 check(report, names)
@@ -469,11 +472,142 @@ class RuntimeAuditTests(unittest.TestCase):
         args.update(overrides)
         return bridge["audit_runtime"](self.entry, encode(self.draft), self.profile, self.sessions, **args)
 
+    def approve(self):
+        self.draft.pop("approvalSHA256", None)
+        self.draft["approvalSHA256"] = bridge["VALIDATOR"]["_canonical_sha256"](self.draft)
+
+    def bind(self):
+        tier = self.draft["tiers"][self.tier]
+        self.draft.update(schemaVersion=3, reviewSHA256=digest(b"synthetic release review"))
+        tier["profileSHA256"] = self.profile_hash
+        fields = dict(schemaVersion=3, packageSHA256=self.draft["packageSHA256"],
+                      qualificationSHA256=self.draft["qualificationSHA256"], tier=self.tier,
+                      hardwareSHA256=self.hardware, profileSHA256=self.profile_hash, limits=tier["limits"])
+        candidate = digest(encode(fields))
+        for control in tier["controls"].values():
+            control["candidateSHA256"] = candidate
+        for index, (receipt, trace) in enumerate(zip(tier["sessions"], self.traces), 1):
+            header = encode(dict(schemaVersion=1, candidateSHA256=candidate, session=index)) + b"\n"
+            body = trace.read_bytes()
+            path = self.root / f"bound-{index}.jsonl"
+            path.write_bytes(header + body)
+            self.sessions[index - 1] = (path, 1000)
+            stamps = b"".join(struct.pack(">d", t) for line in body.splitlines() for t in json.loads(line)["timestamps"])
+            receipt.update(captureSHA256=digest(header + body), frameTimesSHA256=digest(stamps),
+                           candidateSHA256=candidate)
+        self.approve()
+        return candidate
+
+    def test_bound_candidate_and_audit_cli(self):
+        candidate = self.bind()
+        script = [sys.executable, "-B", str(Path(__file__).with_name("qualification-report.py"))]
+        common = [self.entry["id"], "--tier", self.tier, "--engine", self.q["engineRevision"],
+                  "--consumer", self.q["consumer"]["revision"], "--package-sha256", self.package,
+                  "--hardware-sha256", self.hardware, "--profile", str(self.profile)]
+
+        def run(args, code):
+            result = subprocess.run(script + args, capture_output=True, text=True)
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+            self.assertNotIn(str(self.root), result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertFalse(report["promotion"])
+            return report
+
+        freeze = self.draft["tiers"][self.tier]["limits"]["frozenAtUTC"]
+        prepare = ["--runtime-candidate", *common, "--frozen-at", freeze]
+        self.assertEqual(run(prepare, 0)["candidateSHA256"], candidate)
+        run(prepare[:-1] + ["2026-02-30T00:00:00Z"], 2)
+        run(["3"*40 if a == self.q["engineRevision"] else a for a in prepare], 1)
+        path = self.root / "private-dossier.json"
+        path.write_bytes(encode(self.draft))
+        audit = ["--audit-runtime", *common, "--require-bound", "--dossier", str(path),
+                 "--reviewed-sha256", digest(encode(self.draft)), "--profile-sha256", self.profile_hash]
+        for trace, rss in self.sessions:
+            audit.extend(["--session", str(trace), str(rss)])
+        result = run(audit, 0)
+        self.assertEqual(result["candidateSHA256"], candidate)
+        self.assertEqual(result["dossierVersion"], 3)
+        self.assertIn("hardware-identity", result["unverified"])
+        self.assertIn("control-artifacts", result["unverified"])
+        self.assertEqual(len(result["sessions"]), 3)
+        run(audit[:-2] + [str(self.traces[2]), "1000"], 2)
+        self.assertEqual(run(audit, 0)["status"], "consistent")
+
+    def test_stale_runtime_receipts_rejected_even_after_renewing_approval(self):
+        self.bind()
+        tier = self.draft["tiers"][self.tier]
+        session = tier["sessions"][0]
+        control = tier["controls"]["restartReplay"]
+        for obj, key, value in [
+                (self.draft, "packageSHA256", "e"*64), (tier, "profileSHA256", "e"*64),
+                (tier["limits"], "frozenAtUTC", session["startUTC"]),
+                (tier["limits"], "growthBytes", 12), (tier["limits"], "peakResidentBytes", 2000.0),
+                (session, "candidateSHA256", "a"*64), (control, "candidateSHA256", "a"*64),
+                (session, "frameTimesSHA256", session["captureSHA256"]),
+                (control, "sha256", self.package), (control, "sha256", self.profile_hash),
+                (control, "sha256", tier["controls"]["apiCompatibility"]["sha256"]),
+                (control, "sha256", self.q["evidence"][0]["sha256"]),
+                (self.draft, "reviewSHA256", control["sha256"]),
+                (self.draft, "reviewSHA256", session["captureSHA256"]),
+                (self.draft, "schemaVersion", 1), (self.draft, "schemaVersion", 2),
+                (tier, "profileSHA256", []), (tier, "unsupported", "value")]:
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                self.approve()
+                with self.assertRaisesRegex(bridge["AuditMismatch"], "dossier-contract"):
+                    self.audit(package=self.draft["packageSHA256"])
+        self.approve()
+        for obj, key in [(self.draft, "reviewer"), (control, "sha256"), (session, "captureSHA256")]:
+            with patch.dict(obj, {key: "d"*64}), self.assertRaisesRegex(bridge["AuditMismatch"], "dossier-contract"):
+                self.audit()
+        self.assertEqual(self.audit()["status"], "consistent")
+
+    def test_trace_relabelling_does_not_establish_a_new_session(self):
+        self.bind()
+        tier = self.draft["tiers"][self.tier]
+        first, second = tier["sessions"][:2]
+        path = self.sessions[1][0]
+        header = path.read_bytes().split(b"\n", 1)[0] + b"\n"
+        copied = self.traces[0].read_bytes().replace(b'": ', b'":').replace(b'"gpuBytes":900', b'"gpuBytes":901')
+        path.write_bytes(header + copied)
+        second["captureSHA256"] = digest(path.read_bytes())
+        self.approve()
+        with self.assertRaisesRegex(bridge["AuditMismatch"], "frame-times"):
+            self.audit()
+        second["frameTimesSHA256"] = first["frameTimesSHA256"]
+        self.approve()
+        with self.assertRaisesRegex(bridge["AuditMismatch"], "dossier-contract"):
+            self.audit()
+
+    def test_canonical_candidate_must_be_reproducible_from_raw_profile(self):
+        self.draft["tiers"][self.tier]["limits"]["p99FrameMS"] = 600.0
+        self.bind()
+        with self.assertRaisesRegex(bridge["AuditMismatch"], "frozen-candidate"):
+            self.audit()
+
+    def test_profile_and_original_trace_must_match_even_with_new_summary_receipts(self):
+        self.bind()
+        changed = self.root / "different-profile"
+        changed.write_bytes(encode(dict(json.loads(self.profile.read_bytes()), minimumFPS=1.25)))
+        with patch.object(self, "profile", changed), self.assertRaisesRegex(bridge["AuditMismatch"], "bound-profile"):
+            self.audit(profile_digest=digest(changed.read_bytes()))
+        original = self.sessions[0][0].read_bytes()
+        self.draft["packageSHA256"] = "e"*64
+        self.bind()
+        self.sessions[0][0].write_bytes(original)
+        self.draft["tiers"][self.tier]["sessions"][0]["captureSHA256"] = digest(original)
+        self.approve()
+        with self.assertRaisesRegex(ValueError, "invalid or incomplete session"):
+            self.audit(package="e"*64)
+
     def test_three_real_synthetic_traces_and_cli(self):
         result = self.audit()
         self.assertEqual(result["status"], "consistent")
         self.assertFalse(result["promotion"])
         self.assertIn("package-identity", result["unverified"])
+        self.assertIn("candidate-binding", result["unverified"])
+        self.assertIsNone(result["candidateSHA256"])
+        with self.assertRaisesRegex(bridge["AuditMismatch"], "unbound-runtime-receipts"):
+            self.audit(require_bound=True)
         self.assertEqual(len(result["sessions"]), 3)
         dossier_path = self.root / "private-dossier.json"
         dossier_path.write_bytes(encode(self.draft))

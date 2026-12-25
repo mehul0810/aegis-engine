@@ -150,7 +150,7 @@ class WorkflowPolicy:
             self.rejection(f"{key} must use a simple, single-line plain scalar")
 
     def events(self, key: str, value: str) -> None:
-        if key not in {"push", "pull_request"}:
+        if key != "pull_request":
             self.rejection(f"unsupported workflow event {key}")
         self.block_header(key, value)
 
@@ -248,8 +248,8 @@ class WorkflowPolicy:
             if prop_key == "name":
                 self.scalar(prop_key, prop_value)
             elif prop_key == "runs-on":
-                if re.fullmatch(r"macos-[0-9]+", prop_value) is None:
-                    self.rejection("runs-on must identify a versioned hosted macOS runner")
+                if prop_value != "ubuntu-24.04":
+                    self.rejection("runs-on must be ubuntu-24.04 for portable checks")
             elif prop_key == "timeout-minutes":
                 if re.fullmatch(r"[1-9][0-9]{0,2}", prop_value) is None:
                     self.rejection("timeout-minutes must be a positive decimal")

@@ -339,7 +339,8 @@ class DemoArgumentsTest(unittest.TestCase):
             check("--restore-return", 1)  # Never promote an unpublished staging file.
 
     def replay_process(self, code, *args):
-        result = subprocess.run([DEMO, *args], capture_output=True, text=True, timeout=20)
+        result = subprocess.run([DEMO, *args], capture_output=True, text=True,
+                                timeout=55 if "--profile" in args or "--soak-short" in args else 20)
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
         report = json.loads(result.stdout)
         self.assertEqual(report["schemaVersion"], 1)
@@ -371,8 +372,70 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(changed["frame"], 2)
             self.replay_process(1, *check, "--change-image")
             self.replay_process(1, *check, "--offscreen")
+            for args in ((*record, "--preview"), (*check, "--offscreen"), (*check, "--change-state")):
+                failure = self.replay_process(1, *args, "--pilot", "a" * 64, folder)
+                self.assertEqual(failure["reason"], "arguments")
+            failure = self.replay_process(1, *check, "--preview", "--pilot", "a" * 64, folder)
+            self.assertEqual(failure["reason"], "invalidRecordingOrIO")  # Headless has no pixel reference.
+            self.assertEqual(list(Path(folder).iterdir()), [path])
             for bad in (original[:-1], b"x" + original[1:], bytes(2 * 1024 * 1024 + 1)):
                 path.write_bytes(bad)
+                self.replay_process(1, *check)
+            path.write_bytes(original)
+            self.assertEqual(self.replay_process(0, *check), match)
+
+    def test_gameplay_replay_all_subsystems_and_transient_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "session"
+            other = Path(folder) / "repeat"
+            check = ("--replay-check", path, "--gameplay")
+            for destination in (path, other):
+                self.replay_process(0, "--replay-record", destination, "--gameplay")
+            original = path.read_bytes()
+            self.assertEqual(original, other.read_bytes())
+            self.assertLessEqual(len(original), 2 << 20)
+            data = json.loads(original[8:-32])
+            self.assertEqual([f["lastTick"] for f in data["frames"]], [1, *range(3, 61)])
+            names = ["ai", "movement", "objective", "physics", "streaming"]
+            points = data["checkpoints"]
+            self.assertEqual([(p["tick"], p["subsystem"]) for p in points],
+                             [(t, name) for t in range(1, 61) for name in names])
+            for name in names:
+                values = [p["value"] for p in points if p["subsystem"] == name]
+                self.assertGreater(len(set(values)), 1)
+                if name in ("objective", "streaming"):
+                    self.assertEqual((values[0], values[-1]), (0, 1))
+            match = self.replay_process(0, *check)
+            self.assertEqual(match["comparison"]["actualCount"], 300)
+            self.assertEqual(match["presentedFrames"], 0)
+            missed = self.replay_process(2, *check, "--change-state")["comparison"]
+            self.assertEqual(missed["first"], dict(tick=2, subsystem="ai", kind="stateChanged"))
+            self.assertEqual(missed["frame"], 2)
+            self.replay_process(1, "--replay-check", path)
+            for invalid in (("--profile",), ("--limit-capture",), ("--gameplay",), ("--preview",)):
+                self.assertEqual(self.replay_process(1, *check, *invalid)["reason"], "arguments")
+            self.replay_process(1, "--replay-record", other, "--gameplay", "--change-state")
+
+            # Preserve the canonical Swift encoding of elapsed times and the checksum.
+            def rewrite(rows):
+                payload = json.dumps(rows, separators=(",", ":"), sort_keys=True).encode()
+                begin = original.index(b'[')
+                end = original.index(b']', begin) + 1
+                body = original[:begin] + payload + original[end:-32]
+                path.write_bytes(body + sha256(body).digest())
+
+            rewrite(points)
+            self.assertEqual(path.read_bytes(), original)
+            for i, name in enumerate(names):
+                changed = deepcopy(points)
+                changed[5 + i]["value"] ^= 1  # Transient fault at the first catch-up tick.
+                changed[-1]["value"] ^= 1
+                rewrite(changed)
+                result = self.replay_process(2, *check)["comparison"]
+                self.assertEqual(result["first"], dict(tick=2, subsystem=name, kind="stateChanged"))
+                self.assertEqual(result["frame"], 2)
+            for bad in (points[1:], points[:1] + points, [points[1], points[0], *points[2:]]):
+                rewrite(bad)
                 self.replay_process(1, *check)
             path.write_bytes(original)
             self.assertEqual(self.replay_process(0, *check), match)
@@ -390,8 +453,113 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(changed["first"]["tick"], 4)
             self.assertTrue(changed["first"]["subsystem"].startswith("visual."))
             self.assertEqual(changed["frame"], 3)
+            # Reject before AppKit startup. A valid pilot requires an attended display.
+            pilot = ("--replay-check", path, "--preview", "--pilot")
+            self.assertEqual(self.replay_process(1, *pilot, "bad", folder)["reason"], "sessionTrace")
+            sentinel = Path(folder) / "trace.jsonl"
+            sentinel.write_bytes(b"prior trace")
+            self.assertEqual(self.replay_process(1, *pilot, "a" * 64, folder)["reason"], "sessionTrace")
+            self.assertEqual(sentinel.read_bytes(), b"prior trace")
+            self.assertEqual(set(Path(folder).iterdir()), {path, sentinel})
             self.assertEqual(self.replay_process(0, *check), match)
 
+
+    @unittest.skipUnless(WITH_METAL, "requires Metal readback")
+    def test_gameplay_visual_divergence_and_capture_cost(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "game"
+            record = ("--replay-record", path, "--gameplay", "--offscreen")
+            check = ("--replay-check", path, "--gameplay", "--offscreen")
+            self.assertEqual(self.replay_process(1, *record, "--limit-capture")["reason"], "capture")
+            self.assertFalse(path.exists())
+            self.replay_process(0, *record)
+            original = path.read_bytes()
+            match = self.replay_process(0, *check)
+            self.assertEqual(match["state"]["actualCount"], 300)
+            self.assertEqual(match["image"]["actualCount"], 59 * 4)
+            self.assertEqual(match["comparison"]["actualCount"], 536)
+            self.assertEqual(match["presentedFrames"], 0)
+            self.assertNotIn("profile", match)
+            visuals = self.replay_process(0, *check, "--verify-visuals")
+            pixels = visuals.pop("changedPixels")
+            self.assertEqual(set(pixels), {"movement", "physics", "ai", "streaming", "objective"})
+            self.assertTrue(all(100 < count <= 640 * 360 // 2 for count in pixels.values()))
+            self.assertEqual(visuals, match)
+            missed = self.replay_process(2, *check, "--change-state")
+            self.assertNotIn("differences", match)
+            evidence = missed["differences"]
+            self.assertEqual(evidence["firstTick"], 2)
+            self.assertEqual(evidence["simultaneous"], ["ai", "movement", "physics"])
+            streams = {item["subsystem"]: item for item in evidence["changes"]}
+            self.assertEqual(streams["streaming"]["possibleContributors"], ["movement"])
+            self.assertEqual(streams["objective"]["possibleContributors"], ["ai", "streaming"])
+            self.assertEqual(streams["image"]["firstTick"], 3)
+            self.assertEqual(streams["image"]["firstFrame"], 2)
+            self.assertEqual(streams["image"]["possibleContributors"], ["ai", "movement", "physics"])
+            self.assertGreater(evidence["sharedFrames"], 0)
+            self.assertEqual(missed["state"]["first"]["tick"], 2)
+            self.assertEqual(missed["image"]["first"]["tick"], 3)
+            self.assertEqual((missed["state"]["frame"], missed["image"]["frame"]), (2, 2))
+            camera = self.replay_process(2, *check, "--change-image")
+            self.assertEqual(camera["state"]["status"], "matched")
+            self.assertEqual(camera["differences"]["imageOnlyFrames"], 1)
+            self.assertEqual(camera["differences"]["changes"], [dict(subsystem="image", firstTick=4,
+                firstFrame=3, lastTick=4, changedTicks=1, possibleContributors=[])])
+            self.assertEqual((camera["image"]["first"]["tick"], camera["image"]["frame"]), (4, 3))
+
+            # An intermediate checkpoint can diverge without altering the rendered end of the frame.
+            point = json.loads(original[8:-32])["checkpoints"]
+            transient = next(p for p in point if p["tick"] == 2 and p["subsystem"] == "movement")
+            def encode(row):
+                return json.dumps(row, separators=(",", ":"), sort_keys=True).encode()
+            modified = original[:-32].replace(encode(transient), encode(dict(transient, value=0)), 1)
+            self.assertNotEqual(modified, original[:-32])
+            path.write_bytes(modified + sha256(modified).digest())
+            fault = self.replay_process(2, *check, "--profile")
+            self.assertEqual(fault["state"]["first"]["tick"], 2)
+            self.assertEqual(fault["image"]["status"], "matched")
+            self.assertNotIn("profile", fault)
+            failed = self.replay_process(2, *check, "--soak-short")
+            self.assertNotIn("soak", failed)
+            self.assertEqual(failed, fault)
+            self.assertEqual(fault["differences"]["stateOnlyFrames"], 1)
+            self.assertEqual(fault["differences"]["sharedFrames"], 0)
+            separate = self.replay_process(2, *check, "--change-image")["differences"]
+            self.assertEqual(separate["changes"][-1]["subsystem"], "image")
+            self.assertEqual(separate["changes"][-1]["possibleContributors"], [])
+            # Multiple lanes at frame one are one image. A later motion mismatch
+            # cannot explain that earlier image, even in the same recording.
+            for word in [row for row in point if row["tick"] == 1 and row["subsystem"].startswith("visual.")]:
+                modified = modified.replace(encode(word), encode(dict(word, value=word["value"] ^ 1)), 1)
+            path.write_bytes(modified + sha256(modified).digest())
+            early = self.replay_process(2, *check)["differences"]
+            self.assertEqual(early["simultaneous"], ["image"])
+            self.assertEqual(early["changes"][0]["possibleContributors"], [])
+            self.assertEqual(early["changes"][0]["changedTicks"], 1)
+            self.assertEqual((early["imageOnlyFrames"], early["stateOnlyFrames"], early["sharedFrames"]), (1, 1, 0))
+            path.write_bytes(original)
+            repeated = self.replay_process(0, *check, "--soak-short")
+            soak = repeated.pop("soak")
+            self.assertEqual(repeated, match)
+            self.assertEqual([soak[k] for k in ("matchedCycles", "matchedFrames", "drainedSessions",
+                                                "refusalAfterCycle")], [6, 354, 8, 3])
+            for key, limit in (("resident", 32), ("metal", 4)):
+                self.assertTrue(0 <= soak[key+"PeakBytes"] - soak[key+"BaselineBytes"] <= limit << 20)
+            report = self.replay_process(0, *check, "--profile")
+            self.assertEqual(report["presentedFrames"], 0)
+            profile = report.pop("profile")
+            self.assertEqual(report, match)
+            self.assertTrue(640 * 360 * 4 <= profile["sharedReadbackBytes"] <= 1 << 20)
+            for name, count in (("off", 0), ("on", 236)):
+                arm = profile[name]
+                self.assertEqual((arm["frames"], arm["images"], arm["droppedImages"]), (236, count, 0))
+                self.assertLessEqual(arm["metalGrowthBytes"], 1 << 20)
+                for key in ("sampledFootprintBytes", "sampledMetalBytes", "processCPUPerFrameMS",
+                            "wallPerFrameMS", "submitP95MS", "gpuP95MS"):
+                    self.assertGreater(arm[key], 0)
+                    self.assertTrue(math.isfinite(arm[key]))
+            self.assertEqual(self.replay_process(0, *check), match)
+            self.assertEqual(path.read_bytes(), original)
 
     def test_replay_resource_join_rejects_missed_crossed_and_late_readings(self):
         frames = [dict(frameId=i + 1, routeFrameId=f"route-{3601 + i}", elapsedSeconds=60 + offset,
@@ -1499,6 +1667,25 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotEqual(portrait, capture(20, "--portrait"))
         self.assertEqual(portrait, capture(0, "--portrait"))
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_study_portrait_replays_after_light_and_expression_changes(self):
+        def portrait(light, tick, yaw):
+            command = [DEMO, "--rig-clip-check", "--locomotion", "--course", "level", "--lighting", light,
+                       "--photo", str(tick), str(yaw), "0", "0.85", "--curb", "--study", "--portrait",
+                       "--performance", "--phonemes", "--volume", "--diffusion"]
+            run = subprocess.run(command, capture_output=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout[:8], bytes.fromhex("89504e470d0a1a0a"))
+            self.assertEqual(struct.unpack(">II", run.stdout[16:24]), (640, 360))
+            return sha256(run.stdout).digest()
+
+        neutral = portrait("overcast", 80, 0)
+        self.assertNotEqual(neutral, portrait("overcast", 84, 0))
+        self.assertNotEqual(portrait("overcast", 334, 35), portrait("overcast", 334, -35))
+        reach = {portrait(light, 370, 0) for light in ("overcast", "interior", "rain")}
+        self.assertEqual(len(reach), 3)
+        self.assertEqual(neutral, portrait("overcast", 80, 0))
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -1998,6 +2185,8 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(report["residentSkinBytes"], 2 * report["logicalSkinBytes"])
             self.assertEqual(report["peakSkinBytes"], report["residentSkinBytes"] + 88 * report["vertices"])
         self.assertEqual(detail["materialCount"], 13)
+        self.assertEqual(detail["vertices"], 2637)
+        self.assertLessEqual(detail["tableBytes"], 1 << 20)
         self.assertLessEqual(detail["indices"], 12288)
         self.assertLessEqual(detail["submeshCount"], 64)
         self.assertNotEqual(detail["surfaces"], base["surfaces"])
@@ -2019,7 +2208,8 @@ class DemoArgumentsTest(unittest.TestCase):
                 slow = play(*light, "--diffusion", "--slow")
                 self.assertEqual(reference["diffusionBytes"], 0)
                 self.assertEqual(spread["diffusionBytes"], 129 * 16)
-                for key in ("poseSHA256", "expressionSHA256", "rootSHA256", "bodySHA256", "visibleIrisPixels"):
+                for key in ("poseSHA256", "expressionSHA256", "rootSHA256", "bodySHA256", "visibleIrisPixels",
+                            "turnedIrisPixels"):
                     self.assertEqual(reference[key], spread[key])
                     self.assertEqual(spread[key], slow[key])
                 self.assertNotEqual(reference["surfaces"], spread["surfaces"])
@@ -2046,6 +2236,12 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(layered["blinks"], 2)
         self.assertGreaterEqual(layered["visibleIrisPixels"][0], 20)
         self.assertEqual(layered["visibleIrisPixels"][1:], [0, 0])
+        self.assertEqual(plain["turnedIrisPixels"], [])
+        self.assertEqual(layered["turnedIrisPixels"], slow["turnedIrisPixels"])
+        self.assertEqual([view["yawDegrees"] for view in layered["turnedIrisPixels"]], [-35, 45])
+        for view in layered["turnedIrisPixels"]:
+            self.assertGreaterEqual(view["pixels"][0], 20)
+            self.assertEqual(view["pixels"][1:], [0, 0])
         self.assertLessEqual(layered["facialStep"], 0.006)
         self.assertLessEqual(layered["paletteBytes"], 1536)
         tall = play("--long-legs")
@@ -2055,6 +2251,7 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(talk["poseSHA256"], half["poseSHA256"])
         self.assertEqual(talk["jawPeakTick"], layered["jawPeakTick"])
         self.assertEqual(talk["visibleIrisPixels"][1:], [0, 0])
+        self.assertEqual(talk["turnedIrisPixels"], half["turnedIrisPixels"])
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_secondary_cadence_preserves_assisted_contacts(self):
@@ -2130,6 +2327,152 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLess(sum(c["meanRGB"]), sum(a["meanRGB"]))
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_snapshot_skin_on_fixed_study(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
+                   "--study", "--fixed", "--snapshot-skin"]
+        for flags in ([], ["--volume"]):
+            with tempfile.TemporaryDirectory() as directory:
+                env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=directory)
+                run = subprocess.run(command + flags, text=True, capture_output=True, timeout=60, env=env)
+                self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+                result = json.loads(run.stdout)
+                expected = {f"rig-{tick}.png": (640, 360) for tick in (72, 96)}
+                if result["temporal"] != "unsupported":
+                    expected.update({f"rig-{tick}-{kind}.png": (1280, 720) for tick in (72, 96)
+                                     for kind in ("native", "resolved")})
+                self.assertEqual(set(expected), set(os.listdir(directory)))
+                for name, size in expected.items():
+                    data = (Path(directory) / name).read_bytes()
+                    self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual(struct.unpack(">II", data[16:24]), size)
+            self.assertEqual((result["vertices"], result["joints"]), (2637, 16))
+            self.assertTrue(0 < result["rendererBytes"] <= 16 << 20)
+            self.assertGreaterEqual(result["changedPixels"], 100)
+            if result["temporal"] == "unsupported":
+                self.assertNotIn("nativeParity", result)
+                self.assertNotIn("movingCoverageErrors", result)
+                self.assertEqual(result["faceComparisons"], [])
+                self.assertEqual(result["movingPixels"], [])
+                continue
+            self.assertEqual(result["temporal"], "passed")
+            self.assertIs(result["nativeParity"], True)
+            self.assertEqual(result["movingCoverageErrors"], 0)
+            faces = result["faceComparisons"]
+            self.assertEqual([face["tick"] for face in faces], [72, 96])
+            for face in faces:
+                self.assertGreaterEqual(face["litPixels"], 200)
+                self.assertEqual(face["darkOutliers"], 0)
+            motion = result["movingPixels"]
+            self.assertEqual(len(motion), 7)
+            self.assertGreaterEqual(motion[1], 20)
+            self.assertEqual(motion, [0, motion[1], 0, 0, motion[1], 0, motion[1]])
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_snapshot_skin_tracks_storefront_reveals(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
+                   "--study", "--storefront", "--snapshot-skin"]
+        controls = {}
+        for flags in ([], ["--volume"], ["--skin-shadow"], ["--skin-shadow", "--volume"]):
+            shadow = "--skin-shadow" in flags
+            volume = "--volume" in flags
+            with tempfile.TemporaryDirectory() as directory:
+                env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=directory)
+                run = subprocess.run(command + flags, text=True, capture_output=True, timeout=120, env=env)
+                self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+                result = json.loads(run.stdout)
+                if result["temporal"] == "unsupported":
+                    self.assertEqual(result, {"temporal": "unsupported"})
+                    self.assertEqual(os.listdir(directory), [])
+                    self.skipTest("Reactive temporal comparison unavailable")
+                self.assertEqual(result["temporal"], "measured")
+                names = {f"walk-{tick}-{kind}.png" for tick in (72, 80, 88)
+                         for kind in ("native", "baseline", "masked", "corrected")}
+                if shadow:
+                    names.update(f"walk-{tick}-unshadowed{suffix}.png" for tick in (72, 80, 88)
+                                 for suffix in ("", "-baseline"))
+                    names.update(f"walk-{tick}-{prefix}reset.png" for tick in (72, 80, 88)
+                                 for prefix in ("", "unshadowed-"))
+                self.assertEqual(set(os.listdir(directory)), names)
+                for name in names:
+                    data = (Path(directory) / name).read_bytes()
+                    self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual(struct.unpack(">II", data[16:24]), (1280, 720))
+                self.assertEqual(len({(Path(directory) / f"walk-{i}-native.png").read_bytes()
+                                      for i in (72, 80, 88)}), 3)
+                native = [(Path(directory) / f"walk-{i}-native.png").read_bytes() for i in (72, 80, 88)]
+                temporal = [(Path(directory) / f"walk-{i}-baseline.png").read_bytes() for i in (72, 80, 88)]
+                if shadow:
+                    original = [(Path(directory) / f"walk-{i}-unshadowed.png").read_bytes() for i in (72, 80, 88)]
+                    self.assertEqual(original, controls[volume][0])
+                    self.assertTrue(all(a != b for a, b in zip(original, native)))
+                    self.assertEqual(result["rendererBytes"] - controls[volume][1], 1 << 20)
+                    report = result["shadow"]
+                    plain = [(Path(directory) / f"walk-{i}-unshadowed-baseline.png").read_bytes() for i in (72, 80, 88)]
+                    self.assertEqual(plain, controls[volume][2])
+                    self.assertTrue(all(a != b for a, b in zip(plain, temporal)))
+                    for prefix, history in (("", temporal), ("unshadowed-", plain)):
+                        frames = [(Path(directory) / f"walk-{i}-{prefix}reset.png").read_bytes()
+                                  for i in (72, 80, 88)]
+                        self.assertEqual(frames[0], history[0])
+                        self.assertTrue(all(a != b for a, b in zip(frames[1:], history[1:])))
+                    newly_lit = report["newlyLit"]
+                    self.assertEqual(len(newly_lit["counts"]), 16)
+                    self.assertTrue(all(0 <= n <= 32768 for n in newly_lit["counts"]))
+                    total = sum(newly_lit["counts"])
+                    self.assertTrue(0.01999 * total <= newly_lit["signal"] <= total)
+                    for residual, ratio, verdict in (("residual", "ratio", "verdict"),
+                                                      ("resetResidual", "resetRatio", "resetVerdict")):
+                        self.assertTrue(0 <= newly_lit[residual] <= total)
+                        if newly_lit["signal"] > 0:
+                            self.assertAlmostEqual(newly_lit[ratio], newly_lit[residual] / newly_lit["signal"])
+                        if min(newly_lit["counts"]) < 10 or total < 500:
+                            self.assertEqual(newly_lit[verdict], "inconclusive")
+                        else:
+                            self.assertEqual(newly_lit[verdict], "passed" if newly_lit[ratio] <= 0.20 else "rejected")
+                    for key in ("shadowPixels", "contactPixels", "intersectionOverUnion", "unshadowedGPUms"):
+                        self.assertEqual(len(report[key]), 17)
+                    self.assertGreaterEqual(min(report["shadowPixels"]), 500)
+                    self.assertGreaterEqual(min(report["contactPixels"]), 10)
+                    self.assertTrue(all(0.9 <= score <= 1 for score in report["intersectionOverUnion"]))
+                    self.assertTrue(all(math.isfinite(t) and t > 0 for t in report["unshadowedGPUms"]))
+                    self.assertEqual(report["shadowError"]["samples"], sum(report["shadowPixels"]))
+                    for kind in ("baseline", "masked", "corrected"):
+                        self.assertTrue(0 <= report["shadowError"][kind] <= 1)
+                else:
+                    self.assertNotIn("shadow", result)
+                    controls[volume] = native, result["rendererBytes"], temporal
+            self.assertTrue(0 < result["rendererBytes"] <= 32 << 20)
+            self.assertAlmostEqual(result["cameraMeters"], 0.18, delta=0.0001)
+            motion = result["movingPixels"]
+            self.assertEqual(len(motion), 19)
+            self.assertEqual(motion[:2], motion[-2:])
+            self.assertEqual(motion[0], 0)
+            self.assertTrue(all(20 <= n <= 640*360 for n in motion[1:17]))
+            for key in ("nativeGPUms", "baselineGPUms", "correctedGPUms"):
+                self.assertEqual(len(result[key]), 16)
+                self.assertTrue(all(math.isfinite(v) and v > 0 for v in result[key]))
+            stats = result["comparison"]
+            self.assertEqual(stats["image"]["samples"], 16 * 1280 * 720)
+            self.assertEqual(len(stats["actorMotionCounts"]), 16)
+            self.assertGreater(min(stats["actorMotionCounts"]), 20)
+            for key, counts, minimum in (("actor", "actorCounts", 5001), ("revealed", "revealCounts", 20)):
+                self.assertEqual(len(stats[counts]), 16)
+                self.assertGreaterEqual(min(stats[counts]), minimum)
+                self.assertEqual(stats[key]["samples"], sum(stats[counts]))
+            regions = [stats[key] for key in ("image", "actor", "revealed")]
+            for item in regions:
+                for kind in ("baseline", "masked", "corrected"):
+                    self.assertTrue(0 <= item[kind] <= 1)
+            for kind in ("masked", "corrected"):
+                if not stats["maskedChanges"] or not stats[kind + "Changes"]:
+                    self.assertEqual(result[kind], "inconclusive")
+                    continue
+                accepted = all(item[kind] <= item["baseline"] + 0.002 for item in regions)
+                if kind == "corrected":
+                    accepted &= stats["revealed"][kind] <= stats["revealed"]["masked"]
+                self.assertEqual(result[kind], "passed" if accepted else "rejected")
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_vertex_history_keeps_current_only_output(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--lighting",
                    "overcast", "--curb", "--study", "--performance", "--phonemes", "--secondary", "--volume"]
@@ -2169,6 +2512,7 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(near["poseSHA256"], slow["poseSHA256"])
         self.assertEqual([near["neighborPoses"],far["neighborPoses"]], [7,3])
         self.assertGreater(near["tableBytes"], far["tableBytes"])
+        self.assertLessEqual(near["tableBytes"], 8 << 20)
         for run in (near,far,slow):
             self.assertGreaterEqual(run["closest"], 0.56)
             self.assertLess(run["unresponsive"], 0.55)
@@ -2210,6 +2554,14 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--portrait"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--curb"],
                  ["--rig-clip-check", "--locomotion", "--history"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--snapshot-skin"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--storefront"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--fixed", "--snapshot-skin", "--skin-shadow"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--skin-shadow"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--storefront", "--fixed", "--snapshot-skin"],
+                 ["--rig-clip-check", "--locomotion", "--course", "ramp", "--study", "--storefront", "--snapshot-skin"],
+                 ["--rig-lab", "--locomotion", "--course", "level", "--study", "--storefront", "--snapshot-skin"],
+                 ["--rig-lab", "--locomotion", "--course", "level", "--study", "--fixed", "--snapshot-skin"],
                  ["--rig-clip-check", "--locomotion", "--weight-shift"],
                  ["--rig-clip-check", "--locomotion", "--course", "stairs", "--double-support"],
                  ["--rig-clip-check", "--locomotion", "--course", "stairs", "--weight-shift", "--weight-shift"],

@@ -31,7 +31,18 @@ private enum CleanRoomRunError: Error, CustomStringConvertible {
 enum CleanRoomGame {
     static func main() {
         do {
-            let report = try runRoute()
+            let layout = try routeLayout()
+            #if REPLAY_PREFLIGHT
+            if CommandLine.arguments.count > 1 {
+                do {
+                    exit(try DriveReplay.run(layout: layout))
+                } catch {
+                    FileHandle.standardError.write(Data("Invalid replay or route\n".utf8))
+                    exit(EXIT_FAILURE)
+                }
+            }
+            #endif
+            let report = try runRoute(layout: layout)
             let data = try JSONEncoder().encode(report)
             print(String(decoding: data, as: UTF8.self))
         } catch {
@@ -40,20 +51,23 @@ enum CleanRoomGame {
         }
     }
 
-    private static func runRoute() throws -> RunReport {
+    private static func routeLayout() throws -> StreetLayout {
         #if AUTHORED_GOAL
         let goalZ = try RouteGoal.load()
         #else
         let goalZ: Float = -20
         #endif
         // This fixture is authored as structured source in the consuming game package.
-        let layout = StreetLayout(
+        return StreetLayout(
             footprint: Bounds([-12, -26], [12, 12]),
             buildings: [Bounds([-10, -20], [-4, -11]), Bounds([4, -20], [10, -11])],
             playerStart: [0, 7],
             carStart: [0, 2],
             goal: [0, goalZ]
         )
+    }
+
+    private static func runRoute(layout: StreetLayout) throws -> RunReport {
         var simulation = StreetSimulation(layout: layout)
         var steps = 0
 

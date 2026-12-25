@@ -20,15 +20,10 @@ public final class HDRTemporalUpscalePass {
     private let pipeline: any MTLComputePipelineState
     private let output: any MTLTexture
     /// Read-only diagnostic access. Blit on the encoding command before reuse.
+    /// Object motion points offscreen when the prior surface was depth-clipped.
+    /// Treat that as missing history. Camera-only motion is computed separately.
     public let motion: any MTLTexture
     private let rigidPipeline: any MTLRenderPipelineState
-
-    // Only the snapshot renderer can supply extra streams. It validates
-    // common topology and owns all buffers for both sides of a segment.
-    struct VertexPair {
-        let target, previous, previousTarget: any MTLBuffer
-        let weights: SIMD2<Float>
-    }
 
     struct SnapshotHistory {
         // Discrete scene inputs that must not inherit the previous color
@@ -44,14 +39,15 @@ public final class HDRTemporalUpscalePass {
 
         struct Placement {
             let entity, mesh: SceneRenderIdentifier
-            let model: simd_float4x4
-            let weight: Float
+            let instance: SceneSnapshotInstanceUniform
         }
         let owner: SceneSnapshotRendererIdentity
         let frame: UInt64
+        let camera: SceneSnapshotCameraUniform
         let key: TemporalHistoryFrameKey
         let scene: SceneSignature
         let placements: [SceneRenderIdentifier: Placement]
+        let skinGeneration: SceneSnapshotSkin.Generation?
     }
     private var snapshotHistory: SnapshotHistory?
 
@@ -72,11 +68,11 @@ public final class HDRTemporalUpscalePass {
     }
 
     func encodeSnapshot(_ history: SnapshotHistory, source: any MTLTexture, depth: any MTLTexture,
-                        viewProjection: simd_float4x4, reset: Bool, jitter: SIMD2<Float>,
-                        draws: [RigidDraw], command: any MTLCommandBuffer) -> (any MTLTexture)? {
+                        reset: Bool, jitter: SIMD2<Float>, command: any MTLCommandBuffer,
+                        overlay: (any MTLTexture) -> Bool) -> (any MTLTexture)? {
         discontinuity = reset
-        guard let result = encode(source: source, depth: depth, viewProjection: viewProjection,
-                                  reset: reset, jitter: jitter, rigidDraws: draws, command: command)
+        guard let result = reconstruct(source: source, depth: depth, viewProjection: history.camera.viewProjection,
+            reset: reset, jitter: jitter, rigidDraws: [], reactiveMask: nil, command: command, overlay: overlay)
         else { return nil }
         snapshotHistory = history
         return result
@@ -86,7 +82,6 @@ public final class HDRTemporalUpscalePass {
     /// Match the depth producer's transforms and current vertex data. `previousVertices` may hold
     /// the matching prior deformed positions using the same count, stride, indexing and topology.
     public struct RigidDraw {
-        var pair: VertexPair?
         fileprivate let vertices: any MTLBuffer
         fileprivate let previousVertices: (any MTLBuffer)?
         fileprivate let vertexCount: Int
@@ -278,6 +273,14 @@ public final class HDRTemporalUpscalePass {
     package func encode(source: any MTLTexture, depth: any MTLTexture, viewProjection: simd_float4x4,
                         reset: Bool, jitter: SIMD2<Float>, rigidDraws: [RigidDraw] = [],
                         reactiveMask: (any MTLTexture)?, command: any MTLCommandBuffer) -> (any MTLTexture)? {
+        reconstruct(source: source, depth: depth, viewProjection: viewProjection, reset: reset, jitter: jitter,
+                    rigidDraws: rigidDraws, reactiveMask: reactiveMask, command: command) { _ in true }
+    }
+
+    private func reconstruct(source: any MTLTexture, depth: any MTLTexture, viewProjection: simd_float4x4,
+                             reset: Bool, jitter: SIMD2<Float>, rigidDraws: [RigidDraw],
+                             reactiveMask: (any MTLTexture)?, command: any MTLCommandBuffer,
+                             overlay: (any MTLTexture) -> Bool) -> (any MTLTexture)? {
         let clear = reset || discontinuity || snapshotHistory != nil || previous?.command.status != .completed
         invalidateHistory()
         func valid(_ t: any MTLTexture, _ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> Bool {
@@ -311,6 +314,9 @@ public final class HDRTemporalUpscalePass {
         encoder.dispatchThreadgroups(MTLSize(width: (inputWidth + 7) / 8, height: (inputHeight + 7) / 8, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
         encoder.endEncoding()
+        // The snapshot renderer owns the exact geometry and depth pipeline. Apply
+        // object motion over camera motion before either depth rejection or MetalFX.
+        if !clear, !overlay(motion) { return nil }
         if !clear, !rigidDraws.isEmpty, let previous {
             let desc = MTLRenderPassDescriptor()
             desc.colorAttachments[0].texture = motion
@@ -321,10 +327,6 @@ public final class HDRTemporalUpscalePass {
             draw.setRenderPipelineState(rigidPipeline)
             draw.setFragmentTexture(depth, index: 0)
             draw.setFragmentBytes(&shift, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-            // Snapshot streams share our depth producer. Preserve the historical
-            // tolerance only for caller-provided rigid geometry.
-            var tolerance: Float = rigidDraws.first?.pair == nil ? 4.77e-7 : Float.ulpOfOne / 2
-            draw.setFragmentBytes(&tolerance, length: MemoryLayout<Float>.stride, index: 1)
             var rasterShift = matrix_identity_float4x4
             rasterShift.columns.3.x = 2 * jitter.x / Float(inputWidth)
             rasterShift.columns.3.y = -2 * jitter.y / Float(inputHeight)
@@ -342,11 +344,7 @@ public final class HDRTemporalUpscalePass {
                 draw.setVertexBytes(&old, length: bytes, index: 4)
                 draw.setVertexBytes(&layout, length: 16, index: 5)
                 draw.setVertexBuffer(item.indices ?? item.vertices, offset: 0, index: 6)
-                var weights = item.pair?.weights ?? .zero
-                draw.setVertexBuffer(item.pair?.target ?? item.vertices, offset: 0, index: 7)
-                draw.setVertexBuffer(item.pair?.previous ?? item.previousVertices ?? item.vertices, offset: 0, index: 8)
-                draw.setVertexBuffer(item.pair?.previousTarget ?? item.vertices, offset: 0, index: 9)
-                draw.setVertexBytes(&weights, length: MemoryLayout<SIMD2<Float>>.stride, index: 10)
+                draw.setVertexBuffer(item.previousVertices ?? item.vertices, offset: 0, index: 8)
                 draw.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: item.count)
             }
             draw.endEncoding()
@@ -415,24 +413,23 @@ public final class HDRTemporalUpscalePass {
         constant float4x4& raster [[buffer(1)]], constant float4x4& prior [[buffer(2)]],
         constant float4x4& model [[buffer(3)]], constant float4x4& oldModel [[buffer(4)]],
         constant uint4& info [[buffer(5)]], device const ushort *indices [[buffer(6)]],
-        device const float4 *target [[buffer(7)]], device const float4 *oldPoints [[buffer(8)]],
-        device const float4 *oldTarget [[buffer(9)]], constant float2& weights [[buffer(10)]]) {
+        device const float4 *oldPoints [[buffer(8)]]) {
         uint id = info.w == 0 ? i : uint(indices[info.z+i]);
         if (id >= info.y) return { float4(NAN), float4(0) };
         uint offset = id*info.x;
         float3 p = points[offset].xyz;
         float3 old = oldPoints[offset].xyz;
-        if (weights.x > 0) p = mix(p,target[offset].xyz,weights.x);
-        if (weights.y > 0) old = mix(old,oldTarget[offset].xyz,weights.y);
         return { raster * (model*float4(p,1)), prior * (oldModel*float4(old,1)) };
     }
     fragment half2 rigidVelocity(RigidVertex v [[stage_in]], depth2d<float,access::read> depth [[texture(0)]],
-                                constant float2& jitter [[buffer(0)]], constant float& tolerance [[buffer(1)]]) {
+                                constant float2& jitter [[buffer(0)]]) {
         float z = depth.read(uint2(v.position.xy));
         // Allow small rounding differences between depth and velocity shaders.
-        if (!isfinite(z) || z >= 1.f || abs(v.position.z-z) > tolerance) discard_fragment();
-        if (!all(isfinite(v.oldClip)) || v.oldClip.w <= 1e-6f) return half2(0);
+        if (!isfinite(z) || z >= 1.f || abs(v.position.z-z) > 4.77e-7f) discard_fragment();
         float2 size = float2(depth.get_width(),depth.get_height());
+        // Match the indexed snapshot convention for missing object history.
+        if (!all(isfinite(v.oldClip)) || v.oldClip.w <= 1e-6f || v.oldClip.z < 0.f || v.oldClip.z >= v.oldClip.w)
+            return half2(v.position.x < size.x * 0.5f ? -size.x : size.x, 0.f);
         float2 oldPixel = (v.oldClip.xy/v.oldClip.w*float2(.5,-.5)+.5)*size;
         return half2(clamp(oldPixel - (v.position.xy-jitter),-size,size));
     }

@@ -118,7 +118,7 @@ struct SceneSnapshotEnvironment {
     }
 }
 
-func sceneBackground(_ atmosphere: SceneAtmosphere?, fallback: MTLClearColor) -> MTLClearColor {
+package func sceneBackground(_ atmosphere: SceneAtmosphere?, fallback: MTLClearColor) -> MTLClearColor {
     guard let atmosphere, atmosphere.usesHazeBackground else { return fallback }
     let rgb = atmosphere.linearHazeColor
     return MTLClearColorMake(Double(rgb.x), Double(rgb.y), Double(rgb.z), 1)

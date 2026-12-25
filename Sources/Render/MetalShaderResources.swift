@@ -32,6 +32,7 @@ enum MetalShaderResources {
         case reliefProfile = "ReliefProfile"
         case skinDeformation = "SkinDeformation"
         case street = "Street"
+        case portrait = "Portrait"
         case streetMotion = "StreetMotion"
         case contactOcclusion = "ContactOcclusion"
         case proceduralSky = "ProceduralSky"
@@ -43,7 +44,7 @@ enum MetalShaderResources {
 
         var directory: String {
             switch self {
-            case .boxVolume, .cutout, .reliefProfile, .skinDeformation, .street, .streetMotion: "Geometry"
+            case .boxVolume, .cutout, .reliefProfile, .skinDeformation, .street, .streetMotion, .portrait: "Geometry"
             case .contactOcclusion, .proceduralSky, .sceneTrace, .sceneTraceResolve, .toneMap: "PostProcessing"
             }
         }
@@ -56,6 +57,7 @@ enum MetalShaderResources {
             case .reliefProfile: "dcc441842c208162243bc2b47159fad218972e209641708eb67a6562af6adf4d"
             case .skinDeformation: "e3188759fa4813a9b294f62952fde621de48e42361821653abb71d104a610198"
             case .street: SceneSnapshotShaderLibraryLoader.sourceSHA256
+            case .portrait: "8d6e7665b72909e9e5a00460a9e0f5bb29d6b26d7f1ae505841b63cc10357a8f"
             case .streetMotion: "06241d428231dc36ac74d5409e74d0eb0d944b73de13d4d1a8c4f36471d6223f"
             case .contactOcclusion: "834b740a6bf53f65730f84f1bb6b778ac3df788d1e064eb457d85db0c8f9000e"
             case .proceduralSky: "27ecab8e2d9aeba6706517347b99387cae57c92dcfcbed5ac9656f6b36830f7f"

@@ -13,14 +13,13 @@ REVISION = "a" * 40
 INVENTORY = f"| `actions/checkout` | `{REVISION}` |"
 WORKFLOW = f"""name: Verify
 on:
-  push:
   pull_request:
 permissions:
   contents: read
 jobs:
   verify:
     name: Compile and test
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check source
@@ -52,11 +51,25 @@ class SecurityPolicyTests(unittest.TestCase):
         workflow = (root / ".github/workflows/verify.yml").read_bytes().decode("utf-8")
         self.assertGreaterEqual(self.validate(workflow, inventory), 1)
 
+    def test_only_pull_requests_trigger_verification(self):
+        for events in ("  push:", "  push:\n  pull_request:", "  pull_request:\n  push:",
+                       "  pull_request_target:", "  workflow_dispatch:"):
+            with self.subTest(events=events), self.assertRaisesRegex(SystemExit, "unsupported workflow event"):
+                self.validate(WORKFLOW.replace("  pull_request:", events))
+
     def test_named_and_direct_checkout_steps_and_comments(self):
         self.assertEqual(self.validate(), 1)
         direct = WORKFLOW.replace("      - name: Check source\n        uses:", "      - uses:")
         self.assertEqual(self.validate(direct), 1)
         self.assertEqual(self.validate("# test comment\n" + WORKFLOW), 1)
+
+    def test_only_the_reviewed_ubuntu_runner_is_allowed_in_every_job(self):
+        second = WORKFLOW.split("jobs:\n", 1)[1].replace("  verify:", "  another:")
+        self.assertEqual(self.validate(WORKFLOW + second), 2)
+        for runner in ("macos-26", "macos-latest", "ubuntu-latest", "self-hosted",
+                       "windows-2025", "${{ matrix.os }}", "[ubuntu-24.04, macos-26]"):
+            with self.subTest(runner=runner), self.assertRaisesRegex(SystemExit, "runs-on"):
+                self.validate(WORKFLOW + second.replace("ubuntu-24.04", runner))
 
     def test_run_blocks_preserve_indented_body_as_shell_data(self):
         literal = WORKFLOW.replace(
@@ -90,11 +103,10 @@ class SecurityPolicyTests(unittest.TestCase):
 
     def test_rejects_layouts_outside_the_supported_contract(self):
         cases = [
-            WORKFLOW.replace("on:\n  push:\n  pull_request:", "on: [push, pull_request]"),
+            WORKFLOW.replace("on:\n  pull_request:", "on: [pull_request]"),
             WORKFLOW.replace("permissions:", "'permissions':", 1),
             WORKFLOW.replace("  contents: read", "   contents: read"),
             WORKFLOW.replace("    timeout-minutes: 15", "    timeout-minutes: 15\n    timeout-minutes: 15"),
-            WORKFLOW.replace("  push:", "  workflow_dispatch:"),
             WORKFLOW.replace("    timeout-minutes: 15", "    strategy: {}"),
             WORKFLOW.replace("  verify:\n", "  verify: &job\n"),
             WORKFLOW.replace("      - run: python3 Scripts/test.py", "      - run: 'python3 Scripts/test.py'"),

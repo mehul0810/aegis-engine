@@ -144,9 +144,10 @@ output on the frame, submit and check completion before reuse. At most 1,024
 input instances and 2 million visible indices are supported. A skipped frame,
 identity change, unrelated mesh, rebase or cut resets history for the view.
 Adjacent registered poses require identical materials to carry history.
-Use a new cut epoch for semantic discontinuities. Motion uses 2⁻²⁴ depth
-agreement. Equal-depth ties cannot identify the winning primitive and
-rounding differences can retain camera motion. This check does not qualify
+Use a new cut epoch for semantic discontinuities. The indexed snapshot
+motion pass [repeats the color projection](../adr/0268-snapshot-motion-depth.md)
+and requires equal hardware depth. Equal-depth ties cannot identify the
+winning primitive. This check does not qualify
 general skinning, transparency, temporal image quality or presentation.
 
 Compare each plant view with both endpoint meshes under the same root,

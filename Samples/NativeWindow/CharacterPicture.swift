@@ -1,0 +1,44 @@
+import AppKit
+import Metal
+
+extension CharacterLabInspectorState {
+    // Freeze the same session and camera. No screen capture or window access.
+    func picture() throws -> Data {
+        let width = CharacterLab.width, height = CharacterLab.height
+        let device = hero.renderer.device
+        func target(_ format: MTLPixelFormat) throws -> any MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format, width: width, height: height, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.usage = .renderTarget
+            guard let image = device.makeTexture(descriptor: descriptor) else { throw Failure.invalidCapture }
+            return image
+        }
+        let pass = MTLRenderPassDescriptor()
+        let color = try target(.bgra8Unorm_srgb)
+        pass.colorAttachments[0].texture = color
+        pass.colorAttachments[0].storeAction = .store
+        pass.depthAttachment.texture = try target(.depth32Float)
+        pass.depthAttachment.clearDepth = 1
+        let size = width * height * 4
+        guard let buffer = device.makeBuffer(length: size, options: .storageModeShared) else { throw Failure.invalidCapture }
+        try session.draw(tick: tick, yaw: yaw, light: light, portrait: camera == 1, hand: camera == 2,
+                         detail: detail, pass: pass) { frame in
+            try frame.withBlitCommandEncoder {
+                $0.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                        sourceSize: MTLSize(width: width, height: height, depth: 1), to: buffer,
+                        destinationOffset: 0, destinationBytesPerRow: width*4, destinationBytesPerImage: size)
+            }
+        }
+        let bytes = Data(bytes: buffer.contents(), count: size)
+        guard let provider = CGDataProvider(data: bytes as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width*4, space: space,
+                                  bitmapInfo: [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue)],
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        else { throw Failure.invalidCapture }
+        return png
+    }
+}

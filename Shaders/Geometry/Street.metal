@@ -204,6 +204,45 @@ vertex Varying street_snapshot_vertex_tangent(uint vid [[vertex_id]], uint iid [
     return snapshot_transform(mesh[vid], instances[iid], camera, materialTint, tangents[vid]);
 }
 
+// Repeat the indexed color pass's projection exactly. A precomposed model
+// matrix can round differently and leave holes in an equal-depth motion pass.
+struct SnapshotMotionVertex {
+    float4 position [[position]];
+    float4 previous;
+};
+
+static float4 snapshot_motion_position(uint id, const device Vertex *mesh, const device Vertex *target,
+                                       SnapshotInstance instance, constant Camera &camera) {
+    Vertex v = mesh[id];
+    if (instance.origin.w > 0.f) v.point = mix(v.point, target[id].point, instance.origin.w);
+    return snapshot_transform(v, instance, camera, 1.f, float4(0,0,0,1)).position;
+}
+
+vertex SnapshotMotionVertex street_snapshot_motion_vertex(
+        uint id [[vertex_id]], const device Vertex *mesh [[buffer(0)]],
+        const device Vertex *target [[buffer(1)]], const device Vertex *previous [[buffer(2)]],
+        const device Vertex *previousTarget [[buffer(3)]], constant SnapshotInstance &instance [[buffer(4)]],
+        constant SnapshotInstance &oldInstance [[buffer(5)]], constant Camera &raster [[buffer(6)]],
+        constant Camera &prior [[buffer(7)]]) {
+    return {snapshot_motion_position(id, mesh, target, instance, raster),
+            snapshot_motion_position(id, previous, previousTarget, oldInstance, prior)};
+}
+
+fragment half2 street_snapshot_motion_fragment(SnapshotMotionVertex in [[stage_in]],
+                                               constant float4 &sizeAndJitter [[buffer(0)]]) {
+    // The clear plane never wins the color pass's strict less-than test.
+    if (in.position.z >= 1.f) discard_fragment();
+    float2 size = sizeAndJitter.xy;
+    // A clipped point has no prior sample. Point beyond the nearer edge,
+    // even after jitter, so a similar-depth wall cannot supply history.
+    // Check exponent bits explicitly under the snapshot library's fast math.
+    if (any((as_type<uint4>(in.previous) & 0x7f800000u) == 0x7f800000u) ||
+        in.previous.w <= 1e-6f || in.previous.z < 0.f || in.previous.z >= in.previous.w)
+        return half2(in.position.x < size.x * 0.5f ? -size.x : size.x, 0.f);
+    float2 oldPixel = (in.previous.xy / in.previous.w * float2(.5f,-.5f) + .5f) * size;
+    return half2(clamp(oldPixel - (in.position.xy - sizeAndJitter.zw), -size, size));
+}
+
 // Only normal-mapped meshes bind the separately validated tangent buffer.
 vertex Varying street_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance_id]],
                                      const device Vertex *mesh [[buffer(0)]],
@@ -1914,6 +1953,16 @@ fragment float4 street_snapshot_fragment_diffuse_skin(
                                  emissiveFactor.xyz, clearcoatLayer, profile);
 }
 
+// A smooth normal or tangent map on a deformed silhouette can turn away
+// while the triangle is still visible. Ease back to that triangle over
+// the last quarter of its facing cosine, without adding light.
+static float3 visible_skin_normal(float3 n, float3 face, float3 view, float band) {
+    float facing = dot(n, view);
+    if (facing >= band) return n;
+    if (facing <= 0.0f) return face;
+    return environment_normal(mix(face, n, smoothstep(0.0f, band, facing)));
+}
+
 static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant float4 &factors,
                                  texture2d<float> baseColor, texture2d<float> metallicRoughness,
                                  texture2d<float> normalMap, float sunVisibility,
@@ -1941,6 +1990,23 @@ static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant f
         float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
         float mapped2 = dot(mapped, mapped);
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
+    }
+    // Only the opted-in skinned pipelines supply explicit UV gradients.
+    // Derive the plane before branching on a per-fragment normal so all
+    // lanes participate, even at a texture or silhouette edge.
+    if (gradients) {
+        float3 plane = cross(dfdx(in.eyeRelative), dfdy(in.eyeRelative));
+        float area2 = dot(plane, plane);
+        if (area2 > 1e-24f && isfinite(area2)) {
+            float3 view = environment_normal(-in.eyeRelative);
+            float3 face = plane * rsqrt(area2);
+            if (dot(face, view) < 0.0f) face = -face;
+            float band = 0.25f * dot(face, view);
+            if (band > 1e-6f) {
+                n = visible_skin_normal(n, face, view, band);
+                in.normal = visible_skin_normal(environment_normal(in.normal), face, view, band);
+            }
+        }
     }
     return shade_material_probe(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb,
                                 n, sunVisibility, coefficients, emissiveFactor, clearcoat, diffusion);
@@ -2193,6 +2259,69 @@ fragment float4 street_snapshot_fragment_material_mapped(
     float4 gradients = surface.gradients();
     return shade_mapped(surface.center(), camera, factors, baseColor, metallicRoughness, normalMap, materialSampler, 1.0f,
                         float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer, &gradients);
+}
+
+// Only the current posed mesh writes this map. Do not attenuate the
+// receiver's local lights, indirect terms, emission or alpha.
+static float posed_visibility(float3 world, constant float4x4 &projection,
+                              constant float4 &parameters, depth2d<float> map) {
+    float3 p = shadow_position(world, projection);
+    float2 uv = shadow_uv(p);
+    if (any(uv < 0.f) || any(uv > 1.f) || p.z < 0.f || p.z > 1.f) return 1.f;
+    constexpr sampler depth(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler compare(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
+    float reference = p.z - parameters.x;
+    // Tight contact and a bounded widening for distant blockers. Four
+    // bilinear comparisons regardless of map coverage or mesh complexity.
+    float gap = max(0.f, reference - map.sample(depth, uv)) / parameters.y;
+    float offset = min(1.5f, gap * 0.005f / parameters.z) * parameters.w;
+    float2 d = float2(offset, offset);
+    float2 e = float2(offset, -offset);
+    return 0.25f * (map.sample_compare(compare, uv + d, reference)
+                  + map.sample_compare(compare, uv - d, reference)
+                  + map.sample_compare(compare, uv + e, reference)
+                  + map.sample_compare(compare, uv - e, reference));
+}
+
+fragment float4 street_snapshot_receiver_material(
+        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], constant float4 *environment [[buffer(2)]],
+        constant float4x4 &projection [[buffer(3)]], constant float4 &parameters [[buffer(4)]],
+        depth2d<float> map [[texture(3)]], constant float4 &emissiveFactor [[buffer(7)]],
+        constant float2 &clearcoatLayer [[buffer(8)]]) {
+    return shade_material_normal(in, camera, factors, float3(1), normalize(in.normal),
+                                 posed_visibility(in.world, projection, parameters, map),
+                                 float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer);
+}
+
+fragment float4 street_snapshot_receiver_textured(
+        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], constant float4 *environment [[buffer(2)]],
+        constant float4x4 &projection [[buffer(3)]], constant float4 &parameters [[buffer(4)]],
+        depth2d<float> map [[texture(3)]], texture2d<float> baseColor [[texture(0)]],
+        sampler materialSampler [[sampler(0)]], constant float4 &emissiveFactor [[buffer(7)]],
+        constant float2 &clearcoatLayer [[buffer(8)]]) {
+    Varying in = surface.center();
+    float4 gradients = surface.gradients();
+    float3 albedo = sample_mapped(baseColor, materialSampler, in.uv, &gradients).rgb;
+    return shade_material_normal(in, camera, factors, albedo, normalize(in.normal),
+                                 posed_visibility(in.world, projection, parameters, map),
+                                 float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer);
+}
+
+fragment float4 street_snapshot_receiver_mapped(
+        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *environment [[buffer(2)]], constant float4 &factors [[buffer(1)]],
+        constant float4x4 &projection [[buffer(3)]], constant float4 &parameters [[buffer(4)]],
+        depth2d<float> map [[texture(3)]], texture2d<float> baseColor [[texture(0)]],
+        texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
+        sampler materialSampler [[sampler(0)]], constant float4 &emissiveFactor [[buffer(7)]],
+        constant float2 &clearcoatLayer [[buffer(8)]]) {
+    Varying in = surface.center();
+    float4 gradients = surface.gradients();
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, materialSampler,
+                        posed_visibility(in.world, projection, parameters, map), float3(0), float3(0),
+                        false, environment, emissiveFactor.xyz, clearcoatLayer, &gradients);
 }
 
 // Filter coverage instead of normal direction, and shade the discrete

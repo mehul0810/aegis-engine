@@ -339,7 +339,7 @@ unchanged. Rebuild the optional library and manifest together with
 `Scripts/snapshot-metallib.py`. ABI 15 artifacts follow the existing
 source fallback policy. Required-artifact mode rejects stale bundles.
 
-### Serial opaque temporal consumer
+### Serial opaque temporal consumer at ABI 16
 
 The opt-in `SceneSnapshotRenderer.encodeTemporal` path pairs the last
 completed snapshot with the current one on a dedicated HDR scaler. It uses
@@ -368,3 +368,23 @@ precedes the depth copy on the same tracked command. Reuse requires
 completed submission. The optional path needs macOS 14.4 and a compatible
 scaler. It does not change the caller-supplied mask path, default
 initializer or snapshot library ABI. See the [matched native comparison](../development/interaction-lab.md#boarding-reveal-reference).
+
+### ABI 20 indexed snapshot motion
+
+[ADR 0268](0268-snapshot-motion-depth.md) supersedes the separate projection
+shader for opaque snapshots. ABI 20 requires `street_snapshot_motion_vertex`
+and `street_snapshot_motion_fragment`. Rebuild the library and sidecar as a
+pair. Older artifacts use source fallback when permitted. Required-library
+mode rejects them. The macOS 14 target and the public Swift API are unchanged.
+
+### ABI 21 posed shadow receivers
+
+[ADR 0269](0269-snapshot-skin-shadow.md) adds
+`street_snapshot_receiver_material`, `street_snapshot_receiver_textured`
+and `street_snapshot_receiver_mapped`. They extend the corresponding
+standard PBR bindings with a light matrix at fragment buffer 3, parameters
+at buffer 4 and a depth map at texture 3. Existing fragment bindings are
+unchanged. The skin initializer still compiles from source. The shared
+library inventory includes the new functions. Rebuild the optional
+macOS 14 library and sidecar together. Required-library mode rejects
+older pairs. The opt-in fallback mode can use the bundled source.

@@ -3,6 +3,20 @@ import Darwin
 import Foundation
 
 enum StaticGLTFCompileCommand {
+    // Writers preserve older versions when newer material fields are absent.
+    // Both binary containers store the little-endian version after an eight-byte signature.
+    private static func outputFormat(_ data: Data) throws -> String {
+        for (signature, label) in [("AEGISMSH", "AEGIS mesh"), ("AEGMSHBN", "legacy binary")]
+            where data.starts(with: signature.utf8) {
+            guard data.count >= 10 else { throw FileError.output }
+            let raw = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt16.self) }
+            return "\(label) v\(UInt16(littleEndian: raw))"
+        }
+        struct Header: Decodable { let version: Int }
+        let header = try JSONDecoder().decode(Header.self, from: data)
+        return "V\(header.version) JSON"
+    }
+
     static func compileMask(sourcePath: String, destinationPath: String) throws {
         let output = try GLTFStaticMeshCompiler.compileMask(readBounded(path: sourcePath))
         let mask = try StaticMaskPack.decode(output)
@@ -14,10 +28,11 @@ enum StaticGLTFCompileCommand {
         let input = try readBounded(path: sourcePath)
         let mesh = try StaticMeshPack.decode(input)
         let output = try StaticMeshBinaryPack.encode(mesh)
+        let format = try outputFormat(output)
         try writeNewFile(path: destinationPath, data: output)
         print("Converted static mesh JSON: \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
               "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
-              "\(input.count) input bytes → \(output.count) AEGIS mesh v\(StaticMeshBinaryPack.version) bytes.")
+              "\(input.count) input bytes → \(output.count) \(format) bytes.")
     }
 
     static func run(sourcePath: String, destinationPath: String,
@@ -31,12 +46,12 @@ enum StaticGLTFCompileCommand {
         else { output = try GLTFStaticMeshCompiler.compile(input) }
         let mesh = try StaticMeshPack.decode(output)
         if binary { output = try StaticMeshPack.encodeBinary(mesh) }
+        let packFormat = try outputFormat(output)
         try writeNewFile(path: destinationPath, data: output)
         let format = isGLB ? "GLB" : "glTF"
-        let outputFormat = binaryOutput ? "AEGIS mesh v\(StaticMeshBinaryPack.version)" : (binary ? "legacy binary" : "V6 JSON")
         print("Compiled static \(format): \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
               "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
-              "\(input.count) input bytes → \(output.count) \(outputFormat) bytes.")
+              "\(input.count) input bytes → \(output.count) \(packFormat) bytes.")
     }
 
     static func readBounded(path: String) throws -> Data {

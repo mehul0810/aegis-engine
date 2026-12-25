@@ -72,7 +72,7 @@ The local lab checks one receiver per update. The caller separates connected reg
 
 Level 3 scope only. MetalFX on a nine-frame lateral jitter path at 1024 by 576 with cut reset, spatial comparison and native recovery.
 
-The generic sample API does not rasterize a skinned motion buffer. The mixed temporal benchmarks verify GPU color against a CPU reference and report offscreen cost. The native temporal lab restarts jitter when its predecessor has not completed successfully and remains limited to the explicit rigid sample path. The mixed MetalFX reveal quality gate was rejected on both synthetic fixtures. The Metal 4 spatial pass is not yet wired into the main renderer or native presentation path. Production history and interactive MetalFX remain open.
+The experimental generic snapshot path supports [one opaque skinned mesh](../adr/0267-snapshot-skin-motion.md) and [depth-matched object motion](../adr/0268-snapshot-motion-depth.md). This does not extend the qualified scope. The mixed temporal benchmarks verify GPU color against a CPU reference and report offscreen cost. The native temporal lab restarts jitter when its predecessor has not completed successfully and remains limited to the explicit rigid sample path. The mixed MetalFX reveal quality gate was rejected on both synthetic fixtures. The Metal 4 spatial pass is not yet wired into the main renderer or native presentation path. Production history and interactive MetalFX remain open.
 
 ## generic_world_streaming
 
@@ -156,7 +156,7 @@ Only the short CPU history strip feeds the snapshot output. The registered-mesh 
 
 Repository instructions support direct coding-agent work with shell, SwiftPM and Git. A pinned scene sample and candidate fixture demonstrate bounded programmatic consumer paths. The headless scene tool validates static instance edits and undo with catalog material variants. The macOS recipe generator uses that CLI to populate a standalone SwiftPM package with exact engine and physics pins. A validated scene marker changes a headless driving objective and its arrival tick. The regression checks reproducibility, refusal to overwrite and recovery from corrupted content.
 
-Only one engine-owned driving example and one integer objective are supported. It requires a trusted checkout and scene tool. Visible play, arbitrary game generation, distribution and independent-agent production qualification remain open.
+The [driving recipe](clean-room-recipe.md) supports one engine-owned route with a configurable goal. Its regional version adds a handoff, save and resume, an optional hash-bound rigid vehicle, keyboard play and offscreen previews. The generator requires a trusted checkout and scene tool. Visible presentation, arbitrary game generation, distribution and independent-agent production qualification remain open.
 
 ## hardware_adaptive_quality
 

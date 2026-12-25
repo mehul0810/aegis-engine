@@ -370,12 +370,58 @@ def regional_route(root, cli, generate):
                       "scope": report["scope"], "routeCombinations": 70, "status": "passed", "result": full}))
 
 
+def check_vehicle(root, generate, regional_brief):
+    path = root / "vehicle.mesh"
+    spec = json.loads(regional_brief)
+    def brief(data):
+        return json.dumps(dict(spec, vehicleSHA256=hashlib.sha256(data).hexdigest()))
+
+    # Exceed the normal 16 KiB template bound on this resource alone.
+    data = (CREATE.parents[1] / "Examples/SceneDocumentConsumer/mesh-9.json").read_bytes() + b" " * 16384
+    for bad in (False, None, "a" * 63, "A" * 64, "../vehicle.mesh"):
+        generate("Custom", json.dumps(dict(spec, vehicleSHA256=bad)), "recipe.vehicleSHA256")
+    generate("Custom", json.dumps(dict(schemaVersion=1, goalZMeters=-20, vehicleSHA256="a"*64)), "recipe.")
+    rejected = "vehicle.expected_single_regular_file"
+    generate("Custom", brief(data), rejected)
+    source = root / "Unrelated"
+    source.write_bytes(data)
+    path.symlink_to(source)
+    generate("Custom", brief(data), rejected)
+    path.unlink()
+    os.link(source, path)
+    generate("Custom", brief(data), rejected)
+    path.unlink()
+    os.mkfifo(path)
+    generate("Custom", brief(data), rejected)
+    path.unlink()
+    require(source.read_bytes() == data, "External input changed")
+    path.write_bytes(b"x" * (768 * 1024 + 1))
+    generate("Custom", brief(data), rejected)
+    path.write_bytes(b"{}")
+    generate("Custom", brief(data), "vehicle.sha256_mismatch")
+    generate("Custom", brief(b"{}"), "vehicle.invalid_pack")
+    require(not (root / "Custom").exists(), "Invalid vehicle published a project")
+    path.write_bytes(data)
+    created = generate("Custom", brief(data))
+    require(created == generate("CustomAgain", brief(data)), "Vehicle generation drifted")
+    require(created["filesSHA256"]["Sources/CleanRoomGame/vehicle.mesh"] == hashlib.sha256(data).hexdigest(),
+            "Wrong vehicle inventory")
+    copy = root / "Custom/Sources/CleanRoomGame/vehicle.mesh"
+    copy.write_bytes(data[:-1])
+    generate("Custom", brief(data), "verification.changed_file", verify=True)
+    copy.write_bytes(data)
+    require(generate("Custom", brief(data), verify=True) == dict(created, status="verified"),
+            "Vehicle verification did not recover")
+
+
 def run(root, cli):
     check_template_lock(root)
     check_template_lock(root, regional=True)
 
-    def generate(name, spec, failure=None, tool=cli, verify=False):
+    def generate(name, spec, failure=None, tool=cli, verify=False, engine_revision=None):
         command = [sys.executable, CREATE, name, "--scene-cli", tool, "--recipe", spec]
+        if engine_revision is not None:
+            command += ["--engine-revision", engine_revision]
         if verify:
             command.append("--verify")
         child = subprocess.run(command,
@@ -390,6 +436,41 @@ def run(root, cli):
         return report
 
     brief = BRIEF.read_text()
+    current_revision = "a" * 40
+    current_a = generate("CurrentA", brief, engine_revision=current_revision)
+    current_b = generate("CurrentB", brief, engine_revision=current_revision)
+    require(current_a == current_b and current_a["pins"]["aegis-engine"] == current_revision,
+            "Explicit engine revision changed the generated pin")
+    require(generate("CurrentA", brief, verify=True, engine_revision=current_revision)
+            == dict(current_a, status="verified"), "Explicit engine revision failed clean verification")
+    current_a_files = {path.relative_to(root / "CurrentA"): path.read_bytes()
+                       for path in (root / "CurrentA").rglob("*") if path.is_file()}
+    current_b_files = {path.relative_to(root / "CurrentB"): path.read_bytes()
+                       for path in (root / "CurrentB").rglob("*") if path.is_file()}
+    require(current_a_files == current_b_files,
+            "Identical explicit engine revision did not create byte-identical projects")
+    for revision in ("a" * 39, "A" * 40, "main", "../" + "a" * 40):
+        generate("InvalidRevision", brief, "engine_revision.expected_full_lowercase_sha",
+                 engine_revision=revision)
+    require(not (root / "InvalidRevision").exists(), "Invalid engine revision created a project")
+    regional_brief = (BRIEF.parent / "Regional/drive.json").read_text()
+    check_vehicle(root, generate, regional_brief)
+    regional_current = generate("RegionalCurrent", regional_brief, engine_revision=current_revision)
+    require(regional_current["pins"]["aegis-engine"] == current_revision
+            and generate("RegionalCurrent", regional_brief, verify=True,
+                         engine_revision=current_revision) == dict(regional_current, status="verified"),
+            "Explicit engine revision failed regional generation or verification")
+    rejected = subprocess.run(
+        [sys.executable, CREATE, "RegionalCurrent", "--scene-cli", cli, "--recipe", regional_brief,
+         "--engine-revision", current_revision, "--package", "UnknownBuild"],
+        cwd=root, capture_output=True, timeout=10)
+    require(rejected.returncode == 1 and json.loads(rejected.stdout) ==
+            {"status": "failed", "code": "package.unreviewed_regional_revision"}
+            and not (root / "UnknownBuild").exists() and not (root / "RegionalCurrent/.build").exists(),
+            "Unknown regional pin reached packaging")
+    generate("RegionalCurrent", regional_brief, "verification.changed_file", verify=True,
+             engine_revision="b" * 40)
+
     project = root / "Drive"
     started = time.monotonic()
     report = generate("Drive", brief)

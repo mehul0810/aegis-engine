@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -43,6 +44,135 @@ CATALOG = {
     "navigation": scenario("Cross-sector NPC navigation", "entity_component_system", 35, status="unavailable"),
     "adaptive": scenario("Device adaptive limits", "hardware_adaptive_quality", 127, "--adaptive-report", "diagnostic-only"),
 }
+
+
+# Keep recovery (the sector test) distinct from character-recovery. Never
+# interpolate a path from a manifest, the catalog or the process environment.
+CHARACTER_SCENARIOS = {
+    "portrait": (79, "skeletal_skinning_and_character_animation"),
+    "anatomy": (199, "skeletal_skinning_and_character_animation"),
+    "movement": (80, "skeletal_animation_runtime"),
+    "interaction": (191, "skeletal_animation_runtime"),
+    "recovery": (80, "skeletal_animation_runtime"),
+    "conversation": (198, "skeletal_skinning_and_character_animation"),
+    "environment": (81, "skeletal_skinning_and_character_animation"),
+    "population": (14, "skeletal_skinning_and_character_animation"),
+    "replay": (14, "skeletal_animation_runtime"),
+    "sustained": (14, "skeletal_skinning_and_character_animation"),
+}
+for take, (issue, capability) in CHARACTER_SCENARIOS.items():
+    CATALOG["character-" + take] = dict(
+        scenario("Character Lab " + take, capability, issue, status="diagnostic-only"),
+        command=["aegis-demo", "--character-lab-check", "<character-pack>", "--scenario", take],
+        input="explicit local ACL character pack", characterScenario=take)
+
+
+def character_input(path):
+    # Match CharacterAssetPack.maximumBytes. Reject final symlinks and special
+    # files without blocking on a pipe. Hash the whole file, including its footer.
+    path = Path(path).absolute()
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with open(path, "rb", opener=lambda name, _: os.open(name, flags)) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 32 << 20:
+            raise ValueError("invalid character input")
+        remaining = info.st_size
+        fingerprint = hashlib.sha256()
+        while remaining:
+            data = stream.read(min(remaining, 1024 * 1024))
+            if not data:
+                raise ValueError("truncated character input")
+            remaining -= len(data)
+            fingerprint.update(data)
+        if stream.read(1):
+            raise ValueError("changed character input")
+    return path, fingerprint.hexdigest()
+
+
+def valid_sha256(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def character_result(result, take, fingerprint):
+    # Default captures from CharacterLabScenario.frames and CharacterLabCheck.
+    # The sustained pass draws a full cycle but hashes four checkpoints.
+    ticks = {
+        "movement": [0, 12, 34, 52, 62, 77, 86, 95],
+        "interaction": [0, 16, 30, 44, 62, 84, 95],
+        "recovery": [0, 23, 40, 58, 92],
+        "conversation": [0, 8, 21, 35, 44, 68, 83],
+        "environment": [0, 20, 48, 72, 95],
+        "sustained": [0, 19, 42, 68],
+    }.get(take, [0, 12, 19, 42, 68])
+    actors = {"conversation": 3, "population": 4}.get(take, 1)
+    width, height = (640, 896) if take == "portrait" else (1920, 1080)
+    if not valid_sha256(fingerprint) or take not in CHARACTER_SCENARIOS:
+        raise ValueError("invalid character input")
+    encode(result)  # Reject non-finite values even in discarded fields.
+    expected = dict(schemaVersion=1, status="passed", scenario=take, light="studio",
+                    width=width, height=height, actors=actors, scope="offscreenDiagnostic",
+                    frameCount=96 if take == "sustained" else len(ticks), resetExact=True,
+                    assetSHA256=fingerprint, outstandingLeases=0, presentedFrames=0)
+    if (not isinstance(result, dict) or any(type(result.get(k)) is not type(v) or result[k] != v
+                                            for k, v in expected.items())):
+        raise ValueError("invalid character receipt")
+    cast = result.get("castSHA256")
+    pixels = result.get("pixelsSHA256")
+    # Detailed packs can share two immutable models across three or four actors.
+    if (type(cast) is not list or not min(2, actors) <= len(cast) <= actors
+            or cast[0] != fingerprint or not all(map(valid_sha256, cast))
+            or type(pixels) is not dict or set(pixels) != set(map(str, ticks))
+            or not all(map(valid_sha256, pixels.values())) or len(set(pixels.values())) < 2):
+        raise ValueError("invalid character capture")
+    # Only this path-free subset is retained and hashed.
+    return dict(expected, castSHA256=cast, pixelsSHA256=pixels)
+
+
+def validate_character_records(records):
+    # Both the live batch and the offline matrix must reject a changed
+    # renderer or changed companions even when every row is self-consistent.
+    slots = {}
+    for record in records:
+        item = CATALOG[record["id"]]
+        if "characterScenario" not in item:
+            continue
+        status = record["status"]
+        allowed = {"id", "status", "command", "input", "seed", "workloadSHA256",
+                   "inputSHA256", "binarySHA256", "elapsedMS"}
+        if status == "passed":
+            allowed.update(("result", "resultSHA256"))
+        else:
+            allowed.update(("reason", "timeoutPhase"))
+        if (set(record) - allowed or record.get("seed") is not None
+                or record.get("input") != item["input"] or record.get("command") != item["command"]
+                or record.get("workloadSHA256") != digest(encode(item))
+                or any(k in record and not valid_sha256(record[k]) for k in ("binarySHA256", "inputSHA256"))
+                or ("reason" in record and record["reason"] not in (
+                    "supply an existing --character-pack file", "invalid character pack",
+                    "no Metal device", "build release products first"))
+                or ("timeoutPhase" in record and (status != "timed_out"
+                                                  or record["timeoutPhase"] not in CaptureTimeout.phases))):
+            raise ValueError("unexpected character fields")
+        elapsed = record.get("elapsedMS", 0)
+        if type(elapsed) not in (int, float) or not 0 <= elapsed < math.inf:
+            raise ValueError("invalid character duration")
+        if status != "passed":
+            continue
+        projected = character_result(record.get("result"), item["characterScenario"], record.get("inputSHA256"))
+        if projected != record["result"] or digest(encode(projected)) != record.get("resultSHA256"):
+            raise ValueError("unexpected character evidence")
+        cast = projected["castSHA256"]
+        for index in range(projected["actors"]):
+            # Match CharacterLabSession.draw when the renderer pool is reused.
+            asset = cast[index % len(cast)]
+            if slots.setdefault(index, asset) != asset:
+                raise ValueError("mixed character packs")
+    if slots:
+        # Benchmark scenarios use a different product and keep their own pin.
+        pins = [row.get("binarySHA256") for row in records
+                if row["status"] == "passed" and CATALOG[row["id"]]["command"][:1] == ["aegis-demo"]]
+        if not all(map(valid_sha256, pins)) or len(set(pins)) != 1:
+            raise ValueError("mixed character binaries")
 
 
 def encode(value):
@@ -221,12 +351,22 @@ def check(name, data):
     return result
 
 
-def run(name):
+def run(name, character_pack=None, *, no_metal=False):
     item = CATALOG[name]
     record = dict(id=name, workloadSHA256=digest(encode(item)), seed=item["seed"],
                   input=item["input"], status=item["status"], command=item["command"])
     if not item["command"]:
         return record
+    take = item.get("characterScenario")
+    if take:
+        if character_pack is None:
+            return dict(record, status="unavailable", reason="supply an existing --character-pack file")
+        pack, fingerprint = character_pack
+        if not fingerprint:
+            return dict(record, status="failed", reason="invalid character pack")
+        if no_metal:
+            return dict(record, status="unsupported", reason="no Metal device")
+        record["inputSHA256"] = fingerprint
     binary = BIN / item["command"][0]
     if not binary.is_file():
         return dict(record, status="unavailable", reason="build release products first")
@@ -239,6 +379,9 @@ def run(name):
         record["binarySHA256"] = h.hexdigest()
         def sample():
             argv = [binary, item["command"][1]]
+            if take:
+                data = capture(argv + [pack, *item["command"][3:]])
+                return character_result(check(name, data), take, record["inputSHA256"])
             return weather(argv) if name == "weather" else check(name, capture(argv))
         result = sample()
         if name in ("temporal", "recovery"):
@@ -318,6 +461,7 @@ def matrix(data, revision):
     if type(records) is not list or not 1 <= len(records) <= len(CATALOG):
         raise ValueError("invalid scenarios")
     selected = dict(zip(select([r["id"] for r in records]), records))
+    validate_character_records(records)
     validator = runpy.run_path(str(ROOT / "Scripts/validate-capabilities.py"))
     registry, error = validator["load_registry"]()
     if error or validator["validate_document"](registry):
@@ -359,9 +503,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("list", "inspect", "run", "manifest", "compare", "matrix", "table"))
     parser.add_argument("ids", nargs="*")
-    args = parser.parse_args()
+    parser.add_argument("--character-pack", metavar="PATH",
+                        help="local ACL input for selected character diagnostics only")
+    args = parser.parse_intermixed_args()
     report = dict(schemaVersion=VERSION, evidenceScope="synthetic")
     try:
+        if args.character_pack is not None and args.action not in ("run", "manifest"):
+            raise ValueError("character input only applies to runs")
         if args.action in ("matrix", "table"):
             if args.ids:
                 raise ValueError("read a receipt from stdin")
@@ -395,6 +543,8 @@ def main():
             ids = list(CATALOG)
         else:
             ids = select(args.ids)
+        if args.character_pack is not None and not any("characterScenario" in CATALOG[i] for i in ids):
+            raise ValueError("select a character scenario")
         if args.action in ("list", "inspect"):
             report["scenarios"] = [dict(id=i, **CATALOG[i]) for i in ids]
         else:
@@ -408,12 +558,22 @@ def main():
                 report["thermalState"] = hardware.get("thermalState")
             report["catalogSHA256"] = digest(encode(CATALOG))
             report["scenarios"] = []
+            # Pin once. Every selected native take must echo the same digest.
+            character_pack = None
+            if args.character_pack is not None:
+                try:
+                    character_pack = character_input(args.character_pack)
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                except (OSError, ValueError):
+                    character_pack = (None, None)
+            no_metal = demo.is_file() and not report["device"].get("gpu")
             for i in ids:
-                if (demo.is_file() and not report["device"].get("gpu")
-                        and i in {"temporal", "weather", "exposure", "crossing", "materials", "residency"}):
+                if no_metal and i in {"temporal", "weather", "exposure", "crossing", "materials", "residency"}:
                     report["scenarios"].append(dict(id=i, status="unsupported", reason="no Metal device"))
                 else:
-                    report["scenarios"].append(run(i))
+                    report["scenarios"].append(run(i, character_pack, no_metal=no_metal))
+            validate_character_records(report["scenarios"])
             states = [r["status"] for r in report["scenarios"]]
             report["status"] = "passed" if all(s == "passed" for s in states) else "incomplete"
         if baseline is not None:

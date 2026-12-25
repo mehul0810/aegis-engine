@@ -575,12 +575,14 @@ class CapabilityRegistryTests(unittest.TestCase):
             entry.update(maturityLevel=4, maturity="release_ready")
             # Redirect only dossier reads to the disposable fixture.
             validate_release = validator._validate_release
-            packages = {}
+            packages, versions = {}, {}
             with patch.object(validator, "_validate_release",
-                              side_effect=lambda item, _, label, errors:
-                              validate_release(item, root, label, errors)):
-                self.assertEqual(validator.validate_document(doc, release_packages=packages), [])
+                              side_effect=lambda item, _, label, errors, **kwargs:
+                              validate_release(item, root, label, errors, **kwargs)):
+                self.assertEqual(validator.validate_document(doc, release_packages=packages,
+                                                             release_versions=versions), [])
             self.assertEqual(packages[entry["id"]], release["packageSHA256"])
+            self.assertEqual(versions, {entry["id"]: 1})
             (folder / (entry["releaseSHA256"] + ".json")).write_text('{"v":1e999}')
             errors = []
             validator._validate_release(entry, root, "fixture", errors)
@@ -615,6 +617,56 @@ class CapabilityRegistryTests(unittest.TestCase):
             self.assertEqual(check(), [])
             other["controls"]["restartReplay"]["sha256"] = tier["sessions"][0]["captureSHA256"]
             self.assertTrue(check())
+
+    def test_bound_runtime_tiers_cannot_exchange_receipts_or_repeat_frame_times(self):
+        doc, q = self._level_three_candidate()
+        entry = doc["capabilities"][-1]
+        original = q["tierResults"][0]
+        q["requiredTiers"].append("other")
+        q["tierResults"].append(dict(original, tier="other"))
+        release = dict(schemaVersion=3, qualificationSHA256=canonical_digest(q),
+                       packageSHA256=canonical_digest("package"), reviewer="synthetic",
+                       reviewSHA256=canonical_digest("review"), reviewedAtUTC="2026-12-06T00:00:00Z",
+                       decision="approved", tiers={})
+        for name in q["requiredTiers"]:
+            tier = dict(hardwareSHA256=original["hardwareReport"]["sha256"],
+                        profileSHA256=canonical_digest("profile"),
+                        limits=dict(frozenAtUTC="2026-12-04T10:00:00Z", p99FrameMS=35,
+                                    peakResidentBytes=1000, growthBytes=10))
+            candidate = canonical_digest(dict(schemaVersion=3, qualificationSHA256=canonical_digest(q),
+                                              packageSHA256=release["packageSHA256"], tier=name, **tier))
+            tier["controls"] = {key: dict(result="passed", sha256=canonical_digest([name, key]),
+                                          candidateSHA256=candidate) for key in validator.RELEASE_CONTROLS}
+            tier["sessions"] = [dict(startUTC=f"2026-12-05T0{i}:00:00Z", endUTC=f"2026-12-05T0{j}:00:00Z",
+                                     result="passed", candidateSHA256=candidate, captureSHA256=canonical_digest([name, i]),
+                                     frameTimesSHA256=canonical_digest([name, i, "times"]),
+                                     p99FrameMS=30, peakResidentBytes=900, growthBytes=0)
+                                for i, j in [(0, 1), (1, 2), (2, 4)]]
+            release["tiers"][name] = tier
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "Documentation/development/release-evidence"
+            folder.mkdir(parents=True)
+
+            def check():
+                release.pop("approvalSHA256", None)
+                release["approvalSHA256"] = canonical_digest(release)
+                entry["releaseSHA256"] = canonical_digest(release)
+                (folder / (entry["releaseSHA256"] + ".json")).write_text(json.dumps(release))
+                errors, versions = [], {}
+                validator._validate_release(entry, root, "fixture", errors, versions=versions)
+                self.assertEqual(versions, {} if errors else {entry["id"]: 3})
+                return errors
+
+            first, second = release["tiers"].values()
+            self.assertEqual(check(), [])
+            for receipt in [first["sessions"][0], first["controls"]["cleanInstall"]]:
+                with patch.dict(receipt, candidateSHA256=second["sessions"][0]["candidateSHA256"]):
+                    self.assertTrue(any("different candidate" in e for e in check()))
+            with patch.dict(second["sessions"][2], frameTimesSHA256=first["sessions"][0]["frameTimesSHA256"]):
+                self.assertTrue(any("duplicate frame times" in e for e in check()))
+            with patch.dict(second["controls"]["cleanInstall"], sha256=first["sessions"][1]["captureSHA256"]):
+                self.assertTrue(any("duplicate capture" in e for e in check()))
 
     def test_offline_release_requires_a_single_reviewed_sustained_candidate(self):
         doc, q = self._level_three_candidate("offline_tool")
@@ -658,12 +710,14 @@ class CapabilityRegistryTests(unittest.TestCase):
                 return errors
 
             self.assertEqual(check(), [])
-            packages = {}
+            packages, versions = {}, {}
             validate_release = validator._validate_release
-            with patch.object(validator, "_validate_release", side_effect=lambda item, _, label, errors:
-                              validate_release(item, root, label, errors)):
-                self.assertEqual(validator.validate_document(doc, release_packages=packages), [])
+            with patch.object(validator, "_validate_release", side_effect=lambda item, _, label, errors, **kwargs:
+                              validate_release(item, root, label, errors, **kwargs)):
+                self.assertEqual(validator.validate_document(doc, release_packages=packages,
+                                                             release_versions=versions), [])
             self.assertEqual(packages[entry["id"]], release["packageSHA256"])
+            self.assertEqual(versions, {entry["id"]: 2})
             for target, key, change in [(sessions[0], "growthBytes", 1),
                                         (release, "reviewer", "A different reviewer")]:
                 with patch.dict(target, {key: change}):

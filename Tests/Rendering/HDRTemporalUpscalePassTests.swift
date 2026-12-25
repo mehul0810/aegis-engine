@@ -67,7 +67,7 @@ final class HDRTemporalUpscalePassTests: XCTestCase {
             currentModel:identity,previousModel:identity))
         XCTAssertNil(HDRTemporalUpscalePass.RigidDraw(vertices:vertices,vertexCount:3,stride:16,
             currentModel:identity,previousModel:identity,previousVertices:shortPreviousVertices))
-        for frame in 0..<7 {
+        for frame in 0..<10 {
             let command = try XCTUnwrap(queue.makeCommandBuffer())
             let desc = MTLRenderPassDescriptor()
             desc.colorAttachments[0].texture = color
@@ -90,12 +90,15 @@ final class HDRTemporalUpscalePassTests: XCTestCase {
             var current = identity
             current.columns.3.x = 5.0 / 320
             if frame == 6 { current.columns.3.z = 0.2 }
+            var prior = identity
+            if frame == 7 { prior.columns.3.z = -1 }
+            if frame == 8 { prior.columns.3.z = 1 }
             let indexed = frame == 5
             let usesDeformedHistory = frame == 5
             let rigid = try XCTUnwrap(HDRTemporalUpscalePass.RigidDraw(
                 vertices: usesDeformedHistory ? deformedVertices : vertices, vertexCount: 3,
                 stride: usesDeformedHistory ? deformedStride : 16,
-                currentModel:current,previousModel:identity,indices:indexed ? indices : nil,
+                currentModel:current,previousModel:prior,indices:indexed ? indices : nil,
                 indexOffset:indexed ? 2 : 0,indexCount:indexed ? 3 : 0,
                 previousVertices: usesDeformedHistory ? previousVertices : nil))
             let output = try XCTUnwrap(pass.encode(source: color, depth: depth, viewProjection: vp,
@@ -116,10 +119,15 @@ final class HDRTemporalUpscalePassTests: XCTestCase {
             func read(_ offset: Int) -> Float {
                 Float(Float16(bitPattern: pixels.contents().load(fromByteOffset: offset, as: UInt16.self)))
             }
-            // Frames 4 and 5 combine camera and object motion. Frame 6 is hidden.
-            let dx: Float = frame == 4 ? -7 : (frame == 5 ? 1 : -2)
-            XCTAssertEqual(read(0), pass.lastReset ? 0 : dx, accuracy: 0.01)
-            XCTAssertEqual(read(2), pass.lastReset ? 0 : 1, accuracy: 0.01)
+            // Frames 7 and 8 have no prior surface inside the depth range.
+            if frame == 7 || frame == 8 {
+                XCTAssertEqual(read(0), 640)
+                XCTAssertEqual(read(2), 0)
+            } else {
+                let dx: Float = frame == 4 || frame == 9 ? -7 : (frame == 5 ? 1 : -2)
+                XCTAssertEqual(read(0), pass.lastReset ? 0 : dx, accuracy: 0.01)
+                XCTAssertEqual(read(2), pass.lastReset ? 0 : 1, accuracy: 0.01)
+            }
             XCTAssertGreaterThan(read(256), 1)
         }
     }

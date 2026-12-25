@@ -24,6 +24,7 @@ final class ContinuityRoute {
     var targets: SceneSnapshotRenderTargetSet
     private let presentation: RoutePresentation?
     var presentationFailure: RoutePresentation.Failure? { presentation?.failure }
+    var lastPresentedTime: Double? { presentation?.previous }
     var window: NSWindow? { presentation?.window }
     let width = 640, height = 360
     private(set) var frameOrigin = base
@@ -59,11 +60,11 @@ final class ContinuityRoute {
     }
 
     init(visible: Bool, preview: Bool, runtime: EngineRuntime, lane: (PhysicsWorld, PhysicsBody),
-         meshes: [SceneRenderMesh], assets: RouteResidency) throws {
+         meshes: [SceneRenderMesh], assets: RouteResidency, sessionQueue: (any MTLCommandQueue)? = nil) throws {
         self.runtime = runtime
         (collision, floor) = lane
-        guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.resources }
-        rig = try RouteRig(base: Self.base, device: device, ledger: assets.ledger)
+        guard let device = sessionQueue?.device ?? MTLCreateSystemDefaultDevice() else { throw RenderError.resources }
+        rig = try RouteRig(base: Self.base, device: device, ledger: assets.ledger, sessionQueue: sessionQueue)
         ground = try RouteGround(base: Self.base)
         self.assets = assets
         guard let first = assets.required else { throw RouteResidency.Failure.missing }
@@ -72,7 +73,14 @@ final class ContinuityRoute {
         var meshes = meshes
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: floorMesh)
         meshes += try RouteInterior.meshes(alternate: false)
-        renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes + ground.meshes + rig.meshes, sharedBudget: assets.ledger)
+        meshes += ground.meshes + rig.meshes
+        if let sessionQueue {
+            renderer = try SceneSnapshotRenderer(queue: sessionQueue, color: .bgra8Unorm_srgb,
+                                                 meshes: meshes, sharedBudget: assets.ledger)
+        } else {
+            renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                 meshes: meshes, sharedBudget: assets.ledger)
+        }
         let pool = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: RouteResidency.limit,
                                                                 sharedBudget: assets.ledger)
         targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
@@ -127,8 +135,10 @@ final class ContinuityRoute {
 
     func draw(_ snapshot: RenderSceneSnapshot, display: Bool, scheduled: Bool = false,
               ready: (any MTLEvent)? = nil, selection: Selection? = nil,
-              historyRow: RoutePixelHistory.Row? = nil) async throws -> Data {
-        let start = soak == nil ? 0 : CACurrentMediaTime()
+              historyRow: RoutePixelHistory.Row? = nil, replay: ReplayReadback? = nil,
+              probe: ReplayCaptureProfile? = nil) async throws -> Data {
+        let timing = soak != nil || probe != nil
+        let start = timing ? CACurrentMediaTime() : 0
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         if let ready { try frame.wait(for: ready, value: 1) }
@@ -145,19 +155,45 @@ final class ContinuityRoute {
                 throw RenderError.badCommand("Room selection \(stats)")
             }
         }
+        guard stats.submittedInstances == (selection == nil ? snapshot.instances.count : 1),
+              stats.submittedLocalLights == (snapshot.lightsByView[SnapshotLabScene.viewID]?.count ?? 0)
+        else { throw RenderError.resources }
+        func finish() throws {
+            try frame.submit()
+            let submitted = timing ? CACurrentMediaTime() : 0
+            try frame.waitUntilCompleted()
+            try soak?.record(cpu: submitted - start, gpu: frame.gpuEndTime - frame.gpuStartTime)
+            CATransaction.flush()
+            guard frame.status == .completed else { throw RenderError.resources }
+            if let probe {
+                guard frame.gpuStartTime > 0, frame.gpuEndTime > frame.gpuStartTime else { throw RenderError.resources }
+                try probe.completed(submission: submitted - start, gpuSeconds: frame.gpuEndTime - frame.gpuStartTime,
+                                    device: renderer.device)
+            }
+        }
+        if replay != nil || probe != nil {
+            guard replay != nil, !display, !scheduled, historyRow == nil, ready == nil, selection == nil, soak == nil
+            else { throw RenderError.resources }
+            if probe?.capture == false {
+                try finish()
+                return Data()
+            }
+        }
         let bytes = width * height * 4
         if let row = historyRow {
             guard (0..<height).contains(row.y), row.bytes.count == width * 4 else { throw RenderError.resources }
         }
         // The upload occupies a disjoint tail after the complete image readback.
         let capacity = bytes + (historyRow?.bytes.count ?? 0)
-        let charge = ResourceResidencyEstimate(logicalByteCount: capacity, estimatedByteCount: capacity)!
-        let readback = try assets.ledger.admit(charge, to: .staging)
+        let charge = replay?.charge ?? ResourceResidencyEstimate(logicalByteCount: capacity, estimatedByteCount: capacity)!
+        let readback = try replay?.lease ?? assets.ledger.admit(charge, to: .staging)
         defer { withExtendedLifetime(readback) {} }
-        guard stats.submittedInstances == (selection == nil ? snapshot.instances.count : 1),
-              stats.submittedLocalLights == (snapshot.lightsByView[SnapshotLabScene.viewID]?.count ?? 0),
-              let buffer = renderer.device.makeBuffer(length: capacity, options: .storageModeShared)
-        else { throw RenderError.resources }
+        guard let buffer = replay?.buffer ?? renderer.device.makeBuffer(length: capacity, options: .storageModeShared),
+              buffer.length >= capacity else { throw RenderError.resources }
+        if replay != nil {
+            // A missing blit cannot silently reuse an identical preceding frame.
+            buffer.contents().assumingMemoryBound(to: UInt8.self).pointee ^= 0xff
+        }
         let ticket = display ? try await presentation?.acquire(width: width, height: height) : nil
         guard !display || ticket != nil else { throw RenderError.badCommand("No drawable") }
         let resolved = scheduled ? try RouteResolveOutput(targets: targets, ledger: assets.ledger) : nil
@@ -187,12 +223,11 @@ final class ContinuityRoute {
         if let ticket { try frame.present(ticket.drawable) }
         guard try assets.ledger.transition(readback, to: .inFlightRetirement, estimate: charge)
         else { throw RouteResidency.Failure.leak }
-        try frame.submit()
-        let submitted = soak == nil ? 0 : CACurrentMediaTime()
-        try frame.waitUntilCompleted()
-        try soak?.record(cpu: submitted - start, gpu: frame.gpuEndTime - frame.gpuStartTime)
-        CATransaction.flush()
-        guard frame.status == .completed else { throw RenderError.resources }
+        try finish()
+        if replay != nil {
+            guard try assets.ledger.transition(readback, to: .staging, estimate: charge)
+            else { throw RouteResidency.Failure.leak }
+        }
         if let ticket { try await presentation?.confirm(ticket) }
         return Data(bytes: buffer.contents(), count: bytes)
     }

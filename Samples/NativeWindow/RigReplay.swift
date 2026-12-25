@@ -33,6 +33,11 @@ struct RigMeasurements: Encodable {
     var fringeClearance: Float?, flapClearance: Float?
     var faceKeys = 0, blinks = 0
     var visibleIrisPixels = [Int]()
+    struct IrisView: Encodable {
+        let yawDegrees: Float
+        var pixels = [Int]()
+    }
+    var turnedIrisPixels = [IrisView]()
     var facialStep: Float = 0, jawDrop: Float = 0, roundPeak: Float = 0
     var gazeMin: Float = 0, gazeMax: Float = 0, smileError: Float = 0
     var jawPeakTick = 0
@@ -357,6 +362,35 @@ struct RigMeasurements: Encodable {
         frames += 1
     }
 
+    static func referencePoint(_ position: SIMD3<Float>, row: SkinBinding.Influences,
+                               palette: [simd_float4x4], volume: Bool) throws -> SIMD4<Float> {
+        var expected = SIMD4<Float>.zero
+        if volume {
+            // Double-precision reference from the ordinary affine palette.
+            var real = SIMD4<Double>.zero, dual = SIMD4<Double>.zero
+            let weight = simd_reduce_max(row.weights)
+            guard let lane = (0..<4).first(where: { row.weights[$0] == weight }) else { throw RenderError.resources }
+            let pivot = simd_quatf(palette[Int(row.jointIndices[lane])]).vector
+            for k in 0..<4 where row.weights[k] > 0 {
+                let m = palette[Int(row.jointIndices[k])]
+                let q = simd_quatd(vector: SIMD4<Double>(simd_quatf(m).vector)).normalized
+                let t = m.columns.3
+                let signed = simd_dot(q.vector, SIMD4<Double>(pivot)) < 0 ? -row.weights[k] : row.weights[k]
+                let offset = simd_quatd(real: 0, imag: SIMD3<Double>(SIMD3(t.x,t.y,t.z)))
+                real += Double(signed) * q.vector
+                dual += Double(signed) * (offset * q).vector / 2
+            }
+            let rotation = simd_quatd(vector: real).normalized
+            let offset = (simd_quatd(vector: dual) * rotation.inverse).imag * (2 / simd_length(real))
+            expected = SIMD4(SIMD3<Float>(rotation.act(SIMD3<Double>(position)) + offset), 1)
+        } else {
+            for k in 0..<4 {
+                expected += (palette[Int(row.jointIndices[k])] * SIMD4(position, 1)) * row.weights[k]
+            }
+        }
+        return expected
+    }
+
     mutating func compare(_ output: SkinDeformationPass.Output, skin: SkinBinding, pose: Skeleton.Pose) throws {
         guard let palette = skin.palette(for: pose) else { throw RenderError.resources }
         let vertices = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
@@ -377,30 +411,7 @@ struct RigMeasurements: Encodable {
                     flapClearance = min(flapClearance ?? gap, gap)
                 }
             }
-            var expected = SIMD4<Float>.zero
-            if volume {
-                // Double-precision reference from the ordinary affine palette.
-                var real = SIMD4<Double>.zero, dual = SIMD4<Double>.zero
-                let weight = simd_reduce_max(row.weights)
-                guard let lane = (0..<4).first(where: { row.weights[$0] == weight }) else { throw RenderError.resources }
-                let pivot = simd_quatf(palette[Int(row.jointIndices[lane])]).vector
-                for k in 0..<4 where row.weights[k] > 0 {
-                    let m = palette[Int(row.jointIndices[k])]
-                    let q = simd_quatd(vector: SIMD4<Double>(simd_quatf(m).vector)).normalized
-                    let t = m.columns.3
-                    let signed = simd_dot(q.vector, SIMD4<Double>(pivot)) < 0 ? -row.weights[k] : row.weights[k]
-                    let offset = simd_quatd(real: 0, imag: SIMD3<Double>(SIMD3(t.x,t.y,t.z)))
-                    real += Double(signed) * q.vector
-                    dual += Double(signed) * (offset * q).vector / 2
-                }
-                let rotation = simd_quatd(vector: real).normalized
-                let offset = (simd_quatd(vector: dual) * rotation.inverse).imag * (2 / simd_length(real))
-                expected = SIMD4(SIMD3<Float>(rotation.act(SIMD3<Double>(rest.position)) + offset), 1)
-            } else {
-                for k in 0..<4 {
-                    expected += (palette[Int(row.jointIndices[k])] * SIMD4(rest.position, 1)) * row.weights[k]
-                }
-            }
+            let expected = try Self.referencePoint(rest.position, row: row, palette: palette, volume: volume)
             let error = simd_distance(expected, vertices[i].point)
             let n = vertices[i].normal, t = tangents[i]
             let tangent = V(t.x,t.y,t.z)
@@ -445,6 +456,14 @@ extension RigLab {
         return (plan, resolve, renderer, frame)
     }
 
+    private static func orbitEye(target: SIMD3<Float>, offset: SIMD3<Float>,
+                                 yaw: Float, pitch: Float, scale: Float) -> SIMD3<Float> {
+        let right = simd_normalize(simd_cross(RigMotion.y, offset))
+        let tilt = simd_quatf(angle: -pitch * .pi / 180, axis: right)
+        let orbit = simd_quatf(angle: yaw * .pi / 180, axis: RigMotion.y)
+        return target + orbit.act(tilt.act(offset)) * scale
+    }
+
     static func still(_ lab: RigPlayback, _ photo: Photo) throws -> Data {
         guard photo.tick <= lab.initial.end else { throw RenderError.badCommand("Tick outside take") }
         let session = NativeStreetSceneSession(scene: try lab.scene())
@@ -461,11 +480,8 @@ extension RigLab {
         let target = lab.initial.grip == nil ? original.target : lab.displayed.gripCenter
         let closeOffset = lab.initial.cup == nil ? SIMD3<Float>(0.21,0.14,0.14) : SIMD3<Float>(-0.06,0.15,0.35)
         let offset = lab.initial.grip == nil ? original.eye - original.target : closeOffset
-        let right = simd_normalize(simd_cross(RigMotion.y, offset))
-        let tilt = simd_quatf(angle: -photo.pitch * .pi / 180, axis: right)
-        let orbit = simd_quatf(angle: photo.yaw * .pi / 180, axis: RigMotion.y)
         let eye = lab.initial.grip == nil && photo.yaw == 0 && photo.pitch == 0 && photo.scale == 1
-            ? original.eye : target + orbit.act(tilt.act(offset)) * photo.scale
+            ? original.eye : orbitEye(target: target, offset: offset, yaw: photo.yaw, pitch: photo.pitch, scale: photo.scale)
         let (plan, resolve, renderer, frame) = try prepare(lab)
         guard let view = BoxSceneSnapshot(eye: eye, target: target, boxes: original.boxes,
                                          meshPlacements: original.meshPlacements),
@@ -523,6 +539,9 @@ extension RigLab {
         result.wetness = lab.lighting?.wetness
         result.study = lab.study
         result.portrait = lab.portrait
+        if lab.portrait, lab.initial.performance != nil {
+            result.turnedIrisPixels = [.init(yawDegrees: -35), .init(yawDegrees: 45)]
+        }
         result.diffusionBytes = (lab.skin.diffusion?.samples.count ?? 0) * MemoryLayout<SIMD4<Float>>.stride
         result.materialCount = binding.mesh.materials.count
         result.submeshCount = binding.mesh.submeshes.count
@@ -849,6 +868,16 @@ extension RigLab {
                 guard let control = current.rig.pose(localTransforms: locals) else { throw RenderError.resources }
                 let other = try draw(i % 3, override: control).0
                 result.visibleIrisPixels.append(changedPixels(pixels, other))
+                let front = session.snapshot
+                for index in result.turnedIrisPixels.indices {
+                    let eye = orbitEye(target: front.target, offset: front.eye - front.target,
+                                       yaw: result.turnedIrisPixels[index].yawDegrees, pitch: 0, scale: 0.85)
+                    guard let view = BoxSceneSnapshot(eye: eye, target: front.target, boxes: front.boxes,
+                                                      meshPlacements: front.meshPlacements) else { throw RenderError.resources }
+                    let posed = try draw(i % 3, view: view).0
+                    let hidden = try draw(i % 3, override: control, view: view).0
+                    result.turnedIrisPixels[index].pixels.append(changedPixels(posed, hidden))
+                }
             }
             if lab.neighbor != nil && current.sampleTime == 110 {
                 let a = try background(), b = try background(omitNeighbor: true)
@@ -935,10 +964,14 @@ extension RigLab {
         }
         if let take = previous.performance {
             if lab.portrait {
-                let counts = result.visibleIrisPixels
-                guard counts.count == 3, counts[0] >= 20, counts[1] == 0, counts[2] == 0 else {
-                    throw RenderError.badCommand("Iris visibility mismatch \(counts)")
+                func checkIris(_ counts: [Int], yaw: Float) throws {
+                    guard counts.count == 3, counts[0] >= 20, counts[1] == 0, counts[2] == 0 else {
+                        throw RenderError.badCommand("Iris visibility mismatch \(counts) at yaw \(yaw)")
+                    }
                 }
+                try checkIris(result.visibleIrisPixels, yaw: 0)
+                guard result.turnedIrisPixels.count == 2 else { throw RenderError.resources }
+                for view in result.turnedIrisPixels { try checkIris(view.pixels, yaw: view.yawDegrees) }
             }
             let voiced = (take.sample(at: 334)?.jaw ?? 0) > 0
             guard result.faceKeys <= 64, result.blinks == 2, result.gazeMin < -0.001, result.gazeMax > 0.001,

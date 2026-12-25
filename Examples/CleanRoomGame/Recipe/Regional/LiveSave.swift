@@ -6,6 +6,12 @@ import Foundation
 import simd
 
 extension RegionalDrive {
+    static func validSlot(_ name: String) -> Bool {
+        (1...48).contains(name.utf8.count) && name.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+
     /// An opt-in live slot is bound to a separately validated scripted handoff.
     /// Each slot saves either driving or the diagnostic on-foot gait in the district.
     @MainActor final class LiveSave {

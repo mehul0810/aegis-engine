@@ -12,6 +12,7 @@ private struct Scenario: Decodable {
     let status: String
     let capability: String
     let issue: Int
+    let characterScenario: String?
 }
 private struct Catalog: Decodable {
     let schemaVersion: Int
@@ -145,11 +146,24 @@ private final class Lab: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         let row = table.selectedRow
         guard process == nil, scenarios.indices.contains(row) else { return }
         let selected = scenarios[row]
+        var arguments = ["run", selected.id]
+        if selected.characterScenario != nil {
+            let panel = NSOpenPanel()
+            panel.title = "Choose a local Character Lab pack"
+            panel.message = "Choose a cooked .acl file. Group scenes use other fits in the same folder."
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            guard panel.runModal() == .OK, let url = panel.url, url.isFileURL, url.pathExtension == "acl" else {
+                status.stringValue = "Choose a local .acl file to run this scenario."
+                return
+            }
+            arguments = ["run", "--character-pack", url.path, selected.id]
+        }
         status.stringValue = "Running \(selected.title)"
         output.string = ""
         runButton.isEnabled = false
         cancelButton.isEnabled = true
-        execute(["run", selected.id]) { [weak self] bytes, code, canceled in
+        execute(arguments) { [weak self] bytes, code, canceled in
             guard let self else { return }
             self.cancelButton.isEnabled = false
             self.runButton.isEnabled = self.table.selectedRow >= 0

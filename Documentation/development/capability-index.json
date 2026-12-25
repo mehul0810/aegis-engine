@@ -666,7 +666,7 @@
       "maturityLevel": 2,
       "maturity": "integrated",
       "summary": "Repository instructions support direct coding-agent work with shell, SwiftPM and Git. See Documentation/development/capability-details.md#ai_programmatic_game_workflow.",
-      "limitations": "Only one engine-owned driving example and one integer objective are supported. See Documentation/development/capability-details.md#ai_programmatic_game_workflow.",
+      "limitations": "One engine-owned drive with a configurable goal, regional handoff and optional rigid vehicle. See Documentation/development/capability-details.md#ai_programmatic_game_workflow.",
       "evidence": [
         "AGENTS.md",
         "Documentation/architecture/ai-compatible-development.md",

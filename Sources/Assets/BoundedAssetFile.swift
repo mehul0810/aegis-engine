@@ -2,10 +2,10 @@ import Darwin
 import Foundation
 
 /// Bounded input from a caller-selected regular file.
-enum BoundedAssetFile {
+package enum BoundedAssetFile {
     enum Rejection: Error, Equatable { case invalidFile, invalidLimit, tooLarge, unexpectedSize }
 
-    static func read(_ url: URL, maximumBytes: Int, exactBytes: Int? = nil) throws -> Data {
+    package static func read(_ url: URL, maximumBytes: Int, exactBytes: Int? = nil) throws -> Data {
         try read(maximumBytes: maximumBytes, exactBytes: exactBytes) {
             guard url.isFileURL, !url.path.utf8.contains(0) else { throw Rejection.invalidFile }
             return open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
