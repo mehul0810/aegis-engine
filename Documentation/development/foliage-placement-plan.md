@@ -51,3 +51,22 @@ this draft. #86 remains open for an independently pinned game, actual
 instanced alpha/canopy/billboard rendering and collision installation,
 moving-shot visual continuity, overdraw, allocation, GPU/CPU tails and
 physical qualification. No capability promotion.
+
+
+### One budget for the active resident roster
+
+At the accepted sector-window transition, use
+`FoliagePlacementPlan.merging(plans, maximumInstances: grant)` to
+construct an immutable roster from at most 64 foliage plans and 4,096
+total plants. Duplicate layer/cell identities (including an old and
+replacement generation) or exceeding the caller's active limit fail
+before publication. A deterministic layer/row/column order makes
+proxy output independent of residency completion order; equal-distance
+draw ties also include layer identity. Call the existing `select` once
+on the merged roster so all plants share one nearest-first draw budget
+and independent proxy admission limit. This does not preallocate new
+GPU/physics resources or bound the total game world, and does not replace
+the owning sector transaction. Regression source covers split/merged
+equivalence, reversed generations, duplicate identity, global pressure,
+and distinct layers. Native instancing and qualified physical evidence
+remain open; no tests were executed in this pass.

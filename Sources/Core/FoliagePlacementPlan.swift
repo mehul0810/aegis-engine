@@ -145,6 +145,46 @@ public struct FoliagePlacementPlan: Sendable {
         entries = staged
     }
 
+    private init(entries: [Entry]) {
+        self.entries = entries
+    }
+
+    /// Prepare one bounded active selection roster from already admitted
+    /// sector/layer plans. Call at the resident-window change boundary,
+    /// not per draw. All plants share the same global draw/proxy budget,
+    /// rather than giving each patch the full budget independently. A
+    /// duplicate identity (such as old/new generations submitted together)
+    /// rejects the candidate before replacing the current roster.
+    public static func merging(_ plans: [FoliagePlacementPlan], maximumInstances: Int = 4096) throws -> Self {
+        guard plans.count <= 64, (0...4096).contains(maximumInstances) else {
+            throw Failure.invalidConfiguration
+        }
+        var total = 0
+        for plan in plans {
+            guard plan.entries.count <= maximumInstances - total else { throw Failure.invalidConfiguration }
+            total += plan.entries.count
+        }
+        var staged: [Entry] = []
+        staged.reserveCapacity(total)
+        var identities = Set<Identity>()
+        identities.reserveCapacity(total)
+        for plan in plans {
+            for entry in plan.entries {
+                guard identities.insert(entry.identity).inserted else { throw Failure.invalidConfiguration }
+                staged.append(entry)
+            }
+        }
+        // Match single-patch row-major traversal within each layer; results
+        // and proxy order do not depend on asynchronous load completion order.
+        staged.sort {
+            let a = $0.identity, b = $1.identity
+            if a.layer != b.layer { return a.layer < b.layer }
+            if a.cell.y != b.cell.y { return a.cell.y < b.cell.y }
+            return a.cell.x < b.cell.x
+        }
+        return Self(entries: staged)
+    }
+
     /// Select on the caller's local actor/camera frame. Visual thinning and
     /// draw pressure never drop a near collision proxy: an undersized proxy
     /// budget refuses the entire selection instead of silently changing gameplay.
@@ -175,8 +215,9 @@ public struct FoliagePlacementPlan: Sendable {
         // are emitted adjacent, with a single dominant mesh fallback if needed.
         candidates.sort { lhs, rhs in
             if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }
-            let a = entries[lhs.0].identity.cell, b = entries[rhs.0].identity.cell
-            return a.x == b.x ? a.y < b.y : a.x < b.x
+            let a = entries[lhs.0].identity, b = entries[rhs.0].identity
+            if a.layer != b.layer { return a.layer < b.layer }
+            return a.cell.x == b.cell.x ? a.cell.y < b.cell.y : a.cell.x < b.cell.x
         }
         var draws = [Draw]()
         draws.reserveCapacity(min(policy.maximumDraws, candidates.count * 2))
