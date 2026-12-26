@@ -529,7 +529,6 @@ struct RigMotion {
             locals[i] = pose
         }
         try secondary?.apply(to: &locals)
-        try grip?.relax(&locals, tick: sampleTime)
         if let roll = reaction?.roll(at: sampleTime), roll != 0 {
             let chest = Bone.chest.rawValue
             let source = locals[chest]
@@ -555,6 +554,10 @@ struct RigMotion {
         }
         locals[0] = root
         guard var fitted = rig.pose(localTransforms: locals) else { throw RenderError.resources }
+        if let grip {
+            fitted = try grip.relax(fitted, body: body, tick: sampleTime)
+            locals = fitted.locals
+        }
         uncorrected = fitted
         feet = try [foot(right: false), foot(right: true)]
         for foot in feet {

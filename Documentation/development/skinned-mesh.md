@@ -212,6 +212,11 @@ corruption but does not authenticate untrusted data. These operations traverse
 the admitted animation data and belong outside the frame loop.
 The joint-visit budget must cover `jointCount × (clipCount + 1)`. A record is
 122 bytes without a fade and `122 + 40 × jointCount` bytes during a fade.
+Use the same engine revision for exact replay. Rotation-only keys and fades
+now preserve identical local offsets exactly. Older checkpoints retain
+the previously frozen offsets, including any rounding in them, until the
+fade completes. A rigid fit can reject such a pose. Keep the last good
+hand pose and retry on the next valid animation sample.
 
 Playback state does not include the game controller, root motion, contacts,
 events, physics, meshes or renderer history. The game must save those owners
@@ -285,6 +290,42 @@ at least 1 mm behind the surrounding strip's face planes. Each pair
 shares one rigid bone. This check does not cover the moving wrist
 between hand and cuff. Compare photos at ticks 370, 394 and 430,
 with yaw 0 and 35 degrees, to inspect the open hand, hold and release.
+
+### Shaping the hand before contact
+
+Use [`SkeletalBody.curlingDigits`](../../Sources/Core/DigitContact.swift)
+when starting from an animation sample. One call shapes up to five
+separate chains rooted at the same palm. A digit has two or three
+joints. Supply the stable ID of the last joint and the angles in order
+from knuckle to tip. The count determines how far to trace the chain
+back to the palm.
+
+```swift
+guard let rest = SkeletalBody.DigitCurl(
+    tipJointID: tipID, bendAxis: [0,0,1], bendsRadians: [-0.2,-0.39,-0.16],
+    spreadAxis: [1,0,0], spreadRadians: 0.04, weight: easeIn
+), let hand = body.curlingDigits(animation, palmJointID: palmID, curls: [rest])
+else { return lastGoodPose }
+```
+
+Choose perpendicular unit axes in the palm's rest frame. The base
+turns by the spread angle after its bend. The other joints inherit
+that turn. A thumb can use a separate pair of axes. A bend is limited
+to ±π/2 and the base spread to ±π/4 radians. These are operation
+bounds. Set narrower [rig limits](../../Sources/Core/SkeletalJointLimit.swift)
+and coupling where needed.
+
+Each target starts from the original joint rotations. Weight 0 uses
+the animation, weight 1 uses the entire shape and a fraction blends
+each local rotation. Start each tick from the current clip. The body
+must accept the source, full target and blended sample. The selected
+links must keep their exact rest offsets. On rejection, preserve the
+last accepted pose. Check actual mesh clearance on the intended hand
+and blend out the free shape before a measured grasp. The grip lab
+uses this path to relax the four free fingers and point with one digit
+before reaching. Prop positions and timing stay with the caller.
+
+### Closing on the prop
 
 Fit the palm with [landmark contacts](#one-or-two-simultaneous-contacts).
 For each digit, construct a [Skeleton.DigitContact](../../Sources/Core/DigitContact.swift)

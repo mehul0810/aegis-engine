@@ -69,24 +69,23 @@ struct RigGrip {
 
     // Fan the resting fingers and let the little finger curl farther.
     // Straighten before contact and wait for wrist clearance on release.
-    func relax(_ locals: inout [Skeleton.Transform], tick: Float) throws {
+    func relax(_ pose: Skeleton.Pose, body: SkeletalBody, tick: Float) throws -> Skeleton.Pose {
         let weight = RigMotion.ease((360-tick)/25) + RigMotion.ease((tick-419)/11)
-        guard weight > 0 else { return }
+        guard weight > 0 else { return pose }
         // Briefly extend the index independently before opening for the bar.
         let point = RigMotion.ease((tick-316)/16) * RigMotion.ease((352-tick)/12)
-        for i in 0..<4 {
-            let j = Self.start + 2*i
-            let fan = simd_quatf(angle: (1.5-Float(i))*0.055*weight, axis: [1,0,0])
+        let curls = try (0..<4).map { i in
+            let fan = (1.5-Float(i))*0.055*weight
             let relaxed = 0.28 - 0.065 * Float(i)
             let curl = (relaxed + point * ((i == 3 ? 0 : 0.43) - relaxed)) * weight
-            let bend = simd_quatf(angle: -curl, axis: [0,0,1])
-            let tip = simd_quatf(angle: -1.35*curl, axis: [0,0,1])
-            guard let p = Skeleton.Transform(translation: locals[j].translation, rotationXYZW: (fan*bend).vector),
-                  let d = Skeleton.Transform(translation: locals[j+1].translation, rotationXYZW: tip.vector)
-            else { throw RenderError.resources }
-            locals[j] = p
-            locals[j+1] = d
+            guard let shape = SkeletalBody.DigitCurl(tipJointID: UInt32(Self.start + 2*i + 1),
+                bendAxis: [0,0,1], bendsRadians: [-curl, -1.35*curl],
+                spreadAxis: [1,0,0], spreadRadians: fan) else { throw RenderError.resources }
+            return shape
         }
+        guard let result = body.curlingDigits(pose, palmJointID: UInt32(RigMotion.Bone.rightHand.rawValue),
+                                              curls: curls) else { throw RenderError.badCommand("Digit shape failed") }
+        return result
     }
 
     func close(_ pose: Skeleton.Pose, rig: Skeleton, tick: Float) throws -> Skeleton.Pose {

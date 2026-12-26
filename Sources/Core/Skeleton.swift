@@ -38,7 +38,10 @@ public struct Skeleton: Sendable {
         func interpolated(to other: Transform, weight: Float) -> Transform? {
             let rotation = simd_slerp(simd_quatf(vector: rotationXYZW),
                                       simd_quatf(vector: other.rotationXYZW), weight)
-            let t = translation * (1 - weight) + other.translation * weight
+            // Rotation-only keys and fades must preserve rigid offsets exactly.
+            // Separately weighting even two identical offsets can move a joint by one ULP.
+            let t = translation == other.translation
+                ? translation : translation * (1 - weight) + other.translation * weight
             let s = scale * (1 - weight) + other.scale * weight
             if let value = Transform(translation: t, rotationXYZW: rotation.vector, scale: s) { return value }
 

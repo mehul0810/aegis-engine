@@ -37,18 +37,9 @@ extension Skeleton {
         for (contact, weight) in contacts where weight < 1 {
             guard let base = joints[contact.distal].parentIndex else { return nil }
             for joint in [base, contact.distal] {
-                let target = held.locals[joint]
-                let start = source.locals[joint]
-                if weight == 0 {
-                    locals[joint] = start
-                } else {
-                    let rotation = simd_slerp(simd_quatf(vector: start.rotationXYZW),
-                                              simd_quatf(vector: target.rotationXYZW), weight)
-                    // Preserve exact rest offsets for subsequent rigid-link fits.
-                    guard let local = Transform(translation: start.translation, rotationXYZW: rotation.vector)
-                    else { return nil }
-                    locals[joint] = local
-                }
+                guard let local = source.locals[joint].blendingDigit(to: held.locals[joint], weight: weight)
+                else { return nil }
+                locals[joint] = local
             }
             // A shortest arc crossing 180 degrees can exceed both endpoints.
             guard digitAngle(joints[base].restLocal, locals[base]) <= Double(contact.maximumAngles.x),
@@ -114,5 +105,98 @@ extension Skeleton {
         let change = simd_quatd(vector: SIMD4<Double>(rest.rotationXYZW)).conjugate
             * simd_quatd(vector: SIMD4<Double>(fitted.rotationXYZW))
         return 2 * atan2(simd_length(change.imag), abs(change.real))
+    }
+}
+
+private extension Skeleton.Transform {
+    /// Preserve the exact rest offsets needed by a subsequent rigid fit.
+    func blendingDigit(to target: Self, weight: Float) -> Self? {
+        if weight == 0 { return self }
+        let q = simd_slerp(simd_quatf(vector: rotationXYZW), simd_quatf(vector: target.rotationXYZW), weight)
+        return Self(translation: translation, rotationXYZW: q.vector)
+    }
+}
+
+extension SkeletalBody {
+    /// One authored finger or thumb shape. Angles run from the knuckle
+    /// to the tip. Both axes are expressed in the palm's rest frame.
+    public struct DigitCurl: Equatable, Sendable {
+        public let tipJointID: UInt32
+        public let bendAxis, spreadAxis: SIMD3<Float>
+        public let bendsRadians: [Float]
+        public let spreadRadians: Float
+        public let weight: Float
+
+        public init?(tipJointID: UInt32, bendAxis: SIMD3<Float>, bendsRadians: [Float],
+                     spreadAxis: SIMD3<Float>, spreadRadians: Float, weight: Float = 1) {
+            guard (2...3).contains(bendsRadians.count),
+                  bendsRadians.allSatisfy({ (-Float.pi/2...Float.pi/2).contains($0) }),
+                  (-Float.pi/4...Float.pi/4).contains(spreadRadians), (0...1).contains(weight),
+                  abs(simd_length_squared(bendAxis) - 1) <= 1e-5,
+                  abs(simd_length_squared(spreadAxis) - 1) <= 1e-5,
+                  abs(simd_dot(bendAxis, spreadAxis)) <= 1e-5 else { return nil }
+            self.tipJointID = tipJointID
+            self.bendAxis = simd_normalize(bendAxis)
+            self.bendsRadians = bendsRadians
+            self.spreadAxis = simd_normalize(spreadAxis)
+            self.spreadRadians = spreadRadians
+            self.weight = weight
+        }
+    }
+
+    /// Blend one to five independent digit shapes into a fresh animation
+    /// sample before solving prop contact. Full targets are built from rest,
+    /// so a captured pose is never used as the next tick's rest frame.
+    /// Both full and blended poses must pass the body's joint limits.
+    public func curlingDigits(_ source: Skeleton.Pose, palmJointID: UInt32,
+                              curls: [DigitCurl]) -> Skeleton.Pose? {
+        let joints = skeleton.joints
+        guard (1...5).contains(curls.count), sample(source) != nil,
+              let palm = joints.firstIndex(where: { $0.id == palmJointID }) else { return nil }
+        var roots = Set<Int>()
+        var full = source.locals
+        var blends = [(Int, Float)]()
+        for curl in curls {
+            guard let tip = joints.firstIndex(where: { $0.id == curl.tipJointID }) else { return nil }
+            var path = [tip]
+            var next = joints[tip].parentIndex
+            for _ in 1..<curl.bendsRadians.count {
+                guard let i = next else { return nil }
+                path.append(i)
+                next = joints[i].parentIndex
+            }
+            guard next == palm, let root = path.last, roots.insert(root).inserted else { return nil }
+
+            // A rotated bind joint changes the next local axis. Transport
+            // the same palm axes through the rest chain. Applying the
+            // posed ancestors again here would undo the upstream curl.
+            var parent = simd_quatf(real: 1, imag: .zero)
+            for (i, angle) in zip(path.reversed(), curl.bendsRadians) {
+                let rest = joints[i].restLocal
+                guard source.locals[i].translation == rest.translation else { return nil }
+                let basis = simd_quatf(vector: rest.rotationXYZW)
+                let fan = i == root ? curl.spreadRadians : 0
+                if angle == 0 && fan == 0 {
+                    full[i] = rest
+                } else {
+                    let turn = simd_quatf(angle: angle, axis: parent.inverse.act(curl.bendAxis))
+                    let spread = simd_quatf(angle: fan, axis: curl.spreadAxis)
+                    guard let local = Skeleton.Transform(translation: rest.translation,
+                                                        rotationXYZW: (spread * turn * basis).vector)
+                    else { return nil }
+                    full[i] = local
+                }
+                if curl.weight < 1 { blends.append((i, curl.weight)) }
+                parent = simd_normalize(parent * basis)
+            }
+        }
+        guard let target = skeleton.pose(localTransforms: full), sample(target) != nil else { return nil }
+        if blends.isEmpty { return target }
+        for (i, weight) in blends {
+            guard let local = source.locals[i].blendingDigit(to: full[i], weight: weight) else { return nil }
+            full[i] = local
+        }
+        guard let result = skeleton.pose(localTransforms: full), sample(result) != nil else { return nil }
+        return result
     }
 }
