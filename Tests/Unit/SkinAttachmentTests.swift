@@ -38,6 +38,25 @@ final class SkinAttachmentTests: XCTestCase {
         XCTAssertEqual(fitted.linearPositions(for: source.skeleton.restPose),before)
     }
 
+    func testWristTransitionLeavesUnselectedDigitsAndOppositeArmUntouched() throws {
+        let original = try binding(full: true)
+        func wrist(_ indices: Set<Int>, _ joint: UInt32 = 8) -> SkinBinding? {
+            original.anchoring(to: joint, from: .zero, along: [0,1,0], transitionMetres: 0.04, at: indices)
+        }
+        XCTAssertNil(wrist([]))
+        XCTAssertNil(wrist([-1,1]))
+        XCTAssertNil(wrist([1,3]))
+        XCTAssertNil(wrist([1],11)) // no fifth joint
+        let selected = try XCTUnwrap(wrist([1]))
+        XCTAssertEqual(selected.influences[0], original.influences[0])
+        XCTAssertEqual(selected.influences[1].weights, [0.125,0.625,0.125,0.125])
+        XCTAssertEqual(selected.influences[2], original.influences[2])
+        let distal = try XCTUnwrap(wrist([2],11))
+        XCTAssertEqual(distal.influences[1],original.influences[1])
+        XCTAssertEqual(distal.influences[2].jointIndices.x,4)
+        XCTAssertEqual(distal.influences[2].weights.x,1)
+    }
+
     func testGarmentWeightTransferIsLocalAndCoalescesExistingTarget() throws {
         let source = try binding(full: true)
         XCTAssertNil(source.redirecting([8],to: 7,at: [0,3]))

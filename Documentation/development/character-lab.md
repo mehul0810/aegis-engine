@@ -447,9 +447,11 @@ conversion or file-format change happens automatically.
 2. Preserve the original UVs and include every split vertex when fitting
    seams. Use `SkinBinding.anchoring` for a measured neck transition,
    `redirecting` for selected stray influences and `stitched` for explicit
-   seam pairs. These calls return new bindings and can reject the fit.
-   `SkinContour` accepts one to 32 local controls. It cannot repair a missing
-   panel or certify garment clearance.
+   seam pairs. For a wrist on a shared body mesh, pass only the forearm
+   transition vertices to `anchoring(to:from:along:transitionMetres:at:)`.
+   Leave the articulated fingers outside the selection. These calls return
+   new bindings and can reject the fit. `SkinContour` accepts one to 32
+   local controls. It cannot repair a missing panel or certify clearance.
 3. Optional `lidSurface`, `lashSurface` and `mouthSurface` meshes need
    separate part IDs and matching region tags. Bind them to the head in
    the same rest frame. The mouth palette has four equal horizontal bands
@@ -484,6 +486,24 @@ conversion or file-format change happens automatically.
    sizes and the extra draw separately. Supply independent tracked sRGB
    textures. The destination limit is 1280 × 1792 or 1920 × 1080. Retain
    the ordinary single-sample path if this pass is unavailable.
+
+### Fitting a garment edge
+
+Use [relaxingBoundary](../../Sources/Core/SkinBoundary.swift) at bind time
+before stitching a collar, cuff or hem to an adjacent part. Supply 4–256
+ordered vertex indices around an open rim, omitting the repeated end.
+Optionally select one to three interior loops in order from the edge.
+Each needs the same number of stations and a continuous strip of triangles
+to the preceding loop. Loop direction and starting index are independent.
+Exact position matches on the part move together, including UV splits.
+Active joint lanes and weights must agree for every copy of a station.
+
+Set 1–8 smoothing iterations and a strength in 0–1. The caller's total
+displacement limit can be at most 25 mm. The fit rejects broken fans,
+folded triangles and invalid final geometry. It preserves the authored
+shading frames, so inspect the lighting after fitting. Check the maximum
+gap under animation across both sides of each stitched seam. A bind-time
+fit cannot check a posed intersection or generate missing cloth.
 
 For regression checks run the following from the repository root.
 

@@ -11,6 +11,24 @@ extension SkinBinding {
     /// for a fifth influence instead of discarding an authored joint.
     public func anchoring(to jointID: UInt32, from origin: SIMD3<Float>,
                           along direction: SIMD3<Float>, transitionMetres: Float) -> SkinBinding? {
+        anchored(to: jointID, from: origin, along: direction, transitionMetres: transitionMetres, selection: nil)
+    }
+
+    /// Limit a rigid transition to the selected part of a shared mesh,
+    /// for example the wrist between a forearm and articulated hand.
+    /// Include any UV copies that need to remain coincident.
+    public func anchoring(to jointID: UInt32, from origin: SIMD3<Float>,
+                          along direction: SIMD3<Float>, transitionMetres: Float,
+                          at vertices: Set<Int>) -> SkinBinding? {
+        guard !vertices.isEmpty, vertices.count <= influences.count,
+              vertices.allSatisfy(influences.indices.contains) else { return nil }
+        return anchored(to: jointID, from: origin, along: direction,
+                        transitionMetres: transitionMetres, selection: vertices)
+    }
+
+    private func anchored(to jointID: UInt32, from origin: SIMD3<Float>,
+                          along direction: SIMD3<Float>, transitionMetres: Float,
+                          selection: Set<Int>?) -> SkinBinding? {
         let length = simd_length(direction)
         guard length.isNormal, (0.001...2).contains(transitionMetres),
               origin.indices.allSatisfy({ (-1024...1024).contains(origin[$0]) }),
@@ -21,6 +39,7 @@ extension SkinBinding {
         let axis = direction / length
         var result = influences
         for (i, vertex) in mesh.vertices.enumerated() {
+            if let selection, !selection.contains(i) { continue }
             let t = simd_dot(vertex.position - origin, axis) / transitionMetres
             if t <= 0 { continue }
             if t >= 1 {
