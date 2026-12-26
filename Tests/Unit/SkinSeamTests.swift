@@ -49,7 +49,7 @@ final class SkinSeamTests: XCTestCase {
 }
 
 extension SkinSeamTests {
-    private func cuff(splitWeights: Bool = false, lining: Bool = false) throws -> SkinBinding {
+    private func cuff(splitWeights: Bool = false, rows: Int = 2) throws -> SkinBinding {
         let skeleton = try XCTUnwrap(Skeleton(id: 7, joints: [
             .init(id: 1, parentIndex: nil, restLocal: .init()!),
             .init(id: 2, parentIndex: 0, restLocal: .init()!)
@@ -57,7 +57,6 @@ extension SkinSeamTests {
         var points = [SceneMesh.Vertex]()
         var faces = [UInt16]()
         var weights = [SkinBinding.Influences]()
-        let rows = lining ? 3 : 2
         for i in 0...8 {
             let theta = Float(i%8) * .pi/4
             let radial = SIMD3<Float>(cos(theta),0,sin(theta))
@@ -105,7 +104,7 @@ extension SkinSeamTests {
     }
 
     func testLiningNeedsAnAdjacentInteriorEdgeAtEveryStation() throws {
-        let original = try cuff(lining: true)
+        let original = try cuff(rows: 3)
         let loop = Array(stride(from: 0, to: 24, by: 3))
         let middle = loop.map { $0+1 }, opposite = loop.map { $0+2 }
         func fit(_ lining: [[Int]]) -> SkinBinding? {
@@ -125,7 +124,7 @@ extension SkinSeamTests {
     }
 
     func testEveryBridgeNeedsTwoOppositeFacesInsideTheStrip() throws {
-        let binding = try cuff(lining: true)
+        let binding = try cuff(rows: 3)
         let loop = Array(stride(from: 0, to: 24, by: 3))
         let interior = loop.map { $0+1 }
         let source = binding.mesh
@@ -148,7 +147,7 @@ extension SkinSeamTests {
     }
 
     func testTessellationCanChangeBeyondTheSelectedStrip() throws {
-        let binding = try cuff(lining: true)
+        let binding = try cuff(rows: 3)
         let loop = Array(stride(from: 0, to: 24, by: 3))
         let source = binding.mesh
         var faces = source.indices
@@ -215,5 +214,190 @@ extension SkinSeamTests {
         XCTAssertNil(fit(original,loop,2,0.5,0.001))
         XCTAssertEqual(fit(original,loop,1,0,0)?.mesh,original.mesh)
         XCTAssertNotNil(fit(original,loop))
+    }
+}
+
+extension SkinSeamTests {
+    private func foldedCuff(rows: Int = 3) throws -> SkinBinding {
+        let base = try cuff(rows: rows)
+        var vertices = base.mesh.vertices
+        for i in 0...8 {
+            let near = i == 0 || i == 8
+            for row in 1...2 {
+                let k = i*rows+row, v = vertices[k]
+                var p = v.position
+                p.y = row == 1 ? (near ? -0.004 : -0.020) : (near ? -0.009 : -0.024)
+                vertices[k] = .init(position: p, normal: v.normal, uv: v.uv)
+            }
+        }
+        let cloth = try XCTUnwrap(SceneMesh(vertices: vertices, indices: base.mesh.indices, linearColor: .one))
+        return try XCTUnwrap(SkinBinding(skeleton: base.skeleton, mesh: cloth, influences: base.influences))
+    }
+
+    func testFacingProtectsBothSidesOfAThinFoldAndKeepsTheJoin() throws {
+        let original = try foldedCuff()
+        let rim = Array(stride(from: 0, to: 24, by: 3)), fold = rim.map { $0+1 }
+        func fit(_ edge: [Int], _ row: [Int], _ axis: SIMD3<Float>) throws -> SkinBinding {
+            try XCTUnwrap(original.smoothingFacing(at: edge, lining: [row], along: axis, acrossFold: 0,
+                                                  iterations: 1, maximumDisplacementMetres: 0.025))
+        }
+        let result = try fit(rim, fold, [0,1,0])
+        let fromEnd = try fit(Array(rim.reversed()), Array(fold.dropFirst()) + [25], [0,-2,0])
+        XCTAssertEqual(result.mesh, fromEnd.mesh)
+        XCTAssertEqual(result.influences, original.influences)
+        XCTAssertEqual(result.mesh.indices, original.mesh.indices)
+        let points = result.mesh.vertices
+        // The unrestricted step ends at -16 mm and crosses the -9 mm face.
+        // The fit stops with 32% of the original 5 mm strip still present.
+        XCTAssertEqual(points[1].position.y, -0.0074, accuracy: 1e-6)
+        XCTAssertEqual(points[1].position, points[25].position)
+        XCTAssertNotEqual(points[1].uv, points[25].uv)
+        for i in points.indices {
+            let before = original.mesh.vertices[i]
+            if i%3 != 1 { XCTAssertEqual(points[i], before) }
+            XCTAssertEqual(points[i].position.x, before.position.x)
+            XCTAssertEqual(points[i].position.z, before.position.z)
+            XCTAssertEqual(points[i].normal, before.normal)
+            XCTAssertEqual(points[i].uv, before.uv)
+        }
+        let indices = result.mesh.indices.map(Int.init)
+        for k in stride(from: 0, to: indices.count, by: 3) {
+            func area(_ vertices: [SceneMesh.Vertex]) -> SIMD3<Float> {
+                let a = vertices[indices[k]].position
+                return simd_cross(vertices[indices[k+1]].position-a,vertices[indices[k+2]].position-a)
+            }
+            let old = area(original.mesh.vertices)
+            XCTAssertGreaterThan(simd_dot(area(points),old),0.30 * simd_length_squared(old))
+        }
+    }
+
+    func testFacingHonoursTravelAcrossAllPassesAndUsesTheWholeFan() throws {
+        let original = try foldedCuff()
+        let rim = Array(stride(from: 0, to: 24, by: 3)), row = rim.map { $0+1 }
+        let axis = simd_normalize(SIMD3<Float>(0.3,1,0.25))
+        func fit(_ spread: Float, _ budget: Float) throws -> SceneMesh {
+            try XCTUnwrap(original.smoothingFacing(at: rim, lining: [row], along: axis, acrossFold: spread,
+                                                  iterations: 8, maximumDisplacementMetres: budget)?.mesh)
+        }
+        XCTAssertEqual(try fit(1,0),original.mesh)
+        let edge = try fit(0,0.001), mixed = try fit(0.4,0.001), fan = try fit(1,0.001)
+        XCTAssertNotEqual(edge,mixed)
+        XCTAssertNotEqual(mixed,fan)
+        var travel: Float = 0
+        for (a,b) in zip(original.mesh.vertices,mixed.vertices) {
+            let offset = b.position - a.position
+            XCTAssertLessThan(simd_length(simd_cross(offset,axis)),1e-7)
+            travel = max(travel,simd_length(offset))
+        }
+        XCTAssertGreaterThan(travel,0.00099)
+        XCTAssertLessThanOrEqual(travel,0.001)
+    }
+
+    func testStationWeightsActOnceAfterTheFitAndPinBothUVCopies() throws {
+        let original = try foldedCuff()
+        let rim = Array(stride(from: 0, to: 24, by: 3))
+        func fit(_ weights: [Int: Float]) -> SkinBinding? {
+            original.smoothingFacing(at: rim, lining: [rim.map { $0+1 }], along: [0,1,0],
+                acrossFold: 0, iterations: 1, maximumDisplacementMetres: 0.025, stationWeights: weights)
+        }
+        let full = try XCTUnwrap(fit([:])).mesh.vertices
+        let pinned = try XCTUnwrap(fit([25:0, 4:0.5])).mesh.vertices
+        let source = original.mesh.vertices
+        XCTAssertNotEqual(full[1].position,source[1].position)
+        XCTAssertEqual(pinned[1],source[1])
+        XCTAssertEqual(pinned[25],source[25])
+        XCTAssertEqual(pinned[4].position.y, (source[4].position.y + full[4].position.y)*0.5, accuracy: 1e-7)
+        XCTAssertEqual(pinned[22],full[22])
+        for invalid: [Int: Float] in [[-1:1],[27:0],[0:1],[2:1],[1:0,25:0],[1:.nan],[1:-1],[1:1.1]] {
+            XCTAssertNil(fit(invalid))
+        }
+        XCTAssertNotNil(fit([1:0]))
+    }
+
+    func testPinningAnInnerFoldCannotPullItThroughTheNextRow() throws {
+        let source = try foldedCuff(rows: 4)
+        let rim = Array(stride(from: 0, to: 32, by: 4))
+        let lining = [rim.map { $0+1 },rim.map { $0+2 }]
+        func fit(_ weights: [Int: Float]) -> SkinBinding? {
+            source.smoothingFacing(at: rim, lining: lining, along: [0,1,0], acrossFold: 0,
+                                   iterations: 2, maximumDisplacementMetres: 0.025, stationWeights: weights)
+        }
+        // The rows can move together. Holding the lower one in place
+        // would leave the upper one below it after the second step.
+        XCTAssertNil(fit([2:0]))
+        let result = try XCTUnwrap(fit([:]))
+        XCTAssertLessThan(result.mesh.vertices[1].position.y,source.mesh.vertices[2].position.y)
+        XCTAssertGreaterThan(result.mesh.vertices[1].position.y,result.mesh.vertices[2].position.y)
+    }
+
+    func testFacingRoundsToTheTravelLimitOnTheMovingAxes() throws {
+        let original = try foldedCuff()
+        let rim = Array(stride(from: 0, to: 24, by: 3))
+        func travel(_ offset: SIMD3<Float>, _ direction: SIMD3<Float>, _ budget: Float) throws -> Double {
+            let vertices = original.mesh.vertices.map {
+                SceneMesh.Vertex(position: $0.position+offset, normal: $0.normal, uv: $0.uv)
+            }
+            let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: original.mesh.indices, linearColor: .one))
+            let skin = try XCTUnwrap(SkinBinding(skeleton: original.skeleton, mesh: mesh, influences: original.influences))
+            let result = try XCTUnwrap(skin.smoothingFacing(at: rim, lining: [rim.map { $0+1 }], along: direction,
+                acrossFold: 0, iterations: 1, maximumDisplacementMetres: budget))
+            let d = simd_distance(SIMD3<Double>(result.mesh.vertices[1].position),SIMD3<Double>(vertices[1].position))
+            XCTAssertLessThanOrEqual(d,Double(budget))
+            return d
+        }
+        XCTAssertGreaterThan(try travel(-original.mesh.vertices[1].position, [0.06,1,0], 0.001), 0.000999)
+        // X has a coarser resolution than the budget, but only Y is moving.
+        XCTAssertGreaterThan(try travel([512,0,0], [0,1,0], 0.00005), 0.000049)
+    }
+
+    func testAThinFacingNeedsFineDetailOnInputEvenWhenTheOutputFitsStandard() throws {
+        let original = try cuff(rows: 3)
+        let rim = Array(stride(from: 0, to: 24, by: 3))
+        let base = original.mesh
+        var vertices = base.vertices
+        for k in [1,25] {
+            let v = vertices[k]
+            var p = v.position
+            p.y = 0.0079
+            vertices[k] = .init(position: p, normal: v.normal, uv: v.uv)
+        }
+        func admit(_ v: [SceneMesh.Vertex], _ policy: SceneMesh.TrianglePolicy) -> SceneMesh? {
+            SceneMesh(vertices: v, indices: base.indices, materials: base.materials,
+                      submeshes: base.submeshes, trianglePolicy: policy)
+        }
+        XCTAssertNil(admit(vertices,.standard))
+        let mesh = try XCTUnwrap(admit(vertices,.fineDetail))
+        let skin = try XCTUnwrap(SkinBinding(skeleton: original.skeleton, mesh: mesh, influences: original.influences))
+        func fit(_ policy: SceneMesh.TrianglePolicy) -> SkinBinding? {
+            skin.smoothingFacing(at: rim, lining: [rim.map { $0+1 }], along: [0,1,0],
+                                 acrossFold: 0, iterations: 1, maximumDisplacementMetres: 0.025, trianglePolicy: policy)
+        }
+        XCTAssertNil(fit(.standard))
+        let adjusted = try XCTUnwrap(fit(.fineDetail))
+        XCTAssertNotNil(admit(adjusted.mesh.vertices,.standard))
+    }
+
+    func testFacingRejectsBadStationsWeightsAndNonFiniteControls() throws {
+        let source = try cuff(rows: 3)
+        let rim = Array(stride(from: 0, to: 24, by: 3)), row = rim.map { $0+1 }
+        func fit(_ rows: [[Int]], _ axis: SIMD3<Float> = [0,1,0], _ across: Float = 0.4,
+                 _ passes: Int = 3, _ budget: Float = 0.002) -> SkinBinding? {
+            source.smoothingFacing(at: rim, lining: rows, along: axis, acrossFold: across,
+                                   iterations: passes, maximumDisplacementMetres: budget)
+        }
+        for bad in [[],[rim],[row,row],[rim.map { $0+2 }],[[Int.max] + row.dropFirst()],
+                    [Array(row.dropFirst())],Array(repeating: row, count: 4)] as [[[Int]]] {
+            XCTAssertNil(fit(bad))
+        }
+        for axis: SIMD3<Float> in [.zero, [.infinity,0,0], [0,1,.nan]] { XCTAssertNil(fit([row],axis)) }
+        for value: Float in [-0.1,1.1,.infinity,.nan] {
+            XCTAssertNil(fit([row],[0,1,0],value))
+            XCTAssertNil(fit([row],[0,1,0],0.4,3,value))
+        }
+        for passes in [0,9] { XCTAssertNil(fit([row],[0,1,0],0.5,passes)) }
+        let split = try cuff(splitWeights: true, rows: 3)
+        XCTAssertNil(split.smoothingFacing(at: rim, lining: [row], along: [0,1,0], acrossFold: 1,
+                                           iterations: 2, maximumDisplacementMetres: 0.002))
+        XCTAssertNotNil(fit([row]))
     }
 }

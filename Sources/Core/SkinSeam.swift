@@ -35,9 +35,11 @@ extension SceneMesh {
     /// Small bind-space corrections must preserve the orientation of
     /// each triangle. A positive differential at its corners alone does
     /// not exclude a fold between them.
-    package func preservesWinding(_ proposed: [Vertex], relativeTo original: [Vertex]? = nil) -> Bool {
+    package func preservesWinding(_ proposed: [Vertex], relativeTo original: [Vertex]? = nil,
+                                  minimumAreaFraction: Double = 0) -> Bool {
         let reference = original ?? vertices
-        guard proposed.count == vertices.count, reference.count == vertices.count else { return false }
+        guard (0...1).contains(minimumAreaFraction), proposed.count == vertices.count,
+              reference.count == vertices.count else { return false }
         for i in stride(from: 0, to: indices.count, by: 3) {
             let a = Int(indices[i]), b = Int(indices[i+1]), c = Int(indices[i+2])
             // Match fine-detail admission. A Float cross can lose the sign
@@ -46,7 +48,9 @@ extension SceneMesh {
                 let origin = SIMD3<Double>(v[a].position)
                 return simd_cross(SIMD3<Double>(v[b].position)-origin, SIMD3<Double>(v[c].position)-origin)
             }
-            guard simd_dot(area(reference), area(proposed)) > 0 else { return false }
+            let old = area(reference)
+            guard simd_dot(old, area(proposed)) > minimumAreaFraction * simd_length_squared(old)
+            else { return false }
         }
         return true
     }

@@ -845,6 +845,41 @@ shading frames, so inspect the lighting after fitting. Check the maximum
 gap under animation across both sides of each stitched seam. A bind-time
 fit cannot check a posed intersection or generate missing cloth.
 
+### Smoothing a folded facing without moving a stitched edge
+
+When the garment edge already matches the skin, keep that loop pinned.
+Call [smoothingFacing](../../Sources/Core/SkinBoundary.swift) on the same
+binding with the rim and one to three adjacent interior loops. Use the
+same strip and travel limits as above. The axis is in bind coordinates.
+For instance, a vertical axis evens a hem without drawing its sides
+together. The travel budget covers all passes of this operation. If you
+also relax the rim, check total travel against your unedited asset.
+
+With `acrossFold` at zero, only the two neighbours along each loop
+contribute. Raising it towards one blends in the mean over all neighbours
+of the station, including the fixed rim and the outside of the patch.
+Each pass proposes three quarters of the difference in height. The fit
+clips motion before a triangle turns over. All displacements are parallel
+so each triangle's oriented area projected onto its original plane is
+linear in the displacements. The solver reserves 32% and checks that
+more than 30% remains after conversion to stored positions. The order
+of the original mesh resolves simultaneous constraints. Reordering mesh
+vertices can change a constrained solution.
+
+Use `stationWeights` to pin a simulated particle or protect an area
+that buckles under a particular pose. Give one vertex index per lining
+station and a factor from zero (original) to one (fully fitted). The
+factor applies after the solve to all exact copies of the station.
+Omitted stations take the full displacement. Conflicting or repeated
+assignments to one station fail, as does a blend that flattens a face.
+
+The selected triangle policy applies to the input and output meshes.
+Keep the original binding on rejection. The fit preserves the authored
+normals, texture charts, weights and topology. It does no work during
+playback and cannot diagnose intersections with neighbouring layers.
+Review the result from the side as well as head on and check clearance
+through the intended motion.
+
 ### Keeping a free arm clear of clothing
 
 A hand can land correctly on a rail while the other forearm passes

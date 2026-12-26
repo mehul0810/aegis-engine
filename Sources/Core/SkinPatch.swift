@@ -37,7 +37,7 @@ extension SkinBinding {
             let middle = (u.position + v.position) * 0.5
             let d = v.position - u.position
             let offset = (m*simd_dot(d,m) - n*simd_dot(d,n)) * (0.25*strength)
-            let position = Self.lifted(middle, by: offset, limit: Double(maximumLiftMetres))
+            let position = Self.boundedPosition(middle, by: SIMD3<Double>(offset), limit: Double(maximumLiftMetres))
             let normal = SIMD3<Float>(simd_normalize(SIMD3<Double>(n+m)))
             midpoints[i] = UInt16(vertices.count)
             vertices.append(.init(position: position, normal: normal, uv: (u.uv+v.uv)*0.5))
@@ -131,12 +131,12 @@ extension SkinBinding {
         return eligible
     }
 
-    private static func lifted(_ middle: SIMD3<Float>, by offset: SIMD3<Float>, limit: Double) -> SIMD3<Float> {
-        let base = SIMD3<Double>(middle), d = SIMD3<Double>(offset)
+    static func boundedPosition(_ middle: SIMD3<Float>, by d: SIMD3<Double>, limit: Double) -> SIMD3<Float> {
+        let base = SIMD3<Double>(middle)
         let exact = base + d * min(1,limit/max(simd_length(d),1e-20))
         var p = SIMD3<Float>(exact)
-        // Rounding a clamped point to Float can exceed the lift cap by
-        // one ULP. Round outward components back toward the stored midpoint.
+        // Rounding a clamped point to Float can exceed the travel cap by
+        // one ULP. Round outward components back toward the stored origin.
         for i in 0..<3 {
             if p[i] > middle[i], Double(p[i]) > exact[i] { p[i] = p[i].nextDown }
             if p[i] < middle[i], Double(p[i]) < exact[i] { p[i] = p[i].nextUp }
@@ -189,8 +189,8 @@ extension SkinBinding {
             guard parts[a.part].slots >= (samePart && !sharedIndex ? 2 : 1), parts[b.part].slots > 0,
                   parts[a.part].triangles >= (samePart ? 2 : 1), parts[b.part].triangles > 0 else { continue }
             let u = parts[a.part].vertices[a.start], v = parts[a.part].vertices[a.end]
-            let position = lifted((u.position + v.position) * 0.5, by: item.deviation * strength,
-                                  limit: Double(maximumLiftMetres))
+            let position = boundedPosition((u.position + v.position) * 0.5,
+                                           by: SIMD3<Double>(item.deviation * strength), limit: Double(maximumLiftMetres))
             let sum = simd_normalize(u.normal) + simd_normalize(v.normal)
             let normal = SIMD3<Float>(simd_normalize(SIMD3<Double>(sum)))
             parts[a.part].append(a, position, normal)

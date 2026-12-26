@@ -15,9 +15,63 @@ extension SkinBinding {
                                  iterations: Int, strength: Float,
                                  maximumDisplacementMetres: Float,
                                  trianglePolicy: SceneMesh.TrianglePolicy = .standard) -> SkinBinding? {
+        guard (0...1).contains(strength),
+              let strip = boundaryStrip(loop, lining, iterations, maximumDisplacementMetres) else { return nil }
+        let width = loop.count, source = strip.source
+        var result = source
+        for _ in 0..<iterations {
+            // Simultaneous updates avoid bias from the start point or direction.
+            result = result.indices.map { i in
+                let row = i - i%width
+                let a = result[row + (i+width-1)%width]
+                let b = result[row + (i+1)%width]
+                return result[i] + ((a-result[i]) + (b-result[i])) * 0.25
+            }
+        }
+        for i in result.indices {
+            result[i] = source[i] + (result[i]-source[i])*strength
+            guard simd_distance(result[i],source[i]) <= maximumDisplacementMetres else { return nil }
+        }
+        return replacing(strip, positions: result, minimumAreaFraction: 0, trianglePolicy: trianglePolicy)
+    }
+
+    /// Smooth the fabric folded back from a finished seam, keeping the rim
+    /// fixed. Supply one to three interior rows as for relaxingBoundary.
+    /// Displacements are parallel to a bind-space axis. With acrossFold
+    /// zero, follow each row. At one, include all immediate neighbours
+    /// equally. The fit shortens individual moves to avoid flattening a
+    /// triangle. Each optional station weight (0...1) scales the fitted
+    /// displacement on one lining point and all its UV copies. Recheck
+    /// clearances and attachment under animation.
+    public func smoothingFacing(at rim: [Int], lining: [[Int]], along axis: SIMD3<Float>,
+                                acrossFold: Float, iterations: Int,
+                                maximumDisplacementMetres: Float, stationWeights: [Int: Float] = [:],
+                                trianglePolicy: SceneMesh.TrianglePolicy = .standard) -> SkinBinding? {
+        let length = simd_length(SIMD3<Double>(axis))
+        guard !lining.isEmpty, length.isFinite, length > 1e-6, (0...1).contains(acrossFold),
+              let strip = boundaryStrip(rim, lining, iterations, maximumDisplacementMetres),
+              // A fold may widen a thin face. The original needs the same admission policy.
+              SceneMesh(vertices: mesh.vertices, indices: mesh.indices, materials: mesh.materials,
+                        submeshes: mesh.submeshes, trianglePolicy: trianglePolicy) != nil else { return nil }
+        guard stationWeights.count <= strip.source.count - rim.count else { return nil }
+        var weights = [Int: Double]()
+        for (vertex, factor) in stationWeights {
+            guard (0...1).contains(factor), strip.nodes.indices.contains(vertex),
+                  let node = strip.nodes[vertex], node >= rim.count,
+                  weights.updateValue(Double(factor), forKey: node) == nil else { return nil }
+        }
+        let direction = SIMD3<Double>(axis) / length
+        let result = mesh.smoothedFacing(strip, width: rim.count, direction: direction,
+                                         spread: Double(acrossFold), passes: iterations,
+                                         budget: Double(maximumDisplacementMetres), weights: weights)
+        return replacing(strip, positions: result, minimumAreaFraction: 0.30, trianglePolicy: trianglePolicy)
+    }
+
+    private func boundaryStrip(_ loop: [Int], _ lining: [[Int]], _ iterations: Int,
+                               _ maximumDisplacementMetres: Float) -> BoundaryStrip? {
         let width = loop.count, points = mesh.vertices
         guard (4...256).contains(width), lining.count <= 3, lining.allSatisfy({ $0.count == width }),
-              (1...8).contains(iterations), (0...1).contains(strength),
+              (1...8).contains(iterations),
               (0...0.025).contains(maximumDisplacementMetres) else { return nil }
         let selection = loop + lining.flatMap { $0 }
         guard selection.allSatisfy(points.indices.contains) else { return nil }
@@ -38,28 +92,20 @@ extension SkinBinding {
             }) else { return nil }
         }
         guard mesh.hasBoundary(nodes: nodes, width: width, source: source, station: station) else { return nil }
+        return BoundaryStrip(source: source, nodes: nodes)
+    }
 
-        var result = source
-        for _ in 0..<iterations {
-            // Simultaneous updates avoid bias from the start point or direction.
-            result = result.indices.map { i in
-                let row = i - i%width
-                let a = result[row + (i+width-1)%width]
-                let b = result[row + (i+1)%width]
-                return result[i] + ((a-result[i]) + (b-result[i])) * 0.25
-            }
-        }
-        for i in result.indices {
-            result[i] = source[i] + (result[i]-source[i])*strength
-            guard simd_distance(result[i],source[i]) <= maximumDisplacementMetres else { return nil }
-        }
+    private func replacing(_ strip: BoundaryStrip, positions result: [SIMD3<Float>],
+                           minimumAreaFraction: Double,
+                           trianglePolicy: SceneMesh.TrianglePolicy) -> SkinBinding? {
+        let points = mesh.vertices, nodes = strip.nodes
         var proposed = points
         for (i, node) in nodes.enumerated() {
             guard let node else { continue }
             let vertex = points[i]
             proposed[i] = .init(position: result[node], normal: vertex.normal, uv: vertex.uv, tangent: vertex.tangent)
         }
-        guard mesh.preservesWinding(proposed),
+        guard mesh.preservesWinding(proposed, minimumAreaFraction: minimumAreaFraction),
               let edited = SceneMesh(vertices: proposed, indices: mesh.indices, materials: mesh.materials,
                                      submeshes: mesh.submeshes, trianglePolicy: trianglePolicy)
         else { return nil }
@@ -67,7 +113,84 @@ extension SkinBinding {
     }
 }
 
+private struct BoundaryStrip {
+    let source: [SIMD3<Float>]
+    let nodes: [Int?]
+}
+
 private extension SceneMesh {
+    /// Every move lies along the same axis. Cross products of two moves
+    /// vanish, so the signed projected area is affine in all displacements.
+    /// Cache its slope for each corner. One vertex update only needs its fan.
+    func smoothedFacing(_ strip: BoundaryStrip, width: Int, direction: SIMD3<Double>,
+                        spread: Double, passes: Int, budget: Double, weights: [Int: Double]) -> [SIMD3<Float>] {
+        struct Corner {
+            let face: Int
+            let slope: Double
+            let neighbour: Int
+        }
+        let points = vertices.map { SIMD3<Double>($0.position) }
+        let source = strip.source.map { SIMD3<Double>($0) }
+        var fans = Array(repeating: [Corner](), count: source.count)
+        var area = [Double](repeating: 1, count: indices.count/3)
+        for f in area.indices {
+            for k in 0..<3 {
+                let vertex = Int(indices[3*f+k])
+                guard let i = strip.nodes[vertex], i >= width else { continue }
+                let j = Int(indices[3*f+(k+1)%3]), h = Int(indices[3*f+(k+2)%3])
+                let a = points[vertex], b = points[j], c = points[h]
+                let n = simd_cross(b-a,c-a)
+                let slope = simd_dot(n,simd_cross(direction,b-c)) / simd_length_squared(n)
+                fans[i].append(Corner(face: f, slope: slope, neighbour: j))
+            }
+        }
+
+        // Resolve competing area limits in mesh order, independent of ring
+        // start, winding and which UV copy the caller supplied. Alternate
+        // direction between passes to share the remaining room.
+        var order = [Int](), seen = Set<Int>()
+        for case let i? in strip.nodes where i >= width && seen.insert(i).inserted {
+            order.append(i)
+        }
+        var offsets = [Double](repeating: 0, count: source.count)
+        var steps = offsets
+        for _ in 0..<passes {
+            for i in order {
+                let row = i - i%width
+                let a = row + (i+width-1)%width, b = row + (i+1)%width
+                let along = 0.5 * (simd_dot((source[a]-source[i]) + (source[b]-source[i]),direction)
+                                   + (offsets[a]+offsets[b])) - offsets[i]
+                // A validated closed fan visits each neighbour exactly once.
+                var all = 0.0
+                for corner in fans[i] {
+                    let j = corner.neighbour
+                    let offset = strip.nodes[j].map { offsets[$0] } ?? 0
+                    all += simd_dot(points[j]-source[i],direction) + offset - offsets[i]
+                }
+                all /= Double(fans[i].count)
+                let target = offsets[i] + 0.75 * (along + spread*(all-along))
+                steps[i] = max(-budget,min(budget,target)) - offsets[i]
+            }
+            for i in order {
+                var step = steps[i]
+                for corner in fans[i] where area[corner.face] + corner.slope * step < 0.32 {
+                    if corner.slope * step < 0 {
+                        step = max(0,area[corner.face]-0.32) / -corner.slope
+                    }
+                }
+                for corner in fans[i] { area[corner.face] += corner.slope * step }
+                offsets[i] += step
+            }
+            order.reverse()
+        }
+        return source.indices.map { i in
+            // Keep the unweighted result as the reference for painting.
+            // The area check in replacing also covers the weighted mesh.
+            let offset = offsets[i] * (weights[i] ?? 1)
+            guard offset != 0 else { return strip.source[i] }
+            return SkinBinding.boundedPosition(strip.source[i], by: direction * offset, limit: budget)
+        }
+    }
     /// At a vertex, each oriented triangle links two neighbours. After
     /// welding UV copies this must form one open fan at the rim or one
     /// complete fan on a lining. Checking just the ring edges misses holes
