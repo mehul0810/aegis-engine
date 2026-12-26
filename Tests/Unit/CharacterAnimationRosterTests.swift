@@ -57,6 +57,32 @@ final class CharacterAnimationRosterTests: XCTestCase {
         XCTAssertEqual(second.characters[1].previousPose.locals, first.characters[1].currentPose.locals)
     }
 
+    func testReplacementAtCapacityIsAtomicAndResetsHistory() throws {
+        var roster = try roster()
+        _ = try roster.advance(expectedTick: 0, seconds: 0.1, updates: [.init(actor: a),.init(actor: b)])
+        let before = roster.snapshot()
+        let next = CharacterAnimationRoster.Actor(id: b.id, generation: 2)
+        let mesh = try XCTUnwrap(SceneRenderIdentifier(rawValue: 12))
+        XCTAssertThrowsError(try roster.replace(b, with: next, rigID: 99, meshIdentifier: mesh))
+        XCTAssertThrowsError(try roster.replace(b, with: next, rigID: 9,
+            meshIdentifier: XCTUnwrap(.init(rawValue: 11))))
+        XCTAssertThrowsError(try roster.replace(b, with: next, rigID: 9, meshIdentifier: mesh, initialClip: 99))
+        XCTAssertThrowsError(try roster.replace(b, with: b, rigID: 9, meshIdentifier: mesh))
+        XCTAssertEqual(roster.snapshot().characters.map(\.actor), before.characters.map(\.actor))
+        XCTAssertEqual(roster.snapshot().characters.map(\.clipTime), before.characters.map(\.clipTime))
+        XCTAssertEqual(roster.snapshot().activeJoints, before.activeJoints)
+        XCTAssertEqual(roster.completedTicks, before.completedTicks)
+        try roster.replace(b, with: next, rigID: 9, meshIdentifier: mesh, initialClip: 1)
+        let after = roster.snapshot()
+        XCTAssertEqual(after.characters.map(\.actor), [a,next])
+        XCTAssertEqual(after.activeJoints, 2)
+        XCTAssertEqual(after.completedTicks, before.completedTicks)
+        XCTAssertEqual(after.characters[0].currentPose.locals, before.characters[0].currentPose.locals)
+        XCTAssertEqual(after.characters[1].clipTime, 0)
+        XCTAssertEqual(after.characters[1].previousPose.locals, after.characters[1].currentPose.locals)
+        XCTAssertThrowsError(try roster.replace(b, with: next, rigID: 9, meshIdentifier: mesh))
+    }
+
     func testInvalidBatchRetriesWithoutAdvancingAnyActorAndStaleGenerationRefuses() throws {
         var roster = try roster()
         XCTAssertThrowsError(try roster.advance(expectedTick: 0, seconds: 0.1, updates: [
