@@ -808,10 +808,49 @@ shading frames, so inspect the lighting after fitting. Check the maximum
 gap under animation across both sides of each stitched seam. A bind-time
 fit cannot check a posed intersection or generate missing cloth.
 
+### Keeping a free arm clear of clothing
+
+A hand can land correctly on a rail while the other forearm passes
+through the waist. Check the free arm **after** sampling the pose,
+adjusting for the terrain and fitting intentional contacts. Use
+[`SkeletalClearance`](../../Sources/Core/SkeletalClearance.swift)
+on a rigid [body](../../Sources/Core/SkeletalBody.swift) in metres.
+At binding time choose a pivot with a parent and measure two sets of
+1–16 spheres. The first set follows the pivot and its descendants.
+The obstacles must be on other joints under the same skeleton root.
+Use stable joint IDs and joint-local centres. Include the thick part
+of the forearm between the wrist and elbow. Test different clothing
+and body shapes separately.
+
+```swift
+let sweep = SkeletalClearance(body: body, pivotJointID: shoulder,
+                              moving: forearmAndHand, obstacles: outfit)
+let adjustment = sweep?.fit(pose, axis: outwardAxis,
+                            maximumRadians: holding ? 0 : 0.35,
+                            clearanceMetres: 0.002)
+```
+
+Choose a unit axis in skeleton space for the current pose. The positive
+rotation should move the arm outward. Use a maximum in 0…π/2 radians,
+a surface gap in 0…1 m and radii in 0.1 mm…2 m. Components of sphere
+centres and nonroot bone translations must be within ±10 m. This local
+fit removes the common root translation before composing offsets.
+
+A clear pose passes through unchanged. A correction changes only the
+pivot's local rotation. A zero budget protects a grip and still tests
+the pose. Invalid inputs, a blocked sweep, failure to represent a
+tight gap or a joint limit violation return `nil`. Keep a known safe
+pose for that case. A single tangent point between blocked arcs can be
+missed. After blending or adjusting a second joint, check all affected
+contacts and gaps again. Check the actual skinned meshes through motion.
+The result covers only the specified spheres at the returned pose.
+See [the solver tests](../../Tests/Unit/SkeletalClearanceTests.swift)
+for rotated parents, lock failures and retry.
+
 For regression checks run the following from the repository root.
 
 ```sh
-swift test -j 2 --filter 'Articulation|FacialPerformance|Portrait|SkinPatch|SkinAttachment|SkinSeam|SkeletalStance|CharacterSurface|SecondarySurface'
+swift test -j 2 --filter 'Articulation|FacialPerformance|Portrait|SkinPatch|SkinAttachment|SkinSeam|SkeletalStance|SkeletalClearance|CharacterSurface|SecondarySurface'
 python3 Scripts/test-character-scenarios.py .build/release/aegis-demo "$CAST"
 ```
 
