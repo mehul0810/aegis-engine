@@ -353,8 +353,13 @@ extension OptionalWorkOrchestrator {
                 pressure.isFresh(at: now, maximumAgeNanoseconds: maximumAge) &&
                 pressure.status != .telemetryUnavailable &&
                 cpuRatio != nil && gpuRatio != nil && storageRatio != nil && thermalLimited != nil
+            // Detailed decisions coordinate every resource. Incomplete or
+            // stale evidence may retain a previous reduction target, but must
+            // not grant optional physics admission or resident simulation work.
+            // Keep the simpler evaluate overload's independent storage behavior.
             guard let plan = evaluate(pressure: pressure, cpuRatio: cpuRatio, gpuRatio: gpuRatio,
-                storageRatio: storageRatio, thermalLimited: thermalLimited, sampledAt: sampledAt,
+                storageRatio: storageRatio, thermalLimited: fresh ? thermalLimited : (thermalLimited == true ? true : nil),
+                sampledAt: sampledAt,
                 now: now, maximumAge: maximumAge, activePhysics: activePhysics,
                 physicsBytes: physicsBytes, streamingBytes: streamingBytes) else { return nil }
             let bottleneck: Bottleneck
