@@ -363,4 +363,27 @@ final class OptionalWorkOrchestratorTests: XCTestCase {
         XCTAssertFalse(futureCPU.physicsAdmissionGranted)
         XCTAssertEqual(futureCPU.streamingAdmissionDeferral, .telemetryUnavailable)
     }
+
+    func testDetailedIncompleteObservationCannotGrantOptionalPhysicsWhilePlainContractCan() throws {
+        var (coordinator, memory, limits) = try makePolicies()
+        let ledger = ResourceResidencyBudget(limits: limits)
+        let pressure = memory.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                             monotonicTimeNanoseconds: 1))
+        let missingStorage = try XCTUnwrap(coordinator.evaluateDetailed(pressure: pressure,
+            cpuRatio: 0.2, gpuRatio: 0.2, storageRatio: nil, thermalLimited: false,
+            sampledAt: 1, now: 1, maximumAge: 10, activePhysics: 1, physicsBytes: 10,
+            streamingBytes: 10, currentRank: 1, minimumRank: 0, preferredRank: 2,
+            overlapBytes: 64, transitionCooldown: 0))
+        XCTAssertEqual(missingStorage.bottleneck, .telemetryUnavailable)
+        XCTAssertFalse(missingStorage.plan.physicsAdmissionGranted)
+        XCTAssertFalse(missingStorage.plan.allowsSimulationDetail(atMonotonicTimeNanoseconds: 1))
+        XCTAssertEqual(missingStorage.plan.streamingAdmissionBytes, 0)
+        XCTAssertNil(missingStorage.renderOffer)
+        let complete = try XCTUnwrap(coordinator.evaluateDetailed(pressure: pressure,
+            cpuRatio: 0.2, gpuRatio: 0.2, storageRatio: 0.2, thermalLimited: false,
+            sampledAt: 2, now: 2, maximumAge: 10, activePhysics: 1, physicsBytes: 10,
+            streamingBytes: 10, currentRank: 1, minimumRank: 0, preferredRank: 2,
+            overlapBytes: 64, transitionCooldown: 0))
+        XCTAssertTrue(complete.plan.physicsAdmissionGranted)
+    }
 }
