@@ -132,8 +132,10 @@ extension PortraitAnatomy {
         // At the seam the two lips can share a height. Their inward facing
         // normals distinguish the underside of the top lip from the lower rim.
         let edge = y - 0.0022 * normal.y * (1 - smooth(0.0017, 0.004, abs(y)))
-        let spread = 0.00055 + 0.013 * smooth(0.60, 1.17, abs(x))
-        let hingeWeight = 1 - 0.72 * smooth(0.60,1.08,abs(x)) * bell(y/0.018)
+        let spread = 0.00055 + 0.010 * smooth(0.53, 1.17, abs(x))
+        // An opening tapers gradually toward the corners. Preserve the
+        // full jaw arc below the lower lip and avoid a rectangular gap.
+        let hingeWeight = 1 - 0.86 * smooth(0.27,1.12,abs(x)) * bell(y/0.022)
         let jaw = (1 - smooth(-spread, spread, edge)) * depth * (1 - smooth(0.76, 2.8, abs(x))) * hingeWeight
         if jaw > 0 && pose.jawOpening > 0 {
             let hinge = mouth + SIMD3<Float>(0, 0.023, -0.080)
@@ -141,7 +143,12 @@ extension PortraitAnatomy {
             point = hinge + turn.act(point - hinge)
             normal = turn.act(normal)
         }
-        let corner = bell((abs(x) - 0.98) / 0.81) * bell(y / 0.026) * depth
+        // Corner travel is in metres. On a narrow mouth the cheek
+        // needs a minimum run-out too, or smiling while spreading a
+        // vowel can move an inner row past the adjacent outer row.
+        let reach = abs(x) - 0.98
+        let falloff: Float = reach > 0 ? min(1, mouthHalfWidth/0.022) : 1
+        let corner = bell(reach * falloff / 0.81) * bell(y / 0.026) * depth
         let smile = pose.sample.smile * (1 + side * pose.asymmetry * 0.18)
         let lip = bell(x / 1.32) * bell(y / 0.018) * depth
         let round = pose.sample.round
@@ -152,6 +159,17 @@ extension PortraitAnatomy {
         point.y += corner * (0.0088 * smile + side * 0.001 * pose.asymmetry)
         point.y += central * 0.0028 * pose.sample.smile * (1 - 0.61 * round)
         point.z += lip * 0.0055 * round - corner * 0.0031 * smile
+        if let lips = pose.sample.lips {
+            // Stretch a spread vowel without raising the corners as if
+            // smiling. Keep a labiodental gesture on the lower lip and
+            // release it completely as the two lips close.
+            point.x += side * corner * (0.0024 * lips.spread)
+            let lower = (1 - smooth(-0.001, 0.001, edge)) * bell((y+0.002)/0.009)
+            let incisors = 1 - smooth(0.35,0.75,abs(x))
+            let contact = lower * lip * incisors * lips.tuck * smooth(0,0.11,pose.jawOpening)
+            point.y += 0.0012 * contact
+            point.z -= 0.0021 * contact
+        }
         let seal = (1 - smooth(0.0, 0.15, pose.jawOpening)) + 0.35 * pose.lipPress
         let pressure = seal * (1 - smooth(0.85, 1.08, abs(x))) * bell(y / 0.006) * depth
         let sign: Float = edge >= 0 ? 1 : -1

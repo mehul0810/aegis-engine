@@ -15,52 +15,76 @@ extension PortraitAnatomy {
             let upper = region == .upperTeeth
             let side: Float = upper ? 1 : -1
             if upper {
-                // A recessed, concave backing hides the rear of a hollow head.
-                patch.grid(columns: 24, rows: 6, band: 0) { u, v in
-                    let x = 2*u - 1
-                    return [0.026*x, -0.027 + 0.041*v, -0.023 - 0.009*x*x]
+                // Return both sides behind the teeth to close the view at
+                // oblique angles. The jaw hinge has a fixed lever arm, so
+                // keep clearance for its sweep even on a narrow arch.
+                patch.grid(columns: 32, rows: 5, band: 0) { u, v in
+                    let angle = (u-0.5) * Float.pi
+                    let y = -0.036 + 0.054*v
+                    let retreat = min(1, max(0, (-y-0.002)/0.032))
+                    let front = -0.019 - 0.011*retreat
+                    return [0.0246*sin(angle), y, front - (0.035 + 0.006/scale)*cos(angle)]
                 }
             }
-            patch.grid(columns: 24, rows: 5, band: 1) { u, v in
+            patch.grid(columns: 28, rows: 4, band: 1) { u, v in
                 let x = 2*u - 1
                 let z: Float = upper ? -0.0042 : -0.0086
                 let y = side * (0.0042 + 0.009*(upper ? v : 1-v))
                 return [0.021*x, y, z - 0.014*x*x - 0.005*y*y*1000]
             }
-            // Rounded incisal edges and a shallow dental arch. Deliberately
-            // vary the lateral and central widths and the lower overbite.
-            let spans: [Float] = upper ? [0, 0.0072, 0.0132, 0.018, 0.0215]
-                                       : [0, 0.0057, 0.0113, 0.0165, 0.0208]
+            // Front incisors have a broad, flatter biting edge. Reduce
+            // the lateral crowns and form an off-centre canine cusp. Vary
+            // the two halves without ever leaving each crown's interval.
+            let spans: [Float] = upper ? [0, 0.0079, 0.0139, 0.0183, 0.0215]
+                                       : [0, 0.0054, 0.0108, 0.0162, 0.0208]
             for sign: Float in [-1, 1] {
                 for i in 0..<4 {
                     let middle = (spans[i] + spans[i+1]) * 0.5
                     let half = (spans[i+1] - spans[i]) * 0.499
-                    patch.grid(columns: 9, rows: 7, band: 2) { u, v in
-                        let t = 2*u-1, h = upper ? v : 1-v
-                        let round = t*t*t*t
-                        let sideSlope = 0.00014 * sign * (i == 1 ? 1 : -1)
-                        // Taper the tilt to zero at each tooth's two borders.
-                        // Moving an entire row can cross the next crown.
-                        let tilt = h*sideSlope*(1-t*t)
-                        let x = middle*sign + half*t*(0.978 + 0.022*sin(.pi*h)) + tilt
+                    let width = half * (0.997 - 0.003 * sign)
+                    let rise: Float = upper ? [0,0.00086,0.00036,0.00121][i]
+                                            : [0,0.00014,0.00031,0.00094][i]
+                    let tilt: Float = [0.00012,-0.00018,0.00008,-0.00011][i]
+                    patch.grid(columns: 11, rows: 6, band: 2) { u, v in
+                        let arcU = 2*u-1, h = upper ? v : 1-v
+                        let t = sin(arcU * (Float.pi * 0.5))
+                        let distal = t*sign
+                        let bevel = t*t*t*t
+                        let neck = max(0, (h-0.47)/0.53)
+                        let radius = width * (0.991 - 0.16*neck*neck - 0.033*pow(1-h,6))
+                        let x = middle*sign + radius*t + (1-t*t)*tilt*h
+                        let relief: Float
+                        if i == 2 {
+                            let cusp = distal + 0.15
+                            relief = 0.0016*(sqrt(cusp*cusp+0.06)-0.24)
+                        } else {
+                            let round: Float = i == 0 ? 0.00039 : 0.00078
+                            relief = bevel*round*(1+0.36*distal) + 0.00013*t*t
+                        }
                         let start: Float = upper ? -0.00085 : -0.0012
-                        let edge: Float = i == 2 ? 0.0017*t*t : 0.00081*round + 0.00028*t*t
-                        let crown = edge + [Float(0),0.00078,0.00043,0.00168][i] + sign * 0.00012
-                        let y = start + side * (0.010*h + crown + t*sideSlope)
+                        let crown = rise + relief*(1-h) + tilt*sign + t*tilt
+                        let y = start + side * (0.010*h + crown)
                         let arc: Float = upper ? -0.002 : -0.006
-                        let z = arc - 34*x*x - 0.00079*round - 0.0014*pow(2*h-1, 2)
-                            - 0.00064*t*t + 0.00018*sign*t
+                        let roll = 2*h-1
+                        // Roll the edges around the sides of the crown.
+                        // A flat strip leaves a dark gap in side views.
+                        let shoulder = arcU*arcU*arcU*arcU
+                        let z = arc - 34*x*x - 0.00162*shoulder - 0.00118*roll*roll
+                            - 0.00044*t*t + 0.00018*distal + tilt*0.6
                         return [x,y,z]
                     }
                 }
             }
         case .tongue:
+            // A continuous tongue dorsum with a rounded tip. The rear
+            // rolls into the shaded cavity rather than ending on a plane
+            // that slices through the visible surface as the jaw opens.
             patch.grid(columns: 38, rows: 23, band: 3) { u, v in
                 let x = 2*u-1, t = 2*v-1
-                let groove = 0.001 * exp(-24*x*x)
-                let y = -0.0043 + 0.009*t - 0.0022*x*x - groove
-                let z = -0.0115 - 0.012*x*x - 0.011*t*t - 0.0007*exp(-20*x*x)
-                return [0.018*x*sqrt(1-0.43*t*t),y,z]
+                let groove = 0.00078 * exp(-29*x*x) * (1-0.72*t*t)
+                let y = -0.0048 + 0.0091*t - 0.0031*x*x - groove
+                let depth = 0.0126 + 0.013*x*x + 0.013*t*t + 0.002*t
+                return [0.018*x*sqrt(1-0.43*t*t),y,-depth-groove]
             }
         default: return nil
         }
@@ -85,7 +109,9 @@ private struct OralPatch {
                 let u = Float(i)/Float(columns), v = Float(j)/Float(rows)
                 let x = point(min(1, u+0.01),v) - point(max(0, u-0.01),v)
                 let y = point(u,min(1,v+0.01)) - point(u,max(0,v-0.01))
-                let normal = simd_normalize(simd_cross(x,y))
+                // Normalizing in Float can round an axial component above
+                // one. Keep the mesh's strict unit-component contract.
+                let normal = SIMD3<Float>(simd_normalize(SIMD3<Double>(simd_cross(x,y))))
                 let uv = SIMD2<Float>(u, (Float(band)+0.08+0.84*v)/4)
                 vertices.append(.init(position: center + point(u,v)*scale, normal: normal, uv: uv))
                 if j > 0 && i > 0 {

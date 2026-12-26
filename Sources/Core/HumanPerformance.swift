@@ -8,15 +8,16 @@ extension FacialPerformance.Viseme {
     }
 
     public init(tick: UInt32, articulation: Articulation) {
-        let target: (Float, Float)
+        let target: (Float, Float, FacialPerformance.LipShape)
         switch articulation {
-        case .rest, .bilabial: target = (0, 0)
-        case .openVowel: target = (0.88, 0.08)
-        case .spreadVowel: target = (0.38, 0)
-        case .roundedVowel: target = (0.48, 0.98)
-        case .labiodental: target = (0.12, 0.24)
+        case .rest: target = (0, 0, .init())
+        case .bilabial: target = (0, 0, .init(press: 1))
+        case .openVowel: target = (0.88, 0.08, .init(tongue: 0.38))
+        case .spreadVowel: target = (0.38, 0, .init(spread: 1, tongue: 0.76))
+        case .roundedVowel: target = (0.48, 0.98, .init(tongue: 0.24))
+        case .labiodental: target = (0.12, 0.24, .init(tuck: 1, tongue: 0.14))
         }
-        self.init(tick: tick, jaw: target.0, round: target.1)
+        self.init(tick: tick, jaw: target.0, round: target.1, lips: target.2)
     }
 }
 

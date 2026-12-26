@@ -487,6 +487,61 @@ conversion or file-format change happens automatically.
    textures. The destination limit is 1280 × 1792 or 1920 × 1080. Retain
    the ordinary single-sample path if this pass is unavailable.
 
+### Timing speech on a fitted face
+
+Use the [facial track](../../Sources/Core/FacialPerformance.swift) with a
+caller-owned PCM frame cursor. Raw `Viseme(tick:jaw:round:)` keys leave
+lip contact and tongue placement to the rig. The six
+[articulation presets](../../Sources/Core/HumanPerformance.swift) add
+explicit pressure, lower-lip tuck, lateral stretch and tongue lift. To
+author these four controls directly, pass a `LipShape` to the viseme
+initializer. Each value must be in 0–1. A bilabial closure and a resting
+mouth now have different pressure even at the same jaw angle.
+
+```swift
+let keys: [FacialPerformance.Viseme] = [
+    .init(tick: 0, articulation: .bilabial),
+    .init(tick: 4, articulation: .openVowel),
+    .init(tick: 8, articulation: .labiodental),
+    .init(tick: 12, articulation: .rest)
+]
+let track = FacialPerformance(expressions: [], visemes: keys, maximumKeys: 4)
+let sample = track?.sample(audioFrame: 4_000, sampleRate: 48_000,
+                           ticksPerSecond: 24, anticipationFrames: 1_920)
+```
+
+The optional lead is bounded to 80 ms and a quarter of the current
+interval. The lead eases out at both keys. Jaw, pressure, gaze and
+expression stay on the authored clock. Use `articulation` in 0–1 to
+ease out before a planned interruption and back in after resuming. A
+direct switch to `speaking: false` clears mouth controls immediately.
+`PortraitActing` blends the rig fallback across mixed raw and authored
+keys. Pass its expression to `applyPortrait` without layering jaw motion
+a second time. Speech recognition and phoneme alignment remain outside
+the engine. Inspect closures, the lower lip against the incisors and
+the rear mouth wall from both the front and side on each new fit.
+
+### Refining a local skin patch
+
+Apply [`SkinBinding.refiningPatch`](../../Sources/Core/SkinPatch.swift)
+to a measured patch before authoring corrective deltas. Select both
+endpoints of each edge to consider. The existing
+[triangle plan](../../Sources/Core/TriangleRefinement.swift) identifies
+shared edges with two opposite uses. Refinement skips boundaries, exact
+position pairs reused across charts and unequal joint rows. The adjacent
+face normals need a dot product above 0.5 and the two vertex normals need
+a dot product above 0.25. The input must have no tangents.
+
+The fit appends at most 256 vertices, preserving the original vertex
+indices, UVs, skin rows and material assignments. Triangle indices and
+submesh ranges change. At strength zero new samples are linear midpoints.
+Increasing strength up to one moves them toward the two local tangent
+planes, capped at 0–2 mm from the stored linear midpoint. Existing mesh limits
+still apply. A fold, empty result, invalid input or budget denial returns
+`nil`. Keep the original binding as the fallback. A smooth neutral patch
+can still self-intersect after animation. Inspect all authored extremes,
+especially the upper and lower lip seams at closure.
+
 ### Fitting a garment edge
 
 Use [relaxingBoundary](../../Sources/Core/SkinBoundary.swift) at bind time
@@ -508,7 +563,7 @@ fit cannot check a posed intersection or generate missing cloth.
 For regression checks run the following from the repository root.
 
 ```sh
-swift test -j 2 --filter 'Portrait|SkinAttachment|SkinSeam|SkeletalStance|CharacterSurface|SecondarySurface'
+swift test -j 2 --filter 'Articulation|FacialPerformance|Portrait|SkinPatch|SkinAttachment|SkinSeam|SkeletalStance|CharacterSurface|SecondarySurface'
 python3 Scripts/test-character-scenarios.py .build/release/aegis-demo "$CAST"
 ```
 

@@ -276,7 +276,7 @@ extension PortraitAnatomyTests {
                 XCTAssertLessThan(try XCTUnwrap(crowns.prefix(half).map { $0.position.x }.max()),fit.mouth.x)
                 XCTAssertGreaterThan(try XCTUnwrap(crowns.suffix(half).map { $0.position.x }.min()),fit.mouth.x)
             }
-            for (opening,reach): (Float,Float) in [(0,0),(0.25,1),(0.5,0.5),(1,1)] {
+            for (opening,reach): (Float,Float) in [(0,0),(0.25,1),(0.5,0.5),(0.88,0.38),(1,0),(1,1)] {
                 let pose = try XCTUnwrap(PortraitExpression(sample: expression(jaw: opening),tongue: reach))
                 func triangles(_ part: SceneMesh, _ region: PortraitAnatomy.Region) throws -> [Triangle] {
                     let points = try part.vertices.map { vertex in
@@ -285,7 +285,6 @@ extension PortraitAnatomyTests {
                     var faces = [Triangle]()
                     for i in stride(from: 0,to: part.indices.count,by: 3) {
                         let k = Int(part.indices[i])
-                        if part.vertices[k].uv.y < 0.25 { continue } // cavity backing
                         faces.append(Triangle(a: points[k],b: points[Int(part.indices[i+1])],
                                               c: points[Int(part.indices[i+2])]))
                     }

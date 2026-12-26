@@ -93,6 +93,8 @@ public struct PortraitExpression: Equatable, Sendable {
     public let focusMetres, pupil, asymmetry, squint, tongue, lipPress: Float
     public let unilateralClosure: SIMD2<Float>
 
+    /// A timed lip shape supplies the tongue excursion and a minimum
+    /// seal. The tongue argument is the fallback for jaw-only takes.
     public init?(sample: FacialPerformance.Sample, focusMetres: Float = 3,
                  pupil: Float = 0.4, asymmetry: Float = 0, squint: Float = 0,
                  tongue: Float = 0, lipPress: Float = 0,
@@ -107,8 +109,8 @@ public struct PortraitExpression: Equatable, Sendable {
         self.pupil = pupil
         self.asymmetry = asymmetry
         self.squint = squint
-        self.tongue = tongue
-        self.lipPress = lipPress
+        self.tongue = sample.tongueLift(fallback: tongue)
+        self.lipPress = max(sample.lips?.press ?? 0,lipPress)
         self.unilateralClosure = unilateralClosure
     }
 
@@ -116,7 +118,7 @@ public struct PortraitExpression: Equatable, Sendable {
         gaze: .zero, blink: 0, smile: 0, brow: 0, jaw: 0, round: 0))!
 
     /// A bilabial seal takes precedence over a simultaneous vowel cue.
-    public var jawOpening: Float { sample.jaw * (1 - lipPress) }
+    public var jawOpening: Float { sample.jaw * (1 - max(lipPress, sample.blend?.closure ?? 0)) }
 
     public var fixation: SIMD3<Float> {
         let angles = sample.gaze * SIMD2<Float>(0.44, 0.30)

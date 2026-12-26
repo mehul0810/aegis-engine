@@ -131,13 +131,14 @@ public struct PortraitActing: Sendable {
         let jaw = speaking ? authored.jaw : 0
         let round = speaking ? authored.round : 0
         let micro = sin(2 * Float.pi * (sway+breathing))
+        let fallbackSeal: Float = speaking ? 1-ease(jaw/0.085) : 0
         let sample = FacialPerformance.Sample(gaze: simd_clamp(gaze/range,-.one,.one),
             blink: closure, smile: smile, brow: min(1,max(-1,authored.brow + 0.29*startle + 0.024*micro)),
-            jaw: jaw, round: round)
+            jaw: jaw, round: round, blend: speaking ? authored.blend?.resolvingPressure(fallbackSeal) : nil)
         let squint = min(1,0.13*illumination*illumination + 0.37*rain + 0.08*effort)
         let side = (phase-0.5)*0.53 + 0.12*micro
         let tongue = min(1, jaw * (1.15 - 0.66*round))
-        let seal: Float = speaking ? 1-ease(jaw/0.085) : 0
+        let seal = sample.lips?.press ?? fallbackSeal
         guard let face = PortraitExpression(sample: sample, focusMetres: focus,
             pupil: pupil, asymmetry: side, squint: squint, tongue: tongue, lipPress: seal)
         else { return nil }

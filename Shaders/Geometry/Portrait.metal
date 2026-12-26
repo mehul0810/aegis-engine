@@ -177,7 +177,7 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
         float cavity = (1-smoothstep(-1.65f,2.8f,lip.z + a*a*12.8f)) * soften(y/7.f);
         float part = soften(y/.84f) * (1-smoothstep(.8f,1.09f,abs(a)));
         float inside = (1-smoothstep(-.8f,.25f,lip.z + a*a*12.f))*(1-smoothstep(4.f,10.f,abs(y)));
-        ao *= 1 - .989f * max(cavity,inside)*(1-smoothstep(.78f,1.15f,abs(a))) * smoothstep(-45.f,-23.f,p.z);
+        ao *= 1 - .89f * max(cavity,inside)*(1-smoothstep(.78f,1.15f,abs(a))) * smoothstep(-45.f,-23.f,p.z);
         ao *= 1 - .58f*part*front;
         rough = mix(rough, .44f + grooves, lips);
         oil += .095f*lips;
@@ -233,31 +233,54 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
         float3 m = (p.tangent.xyz-fit.mouth.xyz) / fit.mouth.w;
         float edge = abs(m.x);
         float cavity = (1-smoothstep(.41f,1.f,edge)) * smoothstep(.01f,.42f,fit.expression.z);
-        float wet = .11f;
-        float shade = .24f;
+        // Each band reserves an inset for filtering. Measure from the
+        // biting edge toward the gum on either arch. Keep fine structure
+        // in bind space and remove it at subpixel coverage.
+        float h = saturate((fract(p.uv.y*4.f)-.08f)/.84f);
+        float x = abs(2*p.uv.x-1);
+        float fine = 1-smoothstep(.09f,.29f,mm);
+        float wet = .01f;
+        float shade = .10f;
+        float rough = .64f;
+        float exposed = band == 0 ? 0.f : 1.f;
         if (band == 2) {
-            // Curved enamel with a slightly cooler incisal edge, attenuated
-            // by the lip overhang and the increasing depth of the dental arch.
-            float height = fract(p.uv.y*4.f);
-            float incisal = fit.aperture.w == 6 ? height : 1-height;
-            float sides = pow(abs(2*p.uv.x-1), 3.f);
-            float enamel = .975f + .025f*sin(273.f*m.x + 5.f*height);
-            color *= mix(float3(.84f,.89f,.90f),float3(.94f,.86f,.73f),incisal);
-            color *= enamel*(1.f-.24f*sides);
-            float arc = 1 - smoothstep(.09f,.81f,incisal);
-            shade = .073f + cavity * (.17f + .41f*arc);
-            wet = .18f;
+            bool upper = fit.aperture.w == 6;
+            float root = upper ? h : 1-h;
+            float bevel = pow(x,4.f);
+            float enamel = fine * (portrait_noise(float2(147.f*m.x,4.f*root))-.5f);
+            float tips = 1-smoothstep(.02f,.22f,root+.034f*enamel);
+            color *= mix(float3(1.f,.94f,.88f),float3(.65f,.71f,.75f),tips);
+            color *= mix(float3(1.f),float3(.85f,.70f,.61f),smoothstep(.29f,1.f,root));
+            color *= (1.f+.046f*enamel)*(1.f-.19f*bevel);
+            float arc = 1-smoothstep(.13f,.8f,root);
+            float recess = smoothstep(.48f,.92f,edge);
+            float shadow = 1.f-recess*(upper ? .64f : .97f);
+            shade = (.098f + cavity * (.14f + .58f*arc)) * (upper ? 1.f : .53f) * shadow;
+            rough = .39f+.05f*enamel+.05f*bevel;
+            wet = .14f * (1-bevel);
         } else if (band == 3) {
-            float dome = soften(m.x*1.92f) * soften((m.y+.075f)*3.7f);
-            float papilla = portrait_noise(m.xy*77.f);
-            color *= float3(.87f,.72f,.69f)*(.83f+.3f*papilla);
-            shade = .119f + .43f*dome*cavity;
+            // The tongue recedes into the unlit posterior cavity. Avoid
+            // a bright cut line along the rear and side boundaries.
+            float tip = (1-smoothstep(.52f,.97f,h))*(1-smoothstep(.65f,1.f,x));
+            float papilla = fine * (portrait_noise(m.xy*77.f)-.5f);
+            color *= float3(.91f,.73f,.71f)*(1.f+.31f*papilla);
+            color *= 1-.24f*soften(25.f*m.x);
+            color = mix(map.sample(s,float2(p.uv.x,.125f),level(0.f)).rgb,color,tip);
+            exposed = tip;
+            shade += .48f*tip*cavity;
+            rough -= .2f*tip;
+            wet += .18f*tip;
         } else if (band == 1) {
-            shade = .18f+.10f*cavity;
+            shade = .14f+.14f*cavity;
+            wet = .11f;
+            rough = .5f;
         }
-        float4 lit = shade_material_normal(p,camera,float2(0,band==2 ? .38f : .53f),color,n,visibility,
+        float4 lit = shade_material_normal(p,camera,float2(0,rough),color,n,visibility,
             float3(0),float3(0),false,environment,float3(0),float2(wet,.29f),profile,1.f,false);
-        return portrait_finish(lit.rgb*shade,p,camera,environment);
+        // The occluded rear only receives a diffuse return. Suppress
+        // the grazing Fresnel lobe at its junction with the tongue.
+        float3 bounce = min(lit.rgb, p.color.rgb*color*.72f);
+        return portrait_finish(mix(bounce,lit.rgb,exposed)*shade,p,camera,environment);
     }
     float through = 0;
     if (fit.response.w > .5f && fit.aperture.w == 1) {
@@ -330,10 +353,23 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
     if (fit.aperture.w == 1) {
         float3 seam = (p.tangent.xyz-fit.mouth.xyz)*1000.f;
         float forward = max(0.f,dot(n,v));
-        float oral = soften((seam.y+1.1f)/4.f)*(1-smoothstep(19.f,26.f,abs(seam.x)));
+        float3 along = seam/(fit.mouth.w*1000.f);
+        float radius = abs(along.x);
+        float arch = -along.z-.53f*radius*radius;
+        float corner = 1-smoothstep(1.08f,1.76f,radius);
+        float inside = smoothstep(.015f,.20f,arch)*(1-smoothstep(.51f,.92f,abs(along.y)))
+                     * (1-smoothstep(1.3f,1.72f,radius))*smoothstep(-2.8f,-2.1f,along.z);
+        float oral = soften((seam.y+1.1f)/5.f)*corner;
         float nasal = soften((seam.y-29.f)/5.f)*soften((abs(seam.x)-7.f)/6.f);
-        region.occlusion *= 1 - .94f*(1-smoothstep(.01f,.46f,forward))*saturate(oral+nasal)
-                          * smoothstep(-32.f,-18.f,seam.z);
+        float rim = (1-smoothstep(.02f,.51f,forward))*saturate(oral+nasal)
+                  * smoothstep(-38.f,-24.f,seam.z);
+        // Inside the wet lip the illuminant is mostly a diffuse return.
+        // Bound grazing energy by the local pigment. Fade back onto the
+        // cheek instead of drawing a black line at the aperture.
+        float3 diffused = min(lit.rgb,region.color*float3(.74f,.42f,.45f));
+        lit.rgb = mix(lit.rgb,diffused,max(inside,rim));
+        float recess = smoothstep(.17f,1.05f,-along.z);
+        region.occlusion = mix(region.occlusion*(1-.6f*rim),mix(.15f,.016f,recess),inside);
     }
     return portrait_finish(lit.rgb*region.occlusion,p,camera,environment);
 }
