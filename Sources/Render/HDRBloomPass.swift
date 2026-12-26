@@ -5,6 +5,7 @@ import simd
 /// separable 9-tap `hdr_bloom_blur` (horizontal + vertical), and `hdr_bloom_composite`.
 /// Output feeds directly into `ToneMapPass(style: .agx(...))` or `.pbrNeutral(...)`.
 public final class HDRBloomPass {
+    public static let maximumDimension = 16_384
     public struct Settings: Equatable, Sendable {
         public let threshold: Float
         public let knee: Float
@@ -15,7 +16,8 @@ public final class HDRBloomPass {
 
         public init?(threshold: Float, knee: Float, intensity: Float, compositeStrength: Float) {
             guard threshold.isFinite, knee.isFinite, intensity.isFinite, compositeStrength.isFinite,
-                  threshold >= 0, knee > 0, intensity >= 0, compositeStrength >= 0,
+                  (0...65_504).contains(threshold), (0.0001...65_504).contains(knee),
+                  intensity >= 0, compositeStrength >= 0,
                   intensity <= 8, compositeStrength <= 4 else { return nil }
             self.threshold = threshold
             self.knee = knee
@@ -49,9 +51,28 @@ public final class HDRBloomPass {
                        outputHDR: any MTLTexture,
                        settings: Settings = .cinematic,
                        command: any MTLCommandBuffer) -> Bool {
-        guard sceneHDR.width == outputHDR.width, sceneHDR.height == outputHDR.height,
+        // The four dispatches use read/write pairs in a single encoder.
+        // Distinct standalone, tracked resources avoid hidden overlap and
+        // untracked inter-dispatch hazards; reject before mutating the command.
+        let textures = [sceneHDR, scratchHalfA, scratchHalfB, outputHDR]
+        guard command.status == .notEnqueued, command.retainedReferences,
+              prefilterPipeline.device === command.device,
+              Set(textures.map { ObjectIdentifier($0) }).count == textures.count,
+              textures.allSatisfy({ texture in
+                  texture.device === command.device && texture.textureType == .type2D &&
+                  texture.sampleCount == 1 && texture.pixelFormat == .rgba16Float &&
+                  texture.storageMode != .memoryless && texture.hazardTrackingMode != .untracked &&
+                  texture.parent == nil && texture.buffer == nil && texture.heap == nil &&
+                  texture.iosurface == nil && (1...Self.maximumDimension).contains(texture.width) &&
+                  (1...Self.maximumDimension).contains(texture.height)
+              }),
+              sceneHDR.usage.contains(.shaderRead), outputHDR.usage.contains(.shaderWrite),
+              scratchHalfA.usage.isSuperset(of: [.shaderRead, .shaderWrite]),
+              scratchHalfB.usage.isSuperset(of: [.shaderRead, .shaderWrite]),
+              sceneHDR.width == outputHDR.width, sceneHDR.height == outputHDR.height,
+              scratchHalfA.width == max(1, sceneHDR.width / 2),
+              scratchHalfA.height == max(1, sceneHDR.height / 2),
               scratchHalfA.width == scratchHalfB.width, scratchHalfA.height == scratchHalfB.height,
-              scratchHalfA.width >= 1, scratchHalfA.height >= 1,
               let encoder = command.makeComputeCommandEncoder() else { return false }
 
         encoder.label = "AEGIS HDR bloom"
@@ -69,6 +90,7 @@ public final class HDRBloomPass {
         encoder.setTexture(scratchHalfA, index: 1)
         encoder.setBytes(&prefilterParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         dispatch(prefilterPipeline, width: scratchHalfA.width, height: scratchHalfA.height)
+        encoder.memoryBarrier(scope: .textures)
 
         // 2. Horizontal blur: scratchHalfA -> scratchHalfB
         var horizontal = SIMD2<Int32>(1, 0)
@@ -77,6 +99,7 @@ public final class HDRBloomPass {
         encoder.setTexture(scratchHalfB, index: 1)
         encoder.setBytes(&horizontal, length: MemoryLayout<SIMD2<Int32>>.stride, index: 0)
         dispatch(blurPipeline, width: scratchHalfB.width, height: scratchHalfB.height)
+        encoder.memoryBarrier(scope: .textures)
 
         // 3. Vertical blur: scratchHalfB -> scratchHalfA
         var vertical = SIMD2<Int32>(0, 1)
@@ -84,6 +107,7 @@ public final class HDRBloomPass {
         encoder.setTexture(scratchHalfA, index: 1)
         encoder.setBytes(&vertical, length: MemoryLayout<SIMD2<Int32>>.stride, index: 0)
         dispatch(blurPipeline, width: scratchHalfA.width, height: scratchHalfA.height)
+        encoder.memoryBarrier(scope: .textures)
 
         // 4. Composite: sceneHDR + scratchHalfA -> outputHDR
         var strength = settings.compositeStrength

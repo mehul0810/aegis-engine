@@ -134,9 +134,29 @@ public final class ToneMapPass {
                                    output: any MTLTexture,
                                    blend: Float = 1.0,
                                    command: any MTLCommandBuffer) throws -> Bool {
-        guard lut.textureType == .type3D,
+        // This shader grades normalized SDR RGB only; extended HDR requires
+        // its own calibrated grade path. Use a bounded cubic linear UNorm LUT
+        // so every texel has finite values and lookup axes share one extent.
+        let formats: [MTLPixelFormat] = [.rgba8Unorm, .bgra8Unorm, .rgba8Unorm_srgb, .bgra8Unorm_srgb]
+        let textures = [source, lut, output]
+        guard command.status == .notEnqueued, command.retainedReferences, device === command.device,
+              Set(textures.map { ObjectIdentifier($0) }).count == textures.count,
+              textures.allSatisfy({ texture in
+                  texture.device === device && texture.sampleCount == 1 &&
+                  texture.storageMode != .memoryless && texture.hazardTrackingMode != .untracked &&
+                  texture.parent == nil && texture.buffer == nil && texture.heap == nil &&
+                  texture.iosurface == nil
+              }),
+              source.textureType == .type2D, output.textureType == .type2D,
+              formats.contains(source.pixelFormat), source.pixelFormat == output.pixelFormat,
+              source.usage.contains(.shaderRead), output.usage.contains(.renderTarget),
+              lut.textureType == .type3D, lut.pixelFormat == .rgba8Unorm,
+              lut.usage.contains(.shaderRead), lut.mipmapLevelCount == 1,
+              (2...65).contains(lut.width), lut.height == lut.width, lut.depth == lut.width,
+              (1...HDRBloomPass.maximumDimension).contains(source.width),
+              (1...HDRBloomPass.maximumDimension).contains(source.height),
               source.width == output.width, source.height == output.height,
-              blend.isFinite else { return false }
+              blend.isFinite, (0...1).contains(blend) else { return false }
         let library = try device.makeLibrary(source: MetalShaderResources.Source.toneMap.load(), options: nil)
         let desc = MTLRenderPipelineDescriptor()
         desc.label = "AEGIS 3D LUT Grade"
@@ -150,7 +170,7 @@ public final class ToneMapPass {
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
-        var factor = min(max(blend, 0), 1)
+        var factor = blend
         encoder.label = "AEGIS 3D LUT Grade"
         encoder.setRenderPipelineState(lutPipeline)
         encoder.setFragmentTexture(source, index: 0)
