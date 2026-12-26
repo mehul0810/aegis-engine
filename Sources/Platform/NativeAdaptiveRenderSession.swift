@@ -85,7 +85,7 @@ public final class NativeAdaptiveRenderSession {
         }
         previous = nil
         guard let next = policy.select(width: output.width, height: output.height, feedback: feedback,
-            underPressure: pressure, allowRecovery: allowRecovery, atUptime: now) else { return nil }
+            underPressure: pressure, allowRecovery: allowRecovery, currentBottleneck: bottleneck, atUptime: now) else { return nil }
         decision = next
         guard next.route == .spatial else { scaler = nil; return .init(decision: next, scaler: nil) }
         if let scaler, scaler.inputWidth == next.internalSize.x, scaler.inputHeight == next.internalSize.y,

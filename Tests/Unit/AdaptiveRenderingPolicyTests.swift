@@ -125,4 +125,22 @@ final class AdaptiveRenderingPolicyTests: XCTestCase {
             targetFPS: 60, measurements: [.temporal: evidence]))
         XCTAssertEqual(notReady.reconstructionRoute, .native)
     }
+
+    func testCurrentOwnerPressureAndTelemetryApplyWithoutPredecessor() throws {
+        var policy = try XCTUnwrap(AdaptiveRenderingPolicy(environment: environment(),
+            available: [.spatial], targetFPS: 30, allowSpatialTrial: true))
+        var d = try XCTUnwrap(policy.select(width: 3840, height: 2160, feedback: nil,
+            currentBottleneck: .memory, atUptime: 0))
+        XCTAssertEqual(d.detail, .constrained)
+        for i in 1...40 {
+            d = try XCTUnwrap(policy.select(width: 3840, height: 2160,
+                feedback: .init(generation: d.generation, gpuMilliseconds: 1),
+                currentBottleneck: .telemetryUnavailable, atUptime: Double(i)))
+        }
+        XCTAssertEqual(d.detail, .constrained)
+        d = try XCTUnwrap(policy.select(width: 1920, height: 1080,
+            feedback: nil, currentBottleneck: .thermal, atUptime: 41))
+        XCTAssertEqual(d.detail, .constrained)
+        XCTAssertEqual(d.route, .native)
+    }
 }
