@@ -24,3 +24,22 @@ world geometry allocation is introduced. Regression source checks stable
 ordering, repeated observations, missing volumes and failed multi-transition
 rollback. Functional execution, persistence and integrated physical consumer
 evidence remain outstanding.
+
+## Persisting occupancy edges
+
+Use the opt-in bounded binary checkpoint after a committed observation.
+Magic AEGTCP01, definition revision UInt64, committed tick UInt64, count
+UInt16 and sorted trigger / machine / enter / exit UInt16 identifiers plus
+one occupancy byte are big-endian. Maximum size is 602 bytes for 64
+definitions. The owning game must bind the definition revision to reviewed
+trigger definitions and geometry; the embedded identifiers alone do not
+authenticate geometry or saved data. Use its authenticated save owner and
+one transaction including composition state, world state and any effect
+outbox. A fresh tracker accepts a checkpoint only with the exact matching
+definitions and canonical data, and never dispatches actions while loading.
+The first later complete observation therefore does not repeat existing
+entry edges. Malformed data does not partially restore occupancy; replayed
+or earlier ticks are refused. This is not exactly-once delivery of effects
+outside the tracker or an end-to-end durable save implementation.
+Regression source covers restored edges, invalid data, and repeated ticks;
+not executed. Integrated restart and production gates remain open.

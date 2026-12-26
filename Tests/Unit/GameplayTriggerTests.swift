@@ -1,4 +1,5 @@
 import AegisCore
+import Foundation
 import XCTest
 
 final class GameplayTriggerTests: XCTestCase {
@@ -56,5 +57,29 @@ final class GameplayTriggerTests: XCTestCase {
         _ = try composition.advance([.init(machine: 2, value: 2)], expectedRevision: 1)
         XCTAssertEqual(try tracker.advance(tick: 1, observations: both,
             composition: &composition, expectedRevision: 2).map(\.machine), [1, 2])
+    }
+
+    func testCheckpointDoesNotReenterOccupiedTriggersAfterRestart() throws {
+        var composition = try flow()
+        var tracker = try triggers()
+        let both = [GameplayTrigger.Observation(trigger: 1, occupied: true),
+                    .init(trigger: 2, occupied: true)]
+        _ = try tracker.advance(tick: 12, observations: both, composition: &composition, expectedRevision: 0)
+        let bytes = try tracker.checkpoint(definitionRevision: 9)
+        var restored = try triggers()
+        XCTAssertThrowsError(try restored.restoreCheckpoint(bytes, definitionRevision: 10))
+        var malformed = bytes
+        malformed[malformed.count - 1] = 2
+        XCTAssertThrowsError(try restored.restoreCheckpoint(malformed, definitionRevision: 9))
+        XCTAssertThrowsError(try restored.restoreCheckpoint(Data(bytes.dropLast()), definitionRevision: 9))
+        try restored.restoreCheckpoint(bytes, definitionRevision: 9)
+        XCTAssertThrowsError(try restored.restoreCheckpoint(bytes, definitionRevision: 9))
+        XCTAssertThrowsError(try restored.advance(tick: 12, observations: both,
+            composition: &composition, expectedRevision: 1))
+        XCTAssertTrue(try restored.advance(tick: 13, observations: both,
+            composition: &composition, expectedRevision: 1).isEmpty)
+        XCTAssertEqual(try restored.advance(tick: 14, observations: [
+            .init(trigger: 1, occupied: false), .init(trigger: 2, occupied: true)],
+            composition: &composition, expectedRevision: 1).map(\.action), [2])
     }
 }
