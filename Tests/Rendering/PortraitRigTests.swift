@@ -18,7 +18,8 @@ final class PortraitRigTests: XCTestCase {
 
     private func part(eye: Bool = false, tiny: Bool = false, normal: SIMD3<Float> = [0,0,1],
                       tint: SIMD3<Float> = .one, atZ: Float = 0.018, atX: Float = 0,
-                      alpha: UInt8 = 171, paletteUV: SIMD2<Float>? = nil) throws -> SkinBinding {
+                      alpha: UInt8 = 171, paletteUV: SIMD2<Float>? = nil,
+                      reverse: Bool = false) throws -> SkinBinding {
         let c: SIMD3<Float> = eye ? anatomy.positiveEye + [0,0,0.012] : [atX,0.036,atZ]
         let r: Float = tiny ? 0.0004 : (eye ? 0.005 : 0.022)
         let vertices = [SIMD2<Float>(0,0),[1,0],[1,1],[0,1]].map { uv in
@@ -28,7 +29,8 @@ final class PortraitRigTests: XCTestCase {
         let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: tint,
             baseColor: image, metallicRoughness: .init(metallic: 0, roughness: 0.6),
             clearcoatFactor: eye ? 1 : 0, clearcoatRoughnessFactor: 0.17))
-        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0,1,2,0,2,3],
+        let indices: [UInt16] = reverse ? [0,2,1,0,3,2] : [0,1,2,0,2,3]
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: indices,
             materials: [material], submeshes: [.init(indexRange: 0..<6, material: material.handle)!],
             trianglePolicy: .fineDetail))
         let influence = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1,0,0,0]))
@@ -62,7 +64,7 @@ final class PortraitRigTests: XCTestCase {
                       pose: Skeleton.Pose? = nil, keyDirection: SIMD3<Float> = [0.6,0.3,1],
                       blocker: SceneSunBlocker? = nil, shadow: Bool = false, expectLight: Bool = true,
                       additionalPart: SceneRenderIdentifier? = nil, scale: Float = 1,
-                      litOffsetY: Double? = nil) throws -> [UInt8] {
+                      litOffsetY: Double? = nil, mirrorX: Bool = false) throws -> [UInt8] {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
         let offset = SIMD3<Double>(0, litOffsetY ?? 0, 0)
         let object = try XCTUnwrap(WorldPosition(meters: offset))
@@ -72,7 +74,8 @@ final class PortraitRigTests: XCTestCase {
                                                       intensity: 0.000001, rangeMeters: 1))
             return try XCTUnwrap(SceneLocalLightSet([fill]))
         }
-        let body = try XCTUnwrap(SceneRenderPose(position: object, orientation: .identity, scale: .init(repeating: scale)))
+        let placement = SIMD3<Float>(mirrorX ? -scale : scale, scale, scale)
+        let body = try XCTUnwrap(SceneRenderPose(position: object, orientation: .identity, scale: placement))
         let instances = [id,additionalPart].compactMap { $0 }.map { part in
             SceneRenderInstance(identifier: part, entityIdentifier: part, meshIdentifier: part,
                                 previousPose: body, currentPose: body)
@@ -1001,6 +1004,11 @@ extension PortraitRigTests {
                              try center(draw(vertical,keyDirection:top))+2)
         XCTAssertTrue(try draw(vertical,keyDirection:side) == before)
         XCTAssertTrue(try draw(old,keyDirection:side) != before)
+        // A reflected placement must not leak into either hair selector.
+        XCTAssertEqual(try center(draw(old, keyDirection: top, mirrorX: true)),
+                       try center(draw(old, keyDirection: top)), accuracy: 1)
+        XCTAssertGreaterThan(try center(draw(horizontal, keyDirection: top, mirrorX: true)),
+                             try center(draw(vertical, keyDirection: top, mirrorX: true))+2)
         let blocker = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [-1,-1,0.064])!,
                                                     maximum: WorldPosition(meters: [1,1,0.082])!))
         let shade = try draw(vertical,keyDirection:side,blocker:blocker,expectLight:false)
@@ -1192,5 +1200,175 @@ extension PortraitRigTests {
         XCTAssertTrue(try draw(smooth, keyDirection: side) == current)
         let shadowed = try make(skin, fitted, bytes: 8<<20, shadow: true)
         _ = try draw(shadowed, keyDirection: side, shadow: true)
+    }
+}
+
+extension PortraitRigTests {
+    private typealias Fabric = PortraitRig.WovenFabric
+
+    private func woven(_ relief: Float, sheen: Float = 0.65) throws -> PortraitRig {
+        let surface = try XCTUnwrap(Fabric(threadSpacingMetres: 0.0008, relief: relief,
+                                           sheen: sheen, wetDarkening: 0.41))
+        let base = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .garment]))
+        return try XCTUnwrap(base.fittingFabrics([id: surface]))
+    }
+
+    func testWovenFabricRejectsWrongRegionAndRestoresTheOriginalMaterial() throws {
+        for bad: Float in [-1, 0, 0.00024, 0.00301, .infinity, .nan] {
+            XCTAssertNil(Fabric(threadSpacingMetres: bad, relief: 0, sheen: 0, wetDarkening: 0))
+        }
+        for bad: Float in [-0.01, 1.01, .infinity, .nan] {
+            XCTAssertNil(Fabric(threadSpacingMetres: 0.001, relief: bad, sheen: 0, wetDarkening: 0))
+            XCTAssertNil(Fabric(threadSpacingMetres: 0.001, relief: 0, sheen: bad, wetDarkening: 0))
+            XCTAssertNil(Fabric(threadSpacingMetres: 0.001, relief: 0, sheen: 0, wetDarkening: bad))
+        }
+        XCTAssertNil(Fabric(threadSpacingMetres: 0.003, relief: 0, sheen: 0, wetDarkening: 0.66))
+        let fabric = try XCTUnwrap(Fabric(threadSpacingMetres: 0.00025, relief: 1, sheen: 1, wetDarkening: 0.65))
+        let face = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .face]))
+        XCTAssertNil(face.fittingFabrics([id: fabric]))
+        let base = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .garment]))
+        let fitted = try XCTUnwrap(base.fittingFabrics([id: fabric]))
+        XCTAssertNil(fitted.fittingFabrics([SceneRenderIdentifier(rawValue: 2)!: fabric]))
+        let patch = try part()
+        let previous = try make(patch, base)
+        let candidate = try make(patch, fitted)
+        let restored = try make(patch, XCTUnwrap(fitted.fittingFabrics([:])))
+        XCTAssertEqual(candidate.logicalResourceByteCount, previous.logicalResourceByteCount)
+        let original = try draw(previous)
+        XCTAssertNotEqual(try draw(candidate), original)
+        XCTAssertEqual(try draw(restored), original)
+    }
+
+    func testWovenReliefFadesWithDistanceAndSurvivesAConstantUVChart() throws {
+        let patch = try part(paletteUV: [0.5,0.5])
+        let cloth = try make(patch, woven(1)), smooth = try make(patch, woven(0))
+        let close = try draw(cloth, fieldOfView: 0.031)
+        let plain = try draw(smooth, fieldOfView: 0.031)
+        let changed = zip(close, plain).filter { abs(Int($0)-Int($1)) > 3 }.count
+        XCTAssertGreaterThan(changed, 1024)
+        XCTAssertEqual(try draw(cloth), try draw(smooth))
+        let storm = try XCTUnwrap(WeatherConsequenceState(rainIntensity: 1, fogDensity: 0,
+                                                           windSpeedMPS: 2, puddleWetness: 1))
+        var wet = CharacterSurfaceState()
+        for tick in 0..<60 {
+            XCTAssertTrue(wet.advance(weather: storm, shelter: tick < 45 ? 0 : 1, exertion: 0,
+                                      soilContact: 0, seconds: 0.1))
+        }
+        XCTAssertGreaterThan(wet.fabric, 0.5)
+        try cloth.applyPortrait(.neutral, condition: wet)
+        let retained = try draw(cloth, fieldOfView: 0.031)
+        func dye(_ pixels: [UInt8]) -> Int {
+            stride(from: 2, to: pixels.count, by: 4).reduce(0) { $0 + Int(pixels[$1]) }
+        }
+        XCTAssertLessThan(dye(retained), dye(close) * 95 / 100)
+        try cloth.applyPortrait(.neutral, condition: .init())
+        XCTAssertEqual(try draw(cloth, fieldOfView: 0.031), close)
+    }
+
+    func testWovenNormalStaysOnTheSameSideOfTheKeyAtTheSilhouette() throws {
+        let fit = try woven(0)
+        let sky = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0, wetness: 0,
+            reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+            skylight: .init(zenith: .zero, ground: .zero)))
+        let center = 4*(64*32+32)
+        let key = SIMD3<Float>(0,0.82,1)
+        for shadow in [false,true] {
+            for z: Float in [-0.012,0.012,0.001775] {
+                let patch = try part(normal: [0,-sqrt(1-z*z),z])
+                let renderer = try make(patch,fit,bytes: 8<<20,shadow: shadow)
+                // The interpolated normal always points down. Move the eye and
+                // cloth together, with and without an eye-relative emitter.
+                for y: Double? in [nil,0,1792] {
+                    let image = try draw(renderer, atmosphere: sky, keyDirection: key,
+                                         shadow: shadow, expectLight: false, litOffsetY: y)
+                    for c in center..<(center+3) {
+                        XCTAssertLessThanOrEqual(image[c], 1, "z=\(z), y=\(String(describing: y)), shadow=\(shadow)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testWovenLightingSurvivesMirroredPlacement() throws {
+        let fit = try woven(0)
+        let patch = try part(normal: simd_normalize(SIMD3<Float>(0,0.65,1)))
+        let sky = try blackSky()
+        for shadow in [false,true] {
+            let renderer = try make(patch, fit, bytes: 8<<20, shadow: shadow)
+            let a = try draw(renderer, atmosphere: sky, keyDirection: [0,1,0.3], shadow: shadow)
+            let b = try draw(renderer, atmosphere: sky, keyDirection: [0,1,0.3], shadow: shadow, mirrorX: true)
+            XCTAssertGreaterThan(a[4*(64*32+32)+2], 60)
+            for x in [18,32,41] {
+                for c in 0..<3 {
+                    let original = a[4*(64*32+x)+c]
+                    let mirrored = b[4*(64*32+63-x)+c]
+                    XCTAssertLessThanOrEqual(abs(Int(original)-Int(mirrored)), 1, "shadow=\(shadow)")
+                }
+            }
+        }
+    }
+
+    func testWovenSheetKeepsItsResponseWhenViewedFromBehind() throws {
+        let fit = try woven(1)
+        let n = simd_normalize(SIMD3<Float>(-0.18,0.65,1))
+        for shadow in [false,true] {
+            let front = try make(part(normal: n), fit, bytes: 8<<20, shadow: shadow)
+            let back = try make(part(normal: -n, reverse: true), fit, bytes: 8<<20, shadow: shadow)
+            let a = try draw(front, fieldOfView: 0.031, keyDirection: [0,1,0.3], shadow: shadow)
+            let b = try draw(back, fieldOfView: 0.031, keyDirection: [0,1,0.3], shadow: shadow)
+            XCTAssertGreaterThan(a[4*(64*32+32)+2], 80)
+            let difference = zip(a,b).map { abs(Int($0) - Int($1)) }.max()
+            XCTAssertLessThanOrEqual(try XCTUnwrap(difference), 1)
+        }
+    }
+
+    // Integrate uniform incoming directions independently of the fitted
+    // function in the shader. Both sides of the azimuth are symmetric.
+    private func fibreReturn(_ v: Double) -> Double {
+        let count = 256
+        var total = 0.0
+        for y in 0..<count {
+            let l = (Double(y) + 0.5) / Double(count)
+            let side = sqrt((1-v*v)*(1-l*l))
+            for x in 0..<count {
+                let azimuth = (Double(x) + 0.5) * .pi / Double(count)
+                let h = (v+l) / sqrt(2*(1+v*l+side*cos(azimuth)))
+                let d = 3 * pow(1-h*h, 2) / Double.pi
+                total += d * l / (4*(l+v-l*v))
+            }
+        }
+        return 2 * Double.pi * total / Double(count*count)
+    }
+
+    func testWovenSheenFollowsTheSkyAndKeyOcclusion() throws {
+        let sky = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0, wetness: 0,
+            reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+            skylight: .init(zenith: .one, ground: .one)))
+        let center = 4*(64*32+32)+2
+        for v in [0.06, 0.23, 0.56, 0.96] {
+            let n = SIMD3<Float>(Float(sqrt(1-v*v)), 0, Float(v))
+            let patch = try part(normal: n, tint: .zero)
+            let cloth = try make(patch, woven(0, sheen: 1))
+            let levels = try draw(cloth, atmosphere: sky, intensity: 0)
+            let linear = pow((Double(levels[center])/255 + 0.055)/1.055, 2.4)
+            let expected = 0.82 * hemisphericalReturn(cosView: v, roughness: 0.768) + 0.18 * fibreReturn(v)
+            XCTAssertEqual(linear, expected, accuracy: 0.01, "N.V = \(v)")
+            if v == 0.23 {
+                let blocker = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [-1,-1,0.06])!,
+                                                           maximum: WorldPosition(meters: [1,1,0.1])!))
+                let key = SIMD3<Float>(0,0,1)
+                let bare = try make(patch, woven(0, sheen: 0))
+                let lit = try draw(cloth,keyDirection: key)
+                XCTAssertGreaterThan(lit[center], try draw(bare,keyDirection: key)[center] + 8)
+                for shadow in [false,true] {
+                    let receiver = try make(patch, woven(0, sheen: 1), bytes: 8<<20, shadow: shadow)
+                    let covered = try draw(receiver, keyDirection: key, blocker: blocker, shadow: shadow,
+                                           expectLight: false)
+                    XCTAssertEqual(covered[center], 0)
+                    XCTAssertGreaterThan(try draw(receiver, keyDirection: key, shadow: shadow)[center], 0)
+                    XCTAssertEqual(try draw(receiver, intensity: 0, keyDirection: key, shadow: shadow)[center], 0)
+                }
+            }
+        }
     }
 }

@@ -136,6 +136,38 @@ filtered sample on faces with active weights. It retains the stronger of
 analytic and mapped occlusion and relief, fading unresolved folds. There
 is no extra draw, mesh copy on the GPU or new asset format.
 
+## Woven garments
+
+Opt in on a copy of the [portrait rig](../../Sources/Render/PortraitRig.swift)
+before constructing the renderer. Each selected ID must already be a
+`.garment` region with a `.fiber` material. A missing or incompatible ID
+rejects the whole table. Unselected parts retain the original finish.
+
+```swift
+guard let weave = PortraitRig.WovenFabric(threadSpacingMetres: 0.0008,
+    relief: 0.8, sheen: 0.55, wetDarkening: 0.36),
+    let dressed = rig.fittingFabrics([jacketID: weave])
+else { return }
+```
+
+The table replaces any previous selection. Use `rig.fittingFabrics([:])`
+to clear it. The original rig and existing renderers remain unchanged.
+Set spacing between 0.25 and 3 mm in the neutral mesh, relief and sheen
+from zero to one and maximum wet darkening from zero to 0.65. Larger
+world scale also scales the weave. Keep the garment near the actor's
+local origin. The procedural pattern clamps each bind coordinate to
+±32 m. It is intended for metre-scale clothing. Relief zero removes the
+fine weave. Sheen zero removes the nap. Broad folds and dye variation
+remain. The key and sky carry the nap response. Local lights use the
+rough substrate. See the [shading decision](../adr/0279-woven-fabric.md).
+
+Advance one `CharacterSurfaceState` per actor on accepted ticks. Pass
+that state to `applyPortrait`, including while sheltered. Wet yarn
+darkens and loses sheen as the fabric channel builds. Passing a fresh
+state resets that history. Colour, alpha coverage and shadow rejection
+still sample the original texture. The weave changes no garment fit,
+contact, solver state or collision geometry.
+
 ## Reproduce the local checks
 
 ```sh

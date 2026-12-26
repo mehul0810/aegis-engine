@@ -51,6 +51,33 @@ public struct PortraitRig: Sendable {
         }
     }
 
+    /// A matte woven textile in the part's unposed coordinates. The pitch
+    /// is in metres. Relief controls only the resolved yarn. Sheen sets
+    /// the strength of dry fibres and darkening applies at full saturation.
+    public struct WovenFabric: Sendable, Equatable {
+        public let threadSpacingMetres, relief, sheen, wetDarkening: Float
+
+        public init?(threadSpacingMetres: Float, relief: Float, sheen: Float, wetDarkening: Float) {
+            guard (0.00025...0.003).contains(threadSpacingMetres),
+                  (0...1).contains(relief), (0...1).contains(sheen),
+                  (0...0.65).contains(wetDarkening) else { return nil }
+            self.threadSpacingMetres = threadSpacingMetres
+            self.relief = relief
+            self.sheen = sheen
+            self.wetDarkening = wetDarkening
+        }
+    }
+
+    /// Replace the set of woven garment parts on a copy. An empty table
+    /// restores the original finish. The skin and material UVs never change.
+    public func fittingFabrics(_ fabrics: [SceneRenderIdentifier: WovenFabric]) -> Self? {
+        guard fabrics.count <= regions.count,
+              fabrics.keys.allSatisfy({ regions[$0] == .garment }) else { return nil }
+        var result = self
+        result.fabrics = fabrics
+        return result
+    }
+
     /// Straight sRGB pigment, plus linear tangent-space normal XYZ and
     /// perceptual roughness in alpha. The normal map uses increasing UV axes.
     public struct FaceAtlas: Sendable {
@@ -125,6 +152,7 @@ public struct PortraitRig: Sendable {
     var skinVisibility = [SceneRenderIdentifier: PortraitSkinVisibility]()
     var groom = [SceneRenderIdentifier: PortraitGroom]()
     var rootTransmission: SIMD3<Float>?
+    fileprivate var fabrics = [SceneRenderIdentifier: WovenFabric]()
 
     public init?(anatomy: PortraitAnatomy, regions: [SceneRenderIdentifier: Region],
                  atlas: FaceAtlas? = nil, hairline: HairlineGuide? = nil,
@@ -201,6 +229,7 @@ final class PortraitPlayer {
     private let deformation: StreetMeshSkin.Deformation
     private let transmits: Bool
     private let roots: SIMD4<Float>
+    private let fabrics: [ID: PortraitRig.WovenFabric]
     var pose = PortraitExpression.neutral
     var condition = CharacterSurfaceState()
     var adjusted = Set<ID>()
@@ -213,6 +242,7 @@ final class PortraitPlayer {
         self.creases = creases
         creaseIDs = rig.creases?.targetIDs ?? []
         roots = rig.rootTransmission.map { SIMD4($0,1) } ?? .zero
+        fabrics = rig.fabrics
         anatomy = rig.anatomy
         regions = rig.regions
         policy = rig.trianglePolicy
@@ -244,10 +274,14 @@ final class PortraitPlayer {
         var positiveRotation = SIMD4<Float>.zero
         var creases = SIMD4<Float>.zero
         var roots = SIMD4<Float>.zero
+        var textile = SIMD4<Float>.zero
     }
 
     func uniforms(_ id: ID) -> Uniforms {
         guard let zone = regions[id] else { return .init() }
+        let textile = fabrics[id].map {
+            SIMD4($0.threadSpacingMetres * 1000, $0.relief, $0.sheen, $0.wetDarkening)
+        } ?? .zero
         let a = anatomy, s = pose.sample
         let low = a.lidMargins(positive: false, across: 0, pose: pose)!
         let high = a.lidMargins(positive: true, across: 0, pose: pose)!
@@ -262,6 +296,6 @@ final class PortraitPlayer {
                      margins: [low.x,low.y,high.x,high.y],
                      negativeRotation: anatomy.eyeRotation(positive: false, pose: pose).vector,
                      positiveRotation: anatomy.eyeRotation(positive: true, pose: pose).vector,
-                     creases: creaseWeights[id] ?? .zero, roots: roots)
+                     creases: creaseWeights[id] ?? .zero, roots: roots, textile: textile)
     }
 }

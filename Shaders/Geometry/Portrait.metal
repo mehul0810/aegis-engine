@@ -4,6 +4,10 @@
 #include "Street.metal"
 #endif
 
+// The low bits identify the groom. The portrait path also needs the sign
+// of the placement determinant to distinguish the two sides of a sheet.
+constant uint portrait_mirrored = 0x80000000u;
+
 // Only the serial multipart source library uses this vertex entry. The
 // immutable bind stream occupies the otherwise unused tangent varying.
 vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -36,6 +40,7 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
         p.grainXZ = float2(bind[vid].normal.w, bind[vid].texcoord.w);
         p.material = 0;
     }
+    if (instances[iid].scale.w < 0) p.surface |= portrait_mirrored;
     return p;
 }
 
@@ -44,7 +49,7 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
 struct PortraitFit {
     float4 left, right, mouth, aperture;
     float4 expression, eyes, response, surface;
-    float4 margins, negativeRotation, positiveRotation, creases, roots;
+    float4 margins, negativeRotation, positiveRotation, creases, roots, textile;
 };
 
 static float3 portrait_side(float3 p, constant PortraitFit &fit) {
@@ -941,13 +946,20 @@ fragment void portrait_fiber_depth(SkinSurface surface [[stage_in]], texture2d<f
 
 struct FiberFrame { float3 normal, view; };
 
-static FiberFrame fiber_frame(SkinSurface surface, constant Camera &camera,
-                              constant float4 *environment) {
+static FiberFrame fiber_frame(thread SkinSurface &surface, constant Camera &camera,
+                              constant float4 *environment, bool woven, bool clockwise) {
+    // Strip the placement bit before any groom or shadow receiver tests.
+    bool mirrored = (surface.surface & portrait_mirrored) != 0;
+    surface.surface &= ~portrait_mirrored;
     float3 n = environment_normal(surface.normal);
     // Combed fibres must choose the same side as their diffuse bed.
     // With local lamps, subtract the eye before interpolation.
     float3 toEye = camera.eye.xyz-surface.world;
-    if (surface.surface != 0) {
+    if (woven || surface.surface != 0) {
+        // A woven sheet has two sides. Select the side by winding, not
+        // by a smooth normal which can cross the tangent inside a triangle.
+        // Reflection reverses winding but preserves inverse-scaled normals.
+        if (woven && (clockwise != mirrored)) n = -n;
         float3 view = environment_normal(environment && environment[0].x > 0 ? -surface.eyeRelative : toEye);
         // Preserve the authored outward direction at grazing incidence.
         // Reversing the whole vector here swaps reflection and transmission.
@@ -1036,6 +1048,88 @@ static float4 portrait_groom(Varying p, constant Camera &camera, constant float4
     return portrait_finish(result,p,camera,environment);
 }
 
+// Integral of the cloth lobe below over incoming directions, fitted
+// against uniform radiance. Only the smooth sky uses this approximation.
+static float woven_return(float v) {
+    return saturate((.931292f + v*(12.021912f + v*(-19.618186f + 7.388047f*v)))
+                   / (1.f + v*(18.946107f + v*(16.288884f - 13.139519f*v))));
+}
+
+// A short dry nap scatters at grazing angles. Fixed Charlie alpha 1/4
+// with Neubelt visibility. Include N.L in the quotient so the return
+// stays finite at the horizon and vanishes on the unlit side.
+static float woven_key(float3 n, float3 v, float3 l, float nv) {
+    float nl = saturate(dot(n,l));
+    float3 h = l+v;
+    float d2 = dot(h,h);
+    if (nl <= 0 || d2 < 1e-8f) return 0;
+    float nh = dot(n,h);
+    float sin2 = saturate(1.f-nh*nh/d2);
+    return .238732415f*sin2*sin2*(nl/max(1e-7f, nv+nl*(1.f-nv)));
+}
+
+// Project the two thread directions on each of the three neutral planes.
+// The bind normal blends the planes. UV seams, joint rotation and moving
+// the actor in the world do not change the weave phase.
+static float woven_threads(float3 cycles, float2 normalSquared) {
+    float3 w = saturate(float3(normalSquared,1.f-normalSquared.x-normalSquared.y));
+    float3 top = cos(6.2831853f*cycles);
+    float3 under = sin(3.14159265f*cycles);
+    float3 height = .35f*(top.yzx+top.zxy) + .30f*under.yzx*under.zxy;
+    return dot(w,height);
+}
+
+static float4 portrait_fabric(Varying p, constant Camera &camera, constant float4 *environment,
+                              constant PortraitFit &fit, float3 pigment, float roughness,
+                              float3 n, float3 v, float keyVisibility) {
+    float3 rest = 1000.f*clamp(p.tangent.xyz,-32.f,32.f);
+    float pitch = fit.textile.x;
+    float span = max(length(dfdx(rest)),length(dfdy(rest)));
+    float relief = fit.textile.y*(1.f-smoothstep(.17f,.48f,span/pitch));
+    float2 chart = rest.xy + rest.z*float2(.39f,-.67f);
+    float broad = portrait_noise(chart*.014f);
+    float dyeing = portrait_noise(chart*.062f);
+    float absorb = saturate(fit.surface.w*(.58f + .54f*broad + .30f*dyeing));
+    float soil = fit.surface.z*smoothstep(.50f,.85f,broad+.10f*dyeing);
+    float yarn = woven_threads(rest/pitch,p.grainXZ);
+    float stain = fit.textile.w*absorb;
+    float crease = soften(3.7f*sin(.085f*chart.y + 4.2f*broad + .019f*chart.x))
+                 * smoothstep(.32f,.93f,dyeing);
+    float height = .48f*crease + .13f*broad + .08f*dyeing;
+    // Differentiate the unfiltered signal only. The pixel footprint
+    // already contains screen derivatives.
+    float3 dx = dfdx(p.eyeRelative), dy = dfdy(p.eyeRelative);
+    float3 gx = cross(dy,n), gy = cross(n,dx);
+    float det = dot(dx,gx);
+    float3 slope = (gx*dfdx(height) + gy*dfdy(height))*(1.f-smoothstep(2.f,7.f,span));
+    slope += (gx*dfdx(yarn) + gy*dfdy(yarn))*(pitch*.052f*relief);
+    slope *= .001f*sign(det)/max(abs(det),1e-10f);
+    // Compress the relief near a silhouette. The surface-gradient
+    // denominator vanishes as the smooth normal approaches a tangent.
+    slope *= smoothstep(.24f,.64f,saturate(dot(n,v)));
+    n = skin_lobe_normal(environment_normal(n + clamp(slope,-.28f,.28f)),v);
+    float3 dye = mix(pigment,float3(.055f,.034f,.018f),soil*.58f);
+    dye *= (.96f + .09f*dyeing + .17f*yarn*relief - .14f*crease)*(1.f-stain);
+
+    // Saturated fibre darkens the underlying dye and loses some fuzz.
+    // Do not add a sheet of clearcoat over the whole garment.
+    float r = clamp(.45f + .53f*roughness - .12f*absorb, .56f, .91f);
+    float mixWeight = .18f*fit.textile.z*(1.f-.73f*absorb);
+    float nv = saturate(dot(n,v));
+    float2 sky = skin_sky_return(float2(nv),float2(r));
+    sky.x = mix(sky.x,woven_return(nv),mixWeight);
+    // Reuse common ambient, local lights and blocker traversal. Set the
+    // directional visibility to zero here and compose the key once below.
+    float unblocked;
+    float3 bed = shade_material_normal(p,camera,float2(0,r),dye,n,0,float3(0),float3(0),
+        false,environment,float3(0),float2(0),nullptr,1.f,false,&unblocked,sky).rgb;
+    float3 l = directionalLightDirection(camera,float3(-.64f,.74f,.33f));
+    float3 direct = material_direct(n,v,l,p.color.rgb*dye,0,r);
+    float3 key = mix(direct,float3(woven_key(n,v,l,nv)),mixWeight);
+    bed += key * directionalLightRadiance(camera,float3(3)) * min(keyVisibility,unblocked);
+    return portrait_finish(bed,p,camera,environment);
+}
+
 static float4 fiber_response(SkinSurface surface, constant Camera &camera, constant float4 *environment,
                              constant float2 &factors, constant PortraitFit &fit, texture2d<float> map,
                              float keyVisibility, FiberFrame frame) {
@@ -1047,6 +1141,9 @@ static float4 fiber_response(SkinSurface surface, constant Camera &camera, const
         return portrait_groom(p,camera,environment,fit,strand,n,v,keyVisibility);
     }
     if (fit.aperture.w == 8) {
+        if (fit.textile.x > 0) {
+            return portrait_fabric(p,camera,environment,fit,strand.rgb,factors.y,n,v,keyVisibility);
+        }
         // Low-frequency creases and a much finer weave follow the rest
         // coordinates even as the cloth and skeleton move independently.
         float3 rest = p.tangent.xyz*1000.f;
@@ -1155,19 +1252,20 @@ static float4 fiber_response(SkinSurface surface, constant Camera &camera, const
 }
 
 fragment float4 portrait_fiber(
-        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
+        bool clockwise [[front_facing]], SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 *environment [[buffer(2)]], constant float2 &factors [[buffer(1)]],
         constant PortraitFit &fit [[buffer(11)]], texture2d<float> map [[texture(0)]]) {
-    return fiber_response(surface,camera,environment,factors,fit,map,1,fiber_frame(surface,camera,environment));
+    FiberFrame frame = fiber_frame(surface,camera,environment,fit.textile.x > 0,clockwise);
+    return fiber_response(surface,camera,environment,factors,fit,map,1,frame);
 }
 
 fragment float4 portrait_fiber_receiver(
-        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
+        bool clockwise [[front_facing]], SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 *environment [[buffer(2)]], constant float2 &factors [[buffer(1)]],
         constant float4x4 &projection [[buffer(3)]], constant float4 &parameters [[buffer(4)]],
         constant PortraitFit &fit [[buffer(11)]], depth2d<float> depth [[texture(3)]],
         texture2d<float> map [[texture(0)]]) {
-    FiberFrame frame = fiber_frame(surface,camera,environment);
+    FiberFrame frame = fiber_frame(surface,camera,environment,fit.textile.x > 0,clockwise);
     float3 bias = frame.normal;
     // A two-sided card receives any transmitted lobe from the side
     // facing the key. A view-side offset can put it behind its own depth.
