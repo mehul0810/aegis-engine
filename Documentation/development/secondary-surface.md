@@ -27,6 +27,19 @@ post-substep residual measurement). Supply a fixed tick interval in
 in skeleton-space metres per second squared. The game allocates actor
 and upload budgets separately.
 
+Optionally declare up to 2,048 unordered unique particle separation pairs
+when constructing the surface. Each pair has a finite positive minimum
+distance in metres, no greater than the configured local bound, and at
+least one free endpoint. This supports author-selected folded guide or
+layer contacts within a patch, with canonical projection order and no
+unbounded all-pairs search. Each pair charges one collision visit per
+iteration (at most 65,536 additional visits per update), and its residual
+contributes to maximum penetration at every substep. Pins never move.
+Authoring must avoid inconsistent rest-distance and separation constraints;
+infeasible configurations use the existing skinned fallback. This is
+particle-level contact, not continuous triangle collision, broad-phase
+discovery, or contact between separate surface instances.
+
 The advance method skins the selected vertices from the accepted pose
 using their original joint weights. Pins follow interpolated animated
 targets during substeps; free points integrate capped velocity, distance
@@ -47,7 +60,7 @@ The posedPositions property is skeleton-space output in the particle-table
 order; apply it to the corresponding already posed geometry, not a bind
 mesh that will be skinned a second time. Mesh normals, card/mesh upload,
 renderer resource lifetimes and display are consumer responsibilities;
-there is no automatic material, topology, layering or self-collision.
+there is no automatic material, topology, layering or self-collision discovery.
 
 Regression sources include moving pins and reduced/full iteration
 continuity, reset, impossible stretch/collision constraints, fallback and
