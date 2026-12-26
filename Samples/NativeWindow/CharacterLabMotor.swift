@@ -8,6 +8,7 @@ extension CharacterLabAsset {
     struct FootPlant {
         let point: V
         let yaw: Float
+        let pitch: Float
         let planted: Bool
     }
 
@@ -81,14 +82,24 @@ extension CharacterLabAsset {
                 yaw = step.yaw
                 continue
             }
-            guard let window = SkeletalBody.SwingWindow(duration: 96, liftOff: step.lift, touchdown: step.land),
+            // Keep the forward speed on this course but give the knee longer to lift.
+            guard let timing = SkeletalBody.SwingWindow.StepTiming(ascentApexPhase: 0.55, travelDelay: 0.2),
+                let window = SkeletalBody.SwingWindow(duration: 96, liftOff: step.lift, touchdown: step.land),
                 let phase = window.phase(at: Double(tick)),
                 let sample = window.footTarget(at: Double(tick), from: point / 100, to: step.end / 100,
-                                              clearanceMetres: step.clearance / 100)
+                                              clearanceMetres: step.clearance / 100, timing: timing)
             else { throw Failure.invalidPose }
-            return FootPlant(point: sample * 100, yaw: yaw + (step.yaw - yaw) * easeMotor(Float(phase)), planted: false)
+            var pitch: Float = 0
+            if step.end.y > point.y {
+                guard let angle = timing.footPitch(atPhase: phase, toeLiftRadians: 7 * .pi / 180,
+                                                   toeDipRadians: 2.5 * .pi / 180)
+                else { throw Failure.invalidPose }
+                pitch = angle
+            }
+            return FootPlant(point: sample * 100, yaw: yaw + (step.yaw - yaw) * easeMotor(Float(phase)),
+                             pitch: pitch, planted: false)
         }
-        return FootPlant(point: point, yaw: yaw, planted: true)
+        return FootPlant(point: point, yaw: yaw, pitch: 0, planted: true)
     }
 
     /// The support interval comes from the other shoe's actual schedule,
@@ -124,7 +135,7 @@ extension CharacterLabAsset {
             // Move each foot along its own path so the planted foot stays put.
             point.z += 150
             point.x -= 26 * easeMotor(point.z / 55)
-            return FootPlant(point: point, yaw: foot.yaw, planted: foot.planted)
+            return FootPlant(point: point, yaw: foot.yaw, pitch: foot.pitch, planted: foot.planted)
         }
         let left = try plant(7), right = try plant(17)
         var correction = V.zero
@@ -198,9 +209,12 @@ extension CharacterLabAsset {
                           7 - side * 21 * stride + 46 * brace + 20 * flex)
             let origin = V(shoulder.x, shoulder.y, shoulder.z)
             let wrist = origin + heading.act(simd_normalize(swing)) * (armLength * (0.95 - 0.21 * flex))
+            // Rotate around the ankle after computing reach. A tilted sole
+            // must not drag the leg or change the opposite foot's plant.
+            let orientation = simd_quatf(angle: foot.yaw, axis: y) * simd_quatf(angle: foot.pitch, axis: x)
             guard let leg = rig.fitting(pose, tip: tip, to: target,
                                         bendDirection: heading.act([0.08 * side, 0, 1]),
-                                        tipOrientation: simd_quatf(angle: foot.yaw, axis: y).vector),
+                                        tipOrientation: orientation.vector),
                 let arm = rig.fitting(leg, tip: tip + 3, to: wrist,
                                       bendDirection: heading.act([side * 0.33, -0.50, -1]))
             else { throw Failure.invalidPose }

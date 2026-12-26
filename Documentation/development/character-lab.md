@@ -96,6 +96,7 @@ native CLI also produces timing distributions and scenario measurements.
 
 ```sh
 "$demo" --character-lab-check "$CAST/F00.acl" --scenario portrait --light daylight
+"$demo" --character-lab-check "$CAST/F00.acl" --scenario movement --frames all
 "$demo" --character-lab-check "$CAST/F00.acl" --scenario population --actors 16
 "$demo" --character-lab-check "$CAST/F00.acl" --scenario sustained --cycles 10
 "$demo" --character-lab-check "$CAST/F00.acl" --scenario replay --record "$work/fade"
@@ -170,6 +171,26 @@ drives a damped breathing accent. These four-second loops have no persistent
 save data. Population poses keep exact keys when a blink touches the
 current sample or either interpolation endpoint. The cadence audit checks
 96 ticks at strides 2, 4 and 6. It does not measure pixel ghosting.
+
+The movement take keeps the horizontal delay at 20% of airborne time
+and places the top of a rising step at 55% to give the knee longer to lift.
+`SkeletalBody.SwingWindow.footTarget` keeps the original 40% peak and 20%
+delay unless the caller supplies a `StepTiming`. Descent reverses the timing.
+A level step always peaks at 50% and uses the full interval for travel.
+A longer delay increases horizontal speed.
+
+On rising steps the lab also calls `StepTiming.footPitch` with 7° of toe
+lift and 2.5° of dip. Apply the returned local X rotation at the ankle.
+It changes orientation during flight and returns to level for landing.
+The audit reports `peakToeLiftDegrees` and `peakToeDipDegrees` from the
+solved pose. Discrete ticks can miss the peak of the continuous curve.
+The default movement capture keeps eight keyframes. Use `--frames all`
+for all 96 ticks and inspect toe lift at 46, 58 and 70 (during the turn)
+and the dip at 62. Both modes audit the full course.
+Check the whole fitted shoe against the stair edge as well as the planted
+ankle after IK. The lab checks shoe vertices and triangle edges at each
+tick on its own course. It does not measure ground reaction or model toe
+push-off. Different tread dimensions and shoes need their own checks.
 
 During movement the pelvis shifts toward the planted foot before leg IK.
 The shift follows the overlap of swing and opposite stance, with zero

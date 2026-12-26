@@ -67,6 +67,7 @@ extension CharacterLabAsset {
         var previous: V?
         var peakTransfer = 0.0, shifted = 0, lateralGain = 0.0
         var worstGain = Double.infinity
+        var toeLift: Float = 0, toeDip: Float = 0
         let start = try motorPose(tick: 0, scenario: scenario)
         guard try motorPose(tick: 96, scenario: scenario).locals == start.locals else { throw Failure.invalidPose }
         for tick in 0..<96 {
@@ -108,9 +109,26 @@ extension CharacterLabAsset {
             for tip in [7, 17] {
                 let foot = try motorPlant(tick, ankle: tip, scenario: scenario)
                 guard let marker = sample.landmarks[UInt32(tip)] else { throw Failure.invalidPose }
+                let heading = simd_quatf(angle: foot.yaw, axis: [0, 1, 0])
+                if scenario == .movement {
+                    // Inspect the solved foot, including its heading through the turn.
+                    let forward = sample.globals[tip].columns.2
+                    let right = sample.globals[tip].columns.0
+                    let angle = atan2(-forward.y, simd_length(SIMD2(forward.x, forward.z)))
+                    let tolerance: Float = 0.01 * .pi / 180
+                    guard abs(angle - foot.pitch) < tolerance,
+                          simd_distance(V(right.x, right.y, right.z), heading.act([1, 0, 0])) < tolerance
+                    else { throw Failure.invalidPose }
+                    // One independent lift probe on each rise. A global peak alone
+                    // would still pass if either foot stayed flat for an entire step.
+                    if (tip == 7 && (tick == 46 || tick == 70)) || (tip == 17 && tick == 58) {
+                        guard -angle > 5 * .pi / 180 else { throw Failure.invalidPose }
+                    }
+                    toeLift = max(toeLift, -angle)
+                    toeDip = max(toeDip, angle)
+                }
                 let residual = marker.point * 100 - foot.point
                 var low = Float.infinity
-                let heading = simd_quatf(angle: foot.yaw, axis: [0, 1, 0])
                 for shoe in shoes {
                     for (v, row) in zip(shoe.mesh.vertices, shoe.influences) where (v.position.x > 0) == (tip == 7) {
                         var point = SIMD4<Float>.zero
@@ -180,6 +198,8 @@ extension CharacterLabAsset {
             metrics["meanLateralCOMGainMM"] = lateralGain * 1000 / Double(shifted)
             metrics.merge(try auditSearch()) { old, _ in old }
             metrics["maxShoePenetrationMM"] = Double(penetration) * 10
+            metrics["peakToeLiftDegrees"] = Double(toeLift) * 180 / .pi
+            metrics["peakToeDipDegrees"] = Double(toeDip) * 180 / .pi
             metrics["finalTurnDegrees"] = Double(finalYaw)
             metrics["flightTicks"] = Double(airborne)
         case .interaction:

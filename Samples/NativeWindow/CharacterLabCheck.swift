@@ -32,7 +32,8 @@ enum CharacterLabCheck {
                 else { throw DemoArgumentsError.usage }
                 switch key {
                 case "--frames":
-                    guard take == .conversation, ["all", "exchange"].contains(value) else { throw DemoArgumentsError.usage }
+                    guard (take == .conversation && ["all", "exchange"].contains(value))
+                       || (take == .movement && value == "all") else { throw DemoArgumentsError.usage }
                     allFrames = true
                     exchange = value == "exchange"
                 case "--view":

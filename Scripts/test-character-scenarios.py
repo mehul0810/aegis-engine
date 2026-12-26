@@ -75,6 +75,8 @@ def verify(demo, cast):
     for args in [(), ("bad",), ("movement", "--view", "listener"), ("conversation", "--view", "bad"),
                  ("conversation", "--frames", "exchange", "--view", "listener"),
                  ("population", "--frames", "exchange"), ("population", "--actors", "65"), ("population", "--actors", "0"),
+                 ("movement", "--frames", "exchange"), ("movement", "--frames", "all", "--actors", "4"),
+                 ("movement", "--frames", "all", "--frames", "all"), ("recovery", "--frames", "all"),
                  ("movement", "--actors", "4"), ("replay", "--light", "night", "--light", "studio"),
                  ("anatomy", "--light", "unknown"), ("sustained", "--cycles", "61"),
                  ("sustained", "--cycles", "0"), ("replay", "--record", "x", "--restore", "y")]:
@@ -100,11 +102,23 @@ def verify(demo, cast):
             entry = catalog[file.stem]
             assert anatomy["assetSHA256"] == entry["sha256"]
             check_anatomy(anatomy["metrics"], entry)
-            course = take(file, "movement")["metrics"]
+            movement = take(file, "movement")
+            if file == subject:
+                full = take(file, "movement", "--frames", "all")
+                frames = full["pixelsSHA256"]
+                assert full["frameCount"] == 96 and set(frames) == set(map(str, range(96)))
+                assert len({frames[t] for t in ("46", "58", "70")}) == 3
+                assert movement["frameCount"] == 8 and movement["pixelsSHA256"] == {
+                    str(t): frames[str(t)] for t in (0, 12, 34, 52, 62, 77, 86, 95)
+                }
+                assert full["metrics"] == movement["metrics"]
+            course = movement["metrics"]
             grip = take(file, "interaction")["metrics"]
             assert course["maxStanceDriftMM"] <= 5 and course["maxShoePenetrationMM"] < 1
             assert 0 < course["peakPelvisTransferMM"] <= 20 and course["shiftedTicks"] > 0
             assert course["meanLateralCOMGainMM"] > 0 and course["worstLateralCOMGainMM"] >= 0
+            assert 5 < course["peakToeLiftDegrees"] <= 7.01
+            assert 2 < course["peakToeDipDegrees"] <= 2.51
             assert course["matchedTakes"] == 2
             assert course["searchEvaluated"] + course["searchPruned"] == 270
             assert grip["maxPalmErrorMM"] <= 5 and grip["holdTicks"] == 33
