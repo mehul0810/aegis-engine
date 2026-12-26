@@ -75,3 +75,15 @@ Native readback integration,
 restarted independent consumer with authorized defect route, image tolerance
 and scope selection, physical presentation and measured overhead remain
 outstanding. No capability promotion or closure.
+
+Record admission also supports an explicit cumulative readback/hash byte
+ceiling, from zero to the legacy maximum 256 MiB. The schedule is rejected
+before invoking any readback if its exact tightly packed RGBA8 byte total
+exceeds that ceiling. The optional cooperative cancellation check runs at
+admission and before/after each callback: cancellation rejects the whole
+record without returning partial evidence. A callback must still bound
+its own actual resource usage and check cancellation during long reads;
+neither callback time nor GPU retention is intrinsically controlled by
+this synchronous helper. Defaults retain prior behavior. Regression
+source covers refusal before readback, mid-record cancellation and an
+exact-budget retry, not executed.
