@@ -96,6 +96,7 @@ public struct SecondarySurface: Sendable {
     private var positions: [SIMD3<Double>]
     private var velocities: [SIMD3<Double>]
     private var priorTargets: [SIMD3<Double>]
+    private var lastPose: Skeleton.Pose
 
     /// Character/skeleton-space positions, ordered by the authored particle
     /// table. Apply to the corresponding posed geometry, not to bind vertices
@@ -150,6 +151,7 @@ public struct SecondarySurface: Sendable {
         self.binding = binding
         self.particles = particles
         self.configuration = configuration
+        lastPose = binding.skeleton.restPose
         constraints = built
         positions = targets
         priorTargets = targets
@@ -172,6 +174,7 @@ public struct SecondarySurface: Sendable {
         guard let targets = Self.skin(binding, particles: particles, pose: pose,
                                       limit: configuration.maximumLocalMetres) else { throw Failure.invalidPose }
         if reset {
+            lastPose = pose
             resetToSkin(targets)
             return .init(outcome: .skinnedReset, maximumConstraintErrorMetres: 0,
                          maximumPenetrationMetres: 0, constraintVisits: 0, collisionVisits: 0)
@@ -254,6 +257,7 @@ public struct SecondarySurface: Sendable {
             priorTargets = targets
             outcome = .simulated
         }
+        lastPose = pose
         return .init(outcome: outcome, maximumConstraintErrorMetres: maxError,
                      maximumPenetrationMetres: maxPenetration, constraintVisits: visits, collisionVisits: collisions)
     }
@@ -270,15 +274,8 @@ public struct SecondarySurface: Sendable {
         var result: [SIMD3<Double>] = []
         result.reserveCapacity(particles.count)
         for particle in particles {
-            let vertex = binding.mesh.vertices[particle.vertex].position
-            let weights = binding.influences[particle.vertex]
-            var position = SIMD3<Double>.zero
-            for index in 0..<4 where weights.weights[index] > 0 {
-                let moved = palette[Int(weights.jointIndices[index])] * SIMD4<Float>(vertex, 1)
-                position += SIMD3<Double>(Double(moved.x), Double(moved.y), Double(moved.z))
-                    * Double(weights.weights[index])
-            }
-            guard inside(position, limit) else { return nil }
+            guard let position = binding.linearPosition(at: particle.vertex, palette: palette),
+                  inside(position, limit) else { return nil }
             result.append(position)
         }
         return result
@@ -291,5 +288,50 @@ public struct SecondarySurface: Sendable {
 
     private static func inside(_ point: SIMD3<Double>, _ limit: Double) -> Bool {
         abs(point.x) <= limit && abs(point.y) <= limit && abs(point.z) <= limit
+    }
+}
+
+extension SecondarySurface {
+    /// Drive a compact patch of the same linearly skinned mesh from one free
+    /// guide point. Invert its blended linear transform so the simulated
+    /// displacement is applied once. Refuse stale poses, singular blends,
+    /// oversized displacements or a falloff that would move a pin.
+    ///
+    /// Use non-overlapping controls if the centres must follow their guides
+    /// exactly. This checks the guide, not collisions of interpolated fabric.
+    public func linearControl(at particle: Int, for pose: Skeleton.Pose,
+                              radii: SIMD3<Float>) -> SkinContour.Control? {
+        guard particles.indices.contains(particle), !particles[particle].pinned,
+              pose.skeletonID == lastPose.skeletonID, pose.locals == lastPose.locals,
+              radii.indices.allSatisfy({ (0.001...2).contains(radii[$0]) }),
+              let palette = binding.palette(for: pose) else { return nil }
+        let vertex = particles[particle].vertex
+        let center = binding.mesh.vertices[vertex].position
+        for pin in particles where pin.pinned {
+            let delta = (binding.mesh.vertices[pin.vertex].position - center) / radii
+            guard simd_length_squared(delta) >= 1 else { return nil }
+        }
+        let row = binding.influences[vertex]
+        var blend = simd_double3x3(diagonal: .zero)
+        for lane in 0..<4 where row.weights[lane] > 0 {
+            let matrix = palette[Int(row.jointIndices[lane])]
+            for col in 0..<3 {
+                let v = matrix[col]
+                blend[col] += SIMD3<Double>(Double(v.x),Double(v.y),Double(v.z)) * Double(row.weights[lane])
+            }
+        }
+        guard abs(simd_determinant(blend)) > 1e-6 else { return nil }
+        // An extreme scale on one axis can hide a collapsed axis in
+        // the determinant. Bound error amplification before returning
+        // to single-precision skinning (matrix 1-norm condition number).
+        let inverse = blend.inverse
+        func norm(_ matrix: simd_double3x3) -> Double {
+            max(simd_reduce_add(simd_abs(matrix[0])),
+                simd_reduce_add(simd_abs(matrix[1])),
+                simd_reduce_add(simd_abs(matrix[2])))
+        }
+        guard norm(blend) * norm(inverse) <= 10_000 else { return nil }
+        let offset = inverse * (positions[particle] - priorTargets[particle])
+        return .init(center: center, radii: radii, offset: SIMD3<Float>(offset))
     }
 }

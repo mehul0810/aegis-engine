@@ -97,3 +97,64 @@ final class SecondarySurfaceTests: XCTestCase {
         XCTAssertEqual(guide.posedPositions, previous)
     }
 }
+
+extension SecondarySurfaceTests {
+    func testLinearPatchFollowsRotatedFreeParticleWithoutMovingAPinOrReusingStaleMotion() throws {
+        var guide = try surface()
+        let rig = guide.binding.skeleton
+        let spin = simd_quatf(angle: .pi/2,axis: [0,0,1])
+        let pose = try XCTUnwrap(rig.pose(localTransforms: [
+            XCTUnwrap(Skeleton.Transform(translation: [0.1,0,0], rotationXYZW: spin.vector))]))
+        let radii = SIMD3<Float>(repeating: 0.2)
+        _ = try guide.advance(pose: pose, seconds: 1/60, acceleration: .zero,proxies: [],detail: .full,reset: true)
+        let report = try guide.advance(pose: pose, seconds: 1/60, acceleration: [0,20,0],proxies: [],detail: .full)
+        XCTAssertEqual(report.outcome,.simulated)
+        XCTAssertNil(guide.linearControl(at: 1,for: rig.restPose,radii: radii))
+        XCTAssertNil(guide.linearControl(at: 1,for: pose,radii: .init(repeating: 1.1)))
+        XCTAssertNil(guide.linearControl(at: 1,for: pose,radii: [0,1,.nan]))
+        XCTAssertNil(guide.linearControl(at: 0,for: pose,radii: radii))
+        XCTAssertNil(guide.linearControl(at: 3,for: pose,radii: radii))
+        let control = try XCTUnwrap(guide.linearControl(at: 1,for: pose,radii: radii))
+        let patch = try XCTUnwrap(SkinContour(controls: [control]))
+        let vertices = guide.binding.mesh.vertices
+        XCTAssertEqual(try XCTUnwrap(patch.apply(vertices[0])).position,vertices[0].position)
+        let corrected = try XCTUnwrap(patch.apply(vertices[1]))
+        let expected = guide.posedPositions[1]
+        XCTAssertGreaterThan(expected.y,0.001)
+        XCTAssertLessThan(simd_distance(spin.act(corrected.position) + [0.1,0,0],expected),0.000_001)
+        let reset = try guide.advance(pose: pose,seconds: 1/60,acceleration: .zero,proxies: [],detail: .full,reset: true)
+        XCTAssertEqual(reset.outcome,.skinnedReset)
+        let zero = try XCTUnwrap(guide.linearControl(at: 1,for: pose,radii: radii))
+        let idle = try XCTUnwrap(SkinContour(controls: [zero]))
+        XCTAssertEqual(try XCTUnwrap(idle.apply(vertices[1])).position,vertices[1].position)
+    }
+
+    func testIllConditionedBasisRejectsDisplacementAndRecovers() throws {
+        var guide = try surface()
+        let rig = guide.binding.skeleton
+        // The z axis does not move these planar points. Its large scale
+        // masks a collapsed x axis in an absolute determinant check.
+        let pose = try XCTUnwrap(rig.pose(localTransforms: [.init(scale: [1e-7,1,1000])!]))
+        try guide.advance(pose: pose, seconds: 1/60, acceleration: .zero, proxies: [], detail: .full, reset: true)
+        XCTAssertNil(guide.linearControl(at: 1, for: pose, radii: .init(repeating: 0.2)))
+        try guide.advance(pose: rig.restPose, seconds: 1/60, acceleration: .zero, proxies: [], detail: .full, reset: true)
+        XCTAssertNotNil(guide.linearControl(at: 1, for: rig.restPose, radii: .init(repeating: 0.2)))
+    }
+
+    func testHalfTurnLinearBlendHasNoSafeInverse() throws {
+        let initial = try binding()
+        let rig = try XCTUnwrap(Skeleton(id: 9,joints: [
+            .init(id: 1,parentIndex: nil,restLocal: .init()!),
+            .init(id: 2,parentIndex: 0,restLocal: .init()!)
+        ],maximumJoints: 2))
+        let pair = try XCTUnwrap(SkinBinding.Influences(jointIndices: [0,1,0,0],weights: [0.5,0.5,0,0]))
+        let binding = try XCTUnwrap(SkinBinding(skeleton: rig,mesh: initial.mesh,influences: [pair,pair,pair]))
+        var guide = try SecondarySurface(binding: binding, particles: particles, edges: [.init(0,1),.init(1,2)],
+                                         configuration: config())
+        let pose = try XCTUnwrap(rig.pose(localTransforms: [.init()!,.init(rotationXYZW: [0,0,1,0])!]))
+        try guide.advance(pose: pose,seconds: 1/60,acceleration: .zero,proxies: [],detail: .full,reset: true)
+        XCTAssertNil(guide.linearControl(at: 1,for: pose,radii: .init(repeating: 0.2)))
+        try guide.advance(pose: rig.restPose,seconds: 1/60,acceleration: .zero,proxies: [],detail: .full,reset: true)
+        XCTAssertNotNil(guide.linearControl(at: 1,for: rig.restPose,radii: .init(repeating: 0.2)))
+    }
+}

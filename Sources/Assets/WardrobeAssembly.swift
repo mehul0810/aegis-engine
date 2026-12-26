@@ -242,7 +242,11 @@ public enum WardrobeAssembly {
         for sample in 0...sampleTimes.count {
             let pose = sample == 0 ? rig.restPose : body.clip.sample(at: sampleTimes[sample - 1])
             guard let pose, let palette = rig.skinningMatrices(for: pose) else { throw Rejection.invalidPose }
-            let posed = try admitted.map { part in try positions(part.asset.binding, palette: palette) }
+            let posed = try admitted.map { part in
+                guard let positions = part.asset.binding.linearPositions(palette: palette)
+                else { throw Rejection.invalidPose }
+                return positions
+            }
 
             for fit in fits {
                 guard let gi = indices[fit.garmentID], let ri = indices[fit.referenceID] else {
@@ -291,21 +295,6 @@ public enum WardrobeAssembly {
                 && zip(x.keyframes, y.keyframes).allSatisfy { p, q in
                     p.timeSeconds == q.timeSeconds && p.transform == q.transform
                 }
-        }
-    }
-
-    private static func positions(_ binding: SkinBinding, palette: [simd_float4x4]) throws -> [SIMD3<Double>] {
-        try zip(binding.mesh.vertices, binding.influences).map { vertex, influence in
-            let source = SIMD4<Float>(vertex.position, 1)
-            var value = SIMD3<Double>.zero
-            for lane in 0..<4 where influence.weights[lane] > 0 {
-                let moved = palette[Int(influence.jointIndices[lane])] * source
-                guard moved.x.isFinite, moved.y.isFinite, moved.z.isFinite else { throw Rejection.invalidPose }
-                value += SIMD3<Double>(Double(moved.x), Double(moved.y), Double(moved.z))
-                    * Double(influence.weights[lane])
-            }
-            guard value.x.isFinite, value.y.isFinite, value.z.isFinite else { throw Rejection.invalidPose }
-            return value
         }
     }
 }
