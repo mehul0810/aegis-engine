@@ -84,3 +84,15 @@ executed for this draft. Issue #152 remains open for independent
 pinned consumer integration, broader transport/fault qualification and
 frozen bandwidth, allocation, latency and correctness measurements.
 No capability promotion follows from implementation.
+
+Optional `recoverUnconfirmed: true` repairs an outstanding unconfirmed
+issuance by automatically choosing a full frame on the next publish.
+This permits either loss or delayed/reordered delivery of its predecessor,
+without extending chains of missing delta baselines. Once the last issued
+frame is confirmed, incremental generation resumes. It uses no extra queue,
+wire fields, or state history; size and authority admission limits are
+unchanged. It intentionally trades bandwidth for recovery in the existing
+trusted single-owner local transport, not remote network acknowledgement
+semantics. The default retains the prior explicit forceFull policy. New
+regression source covers lost/delayed issuance followed by independent
+recovery, stale rejection, and return to a compact delta; not executed.

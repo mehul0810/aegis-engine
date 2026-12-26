@@ -161,4 +161,31 @@ final class LocalSceneReplicationTests: XCTestCase {
         mailbox.clear()
         XCTAssertEqual(mailbox.payloadBytes, 0)
     }
+
+    func testAutomaticFullRecoveryRepairsUnconfirmedIssuance() throws {
+        let (session, replication, _, _, host, guest) = try fixture()
+        let baseline = try state([(1, 1), (2, 2), (3, 3)])
+        let first = try replication.publish(baseline, by: host, topic: 7, recoverUnconfirmed: true)
+        try replication.reconcile(first, received: first.bytes, by: guest)
+        try session.advance(to: 1)
+        let intermediate = try state([(1, 11), (2, 2), (3, 3)])
+        let lost = try replication.publish(intermediate, by: host, topic: 7, recoverUnconfirmed: true)
+        XCTAssertEqual(lost.kind, .incremental)
+        try session.advance(to: 2)
+        let replacement = try state([(1, 11), (2, 22), (3, 3)])
+        let recovery = try replication.publish(replacement, by: host, topic: 7, recoverUnconfirmed: true)
+        XCTAssertEqual(recovery.kind, .full)
+        XCTAssertNil(recovery.baseTick)
+        // Arrival of the delayed intermediate before recovery is harmless.
+        try replication.reconcile(lost, received: lost.bytes, by: guest)
+        try replication.reconcile(recovery, received: recovery.bytes, by: guest)
+        XCTAssertEqual(replication.authoritativeState, replacement)
+        XCTAssertThrowsError(try replication.reconcile(lost, received: lost.bytes, by: guest))
+        try session.advance(to: 3)
+        let delta = try replication.publish(replacement, by: host, topic: 7, recoverUnconfirmed: true)
+        XCTAssertEqual(delta.kind, .incremental)
+        XCTAssertEqual(delta.baseTick, 2)
+        XCTAssertEqual(delta.bytes.count, 24)
+    }
+
 }
