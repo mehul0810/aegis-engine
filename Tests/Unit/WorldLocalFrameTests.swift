@@ -21,6 +21,28 @@ final class WorldLocalFrameTests: XCTestCase {
         XCTAssertEqual(accepted.x, 65536)
     }
 
+    func testPublishingLocalPositionChecksDoubleOriginAndRoundTrip() throws {
+        let origin = try XCTUnwrap(WorldPosition(meters: [1e16, 0, -1e16]))
+        let exact = try XCTUnwrap(WorldPosition.LocalFrame(origin: origin, maximumAxisOffsetMeters: 10,
+            maximumQuantizationErrorMeters: 0))
+        let accepted = try XCTUnwrap(exact.worldPosition(of: [2, 1, -2]))
+        XCTAssertEqual(accepted.meters, [1e16 + 2, 1, -1e16 - 2])
+        XCTAssertEqual(exact.localPosition(of: accepted), [2, 1, -2])
+        XCTAssertNil(exact.worldPosition(of: [0.5, 0, 0]))
+        XCTAssertNil(exact.worldPosition(of: [0, 0, -0.5]))
+        XCTAssertNil(exact.worldPosition(of: [11, 0, 0]))
+        XCTAssertNil(exact.worldPosition(of: [.nan, 0, 0]))
+        XCTAssertNil(exact.worldPosition(of: [0, .infinity, 0]))
+        let relaxed = try XCTUnwrap(WorldPosition.LocalFrame(origin: origin, maximumAxisOffsetMeters: 10,
+            maximumQuantizationErrorMeters: 0.5))
+        XCTAssertEqual(relaxed.worldPosition(of: [0.5, 0, 0]), origin)
+        XCTAssertNil(relaxed.worldPosition(of: [0.75, 0, 0]))
+        let overflow = try XCTUnwrap(WorldPosition(meters: [.greatestFiniteMagnitude, 0, 0]))
+        let hugeOrigin = try XCTUnwrap(WorldPosition.LocalFrame(origin: overflow, maximumAxisOffsetMeters: 10,
+            maximumQuantizationErrorMeters: 0))
+        XCTAssertNil(hugeOrigin.worldPosition(of: [1, 0, 0]))
+    }
+
     func testRebaseRetainsSubUlpLocalPositionAndRejectsOutOfBudget() throws {
         let a = try XCTUnwrap(WorldPosition(meters: [1e16, 0, 0]))
         let b = try XCTUnwrap(WorldPosition(meters: [1e16 + 2, 0, 0]))

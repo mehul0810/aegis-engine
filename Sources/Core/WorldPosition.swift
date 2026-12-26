@@ -71,6 +71,30 @@ extension WorldPosition {
             convert(point.meters - origin.meters)
         }
 
+        /// Publish a local simulation position into the shared absolute frame.
+        /// Adding a small offset to a large Double origin can silently erase
+        /// precision even when the Float itself is exact. Reject an absolute
+        /// result outside the same per-axis error and range budgets instead.
+        /// For origins where local detail cannot be represented absolutely,
+        /// retain local state and use rebase(_:from:) directly.
+        public func worldPosition(of local: SIMD3<Float>) -> WorldPosition? {
+            let expected = SIMD3<Double>(local)
+            guard convert(expected) != nil,
+                  let point = origin.offset(by: expected) else { return nil }
+            let actual = point.meters - origin.meters
+            let error = actual - expected
+            guard abs(error.x) <= maximumQuantizationErrorMeters,
+                  abs(error.y) <= maximumQuantizationErrorMeters,
+                  abs(error.z) <= maximumQuantizationErrorMeters,
+                  let reconstructed = convert(actual) else { return nil }
+            // Bound the complete Float -> Double -> Float round trip as well.
+            let roundTrip = SIMD3<Double>(reconstructed) - expected
+            guard abs(roundTrip.x) <= maximumQuantizationErrorMeters,
+                  abs(roundTrip.y) <= maximumQuantizationErrorMeters,
+                  abs(roundTrip.z) <= maximumQuantizationErrorMeters else { return nil }
+            return point
+        }
+
         /// Shift an existing local point directly into this frame without
         /// constructing an intermediate absolute coordinate (which may round
         /// away local detail). Fail before publishing either subsystem's state.

@@ -22,3 +22,15 @@ Regression source covers render/sector agreement, precision rejection,
 qualified resident lookup, sub-ULP rebase and invalid input. Tests/builds
 were not executed. Integrated multi-subsystem rebase, authored reference
 transforms, physical consumer capture and timing/memory evidence remain.
+
+
+For publishing local physics or navigation state into the absolute world,
+use `frame.worldPosition(of: local)`. An origin can be large enough to
+round away a small offset when local Float coordinates themselves remain
+exact. The inverse conversion checks actual represented Double offsets
+and the complete Float round-trip against the same per-axis precision
+and range policy, returning nil before any state mutation. Keep relative
+state or rebase directly when this fails. The operation has constant
+work and no allocations; regressions cover exact, lossy, relaxed,
+out-of-range and nonfinite inputs. No physical qualification follows
+from this API or the unexecuted regression source.
