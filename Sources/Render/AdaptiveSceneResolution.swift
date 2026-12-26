@@ -95,6 +95,22 @@ public final class AdaptiveSceneResolution {
         return size
     }
 
+    // Views of the same resource must not bypass the active-output guard.
+    // Conservatively treat even disjoint subresource views as aliases.
+    // Distinct texture objects imported around the same external storage
+    // still require caller-owned exclusivity, as do externally managed heaps.
+    package static func destinationIdentity(_ output: any MTLTexture) -> ObjectIdentifier? {
+        var root = output
+        var depth = 0
+        while let parent = root.parent {
+            guard depth < 16, parent.device === output.device else { return nil }
+            root = parent
+            depth += 1
+        }
+        if let buffer = root.buffer { return ObjectIdentifier(buffer) }
+        return ObjectIdentifier(root)
+    }
+
     private func generation(_ input: SIMD2<Int>, output: SIMD2<Int>) throws -> [Targets] {
         try (0..<capacity).map { _ in
             try Targets(renderer.device, input, output: output, ledger: ledger)
@@ -121,7 +137,7 @@ public final class AdaptiveSceneResolution {
         let size = try validatedSize(output)
         // Consume only a completed prefix, in submission order. Until encoding
         // succeeds, a failed resize or invalid view must leave feedback untouched.
-        let destination = ObjectIdentifier(output)
+        guard let destination = Self.destinationIdentity(output) else { throw Failure.invalidOutput }
         var invalidateScalers = false
         var retired = 0
         var restart = reset || native.first?.size != size
