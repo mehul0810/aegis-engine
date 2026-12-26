@@ -1083,3 +1083,114 @@ extension PortraitRigTests {
         }
     }
 }
+
+extension PortraitRigTests {
+    func testLockLinesMustFollowUnbranchedEdgesInTheOriginalPartition() throws {
+        let skin = try part()
+        let scalp = try comb(skin)
+        XCTAssertNil(scalp.followingLockEdges())
+        XCTAssertNil(try comb(skin, kind: .lock, flat: true).followingLockEdges())
+        let original = try comb(skin, kind: .lock)
+        let fit = try XCTUnwrap(original.followingLockEdges())
+        XCTAssertNil(original.edges)
+        XCTAssertEqual(fit.edges, [[0,3], [1,2], [1,2], [0,3]])
+        func lines(_ uv: [SIMD2<Float>]) throws -> PortraitGroom? {
+            let samples = try uv.map { pair in
+                try XCTUnwrap(PortraitGroom.Sample(surface: .lock, acrossMetres: pair.x, alongMetres: pair.y))
+            }
+            return try XCTUnwrap(PortraitGroom(binding: skin, samples: samples)).followingLockEdges()
+        }
+        XCTAssertNil(try lines([[0,0], [1,1], [2,0], [0,1]])) // no matching edge
+        XCTAssertNil(try lines([[0,0], [1,1], [1,1], [0,1]])) // zero run
+        XCTAssertNil(try lines([[0,0], [0,1], [1,0], [0,2]])) // two forward edges at 0
+        XCTAssertNil(try lines([[0,1], [1,1], [0,2], [1,0]])) // vertices 1 and 3 are isolated
+        XCTAssertNil(try lines([[0,0], [1,1], [1,0], [0,1]])) // opposed lanes on one quad
+        let reversed = try XCTUnwrap(lines([[1,1], [0,1], [0,0], [1,0]]))
+        XCTAssertEqual(reversed.edges, [[3,0], [2,1], [2,1], [3,0]])
+        let raw = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .hair]))
+        let complete = try XCTUnwrap(raw.fittingGroom([id: fit]))
+        XCTAssertThrowsError(try make(part(atZ: 0.0181), complete)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidPose)
+        }
+    }
+
+    func testLockHighlightsFadeAsTheirDirectionProjectsToZero() throws {
+        let sky = try blackSky()
+        let hair = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .hair]))
+        let skin = try part(normal: simd_normalize([0,1,0.02]), alpha: 255)
+        let flat = try comb(skin, kind: .lock)
+        let edge = try XCTUnwrap(flat.followingLockEdges())
+        let alongX = try XCTUnwrap(comb(skin, kind: .lock, horizontal: true).followingLockEdges())
+        func red(_ chart: PortraitGroom) throws -> UInt8 {
+            let rig = try XCTUnwrap(hair.fittingGroom([id: chart]))
+            let result = try draw(make(skin,rig), atmosphere: sky, intensity: 8,
+                                  keyDirection: [0,-1,-1], expectLight: false)
+            return result[(38 * 64 + 32) * 4 + 2]
+        }
+        // The unfiltered legacy chart and a transverse chord both catch
+        // the backlight. The nearly normal chord must not sparkle.
+        XCTAssertGreaterThan(try red(flat), 8)
+        XCTAssertGreaterThan(try red(alongX), 8)
+        XCTAssertEqual(try red(edge), 0)
+    }
+
+    func testLockHighlightCrossesABendAndFollowsThePosedMesh() throws {
+        let patch = try part(tint: .init(repeating: 0.25), alpha: 255, paletteUV: .zero)
+        let rows: [Float] = [-0.021, 0, 0.021]
+        var vertices = [SceneMesh.Vertex]()
+        var samples = [PortraitGroom.Sample]()
+        for y in rows {
+            for x: Float in [-0.016, 0.016] {
+                let position: SIMD3<Float> = [x + max(0, y * 0.64), 0.036 + y, 0.018]
+                vertices.append(.init(position: position, normal: [0,0,1]))
+                samples.append(try XCTUnwrap(.init(surface: .lock, acrossMetres: x, alongMetres: y)))
+            }
+        }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0,1,3,0,3,2,2,3,5,2,5,4],
+            materials: patch.mesh.materials, submeshes: [.init(indexRange: 0..<12, material: .init(rawValue: 1))!]))
+        let skin = try XCTUnwrap(SkinBinding(skeleton: skeleton, mesh: mesh,
+            influences: Array(repeating: patch.influences[0], count: vertices.count)))
+        let simple = try XCTUnwrap(PortraitGroom(binding: skin, samples: samples))
+        let edges = try XCTUnwrap(simple.followingLockEdges())
+        XCTAssertEqual(edges.edges, [[0,2], [1,3], [0,4], [1,5], [2,4], [3,5]])
+        let hair = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .hair]))
+        let flat = try make(skin, XCTUnwrap(hair.fittingGroom([id: simple])))
+        let fitted = try XCTUnwrap(hair.fittingGroom([id: edges]))
+        let smooth = try make(skin, fitted)
+        XCTAssertEqual(flat.logicalResourceByteCount, smooth.logicalResourceByteCount)
+
+        func jump(_ pixels: [UInt8]) -> Double {
+            func mean(_ row: Int) -> Double {
+                var sum = 0
+                for x in 20..<44 { sum += Int(pixels[(row*64+x)*4+1]) }
+                return Double(sum) / 24
+            }
+            return abs(mean(31) - mean(32))
+        }
+        let side: SIMD3<Float> = [1,0,1]
+        let prior = try draw(flat, keyDirection: side)
+        let current = try draw(smooth, keyDirection: side)
+        XCTAssertGreaterThan(jump(prior), 4)
+        XCTAssertLessThan(jump(current), 0.45 * jump(prior))
+        let turn = simd_quatf(angle: .pi / 2, axis: [0,0,1])
+        let rotated = try XCTUnwrap(skeleton.pose(localTransforms: [
+            .init(translation: [0.036,0.036,0], rotationXYZW: turn.vector)!
+        ]))
+        let tilted = try draw(smooth, pose: rotated, keyDirection: side)
+        let center = (32*64+32)*4
+        XCTAssertLessThan(tilted[center+1], current[center+1])
+        let dark = try draw(smooth, atmosphere: blackSky(), intensity: 0)
+        XCTAssertEqual(Array(dark[center..<(center+3)]), [0,0,0])
+        // Request a real vertex update. A neutral hair-only rig has no
+        // pending geometry until a contour has moved the lock.
+        let offset = try XCTUnwrap(SkinContour.Control(center: [0,0.036,0.018],
+                                                       radii: [0.03,0.03,0.03], offset: [0.003,0,0]))
+        try smooth.applyPortrait(.neutral, contours: [id: XCTUnwrap(SkinContour(controls: [offset]))])
+        XCTAssertFalse(try draw(smooth, keyDirection: side) == current)
+        _ = try draw(smooth, abandon: true)
+        try smooth.applyPortrait(.neutral)
+        XCTAssertTrue(try draw(smooth, keyDirection: side) == current)
+        let shadowed = try make(skin, fitted, bytes: 8<<20, shadow: true)
+        _ = try draw(shadowed, keyDirection: side, shadow: true)
+    }
+}

@@ -19,7 +19,20 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     p.material = bind[vid].texcoord.w;
     // Bind data for a combed partition, never the albedo or opacity UV.
     if (bind[vid].point.w < 0) {
-        p.surface = uint(-bind[vid].point.w);
+        float tag = -bind[vid].point.w;
+        p.surface = uint(tag);
+        if (tag >= 4.f) {
+            // PortraitGroom derives both indices from validated edges of
+            // this exact partition. Read the posed endpoints in local space.
+            uint a = uint(tag - 4.f), b = uint(bind[vid].texcoord.z);
+            float3 delta = mesh[b].point.xyz - mesh[a].point.xyz;
+            float3 line = snapshot_rotate(delta * instances[iid].scale.xyz, instances[iid].orientation);
+            float d2 = dot(line,line);
+            // Fade a collapsed local chord before normalizing its direction.
+            float density = smoothstep(1e-12f,1e-10f,dot(delta,delta));
+            p.tangent = float4(d2 > 1e-20f && isfinite(d2) ? line * (density * rsqrt(d2)) : float3(0), 0);
+            p.surface = 4;
+        }
         p.grainXZ = float2(bind[vid].normal.w, bind[vid].texcoord.w);
         p.material = 0;
     }
@@ -974,6 +987,9 @@ static float4 portrait_groom(Varying p, constant Camera &camera, constant float4
         float3(0),float3(0),false,environment,float3(0),float2(0),nullptr,1,false,&unblocked,sky).rgb;
 
     float3 d = dfdx(p.eyeRelative)*dfdy(flow.x) - dfdy(p.eyeRelative)*dfdx(flow.x);
+    // The smooth lock carries the interpolated root-to-tip direction.
+    // A collapsed posed edge keeps the diffuse bed.
+    if (p.surface == 4) d = p.tangent.xyz;
     d -= n*dot(n,d);
     float d2 = dot(d,d);
     float3 sheen = float3(0);
@@ -996,10 +1012,13 @@ static float4 portrait_groom(Varying p, constant Camera &camera, constant float4
         float variation = max(.08f,.47f*lock+.75f*line+.97f*hair-.47f);
         float3 source = directionalLightRadiance(camera,float3(0))*keyVisibility*unblocked;
         sheen = source*sinTL*strand.a*(highlight*(1+.55f*wet)+scatter)*variation;
+        // Neighbouring directions can still oppose or project to zero
+        // in a pose. Do not promote a cancellation residual to a highlight.
+        if (p.surface == 4) sheen *= smoothstep(.01f,.25f,d2);
     }
 
     float rim = p.surface == 1 ? 1.f-smoothstep(.0f,6.f,abs(1000.f*p.tangent.w)) : 0;
-    float scale = p.surface == 2 ? 1.21f : 1.f;
+    float scale = (p.surface == 2 || p.surface == 4) ? 1.21f : 1.f;
     float3 body = bed*float3(.53f,.46f,.42f)*(.61f+.78f*pattern)*(1.f-.17f*wet);
     float3 result = (body + sheen*scale)*(1.f-.09f*rim);
     if (p.surface == 1 && fit.roots.w > 0) {

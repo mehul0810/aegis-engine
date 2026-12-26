@@ -682,6 +682,58 @@ vertex stream and adds no draw or per-frame search. It steers highlights
 and the wet response. It cannot grow fibres, fix a detached cap, or
 supply missing motion.
 
+### Fitting a rounded lock
+
+Use [FiberLock](../../Sources/Core/FiberLock.swift) at bind time for a
+long section of hair, including one strand of a plait. Supply 2–256
+stations in root-to-tip order, a unit vector to orient the first seam,
+6–24 sides and one material. Centres are in metres within ±10 per axis.
+Radius must be 0.1–30 mm, adjacent spacing 0.05–80 mm, and each turn
+less than 90 degrees. Avoid a root vector parallel to the path. Start
+with gentle bends and check tighter radii against the inside of each
+turn. The fit rejects locally reversed triangles. The ends are open.
+Place them under another surface or supply a separate finish.
+
+The product must fit one `SceneMesh`. For N stations and S sides it
+uses N × (S + 1) vertices and 6 × (N − 1) × S indices. Use the standard
+triangle policy unless the asset has an explicit fine-detail contract.
+A normal map requests tangents for a generic mesh. A fitted portrait
+instead requires a textured, nonmetallic metallic–roughness material
+without maps for the factors or normals, and vertices without tangents.
+
+Use `bound(to:influences:)` for one skin weight row per station.
+For a card sampled with [FiberCard](../../Sources/Core/FiberCard.swift),
+`surface(at:around:)` gives a point and normal on the actual polygon
+rim at U in 0–1. Use the same deformation and skin weights at the root.
+Cards have their own limits, including 2–64 stations, 0.05–80 mm
+spacing and centres within ±10 m per axis. A rim can exceed that bound
+even when the lock centre is valid. Subsample or split long cards and
+check each fit. U runs once around a ring. V is centreline distance
+divided by `lengthMetres`. A groom can use V × length for its along
+coordinate. Offset or split charts to stay within ±2 m.
+
+On a regular strip, call `chart.followingLockEdges()` before fitting
+the groom. It follows the posed centre direction through bends to avoid
+a separate specular step at every ring. Every `.lock` triangle needs
+one edge whose endpoints have exactly the same across coordinate and
+different along coordinates. Each lock vertex must have one or two
+such neighbours, at most one in each direction. Chords between the
+neighbours must span at least 0.01 mm. At an end use the vertex itself
+for the absent neighbour. Within each triangle, all three chord
+directions must be less than 90 degrees apart. Include seam copies.
+Split along the length of a guide where possible. A cut across a guide
+uses a one-sided end direction on each part and may show a lighting seam.
+
+The opt-in fit makes two passes over the triangles at bind time.
+It uses four bytes per chart vertex for the two indices. It reuses bind and
+varying lanes, reading two posed positions per lock vertex. When the
+chord collapses or directions cancel under motion, the directional
+highlight fades, leaving the diffuse response. If the chart
+fails admission, the original chart retains triangle-based highlights.
+Keep a fallback binding. Check intersections between locks, distant
+rings, card edges and clothing after posing. The fit checks local
+geometry only and adds no solver or per-frame mesh generation.
+
 ### Fitting a garment edge
 
 Use [relaxingBoundary](../../Sources/Core/SkinBoundary.swift) at bind time

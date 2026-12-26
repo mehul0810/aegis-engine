@@ -577,18 +577,23 @@ public final class SceneSnapshotRenderer {
         for meshInput in meshInputs {
             let mesh = meshInput.mesh
             let visibility = fit?.skinVisibility[meshInput.identifier]?.samples
-            let groom = fit?.groom[meshInput.identifier]?.samples
+            let groom = fit?.groom[meshInput.identifier]
             let packedVertices = mesh.vertices.enumerated().map { index, vertex in
                 // Only portrait_vertex consumes the extra bind lanes. Negative
                 // point.w labels a hair triangle. The two metric coordinates
                 // occupy normal.w and the otherwise skin-only visibility lane.
-                let hair = groom?[index]
-                let tag = hair.map { -Float($0.surface.rawValue) } ?? 1
+                let hair = groom?.samples[index]
+                let edge = hair?.surface == .lock ? groom?.edges?[index] : nil
+                // Tags -1 to -3 are regular comb charts. A smoothed lock
+                // reuses the root-distance lane and extends its tag with
+                // the first index. Both are exact, validated mesh indices.
+                let tag = edge.map { -4 - Float($0.x) } ?? hair.map { -Float($0.surface.rawValue) } ?? 1
+                let reference = edge.map { Float($0.y) } ?? fit?.rootDistance(meshInput.identifier, vertex) ?? 0
                 let coverage = Float(255 - (visibility?[index] ?? 255))/255
                 return SnapshotVertex(point: SIMD4(vertex.position, tag),
                                       normal: SIMD4(vertex.normal, hair?.acrossMetres ?? 0),
                                       texcoord: [vertex.uv.x, vertex.uv.y,
-                                                 fit?.rootDistance(meshInput.identifier, vertex) ?? 0,
+                                                 reference,
                                                  hair?.alongMetres ?? coverage])
             }
             let vertexBytes = packedVertices.count * MemoryLayout<SnapshotVertex>.stride
