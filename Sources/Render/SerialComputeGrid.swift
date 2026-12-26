@@ -63,6 +63,65 @@ public struct SerialComputeGrid {
         public let resourceCount: Int
     }
 
+    /// All dispatches use this grid's fixed extent and queue. Input resources
+    /// remain caller-owned and may be reused across successive ordered passes.
+    public struct Dispatch {
+        public let pipeline: any MTLComputePipelineState
+        public let group: MTLSize
+        public let buffers: [BufferBinding]
+        public let textures: [TextureBinding]
+        public let constants: [InlineBinding]
+        public let label: String?
+        public init(pipeline: any MTLComputePipelineState, group: MTLSize,
+                    buffers: [BufferBinding] = [], textures: [TextureBinding] = [],
+                    constants: [InlineBinding] = [], label: String? = nil) {
+            self.pipeline = pipeline; self.group = group; self.buffers = buffers
+            self.textures = textures; self.constants = constants; self.label = label
+        }
+    }
+
+    public enum BatchOutcome: Equatable, Sendable {
+        /// Entire proposal rejected before creating any compute encoder.
+        case rejected
+        case encoded([Admission])
+        /// Encoder creation failed after preflight. Discard the entire
+        /// unsubmitted command buffer; this contract cannot roll back an encoder.
+        case discardCommand(encodedCount: Int)
+    }
+
+    /// A bounded serial submission group. Aggregate binding charges are a
+    /// conservative sum of per-dispatch footprints, not distinct residency
+    /// bytes. Preflight every request before the first encoder. The caller
+    /// must abandon the command on discardCommand and own synchronization.
+    public func encodeBatch(command: any MTLCommandBuffer, dispatches: [Dispatch],
+                            maximumAggregateThreads: Int = SerialComputeGrid.maximumThreads,
+                            maximumAggregateBindingBytes: Int = SerialComputeGrid.maximumBindingBytes) -> BatchOutcome {
+        guard (1...Self.maximumArguments).contains(dispatches.count),
+              (1...Self.maximumThreads).contains(maximumAggregateThreads),
+              (1...Self.maximumBindingBytes).contains(maximumAggregateBindingBytes) else { return .rejected }
+        var admitted: [Admission] = []
+        var threads = 0, bytes = 0
+        for dispatch in dispatches {
+            guard dispatch.label.map({ $0.utf8.prefix(129).count <= 128 }) ?? true,
+                  let receipt = admission(command: command, pipeline: dispatch.pipeline,
+                    group: dispatch.group, buffers: dispatch.buffers, textures: dispatch.textures,
+                    constants: dispatch.constants),
+                  receipt.threads <= maximumAggregateThreads - threads,
+                  receipt.bindingBytes <= maximumAggregateBindingBytes - bytes else { return .rejected }
+            threads += receipt.threads
+            bytes += receipt.bindingBytes
+            admitted.append(receipt)
+        }
+        for (index, dispatch) in dispatches.enumerated() {
+            guard encode(command: command, pipeline: dispatch.pipeline, group: dispatch.group,
+                         buffers: dispatch.buffers, textures: dispatch.textures,
+                         constants: dispatch.constants, label: dispatch.label) != nil else {
+                return .discardCommand(encodedCount: index)
+            }
+        }
+        return .encoded(admitted)
+    }
+
     private let queue: any MTLCommandQueue
     private let extent: MTLSize
     private let bindingLimit: Int

@@ -107,4 +107,38 @@ final class SerialComputeGridTests: XCTestCase {
         // persistent scheduler slot or resource ledger was acquired.
         XCTAssertEqual(command.status, .notEnqueued)
     }
+
+    func testBatchPreflightsInvalidSecondDispatchAndAggregateWork() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires Metal") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = try device.makeLibrary(source: Self.shader, options: nil)
+        let fill = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "fill")))
+        let increment = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "increment")))
+        let grid = try XCTUnwrap(SerialComputeGrid(queue: queue, width: 8, height: 1))
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let scratch = try XCTUnwrap(device.makeBuffer(length: 32, options: .storageModeShared))
+        let result = try XCTUnwrap(device.makeBuffer(length: 32, options: .storageModeShared))
+        let group = MTLSize(width: 8, height: 1, depth: 1)
+        let first = SerialComputeGrid.Dispatch(pipeline: fill, group: group,
+            buffers: [.init(scratch, index: 0, minimumBytes: 32, access: .write)],
+            constants: [.init(index: 1, bytes: withUnsafeBytes(of: UInt32(12)) { Array($0) })])
+        let second = SerialComputeGrid.Dispatch(pipeline: increment, group: group,
+            buffers: [.init(scratch, index: 0, minimumBytes: 32, access: .read),
+                      .init(result, index: 1, minimumBytes: 32, access: .write)])
+        let invalid = SerialComputeGrid.Dispatch(pipeline: increment, group: group)
+        XCTAssertEqual(grid.encodeBatch(command: command, dispatches: [first, invalid]), .rejected)
+        XCTAssertEqual(grid.encodeBatch(command: command, dispatches: [first, second],
+                                        maximumAggregateThreads: 15), .rejected)
+        XCTAssertEqual(grid.encodeBatch(command: command, dispatches: [first, second],
+                                        maximumAggregateBindingBytes: 31), .rejected)
+        let outcome = grid.encodeBatch(command: command, dispatches: [first, second],
+                                       maximumAggregateThreads: 16)
+        guard case .encoded(let admitted) = outcome else { return XCTFail("Expected complete serial batch") }
+        XCTAssertEqual(admitted.map(\.threads), [8, 8])
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        let values = result.contents().assumingMemoryBound(to: UInt32.self)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: values, count: 8)), (13...20).map { UInt32($0) })
+    }
 }
