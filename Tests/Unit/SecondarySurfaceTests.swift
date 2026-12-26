@@ -72,6 +72,35 @@ final class SecondarySurfaceTests: XCTestCase {
         XCTAssertEqual(after.outcome, .simulated)
     }
 
+    func testAuthoredSeparationPreservesPinAndReportsInfeasiblePairs() throws {
+        let bind = try binding()
+        var patch = try SecondarySurface(binding: bind, particles: particles,
+            edges: [.init(0,1),.init(1,2)], configuration: config(stretch: 0.5),
+            separations: [.init(0,2,minimumMetres: 1.5)])
+        let report = try patch.advance(pose: bind.skeleton.restPose, seconds: 1/60,
+            acceleration: .zero, proxies: [], detail: .full)
+        XCTAssertEqual(report.outcome, .simulated)
+        XCTAssertEqual(report.collisionVisits, 16)
+        XCTAssertEqual(patch.posedPositions[0], .zero)
+        XCTAssertGreaterThanOrEqual(simd_length(patch.posedPositions[2]), 1.49)
+        XCTAssertLessThanOrEqual(report.maximumPenetrationMetres, 0.01)
+        var impossible = try SecondarySurface(binding: bind, particles: particles,
+            edges: [.init(0,1),.init(1,2)], configuration: config(stretch: 0.001),
+            separations: [.init(0,1,minimumMetres: 2)])
+        let failure = try impossible.advance(pose: bind.skeleton.restPose, seconds: 1/60,
+            acceleration: .zero, proxies: [], detail: .reduced)
+        XCTAssertEqual(failure.outcome, .skinnedFallback)
+        XCTAssertEqual(failure.collisionVisits, 8)
+        XCTAssertGreaterThan(failure.maximumConstraintErrorMetres, 0.9)
+        XCTAssertEqual(impossible.posedPositions, [[0,0,0],[0,-1,0],[1,-1,0]])
+        for invalid in [[SecondarySurface.Separation(0,2,minimumMetres: .nan)],
+                        [.init(0,Int.max,minimumMetres: 1)],
+                        [.init(0,2,minimumMetres: 1),.init(2,0,minimumMetres: 1)]] {
+            XCTAssertThrowsError(try SecondarySurface(binding: bind, particles: particles,
+                edges: [.init(0,1),.init(1,2)], configuration: config(), separations: invalid))
+        }
+    }
+
     func testInvalidTopologyAndStepAreTransactional() throws {
         let bind = try binding()
         let config = try config()

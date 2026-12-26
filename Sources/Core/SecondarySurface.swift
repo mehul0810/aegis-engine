@@ -25,6 +25,21 @@ public struct SecondarySurface: Sendable {
         }
     }
 
+    /// An author-selected particle pair that must retain a minimum
+    /// separation. Exclude adjacent or intentionally stitched particles
+    /// unless the declared separation is compatible with their edge length.
+    public struct Separation: Sendable {
+        public let first: Int
+        public let second: Int
+        public let minimumMetres: Double
+
+        public init(_ first: Int, _ second: Int, minimumMetres: Double) {
+            self.first = first
+            self.second = second
+            self.minimumMetres = minimumMetres
+        }
+    }
+
     public struct Sphere: Sendable {
         public let center: SIMD3<Float>
         public let radiusMetres: Float
@@ -93,6 +108,7 @@ public struct SecondarySurface: Sendable {
     public let particles: [Particle]
     public let configuration: Configuration
     private let constraints: [Constraint]
+    private let separations: [Constraint]
     private var positions: [SIMD3<Double>]
     private var velocities: [SIMD3<Double>]
     private var priorTargets: [SIMD3<Double>]
@@ -104,9 +120,9 @@ public struct SecondarySurface: Sendable {
     public var posedPositions: [SIMD3<Float>] { positions.map { SIMD3<Float>($0) } }
 
     public init(binding: SkinBinding, particles: [Particle], edges: [Edge],
-                configuration: Configuration) throws {
+                configuration: Configuration, separations: [Separation] = []) throws {
         guard binding.skeleton.joints.count <= 256,
-              (2...512).contains(particles.count), (1...2048).contains(edges.count),
+              (2...512).contains(particles.count), (1...2048).contains(edges.count), separations.count <= 2048,
               particles.contains(where: \.pinned), particles.contains(where: { !$0.pinned }) else {
             throw Failure.invalidTopology
         }
@@ -134,6 +150,26 @@ public struct SecondarySurface: Sendable {
             built.append(.init(first: a, second: b, length: length, restDirection: offset / length))
             adjacency[a].append(b); adjacency[b].append(a)
         }
+        var separationKeys = Set<Int>()
+        var minimumDistances: [Constraint] = []
+        for pair in separations.sorted(by: {
+            let a = min($0.first, $0.second), b = min($1.first, $1.second)
+            return a == b ? max($0.first, $0.second) < max($1.first, $1.second) : a < b
+        }) {
+            let a = min(pair.first, pair.second), b = max(pair.first, pair.second)
+            guard particles.indices.contains(a), particles.indices.contains(b), a != b,
+                  !particles[a].pinned || !particles[b].pinned,
+                  separationKeys.insert(a * particles.count + b).inserted,
+                  pair.minimumMetres.isFinite, pair.minimumMetres > 0,
+                  pair.minimumMetres <= configuration.maximumLocalMetres else {
+                throw Failure.invalidTopology
+            }
+            let offset = rest[b] - rest[a]
+            let length = simd_length(offset)
+            guard length.isFinite else { throw Failure.invalidTopology }
+            minimumDistances.append(.init(first: a, second: b, length: pair.minimumMetres,
+                restDirection: length > 1e-12 ? offset / length : [1, 0, 0]))
+        }
         // Every free vertex needs a constraint path to a pin. Detached
         // islands are not valid guide/garment attachments.
         var connected = Set(particles.indices.filter { particles[$0].pinned })
@@ -153,6 +189,7 @@ public struct SecondarySurface: Sendable {
         self.configuration = configuration
         lastPose = binding.skeleton.restPose
         constraints = built
+        self.separations = minimumDistances
         positions = targets
         priorTargets = targets
         velocities = Array(repeating: .zero, count: particles.count)
@@ -211,6 +248,21 @@ public struct SecondarySurface: Sendable {
                     next[c.first] += correction * a
                     next[c.second] -= correction * b
                 }
+                // Optional authored self/layer separation. Use the same
+                // fixed pin ownership and canonical ordering as distance constraints.
+                for c in separations {
+                    collisions += 1
+                    let a = particles[c.first].pinned ? 0.0 : 1.0
+                    let b = particles[c.second].pinned ? 0.0 : 1.0
+                    let offset = next[c.second] - next[c.first]
+                    let length = simd_length(offset)
+                    if length < c.length {
+                        let direction = length > 1e-12 ? offset / length : c.restDirection
+                        let correction = direction * ((c.length - length) / (a + b))
+                        next[c.first] -= correction * a
+                        next[c.second] += correction * b
+                    }
+                }
                 for index in next.indices where !particles[index].pinned {
                     for proxy in proxies {
                         collisions += 1
@@ -238,6 +290,9 @@ public struct SecondarySurface: Sendable {
             // cannot conceal prolonged penetration during earlier substeps.
             for c in constraints {
                 maxError = max(maxError, abs(simd_distance(next[c.first], next[c.second]) - c.length))
+            }
+            for c in separations {
+                maxPenetration = max(maxPenetration, c.length - simd_distance(next[c.first], next[c.second]))
             }
             for index in next.indices where !particles[index].pinned {
                 for proxy in proxies {
