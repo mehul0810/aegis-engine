@@ -22,8 +22,10 @@ public struct TrafficNetwork: Sendable {
 
         public init?(greenDuration: Double = 18, yellowDuration: Double = 3,
                      redDuration: Double = 18, pedestrianPhaseDuration: Double = 8) {
-            guard greenDuration > 0, yellowDuration > 0, redDuration > 0,
-                  pedestrianPhaseDuration >= 0 else { return nil }
+            let total = greenDuration + yellowDuration + redDuration + pedestrianPhaseDuration
+            guard greenDuration.isFinite, yellowDuration.isFinite, redDuration.isFinite,
+                  pedestrianPhaseDuration.isFinite, greenDuration > 0, yellowDuration > 0,
+                  redDuration > 0, pedestrianPhaseDuration >= 0, total.isFinite else { return nil }
             self.greenDuration = greenDuration
             self.yellowDuration = yellowDuration
             self.redDuration = redDuration
@@ -32,7 +34,11 @@ public struct TrafficNetwork: Sendable {
 
         public mutating func advance(_ dt: Double) {
             guard dt.isFinite, dt >= 0 else { return }
-            elapsed = (elapsed + dt).truncatingRemainder(dividingBy: cycleDuration)
+            let cycle = cycleDuration
+            let remainder = dt.truncatingRemainder(dividingBy: cycle)
+            let untilWrap = cycle - elapsed
+            let next = remainder >= untilWrap ? remainder - untilWrap : elapsed + remainder
+            elapsed = next >= cycle ? 0 : next
         }
 
         public var vehiclePhase: SignalPhase {
@@ -73,47 +79,107 @@ public struct TrafficNetwork: Sendable {
                                        comfortDecel: Double = 3.0,
                                        minGap: Double = 2.0,
                                        headwaySeconds: Double = 1.5) -> Double {
+        guard speed.isFinite, desiredSpeed.isFinite, maxAccel.isFinite, comfortDecel.isFinite,
+              minGap.isFinite, headwaySeconds.isFinite,
+              gapMeters.map({ $0.isFinite }) ?? true, leadSpeed.map({ $0.isFinite }) ?? true,
+              maxAccel > 0, comfortDecel > 0, minGap >= 0, headwaySeconds >= 0 else { return 0 }
         let v = max(speed, 0)
         let v0 = max(desiredSpeed, 0.1)
         let freeTerm = 1.0 - pow(v / v0, 4.0)
         guard let gap = gapMeters else {
-            return maxAccel * freeTerm
+            return max(-9, min(maxAccel, maxAccel * freeTerm))
         }
         let s = max(gap, 0.05)
         let deltaV = v - (leadSpeed ?? 0)
         let sStar = minGap + max(0.0, v * headwaySeconds + (v * deltaV) / (2.0 * sqrt(maxAccel * comfortDecel)))
         let interaction = pow(sStar / s, 2.0)
-        return max(-9.0, min(maxAccel, maxAccel * (freeTerm - interaction)))
+        let acceleration = maxAccel * (freeTerm - interaction)
+        return acceleration.isNaN ? -9 : max(-9.0, min(maxAccel, acceleration))
     }
 
-    /// Steps vehicles within one lane deterministically with spacing guarantees.
+    /// Source-compatible wrapper. A rejected lane update leaves the array
+    /// unchanged. Use stepLaneChecked to distinguish refusal from success.
     public static func stepLane(_ vehicles: inout [VehicleState],
                                 dt: Double,
                                 redStopPositionMeters: Double? = nil) {
-        guard dt.isFinite, dt > 0, !vehicles.isEmpty else { return }
-        vehicles.sort { $0.positionMeters > $1.positionMeters } // front vehicle first
+        _ = stepLaneChecked(&vehicles, dt: dt, redStopPositionMeters: redStopPositionMeters)
+    }
 
-        for i in vehicles.indices {
+    public static let maximumLaneVehicles = 4096
+
+    /// Conservative one-tick kinematic lane update for a fictional game.
+    /// Accepts a coherent single-lane roster with an authored stop coordinate;
+    /// invalid, overlapping or excessive input is refused atomically. The
+    /// authored fixed vehicle length remains 4.5 m, matching the existing IDM.
+    /// Collision physics, junction admission and lane changes are separate owners.
+    @discardableResult
+    public static func stepLaneChecked(_ vehicles: inout [VehicleState], dt: Double,
+                                       redStopPositionMeters: Double? = nil) -> Bool {
+        guard (0...1).contains(dt), vehicles.count <= maximumLaneVehicles,
+              redStopPositionMeters.map({ $0.isFinite }) ?? true else { return false }
+        guard !vehicles.isEmpty else { return true }
+        let lane = vehicles[0].laneID
+        var seen = Set<UInt64>()
+        for vehicle in vehicles {
+            guard vehicle.laneID == lane, seen.insert(vehicle.id).inserted,
+                  vehicle.positionMeters.isFinite, (0...200).contains(vehicle.speedMPS),
+                  (0.1...200).contains(vehicle.desiredSpeedMPS) else { return false }
+        }
+        let prior = vehicles.sorted {
+            if $0.positionMeters != $1.positionMeters { return $0.positionMeters > $1.positionMeters }
+            return $0.id < $1.id
+        }
+        for i in 1..<prior.count {
+            let gap = prior[i - 1].positionMeters - prior[i].positionMeters
+            guard gap.isFinite, gap >= 4.5 else { return false }
+        }
+        // A zero-time update neither reorders nor advances the owner's state.
+        guard dt > 0 else { return true }
+
+        var staged = prior
+        for i in staged.indices {
+            let current = prior[i]
             var gap: Double?
             var leadSpeed: Double?
             if i > 0 {
-                gap = max(vehicles[i - 1].positionMeters - vehicles[i].positionMeters - 4.5, 0.05)
-                leadSpeed = vehicles[i - 1].speedMPS
+                gap = max(prior[i - 1].positionMeters - current.positionMeters - 4.5, 0.05)
+                leadSpeed = prior[i - 1].speedMPS
             }
-            if let stop = redStopPositionMeters, vehicles[i].positionMeters <= stop {
-                let stopGap = stop - vehicles[i].positionMeters
+            var boundary: Double?
+            if i > 0 {
+                let limit = staged[i - 1].positionMeters - 4.5
+                // Extremely large local lane coordinates can erase the
+                // represented vehicle length. Refuse instead of overlapping.
+                guard limit.isFinite, staged[i - 1].positionMeters - limit >= 4.5,
+                      limit >= current.positionMeters else { return false }
+                boundary = limit
+            }
+            if let stop = redStopPositionMeters, current.positionMeters <= stop {
+                let stopGap = stop - current.positionMeters
+                guard stopGap.isFinite else { return false }
                 if gap == nil || stopGap < gap! {
                     gap = stopGap
                     leadSpeed = 0
                 }
+                boundary = min(boundary ?? stop, stop)
             }
-            let accel = idmAcceleration(speed: vehicles[i].speedMPS,
-                                        desiredSpeed: vehicles[i].desiredSpeedMPS,
-                                        gapMeters: gap,
-                                        leadSpeed: leadSpeed)
-            let nextSpeed = max(0, vehicles[i].speedMPS + accel * dt)
-            vehicles[i].speedMPS = nextSpeed
-            vehicles[i].positionMeters += nextSpeed * dt
+            let accel = idmAcceleration(speed: current.speedMPS, desiredSpeed: current.desiredSpeedMPS,
+                                        gapMeters: gap, leadSpeed: leadSpeed)
+            let wantedSpeed = min(200, max(0, current.speedMPS + accel * dt))
+            let proposed = current.positionMeters + wantedSpeed * dt
+            guard proposed.isFinite, proposed >= current.positionMeters else { return false }
+            if let boundary, proposed >= boundary {
+                staged[i].positionMeters = boundary
+                staged[i].speedMPS = 0
+            } else {
+                staged[i].positionMeters = proposed
+                staged[i].speedMPS = wantedSpeed
+            }
+            if i > 0 {
+                guard staged[i - 1].positionMeters - staged[i].positionMeters >= 4.5 else { return false }
+            }
         }
+        vehicles = staged
+        return true
     }
 }
