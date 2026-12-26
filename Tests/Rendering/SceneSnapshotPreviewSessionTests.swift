@@ -104,4 +104,43 @@ final class SceneSnapshotPreviewSessionTests: XCTestCase {
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
+
+    func testBatchChangesPublishOneRevisionAndRejectInvalidGroupAtomically() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let a = try XCTUnwrap(SceneRenderIdentifier(rawValue: 1))
+        let b = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let unknown = try XCTUnwrap(SceneRenderIdentifier(rawValue: 3))
+        let red = try mesh([1, 0, 0]), blue = try mesh([0, 0, 1]), green = try mesh([0, 1, 0])
+        let shared = try ledger(2 << 20)
+        let budget = try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 2, maximumInstances: 4,
+                                                               maximumResourceBytes: 1 << 20))
+        let session = try SceneSnapshotPreviewSession(device: device, color: .bgra8Unorm_srgb,
+            meshes: [.init(identifier: a, mesh: red), .init(identifier: b, mesh: red)],
+            budget: budget, sharedBudget: shared)
+        let before = session.revision
+        let bytes = session.logicalRendererBytes
+        XCTAssertThrowsError(try session.replaceMeshes([
+            .init(identifier: a, mesh: blue), .init(identifier: a, mesh: green)
+        ], expecting: before)) { error in
+            XCTAssertEqual(error as? SceneSnapshotPreviewSession.Failure, .duplicateReplacement)
+        }
+        XCTAssertThrowsError(try session.replaceMeshes([
+            .init(identifier: a, mesh: blue), .init(identifier: unknown, mesh: green)
+        ], expecting: before)) { error in
+            XCTAssertEqual(error as? SceneSnapshotPreviewSession.Failure, .unknownMesh)
+        }
+        XCTAssertEqual(session.revision, before)
+        XCTAssertEqual(session.logicalRendererBytes, bytes)
+        XCTAssertEqual(try session.replaceMeshes([.init(identifier: a, mesh: red),
+            .init(identifier: b, mesh: red)], expecting: before), before)
+        let next = try session.replaceMeshes([.init(identifier: b, mesh: green),
+            .init(identifier: a, mesh: blue)], expecting: before)
+        XCTAssertEqual(next.generation, before.generation + 1)
+        XCTAssertEqual(try session.replaceMeshes([.init(identifier: a, mesh: blue),
+            .init(identifier: b, mesh: green)], expecting: next), next)
+        XCTAssertThrowsError(try session.replaceMeshes([.init(identifier: a, mesh: red)], expecting: before))
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        try session.close()
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
 }
