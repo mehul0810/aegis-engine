@@ -38,3 +38,19 @@ backend, streaming/decode queues and deadlines, actual room filter and
 moving-source integration, device output and recovery, independent
 consumer and declared hardware/callback/underrun/listening measurements
 remain open under #69. No capability promotion.
+
+### Native contact-source ownership
+
+`ContactAudioBridge` bounds its admitted source records to the attached
+engine's voice cap. A bridge reserves a voice under a distinct lifetime token,
+and acquisition, updates and release share the engine lock. An active voice
+with the same source ID but different ownership cannot be used or released by
+the bridge. `release` retires a single bridge-owned source; `reset` retires the
+whole bridge-owned cohort (including cooldown state), without affecting other
+voices. The caller should invoke reset for route teardown and after output
+restart. If external code removes and reuses an ID, the stale bridge's attempt
+fails closed. Existing bridge-owned nodes reject a buffer whose format does
+not match the established connection; stopped output rejects buffered
+one-shots instead of queuing stale contacts. No live device or callback
+qualification is implied; the proposed regression source covers ownership,
+reset, external reuse and recovery.

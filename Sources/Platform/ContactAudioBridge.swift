@@ -47,6 +47,7 @@ public final class ContactAudioBridge: @unchecked Sendable {
     public let policy: Policy
     private let audio: SpatialAudioEngine
     private let lock = NSLock()
+    private let owner = UUID()
     private var lastTriggerByID: [UInt64: Double] = [:]
 
     public init(audio: SpatialAudioEngine, policy: Policy = .standard) {
@@ -67,18 +68,11 @@ public final class ContactAudioBridge: @unchecked Sendable {
                event.timestampSeconds - last < policy.cooldownSeconds {
                 return nil
             }
-            let admitted = audio.registerVoice(id: event.sourceID, position: event.position,
-                                               format: buffer?.format)
-            if !admitted {
-                audio.updateVoice(id: event.sourceID, position: event.position)
-                if lastTriggerByID[event.sourceID] == nil {
-                    return nil
-                }
-            }
-            audio.setVolume(gain, for: event.sourceID)
-            if let buffer {
-                _ = audio.scheduleBuffer(buffer, for: event.sourceID, options: .interrupts)
-                _ = audio.play(id: event.sourceID)
+            guard lastTriggerByID[event.sourceID] != nil ||
+                  lastTriggerByID.count < audio.limits.maximumVoices else { return nil }
+            guard audio.handleContactVoice(owner: owner, id: event.sourceID,
+                                           position: event.position, gain: gain, buffer: buffer) else {
+                return nil
             }
             lastTriggerByID[event.sourceID] = event.timestampSeconds
             return gain
@@ -87,13 +81,15 @@ public final class ContactAudioBridge: @unchecked Sendable {
 
     public func release(sourceID: UInt64) {
         lock.withLock {
-            _ = lastTriggerByID.removeValue(forKey: sourceID)
+            guard lastTriggerByID.removeValue(forKey: sourceID) != nil else { return }
+            audio.releaseContactVoice(owner: owner, id: sourceID)
         }
-        audio.unregisterVoice(id: sourceID)
     }
 
+    /// Release this bridge’s voices and cooldown records. Other voices survive.
     public func reset() {
         lock.withLock {
+            for id in lastTriggerByID.keys { audio.releaseContactVoice(owner: owner, id: id) }
             lastTriggerByID.removeAll()
         }
     }

@@ -36,6 +36,7 @@ public final class SpatialAudioEngine: @unchecked Sendable {
     private let environment = AVAudioEnvironmentNode()
     private let lock = NSLock()
     private var players: [UInt64: AVAudioPlayerNode] = [:]
+    private var contactOwners: [UInt64: UUID] = [:]
     private var isStarted = false
 
     public var activeVoiceCount: Int {
@@ -71,6 +72,7 @@ public final class SpatialAudioEngine: @unchecked Sendable {
                 engine.detach(player)
             }
             players.removeAll()
+            contactOwners.removeAll()
             if isStarted {
                 engine.stop()
                 isStarted = false
@@ -97,13 +99,53 @@ public final class SpatialAudioEngine: @unchecked Sendable {
         guard position.x.isFinite, position.y.isFinite, position.z.isFinite else { return false }
         return lock.withLock {
             guard players.count < limits.maximumVoices, players[id] == nil else { return false }
-            let player = AVAudioPlayerNode()
-            player.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
-            player.renderingAlgorithm = .HRTFHQ
-            engine.attach(player)
-            engine.connect(player, to: environment, format: format)
-            players[id] = player
+            _ = attachVoiceLocked(id: id, position: position, format: format)
             return true
+        }
+    }
+
+    // The engine lock serializes voice ownership with stop/unregister.
+    private func attachVoiceLocked(id: UInt64, position: SIMD3<Float>, format: AVAudioFormat?) -> AVAudioPlayerNode {
+        let player = AVAudioPlayerNode()
+        player.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
+        player.renderingAlgorithm = .HRTFHQ
+        engine.attach(player)
+        engine.connect(player, to: environment, format: format)
+        players[id] = player
+        return player
+    }
+
+    /// Atomically acquire/update a bridge-owned voice. A stale bridge cannot
+    /// hijack a voice with the same game ID owned by another caller.
+    func handleContactVoice(owner: UUID, id: UInt64, position: SIMD3<Float>,
+                            gain: Float, buffer: AVAudioPCMBuffer?) -> Bool {
+        lock.withLock {
+            // Do not queue a one-shot for later playback while output is stopped.
+            guard buffer == nil || isStarted else { return false }
+            let player: AVAudioPlayerNode
+            if let existing = players[id] {
+                guard contactOwners[id] == owner else { return false }
+                if let buffer, !existing.outputFormat(forBus: 0).isEqual(buffer.format) { return false }
+                player = existing
+            } else {
+                guard players.count < limits.maximumVoices else { return false }
+                player = attachVoiceLocked(id: id, position: position, format: buffer?.format)
+                contactOwners[id] = owner
+            }
+            player.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
+            player.volume = gain
+            if let buffer {
+                player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+                player.play()
+            }
+            return true
+        }
+    }
+
+    func releaseContactVoice(owner: UUID, id: UInt64) {
+        lock.withLock {
+            guard contactOwners[id] == owner else { return }
+            removeVoiceLocked(id: id)
         }
     }
 
@@ -169,9 +211,13 @@ public final class SpatialAudioEngine: @unchecked Sendable {
 
     public func unregisterVoice(id: UInt64) {
         lock.withLock {
-            guard let player = players.removeValue(forKey: id) else { return }
-            player.stop()
-            engine.detach(player)
+            removeVoiceLocked(id: id)
         }
+    }
+    private func removeVoiceLocked(id: UInt64) {
+        contactOwners.removeValue(forKey: id)
+        guard let player = players.removeValue(forKey: id) else { return }
+        player.stop()
+        engine.detach(player)
     }
 }
