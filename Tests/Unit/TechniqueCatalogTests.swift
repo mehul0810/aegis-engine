@@ -360,4 +360,25 @@ final class TechniqueCatalogTests: XCTestCase {
         XCTAssertEqual(result.workloadID, "route-a")
         XCTAssertEqual(result.hardwareScopeID, "test-gpu")
     }
+
+    func testAggregateDeviceFailureCannotBeOverriddenByStalePositiveFeatures() throws {
+        let native = Catalog.Technique(id: "cpu", qualification: .qualified,
+            qualificationEvidence: evidence())
+        let gpu = Catalog.Technique(id: "gpu", qualification: .qualified,
+            requiredDeviceFeatures: ["feature"], qualificationEvidence: evidence(), fallbackID: "cpu")
+        let dependent = Catalog.Technique(id: "dependent", qualification: .qualified,
+            dependencies: ["gpu"], qualificationEvidence: evidence(), fallbackID: "cpu")
+        let catalog = try Catalog([native, gpu, dependent])
+        for state in [Catalog.Fact.unavailable, .unsupported, .failed] {
+            let env = Catalog.Environment(engineRevision: "engine-123", workloadID: "route-a",
+                hardwareScopeID: "test-gpu", apiAvailability: [:], deviceAvailability: state,
+                deviceSupport: ["feature": .supported], resourceAvailability: [:])
+            let direct = catalog.select(preferences: ["gpu"], environment: env)
+            XCTAssertEqual(direct.selectedID, "cpu")
+            XCTAssertEqual(direct.rejections, [.unmetDeviceFeature("feature", state)])
+            let indirect = catalog.select(preferences: ["dependent"], environment: env)
+            XCTAssertEqual(indirect.selectedID, "cpu")
+            XCTAssertEqual(indirect.rejections, [.unmetDependency("gpu")])
+        }
+    }
 }
