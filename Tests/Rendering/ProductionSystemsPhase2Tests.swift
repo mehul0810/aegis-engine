@@ -138,6 +138,26 @@ final class ProductionSystemsPhase2Tests: XCTestCase {
         XCTAssertGreaterThan(out[2], 235, "Blue channel should swap to ~255")
     }
 
+    func testNativeMixKeepsForeignVoicesAndDeterministicPriorityFallback() {
+        let audio = SpatialAudioEngine(limits: .init(maximumVoices: 3)!)
+        let mix = AudioMixRuntime(engine: audio)
+        XCTAssertTrue(audio.registerVoice(id: 1, position: .zero))
+        XCTAssertTrue(mix.requestVoice(id: 20, bus: .ambience, priority: .ambience, position: .zero))
+        XCTAssertTrue(mix.requestVoice(id: 10, bus: .ambience, priority: .ambience, position: .zero))
+        XCTAssertFalse(mix.requestVoice(id: 1, bus: .dialogue, priority: .dialogue, position: .zero))
+        XCTAssertFalse(mix.requestVoice(id: 30, bus: .dialogue, priority: .dialogue, position: [.nan, 0, 0]))
+        XCTAssertEqual(mix.voiceCount, 2)
+        XCTAssertTrue(mix.requestVoice(id: 30, bus: .dialogue, priority: .dialogue, position: .zero))
+        XCTAssertNil(mix.effectiveGain(for: 10))
+        XCTAssertNotNil(mix.effectiveGain(for: 20))
+        audio.unregisterVoice(id: 20)
+        XCTAssertTrue(audio.registerVoice(id: 20, position: .zero))
+        mix.releaseVoice(id: 20)
+        mix.reset()
+        XCTAssertEqual(audio.activeVoiceCount, 2)
+        XCTAssertEqual(mix.voiceCount, 0)
+    }
+
     func testAudioMixRuntimeVoiceStealingDopplerAndDucking() {
         let engine = SpatialAudioEngine(limits: .init(maximumVoices: 1)!)
         let mix = AudioMixRuntime(engine: engine, musicDuckFactor: 0.25)
