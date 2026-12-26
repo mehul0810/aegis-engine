@@ -110,22 +110,41 @@ public struct ReplayDefectEvidence: Sendable {
         }
     }
 
-    public enum RecordingFailure: Error, Equatable { case readback }
+    public enum RecordingFailure: Error, Equatable { case readback, readbackBudget, cancelled }
+    public static let maximumTotalReadbackBytes = maximumCaptures * 262_144 * 4
 
     /// Synchronous, off the render thread. The caller owns readback and resource cleanup.
     /// A disabled recording returns nil. Failed recordings never return partial evidence.
     public static func record(enabled: Bool, session: ReplaySession, requests: [CaptureRequest],
-                              traces: [Trace], readback: (CaptureRequest) -> Data?) throws -> Self? {
+                              traces: [Trace],
+                              maximumReadbackBytes: Int = maximumTotalReadbackBytes,
+                              cancelled: () -> Bool = { false },
+                              readback: (CaptureRequest) -> Data?) throws -> Self? {
         guard enabled else { return nil }
         try validateSchedule(requests, timeline: session.timeline) { ($0.frame, $0.scope) }
         try validateTraces(traces, timeline: session.timeline, complete: true)
+        guard (0...maximumTotalReadbackBytes).contains(maximumReadbackBytes) else {
+            throw RecordingFailure.readbackBudget
+        }
+        // Freeze the cumulative readback/hash cost before the first GPU
+        // callback, not just the retained digest count.
+        var remaining = maximumReadbackBytes
+        for request in requests {
+            let bytes = Int(request.region.width) * Int(request.region.height) * 4
+            guard bytes <= remaining else { throw RecordingFailure.readbackBudget }
+            remaining -= bytes
+        }
+        guard !cancelled() else { throw RecordingFailure.cancelled }
         let captures = try requests.map { request in
+            guard !cancelled() else { throw RecordingFailure.cancelled }
             guard let pixels = readback(request),
                   let capture = Capture(frame: request.frame, scope: request.scope, mode: request.mode,
                                         format: request.format, region: request.region, pixels: pixels)
             else { throw RecordingFailure.readback }
+            guard !cancelled() else { throw RecordingFailure.cancelled }
             return capture
         }
+        guard !cancelled() else { throw RecordingFailure.cancelled }
         return try Self(session: session, captures: captures, traces: traces)
     }
 

@@ -142,4 +142,33 @@ final class ReplayDefectEvidenceTests: XCTestCase {
                                                               capture(frame: 3)], traces: [])
         XCTAssertEqual(try retry.encoded(), try direct.encoded())
     }
+
+    func testRecordingAggregateBudgetAndCancellationBeforePartialReturn() throws {
+        let session = try session()
+        let region = try capture(frame: 1).region
+        let requests = (1...3).map {
+            Evidence.CaptureRequest(frame: UInt32($0), scope: 1, mode: .headlessReadback,
+                                    format: .rgba8Linear, region: region)
+        }
+        var calls = 0
+        let pixels = Data(repeating: 4, count: 8)
+        XCTAssertThrowsError(try Evidence.record(enabled: true, session: session, requests: requests,
+                                                  traces: [], maximumReadbackBytes: 23) { _ in
+            calls += 1; return pixels
+        }) { XCTAssertEqual($0 as? Evidence.RecordingFailure, .readbackBudget) }
+        XCTAssertEqual(calls, 0)
+        XCTAssertThrowsError(try Evidence.record(enabled: true, session: session, requests: requests,
+                                                  traces: [], maximumReadbackBytes: 24,
+                                                  cancelled: { calls >= 2 }) { _ in
+            calls += 1; return pixels
+        }) { XCTAssertEqual($0 as? Evidence.RecordingFailure, .cancelled) }
+        XCTAssertEqual(calls, 2)
+        calls = 0
+        let result = try Evidence.record(enabled: true, session: session, requests: requests,
+                                         traces: [], maximumReadbackBytes: 24) { _ in
+            calls += 1; return pixels
+        }
+        XCTAssertEqual(calls, 3)
+        XCTAssertEqual(result?.captures.count, 3)
+    }
 }
