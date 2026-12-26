@@ -253,3 +253,16 @@ The optional [A/V contact timing evaluator](av-timing.md) accepts a frozen
 profile and a bounded numeric event ledger from a separately instrumented
 consumer. Keep the result alongside the physical capture and independent
 review; it does not replace frame-ledger validation or qualify hardware.
+
+### Diagnostic reports for rejected mapped receipts
+
+By default an invalid mapped consumer input rejects the full report.
+When reviewing several independently pinned scenarios, add
+`--diagnose-mapped-consumers` to preserve the other valid lab/consumer rows
+while showing each rejected mapped receipt as `consumer: rejected`, with
+`consumerReason: receipt-unavailable` or `contract-rejected`. Rejected
+rows never receive the passed-receipt provenance fields and the command
+returns exit code 2 whenever one exists. This is distinct from missing
+(unprovided) or measured failure; untrusted evidence must not be scored as
+a physical result. Unknown or duplicate scenario IDs and invalid lab
+receipts still reject the whole report, and nothing promotes capabilities.

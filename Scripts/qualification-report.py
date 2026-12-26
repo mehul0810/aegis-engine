@@ -200,7 +200,7 @@ def consumer(entry_bytes, capture_bytes, engine, revision, budget, reviewed, *, 
                 reviewedAtUTC=q["review"]["reviewedAtUTC"])
 
 
-def report(data, engine, binary, game=None, benchmark=None, *, mapped_games=()):
+def report(data, engine, binary, game=None, benchmark=None, *, mapped_games=(), rejected_mapped=None):
     receipt = parse(data)
     require(set(receipt) <= {"schemaVersion", "catalogSHA256", "checkoutRevision", "device",
                              "evidenceScope", "scenarios", "status", "thermalState"}, "lab fields")
@@ -209,10 +209,17 @@ def report(data, engine, binary, game=None, benchmark=None, *, mapped_games=()):
     require(len(mapped_games) <= len(LAB["CATALOG"]), "mapped candidate limit")
     cases = {candidate["id"]: candidate for candidate in mapped_games}
     require(len(cases) == len(mapped_games) and set(cases) <= set(LAB["CATALOG"]), "duplicate or unknown mapped candidate")
+    rejected = {} if rejected_mapped is None else rejected_mapped
+    require(type(rejected) is dict and len(rejected) <= len(LAB["CATALOG"])
+            and set(rejected) <= set(LAB["CATALOG"]) and not (set(rejected) & set(cases))
+            and all(reason in ("receipt-unavailable", "contract-rejected") for reason in rejected.values()),
+            "invalid rejected mapped candidate")
     for item in matrix["rows"]:
         # Do not emit raw lab results, caller paths or unreviewed registry content.
         row = {key: item[key] for key in ("id", "capability", "issue", "lab")}
         row["consumer"] = "missing"
+        if row["id"] in rejected:
+            row.update(consumer="rejected", consumerReason=rejected[row["id"]])
         candidate = cases.get(row["id"])
         if candidate is not None:
             require(candidate["capability"] == row["capability"] and candidate["issue"] == row["issue"]
@@ -506,6 +513,8 @@ def main():
         parser.add_argument("--" + option)
     parser.add_argument("--mapped-consumer", nargs=6, action="append", default=[],
                         metavar=("SCENARIO", "ENTRY", "CAPTURE", "CONSUMER", "BUDGET", "REVIEWED"))
+    parser.add_argument("--diagnose-mapped-consumers", action="store_true",
+                        help="Report rejected mapped receipts per workload; rejection still returns nonzero")
     parser.add_argument("--table", action="store_true")
     args = parser.parse_args()
     stage = "checkout"
@@ -526,19 +535,36 @@ def main():
         require(len(args.mapped_consumer) <= len(LAB["CATALOG"]), "mapped candidate limit")
         names = [request[0] for request in args.mapped_consumer]
         require(len(set(names)) == len(names) and set(names) <= set(LAB["CATALOG"]), "unknown or duplicate scenario")
-        mapped = [consumer(read(entry), read(capture), engine, revision, budget, reviewed, scenario=name)
-                  for name, entry, capture, revision, budget, reviewed in args.mapped_consumer]
+        mapped, rejected = [], {}
+        for name, entry, capture, revision, budget, reviewed in args.mapped_consumer:
+            try:
+                candidate = consumer(read(entry), read(capture), engine, revision, budget, reviewed, scenario=name)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
+                    OverflowError, RecursionError) as error:
+                if not args.diagnose_mapped_consumers:
+                    raise
+                # Keep every rejected receipt non-qualifying. Do not publish
+                # caller paths, digests or unvalidated candidate fields.
+                rejected[name] = "receipt-unavailable" if isinstance(error, OSError) else "contract-rejected"
+            else:
+                mapped.append(candidate)
         stage = "lab-file"
         data = read(args.lab, LAB["LIMIT"])
         stage = "lab-validation"
-        result = report(data, engine, args.binary_sha256, game, args.benchmark_sha256, mapped_games=mapped)
+        result = report(data, engine, args.binary_sha256, game, args.benchmark_sha256,
+                        mapped_games=mapped, rejected_mapped=rejected)
         if args.table:
             print("Workload | Issue | Lab | Consumer | Owner")
             for row in result["rows"]:
-                print("{id} | #{issue} | {lab} | {consumer} | {owner}".format(**row))
+                rendered = "{id} | #{issue} | {lab} | {consumer} | {owner}".format(**row)
+                if "consumerReason" in row:
+                    rendered += " | " + row["consumerReason"]
+                print(rendered)
             print("Functional evidence only. No performance decision or promotion.")
         else:
             print(LAB["encode"](result).decode())
+        if rejected:
+            return 2
         return int(any(r["lab"] == "fail" for r in result["rows"]))
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError,
             subprocess.TimeoutExpired) as error:
