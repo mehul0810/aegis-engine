@@ -46,3 +46,22 @@ command: `swift test --filter CinematicPlaybackSessionTests`. Existing
 build executed for this draft. Independent native camera/animation/dialogue
 consumer integration, resource measurement, declared workload performance
 and physical synchronization/qualification under #149 remain open.
+
+### Restart checkpoint
+
+The optional 27-byte binary checkpoint has magic AEGCIN01, full authored
+definition revision and played frame (UInt64 big endian), consumed-marker
+count (UInt16 big endian), and paused Boolean. Require a nonzero revision
+bound by the consumer to exact edit/marker/resource bytes. Authenticate
+and durably publish this record within the same consumer save transaction
+as marker effects. No automatic storage or authority is introduced.
+
+Restore into a fresh interrupted session exactly once. Bounds and marker
+high-water consistency are validated before publication. Backward scrubs
+retain the consumed-marker count; restore never fires markers or acquires
+resources. Explicit resume reacquires the current shot through the usual
+atomic callback. Interruption always takes precedence over saved playback
+until the game admits its bindings, while pause state is retained. This is
+not exactly-once durability of external effects. Regression source exercises
+backward-scrub restart, malformed marker count, wrong definition, and later
+marker delivery. It has not been executed; native acceptance remains open.
