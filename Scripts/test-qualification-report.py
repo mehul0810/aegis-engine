@@ -400,6 +400,36 @@ class BridgeTests(unittest.TestCase):
                 bridge["consumer"](altered_entry, altered, engine, "2"*40,
                                    altered_q["acceptanceBudgets"]["sha256"], digest(altered_entry), scenario=name)
 
+    def test_diagnostic_mapped_receipts_keep_other_lab_rows_and_reject(self):
+        name = "recovery"
+        data = fixture([row(name, "failed")])
+        with tempfile.TemporaryDirectory(prefix="aegis-rejected-mapped-") as directory:
+            path = Path(directory) / "lab.json"
+            path.write_bytes(data)
+            command = ["report", str(path), "--binary-sha256", binary,
+                       "--diagnose-mapped-consumers", "--mapped-consumer", name,
+                       str(Path(directory) / "missing-entry"), str(Path(directory) / "capture"),
+                       "2"*40, "3"*64, "4"*64]
+            output = io.StringIO()
+            with patch.object(sys, "argv", command), patch.dict(lab, checkout_revision=Mock(return_value=engine)), \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(bridge["main"](), 2)
+            report = json.loads(output.getvalue())
+            selected = next(row for row in report["rows"] if row["id"] == name)
+            self.assertEqual((selected["lab"], selected["consumer"], selected["consumerReason"]),
+                             ("fail", "rejected", "receipt-unavailable"))
+            self.assertNotIn("entrySHA256", selected)
+            self.assertNotIn(directory, output.getvalue())
+            self.assertFalse(report["promotion"])
+            self.assertTrue(any(row["consumer"] == "missing" for row in report["rows"]))
+            command.remove("--diagnose-mapped-consumers")
+            output = io.StringIO()
+            with patch.object(sys, "argv", command), patch.dict(lab, checkout_revision=Mock(return_value=engine)), \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(bridge["main"](), 2)
+            self.assertEqual(json.loads(output.getvalue()),
+                             dict(schemaVersion=1, status="rejected", check="mapped-consumer"))
+
     def test_mapped_cli_rejects_duplicate_scenario_before_opening_paths(self):
         command = ["report", "lab", "--binary-sha256", binary]
         for _ in range(2):
