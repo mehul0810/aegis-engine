@@ -119,4 +119,64 @@ final class LocalContentUpdateTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(FileManager.default.fileExists(atPath: second.appendingPathComponent("asset").path))
         _ = await jobs.shutdown()
     }
+
+    func testAuthenticatedSelectionPublicationAndRestore() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let first = root.appendingPathComponent("first")
+        let second = root.appendingPathComponent("second")
+        let selection = root.appendingPathComponent("selection")
+        for directory in [first, second, selection] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = Data([1])
+        for directory in [first, second] {
+            try bytes.write(to: directory.appendingPathComponent("asset"))
+        }
+        let jobs = EngineJobSystem(configuration: try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 8, maximumOutstandingMemoryBytes: 1_000_000)))
+        let m1 = try verify(payload(base: 0, revision: 1, files: [(1,"asset",bytes)]))
+        let m2 = try verify(payload(base: 1, revision: 2, files: [(1,"asset",bytes)]))
+        let a = try await PreparedContentGeneration.verify(manifest: m1, root: first, jobs: jobs)
+        let b = try await PreparedContentGeneration.verify(manifest: m2, root: second, jobs: jobs)
+        let key = SymmetricKey(data: Data(repeating: 7, count: 32))
+        let wrongKey = SymmetricKey(data: Data(repeating: 8, count: 32))
+        var owner = try LocalContentUpdate(active: a, saveSchema: 1, highestAcceptedRevision: 1)
+        let prior = ContentSelectionReceipt(selection: owner)
+        let encoded = try prior.encoded(using: key)
+        XCTAssertEqual(encoded.count, ContentSelectionReceipt.byteCount)
+        XCTAssertThrowsError(try ContentSelectionReceipt(authenticating: encoded, using: wrongKey))
+        var altered = encoded
+        altered[16] ^= 1
+        XCTAssertThrowsError(try ContentSelectionReceipt(authenticating: altered, using: key))
+        XCTAssertThrowsError(try prior.restore(active: b, saveSchema: 1, minimumTrustedRevision: 1))
+        XCTAssertThrowsError(try prior.restore(active: a, saveSchema: 1, minimumTrustedRevision: 2))
+        let store = try CheckpointStore(directory: selection)
+        let initial = try store.replace(encoded, replacing: nil, validatePrevious: { _ in },
+                                       validateReplacement: { _ in })
+        try owner.stage(b, saveSchema: 1)
+        struct Interrupted: Error {}
+        XCTAssertThrowsError(try owner.activatePersistingSelection(saveSchema: 1, store: store,
+            replacing: initial, key: key, beforePublish: { throw Interrupted() }))
+        XCTAssertEqual(owner.active.manifest.revision, 1)
+        XCTAssertEqual(owner.staged?.manifest.revision, 2)
+        XCTAssertEqual(try store.loadSnapshot(), initial)
+        let advanced = try owner.activatePersistingSelection(saveSchema: 1, store: store,
+            replacing: initial, key: key)
+        let reopened = try CheckpointStore(directory: selection)
+        let observed = try XCTUnwrap(reopened.loadSnapshot())
+        XCTAssertEqual(advanced.payload, observed.payload)
+        let receipt = try ContentSelectionReceipt(authenticating: observed.payload, using: key)
+        let restored = try receipt.restore(active: b, saveSchema: 1, minimumTrustedRevision: 2)
+        XCTAssertEqual(restored.active.manifest.revision, 2)
+        XCTAssertThrowsError(try owner.rollbackPersistingSelection(saveSchema: 1, store: store,
+            replacing: initial, key: key))
+        let rolledBack = try owner.rollbackPersistingSelection(saveSchema: 1, store: store,
+            replacing: advanced, key: key)
+        let previous = try ContentSelectionReceipt(authenticating: rolledBack.payload, using: key)
+        let restoredRollback = try previous.restore(active: a, saveSchema: 1, minimumTrustedRevision: 2)
+        XCTAssertEqual(restoredRollback.active.manifest.revision, 1)
+        XCTAssertEqual(restoredRollback.highestAcceptedRevision, 2)
+        _ = await jobs.shutdown()
+    }
 }

@@ -20,6 +20,7 @@ public struct VerifiedContentManifest: Sendable {
     public let entries: [AssetFileStore.Entry]
     public let totalAssetBytes: Int
     fileprivate let signer: Data
+    fileprivate let payloadDigest: Data
 
     /// Signed binary version 1, specified in Documentation/development/local-content-update.md.
     /// Check the complete byte count before signature verification or entry decoding.
@@ -72,6 +73,7 @@ public struct VerifiedContentManifest: Sendable {
         entries = index
         totalAssetBytes = total
         signer = Data(SHA256.hash(data: trustedPublicKey))
+        payloadDigest = Data(SHA256.hash(data: payload))
     }
 
     private static func validPath(_ bytes: [UInt8]) -> Bool {
@@ -193,5 +195,132 @@ public struct LocalContentUpdate: Sendable {
         guard prior.manifest.supportedSaveSchemas.contains(saveSchema) else { throw Failure.incompatibleSave }
         active = prior
         rollbackGeneration = nil
+    }
+}
+
+
+/// Authenticated, fixed-size selection payload for the existing CheckpointStore.
+/// The caller owns a private 256-bit-or-stronger key and a trusted anti-rollback
+/// floor outside the checkpoint directory. A checksum-valid old checkpoint is
+/// not sufficient to authorize a downgrade.
+public struct ContentSelectionReceipt: Equatable, Sendable {
+    public enum Failure: Error, Equatable {
+        case invalidKey, malformed, authenticationFailed, wrongSelection, revisionRollback
+    }
+
+    public static let byteCount = 128
+    public let domain: UInt64
+    public let activeRevision: UInt64
+    public let highestAcceptedRevision: UInt64
+    private let signer: Data
+    private let manifestDigest: Data
+
+    public init(selection: LocalContentUpdate) {
+        let manifest = selection.active.manifest
+        domain = manifest.domain
+        activeRevision = manifest.revision
+        highestAcceptedRevision = selection.highestAcceptedRevision
+        signer = manifest.signer
+        manifestDigest = manifest.payloadDigest
+    }
+
+    /// The HMAC covers magic, domain, both revisions, signer and exact signed
+    /// manifest bytes' digest, rather than trusting a matching revision alone.
+    public func encoded(using key: SymmetricKey) throws -> Data {
+        guard key.bitCount >= 256 else { throw Failure.invalidKey }
+        var body = Data("AEGSEL01".utf8)
+        for value in [domain, activeRevision, highestAcceptedRevision] {
+            withUnsafeBytes(of: value.bigEndian) { body.append(contentsOf: $0) }
+        }
+        body.append(signer)
+        body.append(manifestDigest)
+        let tag = HMAC<SHA256>.authenticationCode(for: body, using: key)
+        body.append(contentsOf: tag)
+        return body
+    }
+
+    public init(authenticating payload: Data, using key: SymmetricKey) throws {
+        guard key.bitCount >= 256 else { throw Failure.invalidKey }
+        guard payload.count == Self.byteCount else { throw Failure.malformed }
+        // Convert to zero-based storage before accessing fixed offsets.
+        let bytes = Array(payload)
+        let body = Data(bytes.prefix(96))
+        guard HMAC<SHA256>.isValidAuthenticationCode(Data(bytes.suffix(32)),
+                                                     authenticating: body, using: key)
+        else { throw Failure.authenticationFailed }
+        guard bytes.prefix(8).elementsEqual("AEGSEL01".utf8) else { throw Failure.malformed }
+        func value(_ offset: Int) -> UInt64 {
+            bytes[offset..<offset + 8].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        }
+        domain = value(8)
+        activeRevision = value(16)
+        highestAcceptedRevision = value(24)
+        signer = Data(bytes[32..<64])
+        manifestDigest = Data(bytes[64..<96])
+        guard activeRevision > 0, highestAcceptedRevision >= activeRevision else {
+            throw Failure.malformed
+        }
+    }
+
+    /// Restore only the exact previously selected, independently verified
+    /// generation. A game must supply the independently trusted revision floor
+    /// and must not infer it from potentially rolled-back local checkpoint bytes.
+    public func restore(active: PreparedContentGeneration, saveSchema: UInt16,
+                        minimumTrustedRevision: UInt64) throws -> LocalContentUpdate {
+        let manifest = active.manifest
+        guard domain == manifest.domain, activeRevision == manifest.revision,
+              signer == manifest.signer, manifestDigest == manifest.payloadDigest else {
+            throw Failure.wrongSelection
+        }
+        guard highestAcceptedRevision >= minimumTrustedRevision else { throw Failure.revisionRollback }
+        return try LocalContentUpdate(active: active, saveSchema: saveSchema,
+                                      highestAcceptedRevision: highestAcceptedRevision)
+    }
+}
+
+extension LocalContentUpdate {
+    /// Use one serialized owner and a dedicated CheckpointStore directory.
+    /// Persist a prepared selection before replacing the in-memory owner.
+    /// Recover from a process death between publication and assignment using
+    /// ContentSelectionReceipt.restore, not the former in-memory generation.
+    @discardableResult
+    public mutating func activatePersistingSelection(saveSchema: UInt16, store: CheckpointStore,
+        replacing expected: CheckpointStore.Snapshot, key: SymmetricKey,
+        beforePublish: () throws -> Void = {}) throws -> CheckpointStore.Snapshot {
+        var next = self
+        try next.activate(saveSchema: saveSchema)
+        let committed = try persist(next, in: store, replacing: expected, key: key,
+                                    beforePublish: beforePublish)
+        self = next
+        return committed
+    }
+
+    @discardableResult
+    public mutating func rollbackPersistingSelection(saveSchema: UInt16, store: CheckpointStore,
+        replacing expected: CheckpointStore.Snapshot, key: SymmetricKey,
+        beforePublish: () throws -> Void = {}) throws -> CheckpointStore.Snapshot {
+        var next = self
+        try next.rollback(saveSchema: saveSchema)
+        let committed = try persist(next, in: store, replacing: expected, key: key,
+                                    beforePublish: beforePublish)
+        self = next
+        return committed
+    }
+
+    private func persist(_ next: Self, in store: CheckpointStore,
+        replacing expected: CheckpointStore.Snapshot, key: SymmetricKey,
+        beforePublish: () throws -> Void) throws -> CheckpointStore.Snapshot {
+        let prior = ContentSelectionReceipt(selection: self)
+        let replacement = ContentSelectionReceipt(selection: next)
+        return try store.replace(replacement.encoded(using: key), replacing: expected,
+            validatePrevious: { payload in
+                guard try ContentSelectionReceipt(authenticating: payload, using: key) == prior else {
+                    throw ContentSelectionReceipt.Failure.wrongSelection
+                }
+            }, validateReplacement: { payload in
+                guard try ContentSelectionReceipt(authenticating: payload, using: key) == replacement else {
+                    throw ContentSelectionReceipt.Failure.wrongSelection
+                }
+            }, beforePublish: beforePublish)
     }
 }

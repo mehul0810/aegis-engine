@@ -92,3 +92,39 @@ A consumer still needs independently pinned, authorized signing fixtures,
 fault-injected durable activation and interrupted transport, compatible
 save transactions, resource measurements and recovery evidence. No
 publication, qualification or capability promotion is claimed.
+
+## Durable selection adapter
+
+`ContentSelectionReceipt` adds a fixed 128-byte authenticated selection
+record: eight-byte magic AEGSEL01, domain, active and high-water revisions
+(each UInt64 big endian), signer SHA-256, exact signed-manifest SHA-256,
+and HMAC-SHA256 of the preceding 96 bytes. The caller supplies an existing
+private symmetric key of at least 256 bits, a dedicated existing
+CheckpointStore directory and trusted anti-rollback revision floor outside
+that directory. Never persist that key in this receipt. This does not
+create or provision credentials.
+
+Initialize an empty selection store through the existing CheckpointStore
+replace API, authenticating the initial receipt; thereafter pass the
+exact observed snapshot and key to activatePersistingSelection or
+rollbackPersistingSelection at the same serialized idle boundary. The
+adapter prepares a value-copy transition, compares the exact authenticated
+prior selection, and publishes it through the existing descriptor-rooted
+atomic replacement before updating the in-memory value. A thrown failure
+before publication leaves the original owner and staged candidate intact.
+On restart, authenticate the loaded receipt and restore only the exact
+independently verified signed manifest matching its domain, revision, signer
+and digest, with the externally trusted minimum revision. A receipt from
+an older storage snapshot cannot be distinguished from a valid historical
+receipt without this external floor. Never treat that snapshot as trust.
+
+The existing CheckpointStore durability and exclusive ownership limits
+apply. The adapter does not guarantee persistence across power failure,
+transactional integration with a separate save file, recovery of rollback
+directory references after restart, or external high-water advancement.
+The consumer must own those cross-resource policies and recheck its current
+save schema. No network, deployment, file deletion or publication service
+is introduced. Regression sources cover tampering, incorrect key, wrong
+generation, stale floor, interrupted selection publication and rollback
+with retained high-water, but have not been executed. Independent pinned
+consumer and fault-recovery qualification remain open.
