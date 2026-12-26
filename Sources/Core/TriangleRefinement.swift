@@ -11,6 +11,15 @@ public struct TriangleRefinement: Equatable, Sendable {
     public let edges: [Edge]
     public let indices: [UInt16]
 
+    /// Split order is AB, BC, CA. The last child is the central face.
+    /// Recover its three edge slots for a selective refinement.
+    func edgeIndices(start: Int, vertexCount: Int) -> SIMD3<Int> {
+        let first = 4*start + 9
+        return SIMD3(Int(indices[first])-vertexCount,
+                     Int(indices[first+1])-vertexCount,
+                     Int(indices[first+2])-vertexCount)
+    }
+
     public init?(vertexCount: Int, indices source: [UInt16]) {
         guard (3...SceneMesh.vertexLimit).contains(vertexCount),
               (3...SceneMesh.indexLimit).contains(source.count), source.count % 3 == 0,
