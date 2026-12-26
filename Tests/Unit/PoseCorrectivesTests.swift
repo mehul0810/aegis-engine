@@ -170,3 +170,88 @@ final class PoseCorrectivesTests: XCTestCase {
         XCTAssertEqual(model.sample(for: pose, detailWeight: 0)?.binding.mesh, tiny)
     }
 }
+
+extension PoseCorrectivesTests {
+    func testSharedJointSectionRegainsItsRadiusAtPeakAndFadesInBindSpace() throws {
+        let rig = try fixture().skeleton
+        let radius: Float = 0.036
+        let ring: [SIMD3<Float>] = [[radius,0,0],[0,radius,0],[-radius,0,0],[0,-radius,0]]
+        let mesh = try XCTUnwrap(SceneMesh(vertices: ring.map { .init(position: $0, normal: [0,0,1]) },
+                                             indices: [0,1,2,0,2,3], linearColor: .one))
+        let row = try XCTUnwrap(SkinBinding.Influences(jointIndices: [0,1,0,0], weights: [0.5,0.5,0,0]))
+        let part = try XCTUnwrap(SkinBinding(skeleton: rig, mesh: mesh, influences: Array(repeating: row, count: 4)))
+        let turn = try rotation(.pi/3)
+        let pose = try XCTUnwrap(rig.pose(localTransforms: [rig.joints[0].restLocal,turn]))
+        // Blending equally between two rotations contracts the section by cos(half-angle).
+        let gain: Float = 2/sqrt(3) - 1
+        let deltas = ring.enumerated().map { PoseCorrectives.Delta(vertexIndex: $0, position: $1*gain) }
+        let target = PoseCorrectives.Target(id: 8, drivers: [
+            .rotation(jointID: 9, peakLocalXYZW: turn.rotationXYZW, radiusRadians: 0.94)
+        ], deltas: deltas)
+        let program = try XCTUnwrap(PoseCorrectives(skin: part, targets: [target], maximumTargets: 1,
+                                                   maximumDeltaEntries: 4, maximumPositionDeltaMetres: 0.006))
+        let control = try XCTUnwrap(part.linearPositions(for: pose))
+        let active = try XCTUnwrap(program.sample(for: pose))
+        let half = try XCTUnwrap(program.sample(for: pose, detailWeight: 0.5))
+        let points = try XCTUnwrap(active.binding.linearPositions(for: pose))
+        for i in ring.indices {
+            XCTAssertLessThan(simd_length(control[i]), 0.90 * Double(radius))
+            XCTAssertEqual(simd_length(points[i]), Double(radius), accuracy: 0.00001)
+            let midpoint = (ring[i] + active.binding.mesh.vertices[i].position) * 0.5
+            XCTAssertLessThan(simd_distance(half.binding.mesh.vertices[i].position, midpoint), 0.00001)
+        }
+        XCTAssertEqual(program.sample(for: rig.restPose)?.binding.mesh, part.mesh)
+        XCTAssertEqual(program.sample(for: pose, detailWeight: 0)?.binding.mesh, part.mesh)
+    }
+
+    func testFineCorrectionRequiresExplicitPolicyAndInversionDoesNotLeak() throws {
+        let source = try fixture()
+        let small = source.mesh.vertices.map {
+            SceneMesh.Vertex(position: $0.position * 0.0006, normal: $0.normal, uv: $0.uv)
+        }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: small, indices: source.mesh.indices,
+            materials: source.mesh.materials, submeshes: source.mesh.submeshes, trianglePolicy: .fineDetail))
+        let part = try XCTUnwrap(SkinBinding(skeleton: source.skeleton, mesh: mesh, influences: source.influences))
+        let target = PoseCorrectives.Target(id: 9, drivers: [.expression(channel: .smile, peak: 1, radius: 1)],
+            deltas: [.init(vertexIndex: 1, position: [-0.0012,0,0])])
+        let model = try XCTUnwrap(PoseCorrectives(skin: part, targets: [target], maximumTargets: 1,
+                                                maximumDeltaEntries: 1, maximumPositionDeltaMetres: 0.002))
+        let peak = try face(smile: 1)
+        let pose = part.skeleton.restPose
+        XCTAssertNil(model.sample(for: pose, facial: peak, detailWeight: 0.25))
+        let good = try XCTUnwrap(model.sample(for: pose, facial: peak, detailWeight: 0.25, trianglePolicy: .fineDetail))
+        XCTAssertEqual(good.binding.mesh.vertices[1].position.x, 0.0003, accuracy: 0.0000001)
+        XCTAssertNil(model.sample(for: pose, facial: peak, detailWeight: 0.5, trianglePolicy: .fineDetail))
+        XCTAssertNil(model.sample(for: pose, facial: peak, trianglePolicy: .fineDetail))
+        XCTAssertEqual(model.sample(for: pose, facial: peak, detailWeight: 0.25, trianglePolicy: .fineDetail)?
+            .binding.mesh, good.binding.mesh)
+    }
+}
+
+extension PoseCorrectivesTests {
+    func testThinFineTriangleDoesNotTurnInsideOutAfterRounding() throws {
+        let source = try fixture()
+        let base: [SIMD3<Float>] = [.zero, [0.00415431801,0.00302280230,0.00565980515],
+                                          [0.00290802843,0.00211595348,0.00396186346]]
+        let delta = SIMD3<Float>(0,1.25728548e-8,-6.51925802e-9)
+        func mesh(_ tip: SIMD3<Float>) throws -> SceneMesh {
+            let points = [base[0],base[1],tip]
+            return try XCTUnwrap(SceneMesh(vertices: points.map { .init(position: $0, normal: [0,0,1]) },
+                indices: [0,1,2], materials: source.mesh.materials,
+                submeshes: source.mesh.submeshes, trianglePolicy: .fineDetail))
+        }
+        let original = try mesh(base[2])
+        let changed = try mesh(base[2]+delta)
+        let a = SIMD3<Double>(base[1])
+        let before = simd_cross(a,SIMD3<Double>(base[2]))
+        let after = simd_cross(a,SIMD3<Double>(changed.vertices[2].position))
+        XCTAssertLessThan(simd_dot(simd_normalize(before),simd_normalize(after)),-0.01)
+        let skin = try XCTUnwrap(SkinBinding(skeleton: source.skeleton, mesh: original, influences: source.influences))
+        let target = PoseCorrectives.Target(id: 3, drivers: [.expression(channel: .smile, peak: 1, radius: 1)],
+            deltas: [.init(vertexIndex: 2, position: delta)])
+        let program = try XCTUnwrap(PoseCorrectives(skin: skin, targets: [target], maximumTargets: 1,
+                                                   maximumDeltaEntries: 1, maximumPositionDeltaMetres: 0.001))
+        XCTAssertNil(try program.sample(for: skin.skeleton.restPose, facial: face(smile: 1), trianglePolicy: .fineDetail))
+        XCTAssertEqual(program.sample(for: skin.skeleton.restPose)?.binding.mesh,original)
+    }
+}

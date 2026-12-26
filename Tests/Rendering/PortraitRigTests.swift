@@ -57,26 +57,29 @@ final class PortraitRigTests: XCTestCase {
     }
 
     private func draw(_ renderer: SceneSnapshotRenderer, eye: Bool = false, abandon: Bool = false,
-                      atmosphere: SceneAtmosphere? = nil, intensity: Float = 3,
+                      atmosphere: SceneAtmosphere? = nil, intensity: Float = 3, fieldOfView: Float? = nil,
                       pose: Skeleton.Pose? = nil, keyDirection: SIMD3<Float> = [0.6,0.3,1],
-                      blocker: SceneSunBlocker? = nil, shadow: Bool = false, expectLight: Bool = true) throws -> [UInt8] {
+                      blocker: SceneSunBlocker? = nil, shadow: Bool = false, expectLight: Bool = true,
+                      additionalPart: SceneRenderIdentifier? = nil) throws -> [UInt8] {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
         let body = try XCTUnwrap(SceneRenderPose(position: origin, orientation: .identity))
-        let instance = SceneRenderInstance(identifier: id, entityIdentifier: id, meshIdentifier: id,
-                                          previousPose: body, currentPose: body)
+        let instances = [id,additionalPart].compactMap { $0 }.map { part in
+            SceneRenderInstance(identifier: part, entityIdentifier: part, meshIdentifier: part,
+                                previousPose: body, currentPose: body)
+        }
         let position = try XCTUnwrap(WorldPosition(meters: eye ? [0.031,0,0.13] : [0,0.036,0.24]))
         let camera = SceneCameraPose(position: position, orientation: .identity)
-        let lens = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: eye ? 0.12 : 0.25,
+        let lens = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: fieldOfView ?? (eye ? 0.12 : 0.25),
             aspectRatio: 1, nearPlaneMeters: 0.055, farPlaneMeters: 10))
         let key = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: keyDirection,
                                                              linearColor: .one, intensity: intensity))
         let view = try XCTUnwrap(SceneRenderView(identifier: id, previousCameraPose: camera,
             currentCameraPose: camera, projection: lens, worldOrigin: origin,
             maximumAxisOffsetMeters: 16, directionalLight: key))
-        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1,
+        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: instances.count,
                                                                maximumLogicalBytes: 16384))
         let snapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
-            views: [view], instances: [instance], budget: budget, localLights: nil, atmospheres: atmosphere.map { [id:$0] } ?? [:],
+            views: [view], instances: instances, budget: budget, localLights: nil, atmospheres: atmosphere.map { [id:$0] } ?? [:],
             rain: nil, glazing: nil, bouncePanels: [], sunBlockers: blocker.map { [$0] } ?? []))
         let size = 64
         func target(_ format: MTLPixelFormat) throws -> any MTLTexture {
@@ -98,7 +101,7 @@ final class PortraitRigTests: XCTestCase {
         defer { frame.abandon() }
         let stats = try renderer.encode(snapshot: snapshot, viewIdentifier: id, pass: pass, frame: frame,
                                          multipartPose: pose ?? skeleton.restPose)
-        XCTAssertEqual(stats.drawCalls, shadow && intensity > 0 ? 2 : 1)
+        XCTAssertEqual(stats.drawCalls, instances.count * (shadow && intensity > 0 ? 2 : 1))
         if abandon {
             XCTAssertThrowsError(try renderer.applyPortrait(.neutral)) {
                 XCTAssertEqual($0 as? SceneSnapshotRendererError, .frameResourcesBusy)
@@ -340,5 +343,243 @@ extension PortraitRigTests {
         let b = try draw(make(black,plain),keyDirection: [0,0,-1],expectLight: false)
         let center = (32*64+32)*4+2
         XCTAssertEqual(a[center],b[center])
+    }
+}
+
+extension PortraitRigTests {
+    private func acting(smile: Float = 0, brow: Float = 0) throws -> PortraitExpression {
+        let take = try XCTUnwrap(FacialPerformance(expressions: [.init(tick: 0, smile: smile, brow: brow)],
+                                                   visemes: [], maximumKeys: 1))
+        return try XCTUnwrap(PortraitExpression(sample: XCTUnwrap(take.sample(at: 0))))
+    }
+
+    private func correction(_ binding: SkinBinding, _ targets: [PoseCorrectives.Target]) throws -> PoseCorrectives {
+        try XCTUnwrap(PoseCorrectives(skin: binding, targets: targets, maximumTargets: 32,
+                                      maximumDeltaEntries: 32_768, maximumPositionDeltaMetres: 0.1))
+    }
+
+    private func crease(_ ids: [UInt32], pixel: [UInt8] = [255,0,0,0]) throws -> PortraitRig.FaceCreases {
+        let masks = try XCTUnwrap(SceneMesh.LinearTexture(width: 2, height: 2, rgba: pixel+pixel+pixel+pixel))
+        return try XCTUnwrap(.init(masks: masks, targetIDs: ids))
+    }
+
+    func testCreaseChannelsUseAuthoredIDsAndReleaseOnCutFadeAndLegacyFallback() throws {
+        let skin = try part()
+        let drivers: [PoseCorrectives.Driver] = [
+            .expression(channel: .smile, peak: 1, radius: 1),
+            .expression(channel: .brow, peak: -1, radius: 1),
+            .expression(channel: .blink, peak: 1, radius: 1),
+            .expression(channel: .jaw, peak: 1, radius: 1)
+        ]
+        let targets = drivers.enumerated().map { i, driver in
+            PoseCorrectives.Target(id: UInt32(i+1), drivers: [driver], geometryStrength: 0, wrinkleStrength: 1)
+        }
+        let program = try correction(skin,targets)
+        let chart = try crease([4,2,3,1],pixel: [0,0,0,255])
+        let rig = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face],
+                                           correctives: [id:program], creases: chart))
+        let plain = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face]))
+        for shadow in [false,true] {
+            let count = shadow ? 2 : 1
+            let base = try make(skin,plain,bytes: 2<<20,textures: count,shadow: shadow)
+            let bytes = base.logicalResourceByteCount + 20
+            XCTAssertEqual(chart.mipByteCount,20)
+            XCTAssertThrowsError(try make(skin,rig,bytes: bytes-1,shadow: shadow))
+            XCTAssertThrowsError(try make(skin,rig,bytes: bytes,textures: count,shadow: shadow))
+            let renderer = try make(skin,rig,bytes: bytes,textures: count+1,shadow: shadow)
+            XCTAssertEqual(renderer.logicalResourceByteCount,bytes)
+            let rest = try draw(renderer,shadow: shadow)
+            let peak = try acting(smile: 1)
+            try base.applyPortrait(peak)
+            let off = try draw(base,shadow: shadow)
+            func total(_ p: [UInt8]) -> Int { p.reduce(0) { $0 + Int($1) } }
+            try renderer.applyPortrait(peak,skeletonPose: skeleton.restPose)
+            let active = try draw(renderer,shadow: shadow)
+            XCTAssertLessThan(total(active),total(off)-200)
+            try renderer.applyPortrait(peak,skeletonPose: skeleton.restPose,detailWeight: 0.5)
+            let mid = try draw(renderer,shadow: shadow)
+            XCTAssertLessThan(total(active),total(mid))
+            XCTAssertLessThan(total(mid),total(off))
+            try renderer.applyPortrait(peak,skeletonPose: skeleton.restPose,detailWeight: 0)
+            XCTAssertEqual(try draw(renderer,shadow: shadow),off)
+            try renderer.applyPortrait(peak,skeletonPose: skeleton.restPose)
+            _ = try draw(renderer,abandon: true,shadow: shadow)
+            XCTAssertEqual(try draw(renderer,shadow: shadow),active)
+            let switchPose = try acting(brow: -1)
+            try renderer.applyPortrait(switchPose,skeletonPose: skeleton.restPose)
+            try base.applyPortrait(switchPose)
+            XCTAssertEqual(try draw(renderer,shadow: shadow),try draw(base,shadow: shadow))
+            try renderer.applyPortrait(peak,skeletonPose: skeleton.restPose)
+            try renderer.applyPortrait(peak)
+            XCTAssertEqual(try draw(renderer,shadow: shadow),off)
+            try renderer.applyPortrait(.neutral,skeletonPose: skeleton.restPose)
+            XCTAssertEqual(try draw(renderer,shadow: shadow),rest)
+        }
+    }
+
+    func testBodyOffsetsCannotBeRenderedWithAnotherPoseAndResetAfterRejection() throws {
+        let binding = try part()
+        let turn = try XCTUnwrap(Skeleton.Transform(rotationXYZW: [0,0,sin(0.1),cos(0.1)]))
+        let pose = try XCTUnwrap(skeleton.pose(localTransforms: [turn]))
+        let target = PoseCorrectives.Target(id: 42, drivers: [
+            .rotation(jointID: 0, peakLocalXYZW: turn.rotationXYZW, radiusRadians: 0.15)
+        ], deltas: [.init(vertexIndex: 2, position: [0.009,0,0])])
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.exposedSkin],
+            deformation: .rigidDualQuaternion, correctives: [id:correction(binding,[target])]))
+        let renderer = try make(binding,fit)
+        let original = try draw(renderer)
+        let off = try draw(renderer,pose: pose)
+        try renderer.applyPortrait(.neutral,skeletonPose: pose)
+        let result = try draw(renderer,pose: pose)
+        XCTAssertNotEqual(result,off)
+        XCTAssertThrowsError(try draw(renderer))
+        let stranger = try XCTUnwrap(Skeleton(id: 124, joints: skeleton.joints, maximumJoints: 1))
+        let scale = try XCTUnwrap(skeleton.pose(localTransforms: [.init(scale: [2,1,1])!]))
+        let far = try XCTUnwrap(skeleton.pose(localTransforms: [.init(translation: [1080,0,0])!]))
+        for bad in [scale,far,stranger.restPose] {
+            XCTAssertThrowsError(try renderer.applyPortrait(.neutral,skeletonPose: bad))
+        }
+        for value: Float in [-0.01,1.01,.nan,.infinity] {
+            XCTAssertThrowsError(try renderer.applyPortrait(.neutral,skeletonPose: pose,detailWeight: value))
+        }
+        XCTAssertEqual(try draw(renderer,pose: pose),result)
+        try renderer.applyPortrait(.neutral,skeletonPose: skeleton.restPose)
+        XCTAssertEqual(try draw(renderer),original)
+        try renderer.applyPortrait(.neutral,skeletonPose: pose)
+        try renderer.applyPortrait(.neutral)
+        XCTAssertEqual(try draw(renderer,pose: pose),off)
+        XCTAssertEqual(try draw(renderer),original)
+    }
+}
+
+extension PortraitRigTests {
+    func testCorrectiveAdmissionChecksThePartitionAndWholeActorBudget() throws {
+        let a = try part()
+        let b = try part(tint: [0.5,1,1])
+        let second = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let drive = PoseCorrectives.Driver.expression(channel: .smile, peak: 1, radius: 1)
+        let pressure = try correction(a,[.init(id: 9, drivers: [drive], geometryStrength: 0, wrinkleStrength: 1)])
+        let chart = try crease([9])
+        for ids: [UInt32] in [[],[9,9],[1,2,3,4,5]] {
+            XCTAssertNil(PortraitRig.FaceCreases(masks: chart.masks, targetIDs: ids))
+        }
+        for region: PortraitRig.Region in [.globe,.iris,.upperTeeth,.hair,.eyelashes,.garment,.exposedSkin] {
+            XCTAssertNil(PortraitRig(anatomy: anatomy, regions: [id:region], correctives: [id:pressure], creases: chart))
+        }
+        XCTAssertNil(PortraitRig(anatomy: anatomy, regions: [id:.face], correctives: [second:pressure], creases: chart))
+        XCTAssertNil(PortraitRig(anatomy: anatomy, regions: [id:.face], correctives: [id:pressure]))
+        XCTAssertNil(PortraitRig(anatomy: anatomy, regions: [id:.face], correctives: [id:pressure],
+                                 creases: try crease([9,11])))
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face],
+                                           correctives: [id:pressure], creases: chart))
+        XCTAssertThrowsError(try make(b,fit)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError,.invalidPose)
+        }
+        let changed = try XCTUnwrap(Skeleton(id: skeleton.id, joints: [
+            .init(id: 7, parentIndex: nil, restLocal: .init()!)
+        ], maximumJoints: 1))
+        let foreign = try XCTUnwrap(SkinBinding(skeleton: changed, mesh: a.mesh, influences: a.influences))
+        XCTAssertThrowsError(try make(foreign,fit))
+        let tooFar = try correction(a, [.init(id: 4, drivers: [drive],
+            deltas: [.init(vertexIndex: 0, position: [0,0,0.0251])])])
+        XCTAssertNil(PortraitRig(anatomy: anatomy, regions: [id:.exposedSkin], correctives: [id:tooFar]))
+        let shapes = try correction(a,(0..<32).map { k in
+            .init(id: UInt32(k), drivers: [drive], deltas: [.init(vertexIndex: 0, position: [0,0,0.0001])])
+        })
+        XCTAssertNotNil(PortraitRig(anatomy: anatomy, regions: [id:.exposedSkin], correctives: [id:shapes]))
+        XCTAssertNil(PortraitRig(anatomy: anatomy, regions: [id:.garment,second:.face],
+                                 correctives: [id:shapes,second:pressure], creases: chart))
+        XCTAssertNoThrow(try make(a,fit))
+    }
+
+    func testFineFaceRejectsFoldWithoutLosingThePreviousTension() throws {
+        let skin = try part(tiny: true)
+        let target = PoseCorrectives.Target(id: 2, drivers: [.expression(channel: .smile, peak: 1, radius: 1)],
+            deltas: [.init(vertexIndex: 2, position: [-0.002,0,0])], wrinkleStrength: 1)
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face], trianglePolicy: .fineDetail,
+            correctives: [id:correction(skin,[target])], creases: crease([2])))
+        let renderer = try make(skin,fit)
+        let expression = try acting(smile: 1)
+        try renderer.applyPortrait(expression)
+        let plain = try draw(renderer,fieldOfView: 0.035)
+        try renderer.applyPortrait(expression,skeletonPose: skeleton.restPose,detailWeight: 0.1)
+        let before = try draw(renderer,fieldOfView: 0.035)
+        XCTAssertGreaterThan(zip(before,plain).filter { $0 != $1 }.count, 16)
+        XCTAssertThrowsError(try renderer.applyPortrait(expression,skeletonPose: skeleton.restPose))
+        XCTAssertEqual(try draw(renderer,fieldOfView: 0.035),before)
+        try renderer.applyPortrait(expression)
+        XCTAssertEqual(try draw(renderer,fieldOfView: 0.035),plain)
+    }
+}
+
+extension PortraitRigTests {
+    func testEditablePartitionsRequireARestMeshThatCanBeRestoredUnderTheRigPolicy() throws {
+        let small = try part(tiny: true)
+        let target = PoseCorrectives.Target(id: 19, drivers: [.expression(channel: .smile, peak: 1, radius: 1)],
+            deltas: [.init(vertexIndex: 2, position: [0.015,0.015,0])])
+        let model = try correction(small,[target])
+        let pose = try XCTUnwrap(skeleton.pose(localTransforms: [.init(translation: [0.0001,0,0])!]))
+        for region: PortraitRig.Region in [.exposedSkin,.garment] {
+            let strict = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:region],
+                                                  correctives: [id:model]))
+            XCTAssertThrowsError(try make(small,strict)) {
+                XCTAssertEqual($0 as? SceneSnapshotRendererError,.invalidPose)
+            }
+            let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:region],
+                trianglePolicy: .fineDetail, correctives: [id:model]))
+            let renderer = try make(small,fit)
+            let original = try draw(renderer,fieldOfView: 0.035)
+            let expression = try acting(smile: 1)
+            try renderer.applyPortrait(expression,skeletonPose: skeleton.restPose)
+            XCTAssertNotEqual(try draw(renderer,fieldOfView: 0.035),original)
+            try renderer.applyPortrait(expression,skeletonPose: skeleton.restPose,detailWeight: 0)
+            XCTAssertEqual(try draw(renderer,fieldOfView: 0.035),original)
+            try renderer.applyPortrait(expression,skeletonPose: skeleton.restPose)
+            try renderer.applyPortrait(.neutral)
+            XCTAssertEqual(try draw(renderer,fieldOfView: 0.035),original)
+            XCTAssertNotEqual(try draw(renderer,fieldOfView: 0.035,pose: pose),original)
+        }
+    }
+}
+
+extension PortraitRigTests {
+    func testRejectedGarmentLeavesBothGeometryAndFaceMaskIntact() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let cloth = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let skin = try part()
+        let panel = skin.mesh.vertices.map { point in
+            SceneMesh.Vertex(position: [0.018,0.036,0.027] + SIMD3(2*point.uv-1,0)*0.007,
+                             normal: point.normal, uv: point.uv)
+        }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: panel, indices: skin.mesh.indices,
+                                         materials: skin.mesh.materials, submeshes: skin.mesh.submeshes))
+        let sleeve = try XCTUnwrap(SkinBinding(skeleton: skeleton, mesh: mesh, influences: skin.influences))
+        let up = PoseCorrectives.Driver.expression(channel: .smile, peak: 1, radius: 1)
+        let down = PoseCorrectives.Driver.expression(channel: .brow, peak: -1, radius: 1)
+        let relief = try correction(skin,[.init(id: 1, drivers: [up], geometryStrength: 0, wrinkleStrength: 1)])
+        let lift = try correction(sleeve,[
+            .init(id: 2, drivers: [up], deltas: [.init(vertexIndex: 2, position: [0,0.005,0])]),
+            .init(id: 3, drivers: [down], deltas: [.init(vertexIndex: 2, position: [-0.018,0,0])])
+        ])
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face,cloth:.garment],
+            correctives: [id:relief,cloth:lift], creases: crease([1])))
+        let budget = try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 2, maximumInstances: 2,
+            maximumResourceBytes: 1<<20, maximumTextures: 3, maximumDrawCalls: 2))
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, staticMeshes: [],
+            parts: [(id,skin),(cloth,sleeve)], portrait: [id:.complexion(profile),cloth:.fiber], rig: fit, budget: budget)
+        let peak = try acting(smile: 1)
+        try renderer.applyPortrait(peak)
+        let off = try draw(renderer,additionalPart: cloth)
+        try renderer.applyPortrait(peak,skeletonPose: skeleton.restPose)
+        let before = try draw(renderer,additionalPart: cloth)
+        // The left side only sees the face. The far right extends beyond the face.
+        for columns in [0..<32,58..<64] {
+            let changed = off.indices.filter { columns.contains(($0/4)%64) && off[$0] != before[$0] }
+            XCTAssertGreaterThan(changed.count,3)
+        }
+        XCTAssertThrowsError(try renderer.applyPortrait(acting(brow: -1),skeletonPose: skeleton.restPose))
+        XCTAssertEqual(try draw(renderer,additionalPart: cloth),before)
+        try renderer.applyPortrait(peak)
+        XCTAssertEqual(try draw(renderer,additionalPart: cloth),off)
     }
 }

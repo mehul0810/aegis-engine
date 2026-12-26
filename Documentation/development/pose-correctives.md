@@ -35,16 +35,16 @@ basis of this API.
   zero weights on return to neutral. The source skin is bound immutably;
   do not reuse authored vertex deltas or skeleton IDs across incompatible
   rig/mesh layouts.
-* Use `sample(for:facial:detailWeight:)` as an optional CPU reference:
-  combine admitted sparse deltas on a copy of the rest geometry, reconstruct
-  the changed normal and orthogonal tangent where available, validate the
-  resulting `SceneMesh`, then return the ordinary `SkinBinding`. Pass that
-  binding + the **same** pose to the existing serial
-  `SceneRenderMesh(identifier:skin:pose:)` initializer. This path currently
-  targets bounded lab meshes. It does not upload a GPU morph buffer or blend
-  normal maps in the renderer. In this reference, tangent reprojection is
-  approximate; authored tangent corrections and a GPU reference comparison
-  are separate work.
+* Use `sample(for:facial:detailWeight:)` as an optional CPU reference.
+  Combine admitted sparse deltas on a copy of the rest geometry,
+  reconstruct the changed normal and orthogonal tangent, validate the
+  resulting `SceneMesh`, then return the ordinary `SkinBinding`. The
+  `SceneRenderMesh(identifier:skin:pose:)` CPU trace accepts standard
+  geometry only. Use the same pose with the returned standard binding.
+  For a trusted fine-detail skin, use
+  `PoseCorrectives.sample(for:facial:detailWeight:trianglePolicy:)`
+  and the multipart renderer below. Both sampling paths reject flipped
+  triangles on active edits. Tangent reprojection is approximate.
 
 Caller sets a finite detail fade (`0...1`) per actor. At zero geometry weight
 the exact original binding is returned, with no corrected vertex copy.
@@ -73,27 +73,88 @@ the whole corrected mesh rather than replace a valid binding. Callers may
 fall back to the original skin (or retain a last valid reference). No
 physical collision data or gameplay state is changed.
 
-Weights-only work is proportional to admitted driver count, independent
-of vertex count. The CPU mesh sample allocates bounded per-vertex scratch,
-copies the affected mesh and checks all output triangles. No change in
-renderer, GPU memory budget or frame-time target is claimed.
+## Using a fitted portrait
 
-## Verification still needed
+Build the programs **after** all topology, stitch, influence and material
+edits. Pass them to the [portrait rig](../../Sources/Render/PortraitRig.swift)
+by mesh identifier. An exact match of skeleton ID, ordered joints,
+influences and mesh (including material data) is required. Across the
+whole actor the renderer accepts up to 32 targets and 32,768 sparse entries,
+with a summed displacement bound of 25 mm per vertex. Geometry can affect
+the face, exposed skin and garments. Attachments retain their own fit.
 
-`Tests/Unit/PoseCorrectivesTests.swift` supplies original numerical
-fixtures for directional bend and expression combinations, quaternion sign,
-detail ramps, interruptions/neutral, wrong rig, malformed input, sum
-budgets, and invalid corrected topology. These fixtures have **not been
-executed** in this cloud draft, at the owner's instruction.
+For authored expression lines use one optional `PortraitRig.FaceCreases`.
+Supply linear RGBA8 depth masks in the existing increasing-UV chart, at
+most 1,024 by 1,024. Supply one to four unique target IDs in channel order.
+A black texel leaves the procedural response alone. White supplies full
+depth before the target's wrinkle weight. Alpha is the fourth depth.
+Every face target with a nonzero wrinkle strength must have a channel.
+Every channel must be used. Several face partitions may address the same
+channel. Give matching boundaries the same drivers and strengths. Only
+face targets can request a mask.
 
-For completion of #190, first run the focused unit target on a supported
-Mac and a clean release build. Then integrate the output into the real
-GPU skinning and material/normal-map path; validate an independently pinned
-consumer with rights-cleared shoulder, elbow, smile and brow references.
-Freeze separate silhouette, joint-volume, wrinkle visibility and transition
-error budgets, reproduce matched poses and camera/lighting changes, and
-record CPU/GPU p95 and memory against ordinary skinning. Inspect actual
-rendered poses at close and gameplay detail and confirm no discontinuity
-during a cut, interruption, return to rest or adaptive detail transition.
-Do not close the issue or promote the capability until scoped evidence,
-including physical measurements under #5, meets the qualification contract.
+```swift
+let creases = PortraitRig.FaceCreases(masks: rgba, targetIDs: [smileID, frownID])
+let fit = PortraitRig(anatomy: head, regions: regions, atlas: atlas,
+                      correctives: programs, creases: creases)
+// Check both optional results before constructing the multipart renderer.
+// Between completed frames, use the same transforms for both calls.
+try renderer.applyPortrait(expression, skeletonPose: pose, detailWeight: fade,
+                           condition: weather, contours: contours)
+let stats = try renderer.encode(snapshot: snapshot, viewIdentifier: view,
+                                pass: pass, frame: frame, multipartPose: pose)
+```
+
+Expression drivers use the raw channels of `expression.sample`, as in the
+CPU reference. A pressed lip can keep the mouth closed during a nonzero
+jaw cue. Unilateral lid closure and squint also operate independently of
+the authored blink. Avoid moving attachment rims or crossing a lip seal.
+
+The renderer evaluates facial landmarks first, applies sparse offsets to
+the posed face or neutral body, then applies body and garment contours.
+The final skeletal deformation uses the usual Metal pass. Winding for
+face corrections is measured against the same expression. This preserves
+the motion already present in the eyelids and jaw. A rejected update leaves
+the last complete geometry, material weights, weather and required pose
+intact. A different pose at encode is rejected before acquiring a frame
+slot. A pose is identified by its skeleton ID and ordered local transforms.
+Keep IDs unique across rig layouts.
+
+Set `detailWeight` to zero to clear the additional offsets and masks while
+retaining the pose check. The expression-only call also clears the pose
+requirement. Omitting a contour clears that layer alone. Active corrective
+offsets still apply. The renderer with no programs or masks remains the
+cheapest fallback. Recreate the renderer without the masks to release
+their texture reservation once the old renderer and frames retire.
+
+Weights-only work scales with driver count. Active geometry uses bounded
+per-part scratch and the existing rest buffers. Include sparse CPU data
+and scratch separately from logical GPU bytes. The mask adds one texture
+and its full mip chain to the texture, byte and shared residency budgets.
+[Portrait.metal](../../Shaders/Geometry/Portrait.metal) takes one additional
+filtered sample on faces with active weights. It retains the stronger of
+analytic and mapped occlusion and relief, fading unresolved folds. There
+is no extra draw, mesh copy on the GPU or new asset format.
+
+## Reproduce the local checks
+
+```sh
+swift test -j 2 --filter 'PoseCorrectivesTests|PortraitRigTests|SkinSeamTests'
+python3 Scripts/compile-metal-shaders.py
+swift build -c release -j 2
+```
+
+The [numerical fixtures](../../Tests/Unit/PoseCorrectivesTests.swift)
+compare a 36 mm section under a 60 degree bend, half detail, return to
+rest and inverted fine triangles. The [Metal controls](../../Tests/Rendering/PortraitRigTests.swift)
+exercise the fourth channel, shadows, interrupted detail, wrong transforms,
+resource denial, rejected garment edits and recovery. These synthetic
+tests establish response and failure behavior. They do not certify the
+shape, skin quality or volume of an authored person.
+
+For [#190](https://github.com/mehul0810/aegis-engine/issues/190), retain
+matched silhouette, volume, moving-light, wrinkle, cut and interruption
+checks, CPU/GPU p95 and memory against ordinary skinning on each intended
+actor. The independent consumer pin, physical measurements under
+[#5](https://github.com/mehul0810/aegis-engine/issues/5) and artistic
+review are separate qualification requirements.

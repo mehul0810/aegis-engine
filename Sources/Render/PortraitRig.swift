@@ -89,11 +89,28 @@ public struct PortraitRig: Sendable {
         }
 
         public var mipByteCount: Int {
-            func count(_ w: Int, _ h: Int) -> Int {
-                w * h * 4 + (w == 1 && h == 1 ? 0 : count(max(1, w/2), max(1, h/2)))
-            }
-            return count(edge, edge) + count(normalRoughness.width, normalRoughness.height)
+            PortraitRig.mipBytes(edge, edge) + PortraitRig.mipBytes(normalRoughness.width, normalRoughness.height)
         }
+    }
+
+    /// Linear depth masks in the skin's UV chart, packed in RGBA order.
+    /// Each channel is keyed by an authored wrinkle target ID. Unused
+    /// trailing channels receive zero weight, including alpha.
+    public struct FaceCreases: Sendable {
+        public let masks: SceneMesh.LinearTexture
+        public let targetIDs: [UInt32]
+
+        public init?(masks: SceneMesh.LinearTexture, targetIDs: [UInt32]) {
+            guard (1...4).contains(targetIDs.count), Set(targetIDs).count == targetIDs.count else { return nil }
+            self.masks = masks
+            self.targetIDs = targetIDs
+        }
+
+        public var mipByteCount: Int { PortraitRig.mipBytes(masks.width, masks.height) }
+    }
+
+    private static func mipBytes(_ w: Int, _ h: Int) -> Int {
+        w * h * 4 + (w == 1 && h == 1 ? 0 : mipBytes(max(1, w/2), max(1, h/2)))
     }
 
     public let anatomy: PortraitAnatomy
@@ -103,13 +120,42 @@ public struct PortraitRig: Sendable {
     public let trianglePolicy: SceneMesh.TrianglePolicy
     /// One mode across all partitions, including attachments and seam copies.
     public let deformation: StreetMeshSkin.Deformation
+    public let correctives: [SceneRenderIdentifier: PoseCorrectives]
+    public let creases: FaceCreases?
 
     public init?(anatomy: PortraitAnatomy, regions: [SceneRenderIdentifier: Region],
                  atlas: FaceAtlas? = nil, hairline: HairlineGuide? = nil,
                  trianglePolicy: SceneMesh.TrianglePolicy = .standard,
                  deformation: StreetMeshSkin.Deformation = .linear) {
-        guard (1...24).contains(regions.count), atlas == nil || regions.values.contains(.face)
-        else { return nil }
+        self.init(anatomy: anatomy, regions: regions, atlas: atlas, hairline: hairline,
+                  trianglePolicy: trianglePolicy, deformation: deformation, correctives: [:])
+    }
+
+    /// Corrections are authored against the final partition, after any
+    /// seam or topology edits. All partitions share a single actor budget.
+    public init?(anatomy: PortraitAnatomy, regions: [SceneRenderIdentifier: Region],
+                 atlas: FaceAtlas? = nil, hairline: HairlineGuide? = nil,
+                 trianglePolicy: SceneMesh.TrianglePolicy = .standard,
+                 deformation: StreetMeshSkin.Deformation = .linear,
+                 correctives: [SceneRenderIdentifier: PoseCorrectives], creases: FaceCreases? = nil) {
+        guard (1...24).contains(regions.count), atlas == nil || regions.values.contains(.face),
+              correctives.count <= regions.count else { return nil }
+        var remainingTargets = 32, remainingDeltas = 32_768
+        var channels = Set<UInt32>()
+        for (id, program) in correctives {
+            let wrinkles = program.creaseIDs
+            guard let region = regions[id], region == .face || region == .exposedSkin || region == .garment,
+                  region == .face || wrinkles.isEmpty,
+                  program.peakDisplacement <= Double(Float(0.025)),
+                  program.targetCount <= remainingTargets, program.deltaCount <= remainingDeltas
+            else { return nil }
+            remainingTargets -= program.targetCount
+            remainingDeltas -= program.deltaCount
+            channels.formUnion(wrinkles)
+        }
+        guard channels == Set(creases?.targetIDs ?? []) else { return nil }
+        self.correctives = correctives
+        self.creases = creases
         self.anatomy = anatomy
         self.regions = regions
         self.atlas = atlas
@@ -134,13 +180,25 @@ final class PortraitPlayer {
     let regions: [ID: PortraitRig.Region]
     let policy: SceneMesh.TrianglePolicy
     let bind: [ID: [SceneMesh.Vertex]]
-    let pigment, detail: (any MTLTexture)?
+    let pigment, detail, creases: (any MTLTexture)?
+    let correctives: [ID: PoseCorrectives]
+    let creaseIDs: [UInt32]
+    var creaseWeights = [ID: SIMD4<Float>]()
+    var skeletonPose: Skeleton.Pose?
+    private let reference: SkinBinding
+    private let deformation: StreetMeshSkin.Deformation
     private let transmits: Bool
     var pose = PortraitExpression.neutral
     var condition = CharacterSurfaceState()
     var adjusted = Set<ID>()
 
-    init(rig: PortraitRig, parts: [(ID, SkinBinding)], pigment: (any MTLTexture)?, detail: (any MTLTexture)?) {
+    init(rig: PortraitRig, parts: [(ID, SkinBinding)], correctives: [ID: PoseCorrectives],
+         pigment: (any MTLTexture)?, detail: (any MTLTexture)?, creases: (any MTLTexture)?) {
+        reference = parts[0].1
+        deformation = rig.deformation
+        self.correctives = correctives
+        self.creases = creases
+        creaseIDs = rig.creases?.targetIDs ?? []
         anatomy = rig.anatomy
         regions = rig.regions
         policy = rig.trianglePolicy
@@ -150,6 +208,12 @@ final class PortraitPlayer {
         var vertices = [ID: [SceneMesh.Vertex]]()
         for (id, part) in parts where rig.regions[id] != nil { vertices[id] = part.mesh.vertices }
         bind = vertices
+    }
+
+    func palette(for pose: Skeleton.Pose) throws -> [simd_float4x4] {
+        guard let palette = deformation.palette(skin: reference, pose: pose)
+        else { throw SceneSnapshotRendererError.invalidPose }
+        return palette
     }
 
     struct Uniforms {
@@ -164,6 +228,7 @@ final class PortraitPlayer {
         var margins = SIMD4<Float>.zero
         var negativeRotation = SIMD4<Float>.zero
         var positiveRotation = SIMD4<Float>.zero
+        var creases = SIMD4<Float>.zero
     }
 
     func uniforms(_ id: ID) -> Uniforms {
@@ -181,6 +246,7 @@ final class PortraitPlayer {
                      surface: [condition.rain, condition.sweat, condition.soil, condition.fabric],
                      margins: [low.x,low.y,high.x,high.y],
                      negativeRotation: anatomy.eyeRotation(positive: false, pose: pose).vector,
-                     positiveRotation: anatomy.eyeRotation(positive: true, pose: pose).vector)
+                     positiveRotation: anatomy.eyeRotation(positive: true, pose: pose).vector,
+                     creases: creaseWeights[id] ?? .zero)
     }
 }

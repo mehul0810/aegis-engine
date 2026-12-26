@@ -468,6 +468,8 @@ conversion or file-format change happens automatically.
    to 2048² and a linear detail map with increasing-UV normal XY and
    roughness in alpha. Optional thickness uses tenths of a millimetre per
    detail texel. Zero means opaque. Both mip chains count toward admission.
+   Add [pose corrections and crease masks](pose-correctives.md#using-a-fitted-portrait)
+   only after the final part and seam layout is fixed.
 5. Step the actor on consecutive fixed ticks at 24–120 Hz. Use the
    existing PCM-aligned facial sample, the selected attention target and
    the caller's measured focus distance. Apply additive head and torso
@@ -475,8 +477,11 @@ conversion or file-format change happens automatically.
    Advance `CharacterSurfaceState` with exposure to weather, shelter,
    exertion and soil. Pass that state on each update where it should persist.
 6. Call `applyPortrait` between completed frames, before encoding the
-   common multipart pose. Omitted contours revert to neutral. A refused
-   edit retains the previous state. For a [secondary guide](secondary-surface.md#driving-a-linear-skin),
+   common multipart pose. To drive corrective shapes, supply that pose
+   with the `skeletonPose:` argument. The expression-only call clears
+   previous corrections. Omitting a contour removes only that contour.
+   A refused edit retains the previous state. For a
+   [secondary guide](secondary-surface.md#driving-a-linear-skin),
    use linear deformation. For rigid joints with limited relative twist,
    `.rigidDualQuaternion` is an optional volume-preserving blend. It rejects
    scale. Test extreme poses separately because relative rotations crossing

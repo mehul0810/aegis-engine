@@ -20,7 +20,7 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
 struct PortraitFit {
     float4 left, right, mouth, aperture;
     float4 expression, eyes, response, surface;
-    float4 margins, negativeRotation, positiveRotation;
+    float4 margins, negativeRotation, positiveRotation, creases;
 };
 
 static float3 portrait_side(float3 p, constant PortraitFit &fit) {
@@ -101,7 +101,8 @@ struct PortraitSkin {
     float roughness, occlusion, oil, fold;
 };
 
-static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint, constant PortraitFit &fit) {
+static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint,
+                                     constant PortraitFit &fit, float depthMask) {
     float3 eye = portrait_side(point,fit);
     float side = eye.x == fit.left.x ? -1.f : 1.f;
     float scale = 64.f / (fit.right.x-fit.left.x);
@@ -195,7 +196,10 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
              + max(0.f,browLift)*.26f*lines*forehead
              + max(0.f,-browLift)*.22f*soften((abs(x.x)-4.f)/1.f)*soften((x.y-22.f)/9.f);
         fold *= front;
-        ao *= 1 - fold * (1-smoothstep(.6f,1.25f,footprint));
+        // The chart and the analytic fallback can cover the same furrow.
+        // Keep the stronger occlusion and relief, never two stacked folds.
+        ao *= 1 - max(fold, .30f*depthMask) * (1-smoothstep(.6f,1.25f,footprint));
+        fold = max(fold, 5.f*depthMask);
     }
     return {tone,clamp(rough,.32f,.84f),saturate(ao),saturate(oil),fold};
 }
@@ -211,7 +215,7 @@ static float4 portrait_finish(float3 light, Varying p, constant Camera &camera,
 static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant float4 *environment,
                           constant float4 *profile, constant PortraitFit &fit,
                           texture2d<float> map, texture2d<float> pigment, texture2d<float> detail,
-                          sampler s, float visibility, float oppositeVisibility) {
+                          texture2d<float> masks, sampler s, float visibility, float oppositeVisibility) {
     Varying p = surface.center();
     float4 g = surface.gradients();
     float3 dx = dfdx(p.world), dy = dfdy(p.world);
@@ -293,7 +297,13 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
         n = portrait_relief(n,dx,dy,g,(d.xyz*2-1)*coverage);
         if (fit.response.w > 1.5f) through = d.b * coverage;
     }
-    PortraitSkin region = portrait_regions(p.tangent.xyz,data,mm,fit);
+    float crease = 0;
+    if (any(fit.creases > 0.f)) {
+        // One filtered sample per active face fragment, including the
+        // fourth linear channel. No color conversion or alpha coverage.
+        crease = saturate(dot(sample_mapped(masks,s,p.uv,&g),fit.creases));
+    }
+    PortraitSkin region = portrait_regions(p.tangent.xyz,data,mm,fit,crease);
     float3 v = environment_normal(camera.eye.xyz-p.world);
     // A physical pore field and shallow creases in a stable rest frame.
     float3 rest = p.tangent.xyz*1000.f;
@@ -433,8 +443,9 @@ fragment float4 portrait_skin(
         constant float4 *environment [[buffer(2)]], constant float4 *profile [[buffer(9)]],
         constant PortraitFit &fit [[buffer(11)]],
         texture2d<float> pigment [[texture(4)]], texture2d<float> detail [[texture(5)]],
+        texture2d<float> masks [[texture(6)]],
         texture2d<float> map [[texture(0)]], sampler s [[sampler(0)]]) {
-    if (fit.aperture.w > 0) return fitted_skin(surface,camera,environment,profile,fit,map,pigment,detail,s,1.0f,1.0f);
+    if (fit.aperture.w > 0) return fitted_skin(surface,camera,environment,profile,fit,map,pigment,detail,masks,s,1.0f,1.0f);
     return skin_response(surface, camera, environment, profile, map, s, 1.0f);
 }
 
@@ -476,6 +487,7 @@ fragment float4 portrait_skin_receiver(
         depth2d<float> depth [[texture(3)]],
         constant PortraitFit &fit [[buffer(11)]],
         texture2d<float> pigment [[texture(4)]], texture2d<float> detail [[texture(5)]],
+        texture2d<float> masks [[texture(6)]],
         texture2d<float> map [[texture(0)]], sampler s [[sampler(0)]]) {
     float visibility = portrait_visibility(surface,projection,parameters,depth);
     if (fit.aperture.w > 0) {
@@ -493,7 +505,7 @@ fragment float4 portrait_skin_receiver(
                 opposite = portrait_visibility_at(entry,projection,parameters,depth);
             }
         }
-        return fitted_skin(surface,camera,environment,profile,fit,map,pigment,detail,s,visibility,opposite);
+        return fitted_skin(surface,camera,environment,profile,fit,map,pigment,detail,masks,s,visibility,opposite);
     }
     return skin_response(surface, camera, environment, profile, map, s, visibility);
 }

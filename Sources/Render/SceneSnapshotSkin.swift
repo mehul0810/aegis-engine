@@ -79,7 +79,8 @@ final class SceneSnapshotSkin {
 
     // Keep the posed points within the snapshot scale validator's mesh-local
     // ±1024 m assumption. Leave a metre for floating-point rounding.
-    private func fitsMeshBounds(_ palette: [simd_float4x4]) -> Bool {
+    func fitsMeshBounds(_ palette: [simd_float4x4], replacing newExtent: SIMD3<Float>? = nil) -> Bool {
+        let extent = newExtent ?? self.extent
         switch deformation {
         case .linear:
             // Convex combinations of transformed points stay in the same box.
@@ -112,7 +113,7 @@ final class SceneSnapshotSkin {
         let output: SkinDeformationPass.Output
         do {
             output = try pass.encode(pose: pose, slot: slot, command: command,
-                                     frame: frame.observation, accepts: fitsMeshBounds)
+                                     frame: frame.observation, accepts: { self.fitsMeshBounds($0) })
         } catch SkinDeformationPass.Rejection.invalidPose {
             throw SceneSnapshotRendererError.invalidPose
         }

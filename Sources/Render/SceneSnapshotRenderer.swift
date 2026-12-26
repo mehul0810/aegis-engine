@@ -339,13 +339,14 @@ public final class SceneSnapshotRenderer {
         }
 
         let shadowTextures = shadow == nil ? 0 : 1
-        let atlasTextures = fit?.atlas == nil ? 0 : 2
+        let atlasTextures = (fit?.atlas == nil ? 0 : 2) + (fit?.creases == nil ? 0 : 1)
         let textures = Self.textureObjectCount(meshInputs).map { $0 + shadowTextures + atlasTextures } ?? Int.max
         guard textures <= budget.maximumTextures else {
             throw SceneSnapshotRendererError.tooManyTextures(actual: textures, limit: budget.maximumTextures)
         }
         let plannedBytes = try Self.admittedLogicalResourceBytes(meshInputs, budget: budget)
-            + shadowTextures * SceneSnapshotSkinShadow.logicalTextureBytes + (fit?.atlas?.mipByteCount ?? 0)
+            + shadowTextures * SceneSnapshotSkinShadow.logicalTextureBytes
+            + (fit?.atlas?.mipByteCount ?? 0) + (fit?.creases?.mipByteCount ?? 0)
         guard plannedBytes <= budget.maximumResourceBytes else {
             throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
                                                                     limit: budget.maximumResourceBytes)
@@ -356,6 +357,25 @@ public final class SceneSnapshotRenderer {
                                                                     limit: budget.maximumResourceBytes)
         }
 
+        // Texture equality may touch every byte. Compare only after
+        // admission, before acquiring a lease or allocating GPU buffers.
+        var correctives = [SceneRenderIdentifier: PoseCorrectives]()
+        if let fit {
+            // A contour or corrective can temporarily enlarge a tiny
+            // triangle. Restoration must also work at its original scale.
+            for (id, binding) in parts {
+                guard let region = fit.regions[id], region.shape == nil else { continue }
+                let mesh = binding.mesh
+                guard SceneMesh(vertices: mesh.vertices, indices: mesh.indices, materials: mesh.materials,
+                                submeshes: mesh.submeshes, trianglePolicy: fit.trianglePolicy) != nil
+                else { throw SceneSnapshotRendererError.invalidPose }
+            }
+            for (id, program) in fit.correctives {
+                guard let part = parts.first(where: { $0.0 == id }),
+                      let bound = program.bound(to: part.1) else { throw SceneSnapshotRendererError.invalidPose }
+                correctives[id] = bound
+            }
+        }
         let lease: ResourceResidencyLease?
         if let sharedBudget, plannedBytes > 0 {
             lease = try sharedBudget.admit(
@@ -388,7 +408,7 @@ public final class SceneSnapshotRenderer {
         }
         skinParts = streams
         if let fit {
-            var pigment, detail: (any MTLTexture)?
+            var pigment, detail, creases: (any MTLTexture)?
             if let atlas = fit.atlas {
                 pigment = try Self.uploadTexture(device: device, width: atlas.edge, height: atlas.edge,
                     rgba: atlas.pigment, format: .rgba8Unorm_srgb, mipmapped: true,
@@ -397,7 +417,12 @@ public final class SceneSnapshotRenderer {
                 detail = try Self.uploadTexture(device: device, width: normal.width, height: normal.height,
                     rgba: atlas.packedDetail, format: .rgba8Unorm, mipmapped: true, label: "Portrait / relief")
             }
-            portraitPlayer = PortraitPlayer(rig: fit, parts: parts, pigment: pigment, detail: detail)
+            if let masks = fit.creases?.masks {
+                creases = try Self.uploadTexture(device: device, width: masks.width, height: masks.height,
+                    rgba: masks.rgba, format: .rgba8Unorm, mipmapped: true, label: "Portrait / crease depths")
+            }
+            portraitPlayer = PortraitPlayer(rig: fit, parts: parts, correctives: correctives,
+                                              pigment: pigment, detail: detail, creases: creases)
         } else {
             portraitPlayer = nil
         }
@@ -851,37 +876,84 @@ public final class SceneSnapshotRenderer {
     /// body only. Omission restores those parts to their neutral geometry.
     public func applyPortrait(_ pose: PortraitExpression, condition: CharacterSurfaceState = .init(),
                               contours: [SceneRenderIdentifier: SkinContour] = [:]) throws {
-        guard let player = portraitPlayer, contours.count <= player.regions.count,
+        try updatePortrait(pose, skeletonPose: nil, detailWeight: 0, condition: condition, contours: contours)
+    }
+
+    /// Drive sparse bind-space offsets and crease masks from one pose.
+    /// Encode that same pose until the next successful update. Zero detail
+    /// removes both effects. The expression-only overload also releases the
+    /// pose constraint and restores independent skeletal animation.
+    public func applyPortrait(_ pose: PortraitExpression, skeletonPose: Skeleton.Pose, detailWeight: Float = 1,
+                              condition: CharacterSurfaceState = .init(),
+                              contours: [SceneRenderIdentifier: SkinContour] = [:]) throws {
+        try updatePortrait(pose, skeletonPose: skeletonPose, detailWeight: detailWeight,
+                           condition: condition, contours: contours)
+    }
+
+    private func updatePortrait(_ pose: PortraitExpression, skeletonPose: Skeleton.Pose?, detailWeight: Float,
+                                condition: CharacterSurfaceState, contours: [SceneRenderIdentifier: SkinContour]) throws {
+        guard let player = portraitPlayer, (0...1).contains(detailWeight), contours.count <= player.regions.count,
               contours.keys.allSatisfy({ player.regions[$0]?.shape == nil && player.regions[$0] != nil })
         else { throw SceneSnapshotRendererError.invalidPose }
-        var pending = [(SceneSnapshotSkin, [SceneMesh.Vertex], SIMD3<Float>)]()
+        let palette = try skeletonPose.map { try player.palette(for: $0) }
+        var pending = [SceneRenderIdentifier: (stream: SceneSnapshotSkin, vertices: [SceneMesh.Vertex], extent: SIMD3<Float>)]()
+        var adjusted = Set(contours.keys)
+        var creases = [SceneRenderIdentifier: SIMD4<Float>]()
         for (id, region) in player.regions {
-            guard region.shape != nil || contours[id] != nil || player.adjusted.contains(id) else { continue }
-            guard let stream = skinParts[id], let source = player.bind[id] else {
+            let program = player.correctives[id]
+            var weights: [PoseCorrectives.Weight] = []
+            if let program, let skeletonPose, detailWeight > 0 {
+                guard let values = program.weights(for: skeletonPose, facial: pose.sample, detailWeight: detailWeight)
+                else { throw SceneSnapshotRendererError.invalidPose }
+                weights = values
+                if region.shape == nil, weights.contains(where: { $0.geometry > 0 }) { adjusted.insert(id) }
+                for value in weights where value.wrinkle > 0 {
+                    guard let lane = player.creaseIDs.firstIndex(of: value.id)
+                    else { throw SceneSnapshotRendererError.invalidPose }
+                    creases[id, default: .zero][lane] = value.wrinkle
+                }
+            }
+            guard region.shape != nil || adjusted.contains(id) || player.adjusted.contains(id) else { continue }
+            guard let stream = skinParts[id], var vertices = player.bind[id] else {
                 throw SceneSnapshotRendererError.invalidPose
             }
-            let vertices: [SceneMesh.Vertex]
             if let shape = region.shape {
-                vertices = try source.map { vertex in
+                vertices = try vertices.map { vertex in
                     guard let next = player.anatomy.deform(vertex, region: shape, pose: pose)
                     else { throw SceneSnapshotRendererError.invalidPose }
                     return next
                 }
-            } else if let contour = contours[id] {
-                vertices = try source.map { vertex in
+            }
+            if let program, !weights.isEmpty {
+                guard let corrected = program.applying(weights, to: vertices)
+                else { throw SceneSnapshotRendererError.invalidPose }
+                vertices = corrected
+            }
+            if let contour = contours[id] {
+                vertices = try vertices.map { vertex in
                     guard let next = contour.apply(vertex) else { throw SceneSnapshotRendererError.invalidPose }
                     return next
                 }
-            } else {
-                vertices = source
             }
             let extent = try stream.validateEdit(vertices, policy: player.policy, preserveWinding: region.shape == nil)
-            pending.append((stream, vertices, extent))
+            pending[id] = (stream, vertices, extent)
         }
-        for (stream, vertices, extent) in pending { stream.installEdit(vertices, extent: extent) }
+        if let palette {
+            // Even unchanged partitions must remain drawable. Include the
+            // candidate extents before committing a single changed stream.
+            for (id, stream) in skinParts {
+                guard stream.fitsMeshBounds(palette, replacing: pending[id]?.extent)
+                else { throw SceneSnapshotRendererError.invalidPose }
+            }
+        }
+        for edit in pending.values {
+            edit.stream.installEdit(edit.vertices, extent: edit.extent)
+        }
         player.pose = pose
         player.condition = condition
-        player.adjusted = Set(contours.keys)
+        player.skeletonPose = skeletonPose
+        player.creaseWeights = creases
+        player.adjusted = adjusted
     }
 
     /// Every part must be present exactly once at the same placement. Validate
@@ -893,6 +965,10 @@ public final class SceneSnapshotRenderer {
               snapshot.instances.count <= budget.maximumInstances,
               let view = snapshot.views.first(where: { $0.identifier == viewIdentifier })
         else { throw SceneSnapshotRendererError.invalidBudget }
+        if let expected = portraitPlayer?.skeletonPose {
+            guard expected.skeletonID == multipartPose.skeletonID, expected.locals == multipartPose.locals
+            else { throw SceneSnapshotRendererError.invalidPose }
+        }
         var selected = Set<SceneRenderIdentifier>()
         var first: SceneRenderInstance?
         for item in snapshot.instances where skinParts[item.meshIdentifier] != nil {
@@ -1347,6 +1423,7 @@ public final class SceneSnapshotRenderer {
                     encoder.setFragmentBytes(&values, length: MemoryLayout<PortraitPlayer.Uniforms>.stride, index: 11)
                     encoder.setFragmentTexture(portraitPlayer?.pigment ?? material.baseColor, index: 4)
                     encoder.setFragmentTexture(portraitPlayer?.detail ?? material.baseColor, index: 5)
+                    encoder.setFragmentTexture(portraitPlayer?.creases ?? material.baseColor, index: 6)
                 }
                 if material.eye {
                     let radii = finish?.radii ?? .zero

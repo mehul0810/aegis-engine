@@ -39,6 +39,13 @@ weighted joint basis to convert the accepted displacement of a
 [secondary guide](../development/secondary-surface.md) into a local
 contour. Reject stale poses, ill-conditioned solves and moved pins.
 
+The [corrective path](../development/pose-correctives.md) binds author
+targets to the final partition and consumes the same skeleton pose at
+update and draw. Stage the changed vertices and crease channels together
+so a failed garment edit cannot leave a face wearing the next expression.
+One optional linear texture packs up to four wrinkle masks. Charge its
+mip chain and retain the expression-only path for lower detail.
+
 ## Consequences
 
 Existing scene packs and the ACL viewer keep their original layouts.

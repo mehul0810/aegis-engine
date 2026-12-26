@@ -87,6 +87,26 @@ public struct PoseCorrectives: Sendable {
 
     public let skin: SkinBinding
     private let targets: [BoundTarget]
+    package let peakDisplacement: Double
+    package var targetCount: Int { targets.count }
+    package var deltaCount: Int { targets.reduce(0) { $0 + $1.target.deltas.count } }
+    package var creaseIDs: Set<UInt32> {
+        Set(targets.compactMap { $0.target.wrinkleStrength > 0 ? $0.target.id : nil })
+    }
+
+    // Use the actual resident binding. Even an equivalent set of copied
+    // material textures should not stay alive alongside the original.
+    package func bound(to part: SkinBinding) -> Self? {
+        guard part.skeleton.id == skin.skeleton.id, part.skeleton.joints == skin.skeleton.joints,
+              part.influences == skin.influences, part.mesh == skin.mesh else { return nil }
+        return Self(skin: part, targets: targets, peakDisplacement: peakDisplacement)
+    }
+
+    private init(skin: SkinBinding, targets: [BoundTarget], peakDisplacement: Double) {
+        self.skin = skin
+        self.targets = targets
+        self.peakDisplacement = peakDisplacement
+    }
 
     /// Admission is independent of runtime detail. In addition to per-target
     /// caps, bound the total sparse entries and worst-case additive deltas
@@ -151,8 +171,7 @@ public struct PoseCorrectives: Sendable {
             }
             bound.append(.init(target: target, drivers: drivers))
         }
-        self.skin = skin
-        self.targets = bound
+        self.init(skin: skin, targets: bound, peakDisplacement: totalPosition.max() ?? 0)
     }
 
     private static func distance(_ peak: SIMD4<Double>, _ current: SIMD4<Double>) -> Double {
@@ -209,11 +228,37 @@ public struct PoseCorrectives: Sendable {
     /// For GPU material integration use weights(for:) without mesh copying.
     public func sample(for pose: Skeleton.Pose, facial: FacialPerformance.Sample? = nil,
                        detailWeight: Float = 1) -> Sample? {
+        sample(for: pose, facial: facial, detailWeight: detailWeight, trianglePolicy: .standard)
+    }
+
+    /// The caller selects the same triangle policy used for the original
+    /// mesh. Small corrections must not invert a triangle, at either scale.
+    public func sample(for pose: Skeleton.Pose, facial: FacialPerformance.Sample? = nil,
+                       detailWeight: Float = 1, trianglePolicy: SceneMesh.TrianglePolicy) -> Sample? {
         guard let weights = weights(for: pose, facial: facial, detailWeight: detailWeight) else { return nil }
         guard weights.contains(where: { $0.geometry > 0 }) else {
             return Sample(weights: weights, binding: skin)
         }
         let mesh = skin.mesh
+        guard let vertices = applying(weights, to: mesh.vertices),
+              let corrected = SceneMesh(vertices: vertices, indices: mesh.indices,
+                                        materials: mesh.materials, submeshes: mesh.submeshes,
+                                        trianglePolicy: trianglePolicy),
+              let binding = SkinBinding(skeleton: skin.skeleton, mesh: corrected, influences: skin.influences)
+        else { return nil }
+        return Sample(weights: weights, binding: binding)
+    }
+
+    /// The portrait stream has already posed the lids and mouth. Preserve
+    /// orientation relative to that expression. Its transaction validates
+    /// the complete mesh after any additional cloth and body edits.
+    package func applying(_ weights: [Weight], to source: [SceneMesh.Vertex]) -> [SceneMesh.Vertex]? {
+        let mesh = skin.mesh
+        guard source.count == mesh.vertices.count, weights.count == targets.count,
+              zip(targets, weights).allSatisfy({ item, weight in
+                  item.target.id == weight.id && (0...item.target.geometryStrength).contains(weight.geometry)
+              }) else { return nil }
+        guard weights.contains(where: { $0.geometry > 0 }) else { return source }
         var positions = [SIMD3<Double>](repeating: .zero, count: mesh.vertices.count)
         var normals = positions
         var touched = [Bool](repeating: false, count: mesh.vertices.count)
@@ -225,7 +270,7 @@ public struct PoseCorrectives: Sendable {
                 touched[i] = true
             }
         }
-        var vertices = mesh.vertices
+        var vertices = source
         for i in vertices.indices where touched[i] {
             let vertex = vertices[i]
             let p = SIMD3<Float>(SIMD3<Double>(vertex.position) + positions[i])
@@ -246,10 +291,6 @@ public struct PoseCorrectives: Sendable {
             vertices[i] = SceneMesh.Vertex(position: p, normal: SIMD3<Float>(n),
                                            uv: vertex.uv, tangent: tangent)
         }
-        guard let corrected = SceneMesh(vertices: vertices, indices: mesh.indices,
-                                        materials: mesh.materials, submeshes: mesh.submeshes),
-              let binding = SkinBinding(skeleton: skin.skeleton, mesh: corrected, influences: skin.influences)
-        else { return nil }
-        return Sample(weights: weights, binding: binding)
+        return mesh.preservesWinding(vertices, relativeTo: source) ? vertices : nil
     }
 }
