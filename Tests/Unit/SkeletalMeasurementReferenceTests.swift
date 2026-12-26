@@ -98,6 +98,31 @@ final class SkeletalMeasurementReferenceTests: XCTestCase {
         }
     }
 
+    func testIndependentWholeBodyCenterEnforcesSeparateGate() throws {
+        let candidate = try body(tall: true)
+        let baseline = try reference(tall: true)
+        func make(center: SIMD3<Float>, tolerance: Double) -> Reference? {
+            .init(version: 1, referenceID: baseline.referenceID, kilograms: baseline.kilograms,
+                  massToleranceKilograms: 0, segments: baseline.segments, landmarks: baseline.landmarks,
+                  centerOfMass: .init(pointMetres: center, toleranceMetres: tolerance))
+        }
+        // Independently specified analytic target: x=(12-10)*0.125/72,
+        // y=(50*1.375 + 10*0.75 + 12*0.625)/72.
+        let expected = try XCTUnwrap(make(center: [0.25/72, 83.75/72, 0], tolerance: 1e-6))
+        let accepted = try XCTUnwrap(candidate.compareMeasurements(to: expected))
+        XCTAssertTrue(accepted.accepted)
+        XCTAssertEqual(accepted.centerOfMassAccepted, true)
+        let wrong = try XCTUnwrap(make(center: [0.1, 83.75/72, 0], tolerance: 0.01))
+        let rejected = try XCTUnwrap(candidate.compareMeasurements(to: wrong))
+        XCTAssertTrue(rejected.totalMassAccepted)
+        XCTAssertTrue(rejected.segmentErrors.allSatisfy(\.accepted))
+        XCTAssertFalse(rejected.accepted)
+        XCTAssertEqual(rejected.centerOfMassAccepted, false)
+        XCTAssertNil(candidate.compareMeasurements(to: baseline)?.centerOfMassAccepted)
+        XCTAssertNil(make(center: [.nan,0,0], tolerance: 0))
+        XCTAssertNil(make(center: .zero, tolerance: -.infinity))
+    }
+
     func testCompensatingMassErrorsAndWrongAxisFailSeparateGates() throws {
         let report = try XCTUnwrap(body(tall: true, shiftedMass: true, reversedAxis: true)
             .compareMeasurements(to: reference(tall: true)))
@@ -114,7 +139,7 @@ final class SkeletalMeasurementReferenceTests: XCTestCase {
         XCTAssertNil(try body(tall: false, swapAttachment: true).compareMeasurements(to: expected))
         XCTAssertNil(try body(tall: false, extraLandmark: true).compareMeasurements(to: expected))
         let candidate = try body(tall: false)
-        XCTAssertNil(try candidate.compareMeasurements(to: expected, pose: body(tall: true).skeleton.restPose))
+        XCTAssertNil(candidate.compareMeasurements(to: expected, pose: body(tall: true).skeleton.restPose))
         let unmatched = try XCTUnwrap(Reference(version: 1, referenceID: 1,
             kilograms: expected.kilograms, massToleranceKilograms: 0,
             segments: expected.segments,

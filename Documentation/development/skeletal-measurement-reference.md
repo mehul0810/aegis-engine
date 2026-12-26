@@ -24,6 +24,15 @@ The reference contains:
 - one record per landmark, keyed by stable landmark ID and owning joint
   ID: point, directed unit axis, distance and angular tolerances.
 
+Optionally supply an independently measured whole-body centre of mass and
+absolute distance tolerance. This additional pose/frame-specific check
+compares the actual sampled body centre to an externally declared target;
+it does not derive that target or borrow tolerances from the candidate or
+individual segment rows. The report distinguishes an absent centre gate
+(nil) from an accepted or failed one, and any failure rejects the complete
+comparison including the existing opt-in pack admission. This provides an
+additional static balance reference, not a dynamics or support-force test.
+
 All tolerances are absolute, finite and nonnegative; a directed angle
 tolerance is at most pi. Supply quantitative acceptance limits **before**
 checking the candidate. Initialisation rejects unsupported versions,
