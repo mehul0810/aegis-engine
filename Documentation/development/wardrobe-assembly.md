@@ -24,6 +24,13 @@ The admission contract:
   the body or face. Reject missing, duplicate or out-of-range associations
   and inconsistent shared-vertex correspondence. This conservative subset
   intentionally does not guess nearest surfaces.
+* Optionally supply `layerFits`: at most 14 additional outer-to-inner
+  garment fits. An outer garment can name one inner garment; the declared
+  ordering must be acyclic. Each additional fit has the same full triangle
+  correspondence and clearance/gap checks as a body fit and is charged to
+  the same budget. Body/face coverage remains mandatory. Slot identifiers
+  are not used as anatomical layer order. Non-corresponding surfaces,
+  partial garment overlap and general collision are not inferred.
 * Declare seam vertex pairs, including a body-to-face seam, and choose
   absolute clearance, maximum gap and seam limits in metres before
   sampling. Evaluate bind poses plus a strictly increasing list of

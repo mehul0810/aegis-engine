@@ -53,9 +53,9 @@ final class WardrobeAssemblyTests: XCTestCase {
 
     private func admit(_ parts: [WardrobeAssembly.Part], fits: [WardrobeAssembly.Fit]? = nil,
                        seams: [WardrobeAssembly.Seam]? = nil, samples: [Double] = [0, 0.5, 1],
-                       limits: WardrobeAssembly.Limits? = nil) throws -> WardrobeAssembly.Result {
+                       limits: WardrobeAssembly.Limits? = nil, layerFits: [WardrobeAssembly.Fit] = []) throws -> WardrobeAssembly.Result {
         try WardrobeAssembly.admit(combinationID: 42, parts: parts, fits: fits ?? [fit(id: 4), fit(id: 3)],
-                                   seams: seams ?? [faceSeam], sampleTimes: samples, limits: limits ?? self.limits)
+                                   seams: seams ?? [faceSeam], sampleTimes: samples, limits: limits ?? self.limits, layerFits: layerFits)
     }
 
     func testThreeStableCombinationsWithTwoGarments() throws {
@@ -69,6 +69,31 @@ final class WardrobeAssemblyTests: XCTestCase {
             XCTAssertEqual(original.parts.map(\.presetID), [1,2,3,4].map { UInt64(proportion * 10 + $0) })
             XCTAssertEqual(original.sampleCount, 4)
             XCTAssertEqual(original.chargedVertexSamples, 112)
+        }
+    }
+
+    func testLayerFitPreservesCoverageAndRejectsInvertedOrCyclicLayers() throws {
+        func layer(_ outer: UInt64, _ inner: UInt64) -> WardrobeAssembly.Fit {
+            .init(garmentID: outer, referenceID: inner, triangles: [.init(garment: 0, reference: 0)],
+                  minimumClearanceMetres: 0.0625, maximumGapMetres: 0.375)
+        }
+        let source = try parts(proportion: 1)
+        let accepted = try admit(source, layerFits: [layer(4, 3)])
+        XCTAssertEqual(accepted.chargedVertexSamples, 136)
+        // Both garments pass their individual body fit, yet the layer has
+        // reversed order relative to its independently declared inner panel.
+        XCTAssertThrowsError(try admit(parts(proportion: 1, garmentOffset: 0.3125),
+                                       layerFits: [layer(4, 3)])) {
+            XCTAssertEqual($0 as? WardrobeAssembly.Rejection, .fitOutsideLimits(partID: 4, sample: 0))
+        }
+        XCTAssertThrowsError(try admit(source, layerFits: [layer(4, 3), layer(3, 4)])) {
+            XCTAssertEqual($0 as? WardrobeAssembly.Rejection, .invalidFit(partID: 3))
+        }
+        XCTAssertThrowsError(try admit(source, layerFits: [layer(4, 4)]))
+        XCTAssertThrowsError(try admit(source, fits: [fit(id: 3)], layerFits: [layer(4, 3)]))
+        let tight = try XCTUnwrap(WardrobeAssembly.Limits(maximumTotalPackBytes: 256_000, maximumVertexSamples: 135))
+        XCTAssertThrowsError(try admit(source, limits: tight, layerFits: [layer(4, 3)])) {
+            XCTAssertEqual($0 as? WardrobeAssembly.Rejection, .budgetExceeded)
         }
     }
 
