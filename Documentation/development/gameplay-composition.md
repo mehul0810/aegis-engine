@@ -89,3 +89,24 @@ pinned consumers, durable checkpoint/replay, actual entity effect
 transactions, failure/recovery integration and measured rule/dispatch
 budgets remain open. No capability maturity promotion follows from
 this implementation.
+
+## Restart checkpoint
+
+The bounded checkpoint contains magic AEGGCP01, consumer-owned nonzero
+definition revision UInt64, committed revision UInt64, machine count UInt16
+and sorted machine/state UInt16 pairs; numbers are big endian. Maximum
+size is 154 bytes (32 machines). Bind the definition revision to exact
+reviewed authored definitions, and use the existing trusted save owner for
+payload authentication, corruption detection, durable publication and
+version migration. A matching number alone is not authentication.
+
+Restore into a fresh validated composition at revision zero before
+installing providers. Validate the complete ordered machine roster,
+known states, byte count and definition identity before publishing.
+Restoration advances revision relative to the checkpoint and emits no
+directives. Provider availability must be established again on the new
+owner, never restored from saved leases. Do not replay committed effects
+solely because a checkpoint loads. Games retain responsibility for
+consistent entity state, outbox, trigger occupancy and save transactions.
+Regression source covers corruption, invalid definition, absent providers,
+old-plan invalidation and fresh lease installation; not yet executed.

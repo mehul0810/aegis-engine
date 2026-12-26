@@ -70,6 +70,7 @@ public struct GameplayCompositionV1: Sendable {
         case inputRejected(index: Int, machine: UInt16, reason: GameplayRules.Failure)
         case unknownProvider(UInt16), alreadyInstalled(UInt16)
         case staleLease, staleRevision, wrongOwner, closed
+        case invalidCheckpoint, checkpointDefinitionMismatch
     }
 
     private let owner = UUID()
@@ -219,6 +220,59 @@ public struct GameplayCompositionV1: Sendable {
     public mutating func advance(_ inputs: [Input], expectedRevision: UInt64) throws -> [Directive] {
         let plan = try prepare(inputs, expectedRevision: expectedRevision)
         return try commit(plan)
+    }
+
+    /// Fixed-byte state checkpoint. The consumer must authenticate this
+    /// payload and bind its nonzero definition revision to the exact authored
+    /// recipe before using it. Providers and directives are never serialized.
+    public func checkpoint(definitionRevision: UInt64) throws -> Data {
+        guard !isClosed else { throw Failure.closed }
+        guard definitionRevision > 0, revision < UInt64.max - 1 else { throw Failure.invalidCheckpoint }
+        var result = Data("AEGGCP01".utf8)
+        for value in [definitionRevision, revision] {
+            withUnsafeBytes(of: value.bigEndian) { result.append(contentsOf: $0) }
+        }
+        withUnsafeBytes(of: UInt16(machines.count).bigEndian) { result.append(contentsOf: $0) }
+        for entry in states() {
+            withUnsafeBytes(of: entry.machine.bigEndian) { result.append(contentsOf: $0) }
+            withUnsafeBytes(of: entry.state.bigEndian) { result.append(contentsOf: $0) }
+        }
+        return result
+    }
+
+    /// Restore into a fresh, already validated definition before installing
+    /// any providers. A successful restore advances revision, so even plans
+    /// prepared before restoring revision zero cannot commit.
+    /// No effects, actions or provider leases are recreated or dispatched.
+    public mutating func restoreCheckpoint(_ data: Data, definitionRevision: UInt64) throws {
+        try requireRevision(0)
+        guard installed.isEmpty, definitionRevision > 0,
+              (30...154).contains(data.count) else { throw Failure.invalidCheckpoint }
+        let bytes = Array(data)
+        func number(_ offset: Int, _ width: Int) -> UInt64 {
+            bytes[offset..<offset + width].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        }
+        guard bytes.prefix(8).elementsEqual("AEGGCP01".utf8) else { throw Failure.invalidCheckpoint }
+        guard number(8, 8) == definitionRevision else { throw Failure.checkpointDefinitionMismatch }
+        let previousRevision = number(16, 8)
+        let count = Int(number(24, 2))
+        guard (1...32).contains(count), data.count == 26 + count * 4,
+              previousRevision < UInt64.max - 1 else { throw Failure.invalidCheckpoint }
+        guard count == machines.count else { throw Failure.checkpointDefinitionMismatch }
+        var candidate = machines
+        var lastID: UInt16 = 0
+        for index in 0..<count {
+            let offset = 26 + index * 4
+            let id = UInt16(number(offset, 2)), state = UInt16(number(offset + 2, 2))
+            guard id > lastID else { throw Failure.invalidCheckpoint }
+            guard var rules = candidate[id] else { throw Failure.checkpointDefinitionMismatch }
+            do { try rules.restoreCheckpointState(state) }
+            catch { throw Failure.checkpointDefinitionMismatch }
+            candidate[id] = rules
+            lastID = id
+        }
+        machines = candidate
+        revision = previousRevision + 1
     }
 
     /// Stop the owner permanently, releasing its rules and leases.
