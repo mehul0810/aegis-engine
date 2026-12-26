@@ -73,7 +73,12 @@ public final class HiZOcclusionPass {
 
     @discardableResult
     public func encode(depthSource: any MTLTexture, command: any MTLCommandBuffer) -> Bool {
-        guard depthSource.pixelFormat == .depth32Float,
+        guard command.status == .notEnqueued, command.retainedReferences,
+              command.device === copyPipeline.device, depthSource.device === command.device,
+              depthSource.textureType == .type2D, depthSource.sampleCount == 1,
+              depthSource.usage.contains(.shaderRead), depthSource.storageMode != .memoryless,
+              depthSource.hazardTrackingMode != .untracked,
+              depthSource.pixelFormat == .depth32Float,
               depthSource.width == width, depthSource.height == height,
               let encoder = command.makeComputeCommandEncoder() else { return false }
         encoder.label = "AEGIS Hi-Z Build"
@@ -90,6 +95,7 @@ public final class HiZOcclusionPass {
         encoder.setTexture(depthSource, index: 0)
         encoder.setTexture(mipViews[0], index: 1)
         dispatch(copyPipeline, w: width, h: height)
+        encoder.memoryBarrier(scope: .textures)
 
         // Reduce mip i-1 -> mip i
         if mipLevels > 1 {
@@ -100,6 +106,7 @@ public final class HiZOcclusionPass {
                 encoder.setTexture(mipViews[level - 1], index: 0)
                 encoder.setTexture(mipViews[level], index: 1)
                 dispatch(reducePipeline, w: dstW, h: dstH)
+                encoder.memoryBarrier(scope: .textures)
             }
         }
         encoder.endEncoding()

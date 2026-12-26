@@ -11,8 +11,8 @@ public final class GPUCullPass {
         public let reserved: UInt32
 
         public init(instanceCount: Int, batchCount: Int, activeLODMask: UInt32 = .max) {
-            self.instanceCount = UInt32(max(instanceCount, 0))
-            self.batchCount = UInt32(max(batchCount, 0))
+            self.instanceCount = UInt32(clamping: instanceCount)
+            self.batchCount = UInt32(clamping: batchCount)
             self.activeLODMask = activeLODMask
             self.reserved = 0
         }
@@ -27,7 +27,7 @@ public final class GPUCullPass {
         public init(viewProjection: simd_float4x4, viewportWidth: Int, viewportHeight: Int, maxMipLevel: Int) {
             self.viewProjection = viewProjection
             self.viewportSize = SIMD2(Float(max(viewportWidth, 1)), Float(max(viewportHeight, 1)))
-            self.maxMipLevel = UInt32(max(maxMipLevel, 0))
+            self.maxMipLevel = UInt32(clamping: maxMipLevel)
             self.reserved = 0
         }
     }
@@ -51,6 +51,47 @@ public final class GPUCullPass {
         finalizePipeline = try device.makeComputePipelineState(function: finalizeFn)
     }
 
+    /// The batch partition is CPU-authored immutable shared data. Require
+    /// nonoverlapping in-bounds ranges before encoding any reset or draw.
+    /// The caller must keep these buffers unchanged through GPU completion,
+    /// and must not create distinct buffers wrapping the same external bytes.
+    private func admits(command: any MTLCommandBuffer, plan: GPUCullPlan,
+                        frustum: GPUCullPlan.FrustumPlanes,
+                        bounds: any MTLBuffer, offsets: any MTLBuffer,
+                        capacities: any MTLBuffer, visible: any MTLBuffer,
+                        counts: any MTLBuffer, arguments: any MTLBuffer) -> Bool {
+        let buffers = [bounds, offsets, capacities, visible, counts, arguments]
+        let batchBytes = plan.batchCount * MemoryLayout<UInt32>.stride
+        guard command.status == .notEnqueued, command.retainedReferences,
+              resetPipeline.device === command.device,
+              Set(buffers.map { ObjectIdentifier($0) }).count == buffers.count,
+              buffers.allSatisfy({ $0.device === command.device && $0.heap == nil &&
+                  $0.hazardTrackingMode != .untracked }),
+              offsets.storageMode == .shared, capacities.storageMode == .shared,
+              bounds.length >= plan.instanceBoundsBytes, visible.length >= plan.visibleIndexBufferBytes,
+              offsets.length >= batchBytes, capacities.length >= batchBytes, counts.length >= batchBytes,
+              arguments.length >= plan.indirectArgumentsBytes,
+              [frustum.left, frustum.right, frustum.bottom, frustum.top, frustum.near, frustum.far]
+                  .allSatisfy({ p in (0..<4).allSatisfy { p[$0].isFinite } })
+        else { return false }
+        let starts = offsets.contents().bindMemory(to: UInt32.self, capacity: plan.batchCount)
+        let lengths = capacities.contents().bindMemory(to: UInt32.self, capacity: plan.batchCount)
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(plan.batchCount)
+        for index in 0..<plan.batchCount {
+            let start = Int(starts[index]), count = Int(lengths[index])
+            guard start <= plan.instanceCount, count <= plan.instanceCount - start else { return false }
+            if count > 0 { ranges.append(start..<(start + count)) }
+        }
+        ranges.sort { $0.lowerBound < $1.lowerBound }
+        var end = 0
+        for range in ranges {
+            guard range.lowerBound >= end else { return false }
+            end = range.upperBound
+        }
+        return true
+    }
+
     /// Encodes reset -> cull -> finalize in one compute encoder with strict buffer-size validation.
     /// `indirectArgsBuffer` is ready for direct `drawIndexedPrimitives(..., indirectBuffer:)` submission.
     @discardableResult
@@ -64,13 +105,9 @@ public final class GPUCullPass {
                        batchCountsBuffer: any MTLBuffer,
                        indirectArgsBuffer: any MTLBuffer,
                        activeLODMask: UInt32 = .max) -> Bool {
-        let batchUIntBytes = plan.batchCount * MemoryLayout<UInt32>.stride
-        guard boundsBuffer.length >= plan.instanceBoundsBytes,
-              visibleIndicesBuffer.length >= plan.visibleIndexBufferBytes,
-              batchBaseOffsetsBuffer.length >= batchUIntBytes,
-              batchCapacitiesBuffer.length >= batchUIntBytes,
-              batchCountsBuffer.length >= batchUIntBytes,
-              indirectArgsBuffer.length >= plan.indirectArgumentsBytes,
+        guard admits(command: command, plan: plan, frustum: frustum, bounds: boundsBuffer,
+                    offsets: batchBaseOffsetsBuffer, capacities: batchCapacitiesBuffer,
+                    visible: visibleIndicesBuffer, counts: batchCountsBuffer, arguments: indirectArgsBuffer),
               let encoder = command.makeComputeCommandEncoder() else { return false }
 
         var params = Parameters(instanceCount: plan.instanceCount, batchCount: plan.batchCount,
@@ -90,6 +127,7 @@ public final class GPUCullPass {
         encoder.setBuffer(batchCountsBuffer, offset: 0, index: 1)
         encoder.setBuffer(indirectArgsBuffer, offset: 0, index: 2)
         dispatch1D(resetPipeline, count: plan.batchCount)
+        encoder.memoryBarrier(scope: .buffers)
 
         // 2. Cull instances with per-batch capacity bounds
         encoder.setComputePipelineState(cullPipeline)
@@ -101,6 +139,7 @@ public final class GPUCullPass {
         encoder.setBuffer(visibleIndicesBuffer, offset: 0, index: 5)
         encoder.setBuffer(batchCountsBuffer, offset: 0, index: 6)
         dispatch1D(cullPipeline, count: plan.instanceCount)
+        encoder.memoryBarrier(scope: .buffers)
 
         // 3. Finalize clamped indirect instance counts
         encoder.setComputePipelineState(finalizePipeline)
@@ -128,15 +167,17 @@ public final class GPUCullPass {
                           batchCountsBuffer: any MTLBuffer,
                           indirectArgsBuffer: any MTLBuffer,
                           activeLODMask: UInt32 = .max) -> Bool {
-        let batchUIntBytes = plan.batchCount * MemoryLayout<UInt32>.stride
         guard let cullHiZPipeline,
-              hiZPyramid.pixelFormat == .r32Float,
-              boundsBuffer.length >= plan.instanceBoundsBytes,
-              visibleIndicesBuffer.length >= plan.visibleIndexBufferBytes,
-              batchBaseOffsetsBuffer.length >= batchUIntBytes,
-              batchCapacitiesBuffer.length >= batchUIntBytes,
-              batchCountsBuffer.length >= batchUIntBytes,
-              indirectArgsBuffer.length >= plan.indirectArgumentsBytes,
+              hiZPyramid.device === command.device, hiZPyramid.textureType == .type2D,
+              hiZPyramid.pixelFormat == .r32Float, hiZPyramid.sampleCount == 1,
+              hiZPyramid.usage.contains(.shaderRead), hiZPyramid.storageMode != .memoryless,
+              hiZPyramid.hazardTrackingMode != .untracked,
+              hiz.viewportSize == SIMD2(Float(hiZPyramid.width), Float(hiZPyramid.height)),
+              Int(hiz.maxMipLevel) < hiZPyramid.mipmapLevelCount,
+              (0..<4).allSatisfy({ column in (0..<4).allSatisfy { hiz.viewProjection[column][$0].isFinite } }),
+              admits(command: command, plan: plan, frustum: frustum, bounds: boundsBuffer,
+                    offsets: batchBaseOffsetsBuffer, capacities: batchCapacitiesBuffer,
+                    visible: visibleIndicesBuffer, counts: batchCountsBuffer, arguments: indirectArgsBuffer),
               let encoder = command.makeComputeCommandEncoder() else { return false }
 
         var params = Parameters(instanceCount: plan.instanceCount, batchCount: plan.batchCount,
@@ -156,6 +197,7 @@ public final class GPUCullPass {
         encoder.setBuffer(batchCountsBuffer, offset: 0, index: 1)
         encoder.setBuffer(indirectArgsBuffer, offset: 0, index: 2)
         dispatch1D(resetPipeline, count: plan.batchCount)
+        encoder.memoryBarrier(scope: .buffers)
 
         encoder.setComputePipelineState(cullHiZPipeline)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
@@ -168,6 +210,7 @@ public final class GPUCullPass {
         encoder.setBuffer(batchCountsBuffer, offset: 0, index: 7)
         encoder.setTexture(hiZPyramid, index: 0)
         dispatch1D(cullHiZPipeline, count: plan.instanceCount)
+        encoder.memoryBarrier(scope: .buffers)
 
         encoder.setComputePipelineState(finalizePipeline)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
