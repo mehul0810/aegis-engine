@@ -489,6 +489,34 @@ final class VehicleControllerTests: XCTestCase {
         XCTAssertEqual(try world.driver(of: chassis), driver)
     }
 
+    func testSeatLeaseRejectsPriorAdmissionOfSameDriver() throws {
+        let (world, chassis, initial) = try fixture()
+        var vehicle = initial
+        let driver = try world.createCapsuleCharacter(feet: [2.5, 0, 0], radius: 0.3, cylinderHalfHeight: 0.6)
+        let anchor = SIMD3<Float>(0, -0.8, 0)
+        let side = SIMD3<Float>(2.5, 0, 0)
+        XCTAssertNil(try world.vehicleSeatLease(of: chassis))
+        XCTAssertTrue(try world.enterVehicle(chassis, character: driver, seatFeet: anchor, maximumDistance: 3))
+        let first = try XCTUnwrap(world.vehicleSeatLease(of: chassis))
+        XCTAssertNil(try world.exitVehicle(chassis, character: driver, offsets: [[0.1, 0, 0]], maximumDistance: 3))
+        XCTAssertEqual(try world.vehicleSeatLease(of: chassis), first)
+        XCTAssertNotNil(try world.exitVehicle(chassis, character: driver, offsets: [side], maximumDistance: 3))
+        XCTAssertNil(try world.vehicleSeatLease(of: chassis))
+        XCTAssertTrue(try world.enterVehicle(chassis, character: driver, seatFeet: anchor, maximumDistance: 3))
+        let second = try XCTUnwrap(world.vehicleSeatLease(of: chassis))
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(first.driver, second.driver)
+        XCTAssertEqual(first.chassis, second.chassis)
+        let before = try world.bodyMotion(of: chassis)
+        XCTAssertThrowsError(try vehicle.applyOccupantInput(in: world, chassis: chassis,
+            expectedLease: first, seconds: 1 / 60, input: .init(throttle: 1), friction: 1, lateralResistance: 1))
+        XCTAssertEqual(try world.bodyMotion(of: chassis), before)
+        XCTAssertThrowsError(try vehicle.applyOccupantInput(in: world, chassis: chassis,
+            expectedLease: nil, seconds: 1 / 60, input: nil, friction: 1, lateralResistance: 1))
+        XCTAssertGreaterThan(try vehicle.applyOccupantInput(in: world, chassis: chassis,
+            expectedLease: second, seconds: 1 / 60, input: nil, friction: 1, lateralResistance: 1), 0)
+    }
+
     func testEmptySeatNeutralBrakeMatchesExistingPolicy() throws {
         let (worldA, chassisA, initialA) = try fixture()
         let (worldB, chassisB, initialB) = try fixture()

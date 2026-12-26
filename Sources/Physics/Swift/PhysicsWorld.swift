@@ -12,6 +12,14 @@ public struct PhysicsCharacter: Hashable, Sendable {
     fileprivate let generation: UInt64
 }
 
+/// Opaque ownership of one successful seat admission. A later admission
+/// of the same character to the same chassis has a distinct lease.
+public struct VehicleSeatLease: Equatable, Sendable {
+    public let chassis: PhysicsBody
+    public let driver: PhysicsCharacter
+    fileprivate let admission: UInt64
+}
+
 /// One capsule's input for a shared fixed tick. Velocity is relative to
 /// supporting ground. A jump is requested only for the submitted tick.
 public struct PhysicsCharacterInput: Equatable, Sendable {
@@ -102,7 +110,8 @@ public final class PhysicsWorld: @unchecked Sendable {
         var snap: Float
     }
     private var seated: [PhysicsBody: (driver: PhysicsCharacter, anchor: SIMD3<Float>,
-                                       record: CharacterRecord, seat: VehicleSeat)] = [:]
+                                       record: CharacterRecord, seat: VehicleSeat, admission: UInt64)] = [:]
+    private var nextSeatAdmission: UInt64 = 1
     public static let maximumCharacters = Int(AEGIS_PHYSICS_MAX_CHARACTERS)
     /// Process-wide slot cap. Each world takes one slot plus one for optional overflow.
     public static let maximumActiveWorlds = Int(aegis_physics_max_active_worlds())
@@ -1220,6 +1229,17 @@ extension PhysicsWorld {
         return seated[chassis]?.driver
     }
 
+    /// Capture the current admission for commands that may be queued. Body
+    /// and character handles include the world identity. Rejected entry or
+    /// exit attempts never invalidate the current lease.
+    public func vehicleSeatLease(of chassis: PhysicsBody) throws -> VehicleSeatLease? {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = try find(chassis)
+        guard let occupant = seated[chassis] else { return nil }
+        return VehicleSeatLease(chassis: chassis, driver: occupant.driver, admission: occupant.admission)
+    }
+
     /// Test the current standing capsule, parked chassis and entry path without
     /// changing ownership. This is advisory only. Entry always checks again.
     public func canEnterVehicle(_ chassis: PhysicsBody, character: PhysicsCharacter,
@@ -1252,11 +1272,13 @@ extension PhysicsWorld {
         lock.lock()
         defer { lock.unlock() }
         guard let record = try entryRecord(chassis, character, seatFeet, maximumDistance) else { return false }
+        guard nextSeatAdmission != .max else { throw PhysicsError.capacityReached }
         var seat = VehicleSeat()
         guard seat.enter(), aegis_physics_remove_character(native, record.native) != 0 else {
             throw PhysicsError.simulationFailed
         }
-        seated[chassis] = (character, seatFeet, record, seat)
+        seated[chassis] = (character, seatFeet, record, seat, nextSeatAdmission)
+        nextSeatAdmission += 1
         characterRecords.removeValue(forKey: character.generation)
         return true
     }
