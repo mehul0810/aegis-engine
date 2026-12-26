@@ -1,3 +1,5 @@
+import AegisCore
+
 /// Stable-ID menu state for the existing native overlay. A game owns actions,
 /// localized labels and input mapping; keyboard/controller and pointer paths
 /// resolve to the same enabled item identifier. No renderer/input ownership.
@@ -18,8 +20,10 @@ public struct SceneMenuModel: Sendable {
         public let id: UInt64
         public let heading: String
         public let items: [Item]
+        public let readingDirection: CaptionCatalog.ReadingDirection
 
-        public init?(id: UInt64, heading: String, items: [Item]) {
+        public init?(id: UInt64, heading: String, items: [Item],
+                     readingDirection: CaptionCatalog.ReadingDirection = .leftToRight) {
             guard id != 0, (1...12).contains(items.count) else { return nil }
             let ids = items.map(\.id)
             guard !ids.contains(0), Set(ids).count == ids.count,
@@ -30,6 +34,7 @@ public struct SceneMenuModel: Sendable {
             self.id = id
             self.heading = heading
             self.items = items
+            self.readingDirection = readingDirection
         }
 
         fileprivate static func disabledIndices(_ items: [Item]) -> Set<Int> {
@@ -62,9 +67,19 @@ public struct SceneMenuModel: Sendable {
     /// identity. Preserve focus by action ID, not by the old row index.
     @discardableResult
     public mutating func replaceCurrent(with page: Page) -> Bool {
-        guard let current = stack.last, current.page.id == page.id else { return false }
-        let preserved = page.items.first(where: { $0.enabled && $0.id == current.selection })?.id
-        stack[stack.count - 1] = Entry(page: page, selection: preserved ?? page.items.first(where: { $0.enabled })?.id)
+        guard stack.last?.page.id == page.id else { return false }
+        return replaceOpenPage(with: page)
+    }
+
+    /// Refresh an already open ancestor while a submenu is visible, for
+    /// example when a controller disconnects or the locale changes. The
+    /// current submenu stays focused; returning cannot reactivate a stale row.
+    @discardableResult
+    public mutating func replaceOpenPage(with page: Page) -> Bool {
+        guard let index = stack.firstIndex(where: { $0.page.id == page.id }) else { return false }
+        let selection = stack[index].selection
+        let preserved = page.items.first(where: { $0.enabled && $0.id == selection })?.id
+        stack[index] = Entry(page: page, selection: preserved ?? page.items.first(where: { $0.enabled })?.id)
         return true
     }
 
@@ -104,12 +119,14 @@ public struct SceneMenuModel: Sendable {
 
     /// Both dynamic and static rows render through the existing AppKit overlay.
     public func content(hint: String = "", caption: String = "", textScale: Double = 1,
-                        highContrast: Bool = false) -> SceneOverlayContent? {
+                        highContrast: Bool = false,
+                        captionDirection: CaptionCatalog.ReadingDirection? = nil) -> SceneOverlayContent? {
         guard let current = stack.last else { return nil }
         let rows = current.page.items
         return SceneOverlayContent(heading: current.page.heading, items: rows.map(\.label),
             selection: rows.firstIndex(where: { $0.id == current.selection }),
             hint: hint, caption: caption, textScale: textScale, highContrast: highContrast,
-            disabledItems: Page.disabledIndices(rows), itemIDs: rows.map(\.id), menuPageID: current.page.id)
+            disabledItems: Page.disabledIndices(rows), itemIDs: rows.map(\.id), menuPageID: current.page.id,
+            readingDirection: current.page.readingDirection, captionDirection: captionDirection)
     }
 }

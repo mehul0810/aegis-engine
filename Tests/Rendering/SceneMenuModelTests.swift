@@ -45,6 +45,28 @@ final class SceneMenuModelTests: XCTestCase {
         XCTAssertEqual(model.content()?.selection, 1)
     }
 
+    func testRefreshAncestorWhileSubmenuOpenAndPreserveLocaleDirection() throws {
+        var model = Model()
+        let settings = Model.Item(id: 10, label: "Settings")
+        let back = Model.Item(id: 20, label: "Return")
+        XCTAssertTrue(model.enter(try page(1, [settings, back]), selecting: 10))
+        XCTAssertTrue(model.enter(try page(2, [back])))
+        let updated = try XCTUnwrap(Model.Page(id: 1, heading: "إعدادات", items: [
+            .init(id: 10, label: "إعدادات", enabled: false), .init(id: 20, label: "عودة")
+        ], readingDirection: .rightToLeft))
+        XCTAssertTrue(model.replaceOpenPage(with: updated))
+        XCTAssertEqual(model.currentPageID, 2)
+        XCTAssertEqual(model.selectedID, 20)
+        model.back()
+        XCTAssertEqual(model.currentPageID, 1)
+        XCTAssertEqual(model.selectedID, 20)
+        XCTAssertNil(model.activation(pageID: 1, itemID: 10))
+        let content = try XCTUnwrap(model.content(caption: "Fallback", captionDirection: .leftToRight))
+        XCTAssertEqual(content.readingDirection, .rightToLeft)
+        XCTAssertEqual(content.captionDirection, .leftToRight)
+        XCTAssertFalse(model.replaceOpenPage(with: try page(9, [back])))
+    }
+
     func testInvalidIDsAndBoundsPreserveState() throws {
         let row = Model.Item(id: 1, label: "Item")
         XCTAssertNil(Model.Page(id: 0, heading: "Menu", items: [row]))
