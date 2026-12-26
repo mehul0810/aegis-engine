@@ -46,3 +46,16 @@ executed for this draft. #85 remains open for native water rendering,
 refraction/reflection fallback, actual floating-body route and streamed
 collision, foam/refraction visual validation, independent pinned
 consumer, resource/timing budgets and physical qualification.
+
+### Neighbor admission
+
+Before replacing a resident field, check each loaded same-resolution full
+edge using `field.sharesContinuousEdge(.east, with: neighbor)` (or the
+appropriate side). This rejects mismatched XZ lattice points, bed depth,
+currents and foam policy before committing a mixed-generation window.
+The immutable check compares at most 257 nodes per edge and does not
+allocate. Only same-resolution, full-edge neighbors are supported; use
+the same accepted surface and frame independently. Keep the existing
+resident field on mismatch. Regression source exercises both orientations,
+reverse checks, large coordinates and mismatched depth, current, placement,
+spacing and foam. Native rendering and physical qualification remain open.

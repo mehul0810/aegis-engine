@@ -86,6 +86,36 @@ final class ShorelineWaterFieldTests: XCTestCase {
         }
     }
 
+    func testRejectsDiscontinuousOrMisalignedNeighborBeforeAdmission() throws {
+        let center = try point(1e12, 20, -1e12)
+        let west = try field(origin: point(1e12 - 2, 0, -1e12),
+            leftDepth: 0.1, rightDepth: 0.5, leftFlow: 0, rightFlow: 1)
+        let east = try field(origin: center, leftDepth: 0.5, rightDepth: 3, leftFlow: 1, rightFlow: 3)
+        XCTAssertTrue(west.sharesContinuousEdge(.east, with: east))
+        XCTAssertTrue(east.sharesContinuousEdge(.west, with: west))
+        XCTAssertFalse(east.sharesContinuousEdge(.east, with: west))
+        XCTAssertFalse(east.sharesContinuousEdge(.west, with: east))
+        let badDepth = try field(origin: center, leftDepth: 0.6, rightDepth: 3, leftFlow: 1, rightFlow: 3)
+        let badFlow = try field(origin: center, leftDepth: 0.5, rightDepth: 3, leftFlow: 2, rightFlow: 3)
+        let shifted = try field(origin: point(1e12, 20, -1e12 + 1),
+            leftDepth: 0.5, rightDepth: 3, leftFlow: 1, rightFlow: 3)
+        XCTAssertFalse(west.sharesContinuousEdge(.east, with: badDepth))
+        XCTAssertFalse(west.sharesContinuousEdge(.east, with: badFlow))
+        XCTAssertFalse(west.sharesContinuousEdge(.east, with: shifted))
+
+        let flat = try XCTUnwrap(ShorelineWaterField.Node(meanDepth: 1, currentXZ: .zero))
+        func tile(_ origin: WorldPosition, _ foam: Double, _ spacing: Double = 2) throws -> ShorelineWaterField {
+            try XCTUnwrap(ShorelineWaterField(origin: origin, width: 2, height: 2,
+                spacingMeters: spacing, nodes: Array(repeating: flat, count: 4), foamBandMeters: foam))
+        }
+        let north = try tile(point(0, 0, -2), 1)
+        let south = try tile(point(0), 1)
+        XCTAssertTrue(north.sharesContinuousEdge(.south, with: south))
+        XCTAssertTrue(south.sharesContinuousEdge(.north, with: north))
+        XCTAssertFalse(north.sharesContinuousEdge(.south, with: try tile(point(0), 2)))
+        XCTAssertFalse(north.sharesContinuousEdge(.south, with: try tile(point(0), 1, 1)))
+    }
+
     func testInvalidFieldShapesAndCurrentRejectedAndBilinearCornersBounded() throws {
         XCTAssertNil(ShorelineWaterField.Node(meanDepth: .nan, currentXZ: .zero))
         XCTAssertNil(ShorelineWaterField.Node(meanDepth: 1, currentXZ: [50, 50]))
