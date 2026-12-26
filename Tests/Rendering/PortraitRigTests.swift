@@ -18,11 +18,11 @@ final class PortraitRigTests: XCTestCase {
 
     private func part(eye: Bool = false, tiny: Bool = false, normal: SIMD3<Float> = [0,0,1],
                       tint: SIMD3<Float> = .one, atZ: Float = 0.018, atX: Float = 0,
-                      alpha: UInt8 = 171) throws -> SkinBinding {
+                      alpha: UInt8 = 171, paletteUV: SIMD2<Float>? = nil) throws -> SkinBinding {
         let c: SIMD3<Float> = eye ? anatomy.positiveEye + [0,0,0.012] : [atX,0.036,atZ]
         let r: Float = tiny ? 0.0004 : (eye ? 0.005 : 0.022)
         let vertices = [SIMD2<Float>(0,0),[1,0],[1,1],[0,1]].map { uv in
-            SceneMesh.Vertex(position: c + SIMD3(2*uv-1,0)*r, normal: normal, uv: uv)
+            SceneMesh.Vertex(position: c + SIMD3(2*uv-1,0)*r, normal: normal, uv: paletteUV ?? uv)
         }
         let image = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1, rgba: [143,90,58,alpha]))
         let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: tint,
@@ -231,6 +231,33 @@ final class PortraitRigTests: XCTestCase {
             for index in center..<(center+3) {
                 XCTAssertLessThanOrEqual(abs(Int(near[index]) - Int(ground[index])), 3)
                 XCTAssertLessThanOrEqual(abs(Int(far[index]) - Int(near[index])), 3)
+            }
+        }
+    }
+
+    func testRolledEnamelKeepsAConsistentShadowUnderTheBitingEdge() throws {
+        func atmosphere(_ level: Float) throws -> SceneAtmosphere {
+            try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0, wetness: 0,
+                reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+                skylight: .init(zenith: SIMD3<Float>(repeating: level), ground: .init(repeating: 0.24*level))))
+        }
+        let sky = try atmosphere(1), black = try atmosphere(0)
+        let take = try XCTUnwrap(FacialPerformance(expressions: [], visemes: [.init(tick: 0, jaw: 0.72)],
+                                                    maximumKeys: 1))
+        let pose = try XCTUnwrap(PortraitExpression(sample: XCTUnwrap(take.sample(at: 0))))
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .upperTeeth]))
+        let center = 4*(64*32+32)
+        for z: Float in [-0.012,0.012] {
+            let binding = try part(normal: [0,-sqrt(1-z*z),z], paletteUV: [0.5,0.56])
+            let renderer = try make(binding,fit)
+            try renderer.applyPortrait(pose)
+            let noLight = try draw(renderer, atmosphere: black, intensity: 0)
+            let ambient = try draw(renderer, atmosphere: sky, intensity: 0)
+            let key = try draw(renderer, atmosphere: sky, intensity: 3, keyDirection: [0,0.89,0.4])
+            for i in center..<(center+3) {
+                XCTAssertEqual(noLight[i],0)
+                XCTAssertGreaterThan(ambient[i],15)
+                XCTAssertLessThanOrEqual(abs(Int(key[i])-Int(ambient[i])),3)
             }
         }
     }

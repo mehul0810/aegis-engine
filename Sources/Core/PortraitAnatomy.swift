@@ -11,15 +11,17 @@ public struct PortraitAnatomy: Equatable, Sendable {
     private var lidProfiles: [[SIMD3<Float>]] = []
     private(set) var medialFoldHeight: Float = 0
 
+    static func containsBindPosition(_ p: SIMD3<Float>) -> Bool {
+        p.indices.allSatisfy { (-10...10).contains(p[$0]) }
+    }
+
     public init?(negativeEye: SIMD3<Float>, positiveEye: SIMD3<Float>,
                  globeRadius: Float, irisRadius: Float,
                  lidHalfWidth: Float, upperOpening: Float, lowerOpening: Float,
                  mouth: SIMD3<Float>, mouthHalfWidth: Float) {
         let offset = positiveEye - negativeEye
         let lowerFace = mouth - (negativeEye + positiveEye) * 0.5
-        guard [negativeEye, positiveEye, mouth].allSatisfy({ p in
-                  p.indices.allSatisfy { (-10...10).contains(p[$0]) }
-              }),
+        guard [negativeEye, positiveEye, mouth].allSatisfy(Self.containsBindPosition),
               (0.042...0.090).contains(offset.x), abs(offset.y) <= 0.008, abs(offset.z) <= 0.012,
               (0.010...0.016).contains(globeRadius), (0.3...0.55).contains(irisRadius / globeRadius),
               (0.70...1.12).contains(lidHalfWidth / globeRadius),

@@ -407,52 +407,267 @@ extension PortraitAnatomyTests {
             for i in Int(floor(lo.x))...Int(floor(hi.x)) {
                 guard let list = slices[i] else { continue }
                 for (b,minimum,maximum) in list {
-                    if !any(lo .> maximum) && !any(hi .< minimum) && (a.cuts(b) || b.cuts(a)) {
-                        return true
-                    }
+                    guard lo.z <= maximum.z, hi.z >= minimum.z, lo.y <= maximum.y, hi.y >= minimum.y,
+                          lo.x <= maximum.x, hi.x >= minimum.x else { continue }
+                    if a.cuts(b) || b.cuts(a) { return true }
                 }
             }
         }
         return false
     }
 
+    private func mouthRig(halfWidth: Float) throws -> PortraitAnatomy {
+        try XCTUnwrap(PortraitAnatomy(negativeEye: rig.negativeEye, positiveEye: rig.positiveEye,
+            globeRadius: rig.globeRadius, irisRadius: rig.irisRadius, lidHalfWidth: rig.lidHalfWidth,
+            upperOpening: rig.upperOpening, lowerOpening: rig.lowerOpening,
+            mouth: rig.mouth, mouthHalfWidth: halfWidth))
+    }
+
+    func testCrownShouldersApproachWithoutSharingTheBitingEdge() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .one))
+        for width: Float in [0.012, 0.022, 0.038] {
+            let anatomy = try mouthRig(halfWidth: width)
+            for part in [PortraitAnatomy.Region.upperTeeth, .lowerTeeth] {
+                let mesh = try XCTUnwrap(anatomy.mouthSurface(part, material: material))
+                XCTAssertLessThan(mesh.vertices.count, 1024)
+                // Measure the actual projected edges on either side of each
+                // contact. Two separated tips must narrow to a shoulder,
+                // then diverge again as they approach the gum.
+                let enamel = mesh.vertices.filter { (0.5..<0.75).contains($0.uv.y) }
+                let count = enamel.count / 8
+                XCTAssertGreaterThan(count, 0)
+                XCTAssertEqual(count*8, enamel.count)
+                let fronts = [3,2,1,0,4,5,6,7].map { i in
+                    enamel[(i*count)..<((i+1)*count)]
+                }
+                for (left, right) in zip(fronts,fronts.dropFirst()) {
+                    let a = left.filter { $0.uv.x == 1 }
+                    let b = right.filter { $0.uv.x == 0 }
+                    let gaps = zip(a,b).map { ($1.position.x-$0.position.x) / width }
+                    XCTAssertGreaterThanOrEqual(gaps.count, 6)
+                    let minimum = try XCTUnwrap(gaps.min())
+                    XCTAssertGreaterThan(minimum, 0)
+                    XCTAssertLessThan(minimum, 0.001)
+                    XCTAssertGreaterThan(try XCTUnwrap(gaps.first), minimum+0.004)
+                    XCTAssertGreaterThan(try XCTUnwrap(gaps.last), minimum+0.004)
+                }
+            }
+        }
+    }
+
+    func testRaisedCavityCornersStayBehindASlopedCheekWithoutSetback() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .one))
+        for width: Float in [0.012,0.022,0.038] {
+            let fit = try mouthRig(halfWidth: width)
+            let mesh = try XCTUnwrap(fit.mouthSurface(.upperTeeth, material: material))
+            // Synthetic cheek planes return 1 mm for every 2 mm of lateral
+            // travel. Include the fixed allowance for smile and hinge motion.
+            let wall = mesh.vertices.filter { $0.uv.y < 0.25 }
+            let clearance = wall.map { vertex -> Float in
+                let p = vertex.position - fit.mouth
+                let depth = 0.005 * (width/0.022) + 0.5 * max(0,abs(p.x)-0.0078)
+                return -depth - p.z
+            }
+            XCTAssertGreaterThan(try XCTUnwrap(clearance.min()),0.00025)
+        }
+    }
+
+    func testCavityExtendsBehindBothCornersOfARecessedSmile() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .one))
+        for width: Float in [0.012,0.022,0.038] {
+            let fit = try mouthRig(halfWidth: width)
+            let measured = (min(0.003,0.22*width), min(0.002,0.16*width))
+            for (front,side) in [(0,0), measured, (0.22*width,0.16*width)] {
+                let mesh = try XCTUnwrap(fit.mouthSurface(.upperTeeth, material: material,
+                    insetMetres: front, additionalSideInsetMetres: side))
+                try checkBacking(of: fit, mesh: mesh)
+            }
+        }
+    }
+
+    private func checkBacking(of fit: PortraitAnatomy, mesh: SceneMesh) throws {
+        let width = fit.mouthHalfWidth
+        let scale = width/0.022
+        for sign: Float in [-1,1] {
+            let corner = SceneMesh.Vertex(position: fit.mouth + [sign*0.95*width,-0.0014,-0.008*scale],
+                                          normal: [0,-1,0])
+            for bias: Float in [0,sign] {
+                let pose = try XCTUnwrap(PortraitExpression(sample: expression(jaw: 0.48, smile: 1),
+                                                            asymmetry: bias))
+                let posed = try XCTUnwrap(fit.deform(corner,region: .face,pose: pose)).position
+                for lateral: Float in [0,-0.10*sign] {
+                    let camera = fit.mouth + SIMD3<Float>(lateral,0,0.35)
+                    let end = camera + 1.6*(posed-camera)
+                    let hitsWall = stride(from: 0, to: mesh.indices.count, by: 3).contains { i in
+                        let a = mesh.vertices[Int(mesh.indices[i])]
+                        guard a.uv.y < 0.25 else { return false }
+                        let wall = Triangle(a: a.position, b: mesh.vertices[Int(mesh.indices[i+1])].position,
+                                            c: mesh.vertices[Int(mesh.indices[i+2])].position)
+                        return wall.pierces(camera,end)
+                    }
+                    XCTAssertTrue(hitsWall, "\(width), \(sign), \(bias), \(lateral)")
+                }
+            }
+        }
+    }
+
+    func testSmilingUpperRimRelaxesInOrderThroughAPartialPress() throws {
+        let fit = try mouthRig(halfWidth: 0.025)
+        let pose = try XCTUnwrap(PortraitExpression(sample: expression(jaw: 1, smile: 1), lipPress: 0.6))
+        for x: Float in [0.2,0.36,0.45] {
+            var previous = -Float.infinity
+            for row in 0...30 {
+                let y = 0.0001*Float(row) - 0.0015*x*x
+                let point = fit.mouth + SIMD3<Float>(x*fit.mouthHalfWidth, y, 0.001)
+                let v = SceneMesh.Vertex(position: point,normal: [0,-1,0])
+                let current = try XCTUnwrap(fit.deform(v,region: .face,pose: pose)).position.y
+                XCTAssertGreaterThanOrEqual(current,previous, "\(x), \(row)")
+                previous = current
+            }
+        }
+    }
+
+    func testTensionKeepsTheUpperRimJoinedAcrossSmallNormalDifferences() throws {
+        let pose = try XCTUnwrap(PortraitExpression(sample: expression(jaw: 1)))
+        for height: Float in [0.0008, 0.0013, 0.002] {
+            let positions = try [Float(0.59),0.62].map { q in
+                let v = SceneMesh.Vertex(position: rig.mouth + [0,height,0.001],normal: [0,-q,sqrt(1-q*q)])
+                return try XCTUnwrap(rig.deform(v,region: .face,pose: pose)).position
+            }
+            XCTAssertEqual(positions[0],positions[1])
+        }
+    }
+
+    func testClosureDoesNotFlattenTheLiningBehindTheMouthCorner() throws {
+        let x: Float = 0.90
+        let seam = rig.mouth + SIMD3<Float>(x*rig.mouthHalfWidth, -0.0015*x*x, 0)
+        for side: Float in [-1,1] {
+            let p = seam + SIMD3<Float>(0, side*0.00078, -0.014)
+            let inner = SceneMesh.Vertex(position: p, normal: [0,-side,0])
+            let rim = SceneMesh.Vertex(position: p + [0,0,0.011], normal: inner.normal)
+            let pose = try XCTUnwrap(PortraitExpression(sample: expression(jaw: 0.6), lipPress: 1))
+            XCTAssertEqual(try XCTUnwrap(rig.deform(inner,region: .face,pose: pose)).position, p)
+            XCTAssertEqual(try XCTUnwrap(rig.deform(rim,region: .face,pose: pose)).position.y,
+                           seam.y, accuracy: 1e-6)
+        }
+    }
+
+    func testInnerLipTensionPreservesClosedContactAndOuterLip() throws {
+        func rim(_ height: Float, _ jaw: Float, z: Float = 0.001, press: Float = 0) throws -> Float {
+            let pose = try XCTUnwrap(PortraitExpression(sample: expression(jaw: jaw), lipPress: press))
+            let vertex = SceneMesh.Vertex(position: rig.mouth + [0,height,z], normal: [0,-1,0])
+            return try XCTUnwrap(rig.deform(vertex,region:.face,pose:pose)).position.y - rig.mouth.y
+        }
+        let low: Float = 0.00064, high: Float = 0.00115
+        for y in [low, high] {
+            XCTAssertEqual(try rim(y, 0), 0, accuracy: 1e-6)
+            XCTAssertEqual(try rim(y, 1, z: 0.006), y, accuracy: 1e-6)
+        }
+        // Interrupting an open vowel with pressure must not pull one
+        // row of the wet edge through the next.
+        for press: Float in [0.1, 0.3, 0.6, 0.82] {
+            XCTAssertLessThanOrEqual(try rim(0.0001,1,press: press), try rim(low,1,press: press))
+        }
+        for opening: Float in [0.45, 0.72, 1] {
+            let residual = try rim(high,opening) - rim(low,opening)
+            XCTAssertGreaterThan(residual, 0)
+            XCTAssertLessThan(residual, 0.00021)
+        }
+    }
+
+    func testRecessCannotPlaceTheRearWallOutsideTheBindVolume() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .one))
+        let shift = SIMD3<Float>(0,0,-9.953)
+        let anatomy = try XCTUnwrap(PortraitAnatomy(negativeEye: rig.negativeEye + shift,
+            positiveEye: rig.positiveEye + shift, globeRadius: rig.globeRadius, irisRadius: rig.irisRadius,
+            lidHalfWidth: rig.lidHalfWidth, upperOpening: rig.upperOpening, lowerOpening: rig.lowerOpening,
+            mouth: rig.mouth + shift, mouthHalfWidth: rig.mouthHalfWidth))
+        let invalid = anatomy.mouthSurface(.upperTeeth, material: material,
+                                           insetMetres: 0.003, additionalSideInsetMetres: 0)
+        XCTAssertTrue(invalid == nil)
+        let original = try XCTUnwrap(anatomy.mouthSurface(.upperTeeth, material: material))
+        XCTAssertTrue(original.vertices.allSatisfy {
+            anatomy.deform($0, region: .upperTeeth, pose: .neutral) != nil
+        })
+    }
+
+    func testOralFitKeepsTheSeamFixedAndRejectsUnsupportedRecess() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .one))
+        for region in [PortraitAnatomy.Region.upperTeeth, .lowerTeeth, .tongue] {
+            func make(_ front: Float, _ side: Float) -> SceneMesh? {
+                rig.mouthSurface(region, material: material, insetMetres: front, additionalSideInsetMetres: side)
+            }
+            XCTAssertNil(make(-0.001,0))
+            XCTAssertNil(make(0,-0.001))
+            XCTAssertNil(make(.nan,0))
+            XCTAssertNil(make(0,.infinity))
+            XCTAssertNil(make(0.005,0))
+            XCTAssertNil(make(0,0.004))
+            let standard = try XCTUnwrap(rig.mouthSurface(region, material: material))
+            XCTAssertEqual(try XCTUnwrap(make(0,0)).vertices, standard.vertices)
+            let fitted = try XCTUnwrap(make(0.003,0.002))
+            XCTAssertEqual(fitted.indices, standard.indices)
+            XCTAssertEqual(fitted.vertices.count, standard.vertices.count)
+            for (a,b) in zip(fitted.vertices,standard.vertices) {
+                let x = (a.position.x-rig.mouth.x)/rig.mouthHalfWidth
+                XCTAssertEqual(a.position.x,b.position.x)
+                XCTAssertEqual(a.position.y,b.position.y)
+                XCTAssertEqual(b.position.z-a.position.z,0.003+0.002*x*x,accuracy: 1e-6)
+                XCTAssertEqual(a.uv,b.uv)
+                XCTAssertEqual(simd_length(a.normal),1,accuracy: 1e-5)
+            }
+        }
+    }
+
     func testDentalArchesClearTheMidlineAndTongueThroughSpeech() throws {
         let mat = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
         for width: Float in [0.012, 0.022, 0.038] {
-            let fit = try XCTUnwrap(PortraitAnatomy(negativeEye: rig.negativeEye, positiveEye: rig.positiveEye,
-                globeRadius: rig.globeRadius, irisRadius: rig.irisRadius, lidHalfWidth: rig.lidHalfWidth,
-                upperOpening: rig.upperOpening, lowerOpening: rig.lowerOpening,
-                mouth: rig.mouth, mouthHalfWidth: width))
-            let upper = try XCTUnwrap(fit.mouthSurface(.upperTeeth,material: mat))
-            let lower = try XCTUnwrap(fit.mouthSurface(.lowerTeeth,material: mat))
-            let tongue = try XCTUnwrap(fit.mouthSurface(.tongue,material: mat))
-            // Each half of the dental arch owns four crowns. The inner
-            // incisors must remain on their own side, including at the gums.
-            for mesh in [upper,lower] {
-                let crowns = mesh.vertices.filter { (0.5..<0.75).contains($0.uv.y) }
-                XCTAssertFalse(crowns.isEmpty)
-                let half = crowns.count/2
-                XCTAssertLessThan(try XCTUnwrap(crowns.prefix(half).map { $0.position.x }.max()),fit.mouth.x)
-                XCTAssertGreaterThan(try XCTUnwrap(crowns.suffix(half).map { $0.position.x }.min()),fit.mouth.x)
+            let fit = try mouthRig(halfWidth: width)
+            for (inset,side): (Float,Float) in [(0,0), (0.22*width,0.16*width)] {
+                try checkDentalClearance(fit, material: mat, inset: inset, side: side)
             }
-            for (opening,reach): (Float,Float) in [(0,0),(0.25,1),(0.5,0.5),(0.88,0.38),(1,0),(1,1)] {
-                let pose = try XCTUnwrap(PortraitExpression(sample: expression(jaw: opening),tongue: reach))
-                func triangles(_ part: SceneMesh, _ region: PortraitAnatomy.Region) throws -> [Triangle] {
-                    let points = try part.vertices.map { vertex in
-                        try XCTUnwrap(fit.deform(vertex,region: region,pose: pose)).position*1000
-                    }
-                    var faces = [Triangle]()
-                    for i in stride(from: 0,to: part.indices.count,by: 3) {
-                        let k = Int(part.indices[i])
-                        faces.append(Triangle(a: points[k],b: points[Int(part.indices[i+1])],
-                                              c: points[Int(part.indices[i+2])]))
-                    }
-                    return faces
-                }
-                let surface = try triangles(tongue,.tongue)
-                XCTAssertFalse(try intersect(surface,triangles(upper,.upperTeeth)), "upper at \(width), \(opening)")
-                XCTAssertFalse(try intersect(surface,triangles(lower,.lowerTeeth)), "lower at \(width), \(opening)")
+        }
+    }
+
+    private func checkDentalClearance(_ fit: PortraitAnatomy, material: SceneMesh.Material,
+                                      inset: Float, side: Float) throws {
+        func mesh(_ region: PortraitAnatomy.Region) throws -> SceneMesh {
+            try XCTUnwrap(fit.mouthSurface(region, material: material, insetMetres: inset,
+                                          additionalSideInsetMetres: side))
+        }
+        let upper = try mesh(.upperTeeth), lower = try mesh(.lowerTeeth), tongue = try mesh(.tongue)
+        let width = fit.mouthHalfWidth
+        // Each half of the dental arch owns four crowns. The inner
+        // incisors must remain on their own side, including at the gums.
+        for mesh in [upper,lower] {
+            let crowns = mesh.vertices.filter { (0.5..<0.75).contains($0.uv.y) }
+            XCTAssertFalse(crowns.isEmpty)
+            let half = crowns.count/2
+            XCTAssertLessThan(try XCTUnwrap(crowns.prefix(half).map { $0.position.x }.max()),fit.mouth.x)
+            XCTAssertGreaterThan(try XCTUnwrap(crowns.suffix(half).map { $0.position.x }.min()),fit.mouth.x)
+        }
+        func triangles(_ part: SceneMesh, _ region: PortraitAnatomy.Region, _ pose: PortraitExpression) throws
+            -> (surface: [Triangle], crowns: [Triangle]) {
+            let points = try part.vertices.map { vertex in
+                try XCTUnwrap(fit.deform(vertex, region: region, pose: pose)).position*1000
             }
+            var surface = [Triangle](), crowns = [Triangle]()
+            for i in stride(from: 0, to: part.indices.count, by: 3) {
+                let k = Int(part.indices[i])
+                let t = Triangle(a: points[k], b: points[Int(part.indices[i+1])], c: points[Int(part.indices[i+2])])
+                surface.append(t)
+                if (0.5..<0.75).contains(part.vertices[k].uv.y) { crowns.append(t) }
+            }
+            return (surface,crowns)
+        }
+        let fixed = try triangles(upper, .upperTeeth, .neutral)
+        for (opening,reach): (Float,Float) in [(0,0),(0.25,1),(0.5,0.5),(0.88,0.38),(1,0),(1,1)] {
+            let pose = try XCTUnwrap(PortraitExpression(sample: expression(jaw: opening),tongue: reach))
+            let jaw = try triangles(lower, .lowerTeeth, pose)
+            let surface = try triangles(tongue, .tongue, pose).surface
+            XCTAssertFalse(intersect(fixed.crowns,jaw.crowns), "arches at \(width), \(opening)")
+            XCTAssertFalse(intersect(surface,fixed.surface), "upper at \(width), \(opening)")
+            XCTAssertFalse(intersect(surface,jaw.surface), "lower at \(width), \(opening)")
         }
     }
 

@@ -5,7 +5,7 @@ extension PortraitAnatomy {
     /// posed mesh. The renderer checks the full candidate before installation.
     public func deform(_ vertex: SceneMesh.Vertex, region: Region,
                        pose: PortraitExpression) -> SceneMesh.Vertex? {
-        guard vertex.tangent == nil, (0..<3).allSatisfy({ (-10...10).contains(vertex.position[$0]) }),
+        guard vertex.tangent == nil, Self.containsBindPosition(vertex.position),
               (0.98...1.02).contains(simd_length_squared(vertex.normal)) else { return nil }
         let p = vertex.position
         let center = eye(for: p.x)
@@ -143,21 +143,34 @@ extension PortraitAnatomy {
             point = hinge + turn.act(point - hinge)
             normal = turn.act(normal)
         }
+        let seal = (1 - smooth(0.0, 0.15, pose.jawOpening)) + 0.35 * pose.lipPress
+        // Apply pressure to the rim, not the cheek lining behind it.
+        // Closing that entire return can fold triangles at a corner.
+        let rim = smooth(-0.0115, -0.0075, delta.z)
+        let pressure = seal * (1 - smooth(0.85, 1.08, abs(x))) * bell(y / 0.006) * rim
+        let sign: Float = edge >= 0 ? 1 : -1
+        let distance = max(0, y * sign)
+        let travel = sign * min(0.00235 * pressure, distance)
+        let pressed = y - travel
+        point.y -= travel
+
         // Corner travel is in metres. On a narrow mouth the cheek
         // needs a minimum run-out too, or smiling while spreading a
         // vowel can move an inner row past the adjacent outer row.
         let reach = abs(x) - 0.98
         let falloff: Float = reach > 0 ? min(1, mouthHalfWidth/0.022) : 1
-        let corner = bell(reach * falloff / 0.81) * bell(y / 0.026) * depth
+        let corner = bell(reach * falloff / 0.81) * bell(pressed / 0.026) * depth
         let smile = pose.sample.smile * (1 + side * pose.asymmetry * 0.18)
         let lip = bell(x / 1.32) * bell(y / 0.018) * depth
         let round = pose.sample.round
         // Lift the centre of the vermilion along with the commissures.
         // Both sides of a closed seam receive the same central excursion.
-        let central = bell(x/1.17) * bell(y/0.016) * depth
+        let arch = bell(x/1.17)
+        let central = arch * bell(pressed/0.016) * depth
+        let lift = 0.0028 * pose.sample.smile * (1 - 0.61 * round)
         point.x += side * corner * (0.0052 * smile - 0.004 * round)
         point.y += corner * (0.0088 * smile + side * 0.001 * pose.asymmetry)
-        point.y += central * 0.0028 * pose.sample.smile * (1 - 0.61 * round)
+        point.y += central * lift
         point.z += lip * 0.0055 * round - corner * 0.0031 * smile
         if let lips = pose.sample.lips {
             // Stretch a spread vowel without raising the corners as if
@@ -170,11 +183,22 @@ extension PortraitAnatomy {
             point.y += 0.0012 * contact
             point.z -= 0.0021 * contact
         }
-        let seal = (1 - smooth(0.0, 0.15, pose.jawOpening)) + 0.35 * pose.lipPress
-        let pressure = seal * (1 - smooth(0.85, 1.08, abs(x))) * bell(y / 0.006) * depth
-        let sign: Float = edge >= 0 ? 1 : -1
-        let distance = max(0, y * sign)
-        point.y -= sign * min(0.00235 * pressure, distance)
+
+        // Opening tensions the wet edge under the upper lip. Use the
+        // height *after* contact so a partial press cannot reverse rows.
+        if pose.jawOpening > 0.15 && edge > 0 && delta.z > -0.004 && delta.z < 0.0045 {
+            let seat = min(0.001, max(0.00065, 0.04*mouthHalfWidth))
+            // Under tension the inner rim shares the centre's lift while
+            // the outer lip keeps its full arch and corner motion.
+            let residual = pressed - seat - (1-arch)*lift
+            let centralRim = 1 - smooth(0.33, 0.75, abs(x))
+            let contact = smooth(-0.004, -0.001, delta.z) * (1 - smooth(0.003, 0.0045, delta.z))
+            // Use the same edge classification as the jaw. After the
+            // ambiguous seam, tension depends only on bind position.
+            let inner = smooth(0,0.00055,edge) * (1 - smooth(0.0003,0.0012,residual))
+            let tension = smooth(0.15, 0.40, pose.jawOpening) * inner
+            point.y -= 0.90 * residual * bell(residual/0.0028) * centralRim * contact * tension
+        }
     }
 }
 

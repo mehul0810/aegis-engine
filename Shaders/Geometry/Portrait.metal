@@ -310,6 +310,10 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
     float mm = span*1000.f;
     float3 n = environment_normal(p.normal);
     float4 data = sample_mapped(map,s,p.uv,&g);
+    // Match shade_material_normal at the view tangent. With local lamps
+    // subtracting two interpolated world positions can reverse the sign.
+    float3 toEye = environment && environment[0].x > 0 ? -p.eyeRelative : camera.eye.xyz - p.world;
+    float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
     if (fit.aperture.w == 9) {
         bool upper = p.uv.y < .5f;
         float3 eye = portrait_side(p.tangent.xyz,fit);
@@ -347,10 +351,19 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
             float root = upper ? h : 1-h;
             float bevel = pow(x,4.f);
             float enamel = fine * (portrait_noise(float2(147.f*m.x,4.f*root))-.5f);
-            float tips = 1-smoothstep(.02f,.22f,root+.034f*enamel);
-            color *= mix(float3(1.f,.94f,.88f),float3(.65f,.71f,.75f),tips);
-            color *= mix(float3(1.f),float3(.85f,.70f,.61f),smoothstep(.29f,1.f,root));
-            color *= (1.f+.046f*enamel)*(1.f-.19f*bevel);
+            // Irregular dentin lobes show through the incisal edge.
+            // Suppress the fine relief before a ridge reaches one pixel.
+            float lobes = (1-smoothstep(.30f,.95f,mm))*(portrait_noise(float2(13.f*m.x,1.7f*root))-.5f);
+            float tips = 1-smoothstep(.025f,.33f,root+.065f*lobes+.034f*enamel);
+            // Warm dentin shows through a thinner, cooler edge. Fine
+            // enamel ridges follow the neutral chart as the head turns.
+            float ridges = fine*(portrait_noise(float2(37.f*m.x,2.f*root))-.5f);
+            float ivory = smoothstep(.14f,.68f,edge);
+            color *= mix(float3(1.f,.95f,.87f),float3(.63f,.74f,.82f),tips);
+            color *= mix(float3(1),float3(.96f,.90f,.81f),ivory);
+            color *= mix(float3(1.f),float3(.85f,.69f,.55f),smoothstep(.29f,1.f,root));
+            float shoulder = smoothstep(.30f,.91f,x);
+            color *= (1.f+.046f*enamel+.072f*ridges+.087f*lobes)*(1.f-.13f*shoulder-.12f*bevel);
             float arc = 1-smoothstep(.13f,.8f,root);
             float recess = smoothstep(.48f,.92f,edge);
             float shadow = 1.f-recess*(upper ? .64f : .97f);
@@ -374,8 +387,13 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
             wet = .11f;
             rough = .5f;
         }
+        // Keep the underside of a rolled crown in shadow as a smooth
+        // normal on the oral surface passes the view tangent.
+        n = skin_lobe_normal(n,v);
+        p.normal = n;
+        float2 sky = skin_sky_return(float2(dot(n,v)),float2(rough,.29f));
         float4 lit = shade_material_normal(p,camera,float2(0,rough),color,n,visibility,
-            float3(0),float3(0),false,environment,float3(0),float2(wet,.29f),profile,1.f,false);
+            float3(0),float3(0),false,environment,float3(0),float2(wet,.29f),profile,1.f,false,nullptr,sky);
         // The occluded rear only receives a diffuse return. Suppress
         // the grazing Fresnel lobe at its junction with the tongue.
         float3 bounce = min(lit.rgb, p.color.rgb*color*.72f);
@@ -400,10 +418,6 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
     }
     float faceSpan = span*64.f/(fit.right.x-fit.left.x);
     PortraitSkin region = portrait_regions(p.tangent.xyz,data,faceSpan,fit,crease);
-    // Match shade_material_normal at the view tangent. With local lamps
-    // subtracting two interpolated world positions can reverse the sign.
-    float3 toEye = environment && environment[0].x > 0 ? -p.eyeRelative : camera.eye.xyz - p.world;
-    float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
     // A physical pore field and shallow creases in a stable rest frame.
     float3 rest = p.tangent.xyz*1000.f;
     float2 plane = rest.xy + rest.z * float2(.22f,.31f);

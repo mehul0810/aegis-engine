@@ -563,6 +563,36 @@ separate `.browAndLashes` part. Check root coverage, blink closure,
 lateral gaze and a side view in both lighting and shadow. The rig
 cannot infer skin clearance from the guide or guarantee visibility.
 
+### Fitting the oral assembly
+
+Start with the ordinary [mouth surfaces](../../Sources/Core/PortraitMouth.swift)
+and the measured lip seam. Keep the three parts in the head's bind frame.
+If the enamel crosses the inner lip, measure the clearance needed along
+−Z at the centre and at the sides. Pass the same measurements for the two
+arches and tongue. For example, a head with a 22 mm half-width might need
+3 mm of central setback and another 2 mm toward the sides.
+
+```swift
+let upper = anatomy.mouthSurface(.upperTeeth, material: palette,
+                                insetMetres: 0.003, additionalSideInsetMetres: 0.002)
+```
+
+The first measurement translates the whole assembly. The second varies
+with the square of lateral distance divided by squared mouth half-width.
+At one half-width the example gives 5 mm of total setback. The bounds are
+0–22% and 0–16% of half-width respectively. Omitting both uses zero extra
+setback. Keep the seam, head and jaw hinge in place. Rebuild the three
+parts together if the fit changes. A rejected fit returns `nil`.
+
+The generated meshes spend more samples near each biting edge and keep
+adjacent teeth separate. The fitted material shades the rolled edges and
+filters fine ridges with distance. Lip pressure precedes tension on the
+inner rim. This model does not solve collisions. Check the actual posed
+triangles against the lining, especially during an interrupted closure.
+Also compare with the interior hidden to spot a visible gap in a sealed
+mouth. Include the full jaw and tongue range, oblique views and a return
+to neutral.
+
 ### Timing speech on a fitted face
 
 Use the [facial track](../../Sources/Core/FacialPerformance.swift) with a
