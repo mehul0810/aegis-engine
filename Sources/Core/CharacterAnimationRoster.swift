@@ -141,6 +141,25 @@ public struct CharacterAnimationRoster: Sendable {
         activeJoints -= entry.rig.skin.skeleton.joints.count
     }
 
+    /// Replace an active lifetime and optional rig/mesh selection atomically.
+    /// A stale old lifetime or failed candidate leaves the original clip,
+    /// pose, mesh identity, tick and joint budget untouched. The replacement
+    /// keeps the same actor ID and uses a strictly newer generation. Its
+    /// previous pose equals its initial pose; consumers retire the old
+    /// render/deformation history using the new lifetime identity.
+    public mutating func replace(_ expected: Actor, with replacement: Actor,
+                                 rigID: UInt64, meshIdentifier: SceneRenderIdentifier,
+                                 initialClip: Int = 0, wrap: SkeletalClip.Wrap = .loop) throws {
+        guard expected.id == replacement.id, replacement.generation > expected.generation else {
+            throw Failure.invalidIdentity
+        }
+        var staged = self
+        try staged.remove(expected)
+        try staged.spawn(replacement, rigID: rigID, meshIdentifier: meshIdentifier,
+                         initialClip: initialClip, wrap: wrap)
+        self = staged
+    }
+
     /// Advance every active player's authoritative clip phase once. A
     /// refused update leaves the complete set and its previous poses
     /// unchanged. The game's clip event cursors and controller stay separate.

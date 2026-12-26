@@ -17,6 +17,17 @@ arrays but own independent clip phase and transition state. The
 consumer must issue a new generation on lifetime reuse, maintain
 globally valid IDs, and own external mesh registration and retirement.
 
+For an active actor replacement, use `replace(_:with:rigID:meshIdentifier:initialClip:wrap:)`
+instead of separate removal and spawn. The expected actor must match the
+current lifetime and the replacement uses the same ID with a strictly
+greater generation. The complete roster remains unchanged if the rig,
+mesh identity, clip, generation or budget is refused; a full-capacity
+roster can reuse its retiring actor's resources in this transaction.
+A successful replacement starts a new clip and previous=current without
+advancing the tick. The consumer must retire old GPU/deformation history
+using the generation change, even when the numeric mesh ID is reused.
+The API does not retain tombstones for actors removed separately.
+
 Advance with one update for every active actor, a fixed step interval
 and the expected completed tick. Choose elapsed clip time or accepted
 travel distance with the existing player, and optionally request a
