@@ -9,6 +9,13 @@ public struct PortraitActing: Sendable {
         case responsive
     }
 
+    /// Both paths constrain the commanded eyeline in head space. The eased
+    /// path also carries eye velocity across brief target interruptions.
+    public enum GazeResponse: Sendable {
+        case speedLimited
+        case eased
+    }
+
     public struct Frame: Equatable, Sendable {
         public let expression: PortraitExpression
         /// Additive local yaw and pitch in radians. Apply once per chain.
@@ -26,6 +33,7 @@ public struct PortraitActing: Sendable {
     private var breathing: Float
     private var sway: Float
     private var gaze = SIMD2<Float>.zero
+    private var eyeResponse: DampedResponse3?
     private var head = SIMD2<Float>.zero
     private var torso = SIMD2<Float>.zero
     private var offset = SIMD2<Float>.zero
@@ -39,7 +47,14 @@ public struct PortraitActing: Sendable {
     private var focus: Float = 3
 
     public init?(actorID: UInt64, ticksPerSecond: Int, blinks: Blinks = .responsive) {
+        self.init(actorID: actorID, ticksPerSecond: ticksPerSecond, blinks: blinks,
+                  gazeResponse: .speedLimited)
+    }
+
+    public init?(actorID: UInt64, ticksPerSecond: Int, blinks: Blinks = .responsive,
+                 gazeResponse: GazeResponse) {
         guard actorID != 0, (24...120).contains(ticksPerSecond) else { return nil }
+        eyeResponse = gazeResponse == .eased ? DampedResponse3() : nil
         actor = actorID
         rate = ticksPerSecond
         self.blinks = blinks
@@ -52,7 +67,8 @@ public struct PortraitActing: Sendable {
     }
 
     public mutating func reset() {
-        self = PortraitActing(actorID: actor, ticksPerSecond: rate, blinks: blinks)!
+        self = PortraitActing(actorID: actor, ticksPerSecond: rate, blinks: blinks,
+                              gazeResponse: eyeResponse == nil ? .speedLimited : .eased)!
     }
 
     /// The caller resolves one target with ConversationAttention. Pass
@@ -123,16 +139,14 @@ public struct PortraitActing: Sendable {
         let range = SIMD2<Float>(0.44,0.30)
         var aim = authored.gaze * (attention == nil ? range : SIMD2<Float>(0.16,0.22))
         aim += (attention?.eyes ?? .zero) + offset + away
-        let delta = simd_clamp(aim,-range,range) - gaze
-        let speed: Float = 7.1
-        gaze += delta * min(1,speed*dt/max(0.00001,simd_length(delta)))
+        let eyeline = look(toward: simd_clamp(aim,-range,range))
 
         let smile = authored.smile
         let jaw = speaking ? authored.jaw : 0
         let round = speaking ? authored.round : 0
         let micro = sin(2 * Float.pi * (sway+breathing))
         let fallbackSeal: Float = speaking ? 1-ease(jaw/0.085) : 0
-        let sample = FacialPerformance.Sample(gaze: simd_clamp(gaze/range,-.one,.one),
+        let sample = FacialPerformance.Sample(gaze: simd_clamp(eyeline/range,-.one,.one),
             blink: closure, smile: smile, brow: min(1,max(-1,authored.brow + 0.29*startle + 0.024*micro)),
             jaw: jaw, round: round, blend: speaking ? authored.blend?.resolvingPressure(fallbackSeal) : nil)
         let squint = min(1,0.13*illumination*illumination + 0.37*rain + 0.08*effort)
@@ -148,6 +162,23 @@ public struct PortraitActing: Sendable {
         torso = follow(torso, target: attention?.torso, speed: 1.2, release: 0.32)
         return Frame(expression: face, head: head, torso: torso,
                      breath: lift, weightShift: shift)
+    }
+
+    private mutating func look(toward target: SIMD2<Float>) -> SIMD2<Float> {
+        // At 24, 30, 60 and 120 Hz the command moves on the same 120 Hz
+        // grid. Other supported rates need at most five substeps per tick.
+        let count = eyeResponse == nil ? 1 : (120 + rate - 1) / rate
+        let seconds = dt / Float(count)
+        for _ in 0..<count {
+            let delta = target - gaze
+            let speed: Float = 7.1
+            gaze += delta * min(1, speed * seconds / max(0.00001, simd_length(delta)))
+            // The target is within the angular limits and the response starts
+            // at rest. It follows the bounded command, never a raw target jump.
+            eyeResponse?.advance(toward: SIMD3(gaze, 0), angularFrequency: 120, seconds: seconds)
+        }
+        guard let filtered = eyeResponse?.value else { return gaze }
+        return SIMD2(filtered.x, filtered.y)
     }
 
     private func follow(_ current: SIMD2<Float>, target: SIMD2<Float>?,

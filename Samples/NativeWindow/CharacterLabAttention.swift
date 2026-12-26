@@ -28,7 +28,8 @@ enum CharacterLabAttention {
                   switchMargin: 0.15, eyes: eyes, head: head, torso: torso,
                   headShare: 0.73, torsoShare: 0.17, fullDistance: 5, reducedDistance: 8, reducedStride: 3),
               var attention = Attention(listenerID: UInt64(actor + 1), profile: profile),
-              var acting = PortraitActing(actorID: UInt64(actor+1), ticksPerSecond: 24, blinks: .authored),
+              var acting = PortraitActing(actorID: UInt64(actor+1), ticksPerSecond: 24,
+                                          blinks: .authored, gazeResponse: .eased),
               let line = DialoguePlayback.Line(caption: "Silent turn", frames: 64_000),
               let turn = DialoguePlayback(revision: 1, lines: [line], sampleRate: 48_000)
         else { return [] }

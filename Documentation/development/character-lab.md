@@ -488,8 +488,19 @@ two adult bases remain available as independent scene partners.
 ## Fitted portraits
 
 The native conversation uses [PortraitActing](../../Sources/Core/PortraitActing.swift)
-at 24 ticks per second with authored blinks. It keeps the ACL fit and
-centimetre convention. The engine also accepts a separately fitted actor
+at 24 ticks per second with authored blinks and `gazeResponse: .eased`.
+The original initializer uses `.speedLimited`. Both limit the commanded
+eyeline to 7.1 radians per second. The optional response applies critical
+damping with a natural angular frequency of 120 radians per second.
+It preserves velocity on a change of speaker, including brief reversals.
+A reversal may continue briefly in the previous direction. Call `reset()`
+for a new take. Each simulation tick uses at most five fixed substeps
+and advances the blink, head, torso and speech layers only once.
+An invalid cadence or input consumes no tick. The caller still selects
+targets, supplies the speech cursor and decides when to cut.
+
+The lab keeps the ACL fit and centimetre convention.
+The engine also accepts a separately fitted actor
 in metres through the experimental
 [PortraitRig](../../Sources/Render/PortraitRig.swift) overload. No ACL
 conversion or file-format change happens automatically.
