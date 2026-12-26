@@ -66,6 +66,11 @@ Compilation stages outputs beside the destination and publishes the directory
 only after all packs and the deterministic compiled manifest have been written.
 On macOS, publication uses `renameatx_np` with `RENAME_EXCL` so a destination
 created concurrently is never replaced.
+The reader also rejects partial or changed files by comparing the opened
+descriptor identity, size, modification and change timestamps before and after
+reading. Hash-only compiler/driver reads use the same stability check and
+reject leaf symlinks. This is a fail-closed file-consistency check, not a
+guarantee against a privileged writer manipulating file metadata.
 
 ## Blender static export fixture
 
