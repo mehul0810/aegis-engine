@@ -31,6 +31,24 @@ final class AnalyticParticlePassTests: XCTestCase {
             linearColor: [1,1,1], sizePixels: [1,1], seed: 0))
     }
 
+    func testMovingSourceVelocityContract() throws {
+        let position = try XCTUnwrap(WorldPosition(meters: [1, 0, -4]))
+        let id = try XCTUnwrap(SceneRenderIdentifier(rawValue: 4))
+        func source(_ speed: Float) -> AnalyticParticleEmitter? {
+            AnalyticParticleEmitter(identifier: id, birthTick: 0,
+                ratePerSecond: 60, lifetimeTicks: 60, origin: position,
+                velocity: .zero, velocityVariation: .zero, acceleration: .zero,
+                linearColor: [1,0,0], sizePixels: [4,4], seed: 2,
+                sourceVelocity: [speed,0,0])
+        }
+        let moving = try XCTUnwrap(source(1))
+        XCTAssertEqual(moving.sourceVelocity, SIMD3<Float>(1,0,0))
+        XCTAssertEqual(moving.liveCount(at: 60), 60)
+        XCTAssertNil(source(.nan))
+        XCTAssertNil(source(65))
+        XCTAssertEqual(emitter(1).sourceVelocity, .zero)
+    }
+
     func testFrameOwnedDrawCappedAndGenerationRefused() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let owner = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [])

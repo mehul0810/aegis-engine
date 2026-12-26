@@ -2,7 +2,7 @@ import AegisCore
 import Metal
 import simd
 
-/// Stationary-source, analytic ballistic particles for bounded visual cues.
+/// Analytic ballistic particles, with optional linearly moving source, for bounded visual cues.
 /// At each 60 Hz simulation tick, the GPU evaluates particle position from its
 /// ordinal and age. No dead/live buffer, CPU integration or history is needed.
 public struct AnalyticParticleEmitter: Sendable {
@@ -11,7 +11,11 @@ public struct AnalyticParticleEmitter: Sendable {
     public let burstCount: Int?
     public let ratePerSecond: Int
     public let lifetimeTicks: UInt32
+    /// Source position at the supplied frame tick. For a moving source,
+    /// the caller supplies a fresh pose and a constant world-space velocity
+    /// valid for the live interval; individual births stay at their birth position.
     public let origin: WorldPosition
+    public let sourceVelocity: SIMD3<Float>
     public let velocity, velocityVariation, acceleration, linearColor: SIMD3<Float>
     public let sizePixels: SIMD2<Float>
     public let seed: UInt32
@@ -21,17 +25,17 @@ public struct AnalyticParticleEmitter: Sendable {
                  ratePerSecond: Int, lifetimeTicks: UInt32, origin: WorldPosition,
                  velocity: SIMD3<Float>, velocityVariation: SIMD3<Float>, acceleration: SIMD3<Float>,
                  linearColor: SIMD3<Float>, sizePixels: SIMD2<Float>, seed: UInt32,
-                 visibilityMask: UInt64 = .max) {
+                 visibilityMask: UInt64 = .max, sourceVelocity: SIMD3<Float> = .zero) {
         guard (1...240).contains(ratePerSecond), (1...600).contains(lifetimeTicks),
               UInt64(ratePerSecond) * UInt64(lifetimeTicks) <= 60 * 1_024,
               burstCount.map({ (1...1_024).contains($0) }) ?? true,
-              (0..<3).allSatisfy({ (-64...64).contains(velocity[$0]) &&
+              (0..<3).allSatisfy({ (-64...64).contains(sourceVelocity[$0]) && (-64...64).contains(velocity[$0]) &&
                   (0...64).contains(velocityVariation[$0]) &&
                   (-32...32).contains(acceleration[$0]) && (0...4).contains(linearColor[$0]) }),
               (1...24).contains(sizePixels.x), (1...24).contains(sizePixels.y) else { return nil }
         self.identifier = identifier; self.birthTick = birthTick; self.burstCount = burstCount
         self.ratePerSecond = ratePerSecond; self.lifetimeTicks = lifetimeTicks; self.origin = origin
-        self.velocity = velocity; self.velocityVariation = velocityVariation; self.acceleration = acceleration
+        self.sourceVelocity = sourceVelocity; self.velocity = velocity; self.velocityVariation = velocityVariation; self.acceleration = acceleration
         self.linearColor = linearColor; self.sizePixels = sizePixels; self.seed = seed
         self.visibilityMask = visibilityMask
     }
@@ -79,7 +83,7 @@ public final class AnalyticParticlePass {
         public var dropped: Int { live - submitted }
     }
     private struct Uniforms {
-        var originAge, velocityRate, variationLife, acceleration, color, sizeViewport: SIMD4<Float>
+        var originAge, velocityRate, variationLife, acceleration, color, sizeViewport, sourceVelocity: SIMD4<Float>
         var seedOrdinal: SIMD4<UInt32>
         var viewProjection: simd_float4x4
     }
@@ -89,7 +93,7 @@ public final class AnalyticParticlePass {
     private let colorFormat: MTLPixelFormat
     public init(device: any MTLDevice, colorFormat: MTLPixelFormat) throws {
         guard [.rgba16Float, .bgra8Unorm_srgb, .rgba8Unorm_srgb].contains(colorFormat),
-              MemoryLayout<Uniforms>.stride == 176 else { throw RenderError.resources }
+              MemoryLayout<Uniforms>.stride == 192 else { throw RenderError.resources }
         let library = try device.makeLibrary(source: Self.shader, options: nil)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "particleVertex")
@@ -164,6 +168,10 @@ public final class AnalyticParticlePass {
               color.usage.contains(.renderTarget), depth.usage.contains(.renderTarget),
               color.storageMode != .memoryless, depth.storageMode != .memoryless,
               color.hazardTrackingMode != .untracked, depth.hazardTrackingMode != .untracked,
+              color.parent == nil, depth.parent == nil,
+              color.buffer == nil, depth.buffer == nil,
+              color.heap == nil, depth.heap == nil,
+              color.iosurface == nil, depth.iosurface == nil,
               let camera = SceneSnapshotCameraMath.uniform(for: view, alpha: alpha) else { return nil }
         var visible: [(AnalyticParticleEmitter, SIMD3<Float>, UInt64, Float, Int)] = []
         var live = 0
@@ -179,7 +187,7 @@ public final class AnalyticParticlePass {
                 maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
                 (0..<3).allSatisfy({ abs(origin[$0]) <= 65_536 }) else { return nil }
             let life = Float(emitter.lifetimeTicks) / 60
-            let radius = simd_length(simd_abs(emitter.velocity) + emitter.velocityVariation) * life
+            let radius = simd_length(simd_abs(emitter.velocity - emitter.sourceVelocity) + emitter.velocityVariation) * life
                 + 0.5 * simd_length(emitter.acceleration) * life * life
             if !frustum.intersectsSphere(center: origin, radiusMeters: Double(radius)) { continue }
             live += span.count
@@ -214,7 +222,8 @@ public final class AnalyticParticlePass {
                     variationLife: SIMD4(e.velocityVariation, Float(e.lifetimeTicks)/60),
                     acceleration: SIMD4(e.acceleration, 0), color: SIMD4(e.linearColor, 0),
                     sizeViewport: [e.sizePixels.x,e.sizePixels.y,Float(color.width),Float(color.height)],
-                    seedOrdinal: [e.seed,UInt32(truncatingIfNeeded: ordinal),0,0],
+                    sourceVelocity: SIMD4(e.sourceVelocity, 0),
+                    seedOrdinal: [e.seed,UInt32(truncatingIfNeeded: ordinal),UInt32(truncatingIfNeeded: ordinal >> 32),0],
                     viewProjection: camera.viewProjection)
                 encoder.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: quotas[i])
@@ -228,7 +237,7 @@ public final class AnalyticParticlePass {
     #include <metal_stdlib>
     using namespace metal;
     struct Uniforms {
-        float4 originAge, velocityRate, variationLife, acceleration, color, sizeViewport;
+        float4 originAge, velocityRate, variationLife, acceleration, color, sizeViewport, sourceVelocity;
         uint4 seedOrdinal;
         float4x4 viewProjection;
     };
@@ -246,10 +255,12 @@ public final class AnalyticParticlePass {
                                          constant Uniforms &u [[buffer(0)]]) {
         const float2 corners[6] = {{-1,-1},{1,-1},{1,1},{-1,-1},{1,1},{-1,1}};
         float age = u.originAge.w + float(id) / u.velocityRate.w;
-        uint hash = particleHash(u.seedOrdinal.x ^ (u.seedOrdinal.y - id));
+        uint lo = u.seedOrdinal.y - id;
+        uint hi = u.seedOrdinal.z - uint(id > u.seedOrdinal.y);
+        uint hash = particleHash(u.seedOrdinal.x ^ lo ^ particleHash(hi));
         float3 v = u.velocityRate.xyz + u.variationLife.xyz *
             float3(variation(hash),variation(hash+1u),variation(hash+2u));
-        float3 p = u.originAge.xyz + age*v + .5f*age*age*u.acceleration.xyz;
+        float3 p = u.originAge.xyz + age*(v-u.sourceVelocity.xyz) + .5f*age*age*u.acceleration.xyz;
         float4 clip = u.viewProjection * float4(p,1);
         float2 corner = corners[vertexID];
         // Full diameter is sizePixels; clip-space radius is size/viewport.
