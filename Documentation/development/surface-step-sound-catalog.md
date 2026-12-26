@@ -58,3 +58,16 @@ game, then compare matched steps and onset, event counts, repeat rate, voice
 pressure, CPU and sample bytes. Real playback/listening, asset integrity,
 callback cost and hardware validation remain separate gates under #193 and
 #5. No capability promotion is claimed.
+
+### Resident runtime handoff
+
+`AudioCueRuntime.enqueueSurfaceStep` joins confirmed contact selection to its
+generation-scoped resident clip table and existing priority queue. It validates
+placement and ordering before committing the source cursor. Missing clips
+consume the contact silently; a capacity-refused strike does not retry later.
+Optional rustle uses a strictly lower priority and is queued only after the
+impact is admitted. The caller supplies and owns global event sequence order;
+the receipt reports the last consumed sequence independently of contact ID.
+The bounded synchronous reference does not provide native audio streaming or
+physical listening qualification. Regression source covers missing residency,
+invalid placement, duplicate contact, and one-slot pressure.

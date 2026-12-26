@@ -73,6 +73,37 @@ final class AudioCueRuntimeTests: XCTestCase {
         XCTAssertThrowsError(try runtime.reconnect(generation: 3, catalog: catalog()))
     }
 
+    func testConfirmedSurfaceContactQueuesResidentImpactBeforeOptionalRustle() throws {
+        let clip = try AudioCueMixer.Clip(monoSamples: [0, 0, 0, 0], sampleRate: 48_000)
+        let resident = try XCTUnwrap(AudioCueRuntime.Catalog(clips: [1: clip, 2: clip], maximumLogicalBytes: 32))
+        let impact = try XCTUnwrap(SurfaceStepSoundCatalog.Variants(sampleIDs: [9, 1]))
+        let rustle = try XCTUnwrap(SurfaceStepSoundCatalog.Variants(sampleIDs: [2]))
+        let sounds = try XCTUnwrap(SurfaceStepSoundCatalog(rules: [], rustleRules: [
+            .init(action: .walk, footwear: .hard, samples: rustle)
+        ], defaultImpact: impact, wetThreshold: 0.5))
+        var runtime = try AudioCueRuntime(generation: 1, catalog: resident, maximumVoices: 1, maximumPending: 1)
+        var actor = SurfaceStep(seed: 1)
+        let cue = try XCTUnwrap(actor.contact(id: 1, grounded: true, at: .zero, heading: 0,
+            material: .stone, wetness: 0, force: 1, footwear: .hard, action: .walk))
+        var cursor = SurfaceStepSoundCursor()
+        XCTAssertThrowsError(try runtime.enqueueSurfaceStep(cue, cursor: &cursor, soundCatalog: sounds,
+            firstSequence: 1, generation: 1, height: .nan, listener: .zero, listenerRight: [1, 0, 0],
+            impactPriority: 3, rustlePriority: 1))
+        XCTAssertNil(cursor.lastContactID)
+        let receipt = try XCTUnwrap(runtime.enqueueSurfaceStep(cue, cursor: &cursor, soundCatalog: sounds,
+            firstSequence: 1, generation: 1, height: 0, listener: .zero, listenerRight: [1, 0, 0],
+            impactPriority: 3, rustlePriority: 1))
+        XCTAssertEqual(receipt.selection.impact?.sampleID, 1)
+        XCTAssertEqual(receipt.impactAdmission, .queued)
+        XCTAssertEqual(receipt.rustleAdmission, .refused)
+        XCTAssertEqual(receipt.lastSequence, 2)
+        XCTAssertEqual(cursor.lastContactID, 1)
+        XCTAssertNil(try runtime.enqueueSurfaceStep(cue, cursor: &cursor, soundCatalog: sounds,
+            firstSequence: 3, generation: 1, height: 0, listener: .zero, listenerRight: [1, 0, 0],
+            impactPriority: 3))
+        XCTAssertEqual(try runtime.drain(maximumEvents: 1).map(\.sequence), [1])
+    }
+
     func testClipCatalogBoundsAndInvalidConfiguration() throws {
         let clip = try AudioCueMixer.Clip(monoSamples: [0], sampleRate: 48_000)
         XCTAssertNil(AudioCueRuntime.Catalog(clips: [0: clip], maximumLogicalBytes: 4))
