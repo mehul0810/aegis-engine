@@ -642,6 +642,22 @@ both open values equal at the two corners. Values range from zero to
 optional medial fold rises up to 2.5 mm from the lower margin, limited
 by the opening. The face and the rotating globe stay independent.
 
+For a wet line that looks cylindrical at dialogue distance, call
+[`fittingTearLine(heightMetres:radiusMetres:)`](../../Sources/Core/PortraitAnatomy.swift)
+on the anatomy before creating the strips. Measure the vertical span
+and the radius of the concave surface independently. Supply both in
+metres. The supported heights are 0.24–0.36 mm and radii 0.30–0.65 mm.
+A starting fit is 0.00028 and 0.00036. Invalid pairs return `nil`.
+Two zeros restore the rounded section.
+
+The fit reuses the eight rows of the lower strip, keeps the top contact
+point and blends back to the original geometry near the inner fold,
+outer corner and full blink. The upper strip and lash anchors do not
+move. Inspect the reflected light through a gaze change and interrupted
+blink under a moving key. Recheck root contact against the authored
+lids. This approximates a wet surface with an opaque, lit margin.
+It does not simulate flowing tears or change the corner anatomy.
+
 Use the returned anatomy for both the rig and the generated meshes.
 [`fitLash`](../../Sources/Core/PortraitLashes.swift) can also refit a guide
 from an authored ribbon. Supply its neutral root, the fractional station

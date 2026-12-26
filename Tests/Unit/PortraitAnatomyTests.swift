@@ -219,6 +219,144 @@ extension PortraitAnatomyTests {
         }
     }
 
+    func testLowerTearLineFitsAConcaveArcAtBothEyes() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .one))
+        let fit = try XCTUnwrap(rig.fittingTearLine(heightMetres: 0.00028, radiusMetres: 0.00036))
+        let surface = try XCTUnwrap(fit.lidSurface(material: material))
+        for eye in [fit.negativeEye, fit.positiveEye] {
+            let ring = surface.vertices.filter {
+                $0.uv.x == 0.5 && $0.uv.y >= 0.5 && fit.eye(for: $0.position.x) == eye
+            }
+            XCTAssertEqual(ring.count, 8)
+            let mm = ring.map { ($0.position - eye)*1000 }
+            let chord = mm[2] - mm[6]
+            XCTAssertEqual(chord.y, 0.28, accuracy: 0.002)
+            let mid = (mm[2] + mm[6])*0.5
+            XCTAssertLessThan(mm[0].z, mid.z)
+            // Recover the centre from the sagitta, independently of the fit.
+            let sag = simd_distance(mm[0], mid)
+            let radius = (simd_length_squared(chord)*0.25 + sag*sag)/(2*sag)
+            XCTAssertEqual(radius, 0.36, accuracy: 0.01)
+            let center = mm[0] + (mid-mm[0])*(radius/sag)
+            for index in [6, 7, 0, 1, 2] {
+                XCTAssertEqual(simd_distance(mm[index],center), radius, accuracy: 0.002)
+            }
+        }
+    }
+
+    func testTearLineRejectsPartialOrInvalidFitsAndRestoresTheOriginalProfile() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
+        let row = Array(repeating: SIMD3<Float>(repeating: 0.0005), count: 9)
+        let base = try XCTUnwrap(rig.fittingLids(negative: row, positive: row, medialFoldHeight: 0.001))
+        let fit = try XCTUnwrap(base.fittingTearLine(heightMetres: 0.00028, radiusMetres: 0.00036))
+        for bad: Float in [-1, 0, 0.000239, 0.000361, .infinity, .nan] {
+            XCTAssertNil(fit.fittingTearLine(heightMetres: bad, radiusMetres: 0.00036))
+        }
+        for bad: Float in [-1, 0, 0.000299, 0.000651, .infinity, .nan] {
+            XCTAssertNil(fit.fittingTearLine(heightMetres: 0.00028, radiusMetres: bad))
+        }
+        let reset = try XCTUnwrap(fit.fittingTearLine(heightMetres: 0, radiusMetres: 0))
+        XCTAssertEqual(reset, base)
+        let original = try XCTUnwrap(base.lidSurface(material: material))
+        XCTAssertEqual(try XCTUnwrap(reset.lidSurface(material: material)).vertices, original.vertices)
+        let mesh = try XCTUnwrap(fit.lidSurface(material: material))
+        XCTAssertEqual(mesh.indices, original.indices)
+        XCTAssertNotEqual(mesh.vertices, original.vertices)
+        for (old, new) in zip(original.vertices, mesh.vertices) {
+            XCTAssertEqual(old.uv, new.uv)
+            if old.uv.y < 0.5 || abs(2*old.uv.x-1) > 0.71 { XCTAssertEqual(old, new) }
+        }
+    }
+
+    func testTearLineSurroundsTheLowerLashAnchorAtBothFitLimits() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
+        for height: Float in [0.00024, 0.00036] {
+            for radius: Float in [0.00030, 0.00065] {
+                let fit = try XCTUnwrap(rig.fittingTearLine(heightMetres: height, radiusMetres: radius))
+                let mesh = try XCTUnwrap(fit.lidSurface(material: material))
+                for eye in [fit.negativeEye, fit.positiveEye] {
+                    let ring = mesh.vertices.filter {
+                        fit.eye(for: $0.position.x) == eye && $0.uv.x == 0.5 && $0.uv.y >= 0.5
+                    }
+                    let source = eye + [0,-0.004,0.013]
+                    let edges = try [false,true].map { side in
+                        try XCTUnwrap(fit.fitLash(root: source, station: 0, positiveEdge: side))
+                    }
+                    XCTAssertTrue(edges.allSatisfy { $0.uv.x >= 0.5 })
+                    let root = (edges[0].position+edges[1].position)*0.5
+                    var depths = [Float]()
+                    for j in ring.indices {
+                        let a = ring[j].position, b = ring[(j+1)%ring.count].position
+                        if (a.y > root.y) != (b.y > root.y) {
+                            depths.append(a.z + (b.z-a.z)*((root.y-a.y)/(b.y-a.y)))
+                        }
+                    }
+                    XCTAssertEqual(depths.count, 2)
+                    XCTAssertGreaterThan(try XCTUnwrap(depths.max()), root.z)
+                    XCTAssertLessThan(try XCTUnwrap(depths.min()), root.z)
+                }
+            }
+        }
+    }
+
+    func testTearLineNormalsFaceEveryAdjacentTriangleThroughTheCornerBlend() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
+        for height: Float in [0.00024, 0.00036] {
+            for radius: Float in [0.00030, 0.00065] {
+                let fit = try XCTUnwrap(rig.fittingTearLine(heightMetres: height, radiusMetres: radius))
+                let mesh = try XCTUnwrap(fit.lidSurface(material: material))
+                for blink: Float in [0, 0.65, 0.85] {
+                    let pose = try XCTUnwrap(PortraitExpression(sample: expression(blink: blink)))
+                    let v = try mesh.vertices.map { try XCTUnwrap(fit.deform($0, region: .lidMargin, pose: pose)) }
+                    var alignment: Float = 1
+                    for i in stride(from: 0, to: mesh.indices.count, by: 3) {
+                        let a = v[Int(mesh.indices[i])], b = v[Int(mesh.indices[i+1])], c = v[Int(mesh.indices[i+2])]
+                        // End caps share the rim normals and face along X.
+                        if a.uv.y < 0.5 || (a.uv.x == b.uv.x && a.uv.x == c.uv.x) { continue }
+                        let face = simd_normalize(simd_cross(b.position-a.position,c.position-a.position))
+                        alignment = min(alignment, simd_dot(a.normal,face), simd_dot(b.normal,face), simd_dot(c.normal,face))
+                    }
+                    XCTAssertGreaterThan(alignment, 0)
+                }
+            }
+        }
+    }
+
+    func testTearLineStaysClosedAndOrientedDuringInterruptedBlinks() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
+        let row = Array(repeating: SIMD3<Float>.zero, count: 9)
+        let base = try XCTUnwrap(rig.fittingLids(negative: row, positive: row, medialFoldHeight: 0.0025))
+        for height: Float in [0.00024, 0.00036] {
+            for radius: Float in [0.00030, 0.00065] {
+                let fit = try XCTUnwrap(base.fittingTearLine(heightMetres: height, radiusMetres: radius))
+                let mesh = try XCTUnwrap(fit.lidSurface(material: material))
+                let count = mesh.vertices.count/4
+                for blink: Float in [0, 0.72, 0.3, 0.94, 1, 0.5, 0] {
+                    let sample = try expression(gaze: [-0.62, 0.7], blink: blink, smile: 0.7)
+                    let pose = try XCTUnwrap(PortraitExpression(sample: sample, unilateralClosure: [0, 0.24]))
+                    let vertices = try mesh.vertices.map { try XCTUnwrap(fit.deform($0, region: .lidMargin, pose: pose)) }
+                    XCTAssertNotNil(SceneMesh(vertices: vertices, indices: mesh.indices, materials: mesh.materials,
+                                              submeshes: mesh.submeshes, trianglePolicy: .fineDetail))
+                    for eye in [0, 2] {
+                        for i in stride(from: 0, to: count, by: 8) {
+                            let start = (eye+1)*count+i
+                            let upper = vertices[start-count+6], lower = vertices[start+2]
+                            if blink == 1 || i == 0 || i == count-8 {
+                                XCTAssertLessThan(simd_distance(upper.position,lower.position), 0.00001)
+                            }
+                            // The front of each section must stay ahead of the
+                            // back at matching heights, including the transition.
+                            for j in [0,1,7] {
+                                let back = start + (12-j)%8
+                                XCTAssertGreaterThan(vertices[start+j].position.z, vertices[back].position.z)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testMedialFoldStaysInsideTheLidAndWithdrawsAtClosure() throws {
         let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
         let plain = Array(repeating: SIMD3<Float>.zero,count: 9)

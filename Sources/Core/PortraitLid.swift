@@ -1,6 +1,62 @@
 import simd
 
 extension PortraitAnatomy {
+    struct TearLine: Equatable, Sendable {
+        static let rows = 8
+        private let points, normals: [SIMD2<Float>]
+
+        init(height: Float, radius: Float) {
+            // Lay a circular arc on a chord tilted toward the lip of the
+            // lid. Its upper end stays at the seam. Close the back behind
+            // the lash bed. A 1:2 slope and the return depth enclose the
+            // fixed root at both limits. Half the chord is under 0.21 mm.
+            let slope: Float = 0.5
+            let scale = sqrt(1+slope*slope)
+            let along = SIMD2<Float>(1,-slope)/scale
+            let front = SIMD2<Float>(slope,1)/scale
+            let half = 0.5*height*scale
+            let base = sqrt(radius*radius - half*half)
+            let ring: [SIMD2<Float>] = (0..<Self.rows).map { row in
+                let theta = Float(row) * (2 * .pi / Float(Self.rows))
+                let distance = half*sin(theta)
+                let chord = along*(distance-half)
+                if row > Self.rows/4 && row < 3*Self.rows/4 {
+                    return chord + [0, 0.85*height*cos(theta)]
+                }
+                return chord - front*(sqrt(radius*radius - distance*distance) - base)
+            }
+            // A normal pointing at the circle centre would face inside
+            // the return at each lip. Bisect the adjacent edges once at fit.
+            let outward: [SIMD2<Float>] = ring.indices.map { i in
+                let edge = ring[(i+1)%Self.rows] - ring[i]
+                return simd_normalize(SIMD2<Float>(-edge.y,edge.x))
+            }
+            points = ring
+            normals = ring.indices.map { i in
+                simd_normalize(outward[i] + outward[(i+Self.rows-1)%Self.rows])
+            }
+        }
+
+        func section(v: Float) -> (offset: SIMD2<Float>, normal: SIMD2<Float>) {
+            let row = (v-0.5)*Float(Self.rows*2)
+            let i = Int(row)%Self.rows, j = (i+1)%Self.rows
+            let t = row - floor(row)
+            return (points[i] + (points[j]-points[i])*t, normals[i] + (normals[j]-normals[i])*t)
+        }
+
+        // Blend back into the original section before the medial fold,
+        // the matching end caps and full lid contact. Spread the fade
+        // across at least eight intervals to avoid a normal turning away
+        // from the connecting triangle at the tightest curvature.
+        func weight(along: Float, closure: Float) -> Float {
+            func ease(_ x: Float) -> Float {
+                let t = max(0, min(1, x))
+                return t*t*(3-2*t)
+            }
+            return ease((0.71-abs(along))/0.36) * ease((1-closure)/0.55)
+        }
+    }
+
     var lidSpan: Float { min(0.958, 0.96*globeRadius/lidHalfWidth) }
     var lashLimit: Float { lidSpan * 0.92 }
 
@@ -12,7 +68,7 @@ extension PortraitAnatomy {
         var indices = [UInt16]()
         // Reserve additional stations in the curved inner fold. Four
         // strips with caps still fit a single 4,096-triangle part.
-        let steps = medialFoldHeight > 0 ? 60 : 48, rows = 8
+        let steps = medialFoldHeight > 0 ? 60 : 48, rows = TearLine.rows
         for positive in [false,true] {
             for upper in [true,false] {
                 let base = vertices.count
@@ -82,6 +138,17 @@ extension PortraitAnatomy {
         let normal = SIMD3<Float>(0,sin(angle),cos(angle))
         let shift = upper ? size : -size + 0.5*rise
         let offset = SIMD3<Float>(x,y+shift+vertical*sin(theta),z+0.00008+forward*cos(theta))
+        if !upper, let tearLine {
+            let weight = tearLine.weight(along: along, closure: closure)
+            if weight > 0 {
+                let line = tearLine.section(v: uv.y)
+                let target = SIMD3<Float>(x, y+line.offset.x, z+0.00008+line.offset.y)
+                let point = offset + (target-offset)*weight
+                let direction = SIMD2<Float>(normal.y,normal.z)*(1-weight) + line.normal*weight
+                let tilt = atan2(direction.x, direction.y)
+                return .init(position: center+point, normal: [0,sin(tilt),cos(tilt)], uv: uv)
+            }
+        }
         return .init(position: center+offset, normal: normal, uv: uv)
     }
 }

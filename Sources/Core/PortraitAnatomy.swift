@@ -10,6 +10,7 @@ public struct PortraitAnatomy: Equatable, Sendable {
     public let lidHalfWidth, upperOpening, lowerOpening: Float
     private var lidProfiles: [[SIMD3<Float>]] = []
     private(set) var medialFoldHeight: Float = 0
+    private(set) var tearLine: TearLine?
 
     static func containsBindPosition(_ p: SIMD3<Float>) -> Bool {
         p.indices.allSatisfy { (-10...10).contains(p[$0]) }
@@ -60,6 +61,22 @@ public struct PortraitAnatomy: Equatable, Sendable {
         var fit = self
         fit.lidProfiles = [negative,positive]
         fit.medialFoldHeight = medialFoldHeight
+        return fit
+    }
+
+    /// Shape the lower tear line in the open eye. Supply the vertical
+    /// height (0.24–0.36 mm) and radius of curvature (0.30–0.65 mm)
+    /// in metres. Pass zero for both to restore the original rounded rim.
+    /// Generate the mesh and evaluate the pose with the same anatomy.
+    public func fittingTearLine(heightMetres: Float, radiusMetres: Float) -> Self? {
+        var fit = self
+        if heightMetres == 0 && radiusMetres == 0 {
+            fit.tearLine = nil
+            return fit
+        }
+        guard (0.00024...0.00036).contains(heightMetres),
+              (0.00030...0.00065).contains(radiusMetres) else { return nil }
+        fit.tearLine = TearLine(height: heightMetres, radius: radiusMetres)
         return fit
     }
 
