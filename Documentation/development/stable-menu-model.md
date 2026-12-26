@@ -38,3 +38,15 @@ draft. Physical input, rendered resizing and contrast checks, independent
 consumer evidence and measured performance remain open under #89. Screen-reader
 checks are excluded by owner direction, not passed; no accessibility
 conformance is claimed.
+
+### Dynamic ancestor updates
+
+Use `replaceOpenPage(with:)` to update an existing ancestor during a
+submenu without changing the current navigation depth or focus. Available
+selection is preserved by stable row ID; if that row disappears or becomes
+disabled, returning selects the first enabled row (or none). This is useful
+for capability and locale changes while settings are open. Pages carry
+the overlay's explicit reading direction; an optional independent caption
+direction supports fallback language captions. Existing callers remain
+left-to-right by default. Tests are authored but not executed; physical
+controller, rendering and consumer evidence remain open.
