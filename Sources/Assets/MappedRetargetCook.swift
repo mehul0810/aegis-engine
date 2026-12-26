@@ -10,13 +10,18 @@ extension SkinnedMeshPack {
         public let landmarkID: UInt32
         public let targetMetres: SIMD3<Float>
         public let maximumDistanceMetres: Double
+        public let targetAxis: SIMD3<Float>?
+        public let maximumAxisAngleRadians: Double?
 
         public init(timeSeconds: Double, landmarkID: UInt32, targetMetres: SIMD3<Float>,
-                    maximumDistanceMetres: Double) {
+                    maximumDistanceMetres: Double, targetAxis: SIMD3<Float>? = nil,
+                    maximumAxisAngleRadians: Double? = nil) {
             self.timeSeconds = timeSeconds
             self.landmarkID = landmarkID
             self.targetMetres = targetMetres
             self.maximumDistanceMetres = maximumDistanceMetres
+            self.targetAxis = targetAxis
+            self.maximumAxisAngleRadians = maximumAxisAngleRadians
         }
     }
 
@@ -49,6 +54,18 @@ extension SkinnedMeshPack {
                   check.maximumDistanceMetres.isFinite, check.maximumDistanceMetres >= 0 else {
                 throw RetargetRejection.invalidContact(index: index)
             }
+            switch (check.targetAxis, check.maximumAxisAngleRadians) {
+            case (nil, nil): break
+            case let (.some(axis), .some(tolerance)):
+                let direction = SIMD3<Double>(axis)
+                guard axis.x.isFinite, axis.y.isFinite, axis.z.isFinite,
+                      abs(simd_length_squared(direction) - 1) <= 1e-5,
+                      tolerance.isFinite, (0...Double.pi).contains(tolerance) else {
+                    throw RetargetRejection.invalidContact(index: index)
+                }
+            default:
+                throw RetargetRejection.invalidContact(index: index)
+            }
             times.insert(check.timeSeconds)
         }
         let maxJoints = min(limits.maximumJoints, Limits.lab.maximumJoints)
@@ -78,11 +95,19 @@ extension SkinnedMeshPack {
         guard clip.matches(body.skeleton) else { throw Rejection.invalidRig }
         for (index, check) in checks.enumerated() {
             guard let pose = clip.sample(at: check.timeSeconds),
-                  let point = body.sample(pose)?.landmarks[check.landmarkID]?.point else {
+                  let frame = body.sample(pose)?.landmarks[check.landmarkID] else {
                 throw RetargetRejection.invalidContact(index: index)
             }
-            let error = simd_distance(SIMD3<Double>(point), SIMD3<Double>(check.targetMetres))
+            let error = simd_distance(SIMD3<Double>(frame.point), SIMD3<Double>(check.targetMetres))
             guard error <= check.maximumDistanceMetres else { throw RetargetRejection.missedContact(index: index) }
+            if let axis = check.targetAxis, let tolerance = check.maximumAxisAngleRadians {
+                let actual = SIMD3<Double>(frame.axis), expected = SIMD3<Double>(axis)
+                // Directed angle, stable near parallel and antiparallel.
+                let angle = atan2(simd_length(simd_cross(actual, expected)), simd_dot(actual, expected))
+                guard angle.isFinite, angle <= tolerance else {
+                    throw RetargetRejection.missedContact(index: index)
+                }
+            }
         }
     }
 }

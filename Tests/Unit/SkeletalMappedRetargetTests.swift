@@ -110,6 +110,33 @@ final class SkeletalMappedRetargetTests: XCTestCase {
             mapping: mapping, body: body, contactChecks: [missed])) {
             XCTAssertEqual($0 as? SkinnedMeshPack.RetargetRejection, .missedContact(index: 0))
         }
+        let directed = SkinnedMeshPack.RetargetContactCheck(timeSeconds: 1, landmarkID: 100,
+            targetMetres: [5, 0, 0.5], maximumDistanceMetres: 1e-5,
+            targetAxis: [-1, 0, 0], maximumAxisAngleRadians: 1e-5)
+        XCTAssertNoThrow(try SkinnedMeshPack.encodeRetargeted(source: source, binding: binding,
+            mapping: mapping, body: body, contactChecks: [directed]))
+        let reversed = SkinnedMeshPack.RetargetContactCheck(timeSeconds: 1, landmarkID: 100,
+            targetMetres: [5, 0, 0.5], maximumDistanceMetres: 1e-5,
+            targetAxis: [1, 0, 0], maximumAxisAngleRadians: 0.01)
+        XCTAssertThrowsError(try SkinnedMeshPack.encodeRetargeted(source: source, binding: binding,
+            mapping: mapping, body: body, contactChecks: [reversed])) {
+            XCTAssertEqual($0 as? SkinnedMeshPack.RetargetRejection, .missedContact(index: 0))
+        }
+        for invalid in [
+            SkinnedMeshPack.RetargetContactCheck(timeSeconds: 1, landmarkID: 100,
+                targetMetres: [5, 0, 0.5], maximumDistanceMetres: 1e-5, targetAxis: [1, 0, 0]),
+            SkinnedMeshPack.RetargetContactCheck(timeSeconds: 1, landmarkID: 100,
+                targetMetres: [5, 0, 0.5], maximumDistanceMetres: 1e-5,
+                targetAxis: [2, 0, 0], maximumAxisAngleRadians: 0.1),
+            SkinnedMeshPack.RetargetContactCheck(timeSeconds: 1, landmarkID: 100,
+                targetMetres: [5, 0, 0.5], maximumDistanceMetres: 1e-5,
+                targetAxis: [1, 0, 0], maximumAxisAngleRadians: .nan)
+        ] {
+            XCTAssertThrowsError(try SkinnedMeshPack.encodeRetargeted(source: source, binding: binding,
+                mapping: mapping, body: body, contactChecks: [invalid])) {
+                XCTAssertEqual($0 as? SkinnedMeshPack.RetargetRejection, .invalidContact(index: 0))
+            }
+        }
         XCTAssertThrowsError(try SkinnedMeshPack.encodeRetargeted(source: source, binding: binding,
             mapping: mapping, contactChecks: [accepted])) {
             XCTAssertEqual($0 as? SkinnedMeshPack.RetargetRejection, .invalidContact(index: 0))

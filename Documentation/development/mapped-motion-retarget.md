@@ -42,9 +42,12 @@ and maximum distance is part of the caller's acceptance budget; those
 times also become bake samples. Missing landmarks, invalid poses and
 misses fail before returning data. For V2, the cook validates the
 reloaded representation as well. Keep the previous clip and binding
-if any gate fails. These optional point checks measure drift, not
-orientation, penetration or contact forces, and never automatically
-solve contacts. The existing body fitting route can be used separately.
+if any gate fails. An optional directed unit `targetAxis` and absolute `maximumAxisAngleRadians` in
+0...π must be supplied together; when present the landmark's skeleton-space
+axis must also satisfy the frozen angular limit before and after serialization.
+Malformed axes or incomplete pairs reject admission before baking.
+The checks measure point drift and directed-axis alignment, not twist about
+the axis, penetration or contact forces, and never automatically solve contacts. The existing body fitting route can be used separately.
 
 Regression source includes two analytically proportioned destination
 rigs with reordered/relabelled joints and altered axes, preserved root
