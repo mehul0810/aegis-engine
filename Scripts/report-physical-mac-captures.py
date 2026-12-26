@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import statistics
 import sys
 import tempfile
@@ -123,12 +124,37 @@ def _reject_json_constant(value: str) -> None:
     raise BundleError(f"invalid JSON numeric constant: {value}")
 
 
-def _read_json(path: Path) -> dict[str, Any]:
+def _read_bounded(path: Path, maximum_bytes: int) -> bytes:
+    """Read a regular, stable artifact without following a replaced final path."""
+    limit = "1 MiB" if maximum_bytes == MAX_JSON_BYTES else (
+        "64 MiB" if maximum_bytes == 64 * 1_048_576 else f"{maximum_bytes} bytes")
     try:
-        with path.open("rb") as handle:
-            raw = handle.read(MAX_JSON_BYTES + 1)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise BundleError(f"{path.name} must refer to a regular file")
+            if before.st_size > maximum_bytes:
+                raise BundleError(f"{path.name} exceeds {limit}")
+            raw = handle.read(maximum_bytes + 1)
+            after = os.fstat(handle.fileno())
+        final = path.lstat()
     except OSError as error:
         raise BundleError(f"cannot read {path.name}: {error}") from error
+    if len(raw) > maximum_bytes:
+        raise BundleError(f"{path.name} exceeds {limit}")
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    if len(raw) != before.st_size or identity(before) != identity(after) or identity(after) != identity(final):
+        raise BundleError(f"{path.name} changed during evidence read")
+    return raw
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return _parse_json(path, _read_bounded(path, MAX_JSON_BYTES))
+
+
+def _parse_json(path: Path, raw: bytes) -> dict[str, Any]:
     if len(raw) > MAX_JSON_BYTES:
         raise BundleError(f"{path.name} exceeds 1 MiB")
     try:
@@ -305,12 +331,8 @@ def _safe_directory(root: Path, relative: Any, label: str) -> Path:
     return resolved
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65_536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _sha256(path: Path, maximum_bytes: int) -> str:
+    return hashlib.sha256(_read_bounded(path, maximum_bytes)).hexdigest()
 
 
 def _validate_sha(value: Any, label: str) -> str:
@@ -322,15 +344,13 @@ def _validate_sha(value: Any, label: str) -> str:
 
 def _read_csv(root: Path, name: str, *, allow_empty: bool = False,
               expected_header: list[str] | None = None, expected_sha: str | None = None,
-              allowed_empty_fields: set[str] | None = None) -> list[dict[str, str]]:
+              allowed_empty_fields: set[str] | None = None,
+              expected_binding: str = "resource-binding.json") -> list[dict[str, str]]:
     path = _safe_file(root, name, name, MAX_CSV_BYTES)
     try:
-        with path.open("rb") as handle:
-            raw = handle.read(MAX_CSV_BYTES + 1)
-        if len(raw) > MAX_CSV_BYTES:
-            raise BundleError(f"{name} exceeds {MAX_CSV_BYTES} bytes")
+        raw = _read_bounded(path, MAX_CSV_BYTES)
         if expected_sha is not None and hashlib.sha256(raw).hexdigest() != expected_sha:
-            raise BundleError(f"{name} does not match resource-binding.json")
+            raise BundleError(f"{name} does not match {expected_binding}")
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise BundleError(f"{name} must be readable UTF-8 CSV: {error}") from error
@@ -393,10 +413,11 @@ def _csv_number(row: dict[str, str], name: str, label: str, minimum: float = 0.0
 
 def _read_frame_ledger(run_root: Path, relative: Any, manifest: dict[str, Any], capture: dict[str, Any],
                        window: dict[str, Any], source: dict[str, Any], settings_sha: str,
-                       hardware_path: Path, route_sha: str) -> dict[str, Any]:
+                       hardware_sha: str, route_sha: str) -> dict[str, Any]:
     ledger_root = _safe_directory(run_root, relative, "frameLedgerPath")
     evidence_path = _safe_file(ledger_root, "producer-evidence.json", "producer-evidence.json", MAX_JSON_BYTES)
-    evidence = _read_json(evidence_path)
+    evidence_raw = _read_bounded(evidence_path, MAX_JSON_BYTES)
+    evidence = _parse_json(evidence_path, evidence_raw)
     version = evidence.get("schemaVersion")
     if type(version) is not int or version not in {SCHEMA_VERSION, ADAPTIVE_SCHEMA_VERSION}:
         raise BundleError("producer-evidence.json schemaVersion must be 1 or 2")
@@ -422,7 +443,7 @@ def _read_frame_ledger(run_root: Path, relative: Any, manifest: dict[str, Any], 
         if evidence_source.get(key) != source[key]:
             raise BundleError(f"producer evidence.source.{key} does not match run.json")
     _validate_sha(evidence.get("hardwareReportSha256"), "producer evidence.hardwareReportSha256")
-    if evidence["hardwareReportSha256"] != _sha256(hardware_path):
+    if evidence["hardwareReportSha256"] != hardware_sha:
         raise BundleError("producer evidence.hardwareReportSha256 does not match hardware-report.json")
     _validate_sha(evidence.get("routeSha256"), "producer evidence.routeSha256")
     if evidence["routeSha256"] != route_sha:
@@ -512,9 +533,9 @@ def _read_frame_ledger(run_root: Path, relative: Any, manifest: dict[str, Any], 
     for key, filename in output_files.items():
         digest = _validate_sha(output_hashes.get(key), f"producer evidence.outputSha256.{key}")
         path = _safe_file(ledger_root, filename, filename, MAX_CSV_BYTES)
-        if _sha256(path) != digest:
+        if _sha256(path, MAX_CSV_BYTES) != digest:
             raise BundleError(f"producer evidence.outputSha256.{key} does not match {filename}")
-    return {"directory": ledger_root, "evidence": evidence, "evidenceSha256": _sha256(evidence_path),
+    return {"directory": ledger_root, "evidence": evidence, "evidenceSha256": hashlib.sha256(evidence_raw).hexdigest(),
             "schemaVersion": version, "capturePolicy": adaptive_policy, "captureId": capture_id}
 
 
@@ -545,7 +566,9 @@ def _validate_frame_ledger_rows(ledger: dict[str, Any], evidence_counts: dict[st
             or any(counts[key] != 0 for key in ("excludedSubmissions", "invalidTimestamps", "invalidPairs", "segmentBreaks"))):
         raise BundleError("producer evidence counts do not reconcile complete frame and presentation rows")
 
-    identity_rows = _read_csv(ledger["directory"], "route-frame-identities.csv")
+    identity_rows = _read_csv(ledger["directory"], "route-frame-identities.csv",
+                              expected_sha=ledger["evidence"]["outputSha256"]["routeFrameIdentities"],
+                              expected_binding="producer evidence.outputSha256.routeFrameIdentities")
     if len(identity_rows) != len(rendered) + len(presented_rows):
         raise BundleError("route-frame-identities.csv row count does not match the frame ledgers")
     frame_digests: dict[int, str] = {}
@@ -631,7 +654,9 @@ def _validate_adaptive_visual_samples(run_root: Path, ledger: dict[str, Any],
     policy = ledger["capturePolicy"]
     evidence = ledger["evidence"]
     sample_rows = _read_csv(ledger["directory"], "visual-samples.csv",
-                            expected_header=VISUAL_SAMPLE_CSV_HEADERS)
+                            expected_header=VISUAL_SAMPLE_CSV_HEADERS,
+                            expected_sha=evidence["outputSha256"]["visualSamples"],
+                            expected_binding="producer evidence.outputSha256.visualSamples")
     if len(sample_rows) != evidence["counts"]["visualSamples"]:
         raise BundleError("producer evidence visualSamples count does not match visual-samples.csv")
     if len(sample_rows) > policy["maximumVisualSamples"]:
@@ -654,7 +679,9 @@ def _validate_adaptive_visual_samples(run_root: Path, ledger: dict[str, Any],
         callback_by_token[token] = (frame_id,
                                     _csv_number(row, "presented_at_seconds", "presented_at_seconds", 0.000_000_001))
 
-    identity_rows = _read_csv(ledger["directory"], "route-frame-identities.csv")
+    identity_rows = _read_csv(ledger["directory"], "route-frame-identities.csv",
+                              expected_sha=ledger["evidence"]["outputSha256"]["routeFrameIdentities"],
+                              expected_binding="producer evidence.outputSha256.routeFrameIdentities")
     render_route_digests: dict[int, str] = {}
     for row in identity_rows:
         if row["record_type"] == "render":
@@ -749,13 +776,7 @@ def _distribution(values: list[float]) -> dict[str, float]:
 
 
 def _png_pixels(path: Path) -> tuple[int, int, str]:
-    try:
-        with path.open("rb") as handle:
-            raw = handle.read(64 * 1_048_576 + 1)
-    except OSError as error:
-        raise BundleError(f"cannot read pixel artifact {path.name}: {error}") from error
-    if len(raw) > 64 * 1_048_576:
-        raise BundleError(f"{path.name} exceeds 64 MiB")
+    raw = _read_bounded(path, 64 * 1_048_576)
     if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
         raise BundleError(f"{path.name} is not a PNG")
 
@@ -1107,7 +1128,8 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
     workload_id = _required_string(workload.get("sceneId"), "workload.sceneId", 128)
     settings_sha = _validate_sha(workload.get("settingsSha256"), "workload.settingsSha256")
     settings_path = _safe_file(run_root, workload.get("settingsPath"), "workload.settingsPath", MAX_JSON_BYTES)
-    settings_document = _read_json(settings_path)
+    settings_raw = _read_bounded(settings_path, MAX_JSON_BYTES)
+    settings_document = _parse_json(settings_path, settings_raw)
     required_settings = {"contentVersion", "renderMode", "targetFPS", "internalWidth", "internalHeight",
                          "outputWidth", "outputHeight", "qualityOptions", "reconstructionSettings"}
     missing_settings = sorted(required_settings - set(settings_document))
@@ -1137,9 +1159,9 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
         if reconstruction_settings.get("method") != reconstruction_method:
             raise BundleError("workload settings reconstruction method does not match capture.reconstructionMethod")
     canonical_settings = json.dumps(settings_document, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    if settings_path.read_bytes() != canonical_settings:
+    if settings_raw != canonical_settings:
         raise BundleError("workload settings file must use canonical compact JSON")
-    if _sha256(settings_path) != settings_sha:
+    if hashlib.sha256(settings_raw).hexdigest() != settings_sha:
         raise BundleError("workload settings SHA-256 does not match run.json")
 
     source = _required_object(manifest.get("source"), "source")
@@ -1154,16 +1176,18 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
     toolchain = _required_string(source.get("toolchain"), "source.toolchain", 256)
 
     hardware_path = _safe_file(run_root, manifest.get("hardwareReportPath"), "hardwareReportPath", MAX_JSON_BYTES)
-    hardware = _validate_hardware(_read_json(hardware_path), profile_name, output_width,
+    hardware_raw = _read_bounded(hardware_path, MAX_JSON_BYTES)
+    hardware = _validate_hardware(_parse_json(hardware_path, hardware_raw), profile_name, output_width,
                                   output_height, target_fps, capture_display_id)
 
     route_meta = _required_object(manifest.get("route"), "route")
     _require_keys(route_meta, {"routeId", "tracePath", "sha256"}, "route")
     route_path = _safe_file(run_root, route_meta.get("tracePath"), "route.tracePath", MAX_JSON_BYTES)
     route_sha = _validate_sha(route_meta.get("sha256"), "route.sha256")
-    if _sha256(route_path) != route_sha:
+    route_raw = _read_bounded(route_path, MAX_JSON_BYTES)
+    if hashlib.sha256(route_raw).hexdigest() != route_sha:
         raise BundleError("route trace SHA-256 does not match run.json")
-    route = _read_json(route_path)
+    route = _parse_json(route_path, route_raw)
     route_id = _validate_route(route, route_meta, WARMUP_SECONDS + MEASURED_SECONDS)
 
     frame_ledger = None
@@ -1172,7 +1196,7 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
         frame_ledger = _read_frame_ledger(
             run_root, manifest["frameLedgerPath"], manifest, capture, window,
             {"commit": commit, "buildId": build_id, "binarySha256": binary_sha, "toolchain": toolchain},
-            settings_sha, hardware_path, route_sha)
+            settings_sha, hashlib.sha256(hardware_raw).hexdigest(), route_sha)
         frame_data_root = frame_ledger["directory"]
     if current_device and (frame_ledger is None or frame_ledger["schemaVersion"] != SCHEMA_VERSION
                            or frame_ledger["evidence"]["evidenceScope"] != "physical"):
@@ -1196,7 +1220,7 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
         elif not adaptive_capture:
             raise BundleError("manifest preparation requires a v2 adaptive frame ledger")
         events = _safe_file(run_root, "capture-events.jsonl", "capture-events.jsonl", 64 * 1024 * 1024)
-        if _sha256(events) != frame_ledger["evidence"]["inputSha256"]:
+        if _sha256(events, 64 * 1024 * 1024) != frame_ledger["evidence"]["inputSha256"]:
             raise BundleError("capture-events.jsonl does not match the frame ledger input")
         counts = frame_ledger["evidence"]["counts"]
         manifest["captureEvidence"] = {
@@ -1220,6 +1244,8 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
     adaptive_tiers = {tier["id"]: tier for tier in adaptive_policy["internalTiers"]} if adaptive_policy else {}
     rendered_rows = _read_csv(
         frame_data_root, "rendered-frames.csv",
+        expected_sha=frame_ledger["evidence"]["outputSha256"]["renderedFrames"] if frame_ledger else None,
+        expected_binding="producer evidence.outputSha256.renderedFrames",
         expected_header=ADAPTIVE_CSV_HEADERS["rendered-frames.csv"] if adaptive_capture else None,
         allowed_empty_fields=(
             {"internal_pixel_sha256", "output_pixel_sha256", "transition_reason"}
@@ -1328,6 +1354,8 @@ def _validate_run(run_root: Path, expected_name: str, *, draft: dict[str, Any] |
 
     presented_rows = _read_csv(
         frame_data_root, "presentations.csv",
+        expected_sha=frame_ledger["evidence"]["outputSha256"]["presentations"] if frame_ledger else None,
+        expected_binding="producer evidence.outputSha256.presentations",
         expected_header=ADAPTIVE_PRESENTATION_CSV_HEADERS if adaptive_capture else None,
     )
     presentation_times: list[float] = []

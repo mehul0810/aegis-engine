@@ -237,3 +237,7 @@ only verifies hidden geometry. The lab does not automatically record a
 route or assemble a physical bundle. Synthetic tests exercise the export,
 ledger and manifest contracts. Independently pinned physical captures,
 reviewed images and sustained performance remain separate requirements.
+
+### Capture artifact integrity
+
+The evaluator reads regular artifacts with explicit size limits and rejects detectable replacement or mutation during a read. For the producer ledger, the CSV bytes used to compute the metrics are checked against the declared output digests, even after the initial preflight; JSON route and hardware/settings digests likewise bind the exact parsed bytes. A capture directory must still be private and quiescent during evaluation. These checks are integrity safeguards, not an attestation of the provenance or quality of a physical capture.

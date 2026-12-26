@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2074,6 +2075,40 @@ class PhysicalMacReportTests(unittest.TestCase):
                 evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
                 with self.assertRaisesRegex(reporter.BundleError, expected_error):
                     reporter.build_report(bundle)
+
+    def test_frame_ledger_rejects_csv_replacement_after_digest_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = make_bundle(Path(directory))
+            add_frame_ledger(bundle)
+            original = reporter._read_frame_ledger
+
+            def replace_after_preflight(*args, **kwargs):
+                result = original(*args, **kwargs)
+                path = result["directory"] / "rendered-frames.csv"
+                rows = path.read_bytes().splitlines(keepends=True)
+                # A valid-looking numeric row must still match the producer's
+                # digest, not merely have the same record count and format.
+                fields = rows[1].rstrip(b"\r\n").split(b",")
+                fields[2] = b"0.125"
+                rows[1] = b",".join(fields) + b"\n"
+                path.write_bytes(b"".join(rows))
+                return result
+
+            with patch.object(reporter, "_read_frame_ledger", side_effect=replace_after_preflight):
+                with self.assertRaisesRegex(reporter.BundleError, "outputSha256.renderedFrames"):
+                    reporter.build_report(bundle)
+
+    def test_bounded_artifact_read_rejects_oversize_and_final_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "artifact"
+            path.write_bytes(b"abcd")
+            self.assertEqual(reporter._read_bounded(path, 4), b"abcd")
+            with self.assertRaisesRegex(reporter.BundleError, "exceeds"):
+                reporter._sha256(path, 3)
+            link = path.with_name("link")
+            link.symlink_to(path)
+            with self.assertRaises(reporter.BundleError):
+                reporter._read_bounded(link, 4)
 
     def test_frame_ledger_missing_or_malformed_sidecar_cannot_pass(self) -> None:
         for contents in (None, "{malformed"):
