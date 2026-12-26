@@ -855,3 +855,231 @@ extension PortraitRigTests {
         XCTAssertEqual(try draw(renderer,additionalPart: cloth),off)
     }
 }
+
+extension PortraitRigTests {
+    private func comb(_ skin: SkinBinding, kind: PortraitGroom.Surface = .scalp,
+                      horizontal: Bool = false, flat: Bool = false) throws -> PortraitGroom {
+        let samples = try skin.mesh.vertices.map { vertex in
+            let p = vertex.position
+            return try XCTUnwrap(PortraitGroom.Sample(surface: kind,
+                acrossMetres: flat ? 0 : (horizontal ? p.y : p.x),
+                alongMetres: horizontal ? p.x : p.y))
+        }
+        return try XCTUnwrap(PortraitGroom(binding: skin, samples: samples))
+    }
+
+    func testGroomRejectsMissingOrMismatchedGeometryBeforeRendering() throws {
+        typealias Sample = PortraitGroom.Sample
+        let hair = try part()
+        let a = try XCTUnwrap(Sample(surface: .scalp, acrossMetres: -2, alongMetres: 2))
+        let b = try XCTUnwrap(Sample(surface: .lock, acrossMetres: 0, alongMetres: 0))
+        for invalid: Float in [.nan,.infinity,-.infinity,-2.001,2.001] {
+            XCTAssertNil(Sample(surface: .ribbon, acrossMetres: invalid, alongMetres: 0))
+            XCTAssertNil(Sample(surface: .lock, acrossMetres: 0, alongMetres: invalid))
+        }
+        for samples in [[a,a,a], [b,a,a,a], [a,a,a,b], [b,b,b,b,b]] {
+            XCTAssertNil(PortraitGroom(binding: hair, samples: samples))
+        }
+        let chart = try comb(hair)
+        let other = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.hair]))
+        let pair = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.hair, other:.hair]))
+        let face = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face, other:.hair]))
+        XCTAssertNil(pair.fittingGroom([id:chart]))
+        XCTAssertNil(face.fittingGroom([id:chart]))
+        XCTAssertNil(fit.fittingGroom([:]))
+        XCTAssertNil(fit.fittingGroom([other:chart]))
+        XCTAssertNil(fit.fittingGroom([id:chart], rootTransmission: .one))
+        XCTAssertNil(face.fittingGroom([other:chart], rootTransmission: .zero))
+        let complete = try XCTUnwrap(fit.fittingGroom([id:chart]))
+        let changed = try part(atZ: 0.0181)
+        XCTAssertThrowsError(try make(changed,complete)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidPose)
+        }
+        let mesh = hair.mesh
+        let alternate = try XCTUnwrap(SceneMesh(vertices: mesh.vertices, indices: [0,1,3,1,2,3],
+            materials: mesh.materials, submeshes: mesh.submeshes))
+        let otherDiagonal = try XCTUnwrap(SkinBinding(skeleton: skeleton, mesh: alternate,
+                                                      influences: hair.influences))
+        XCTAssertThrowsError(try make(otherDiagonal,complete)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidPose)
+        }
+        _ = try draw(make(hair,complete))
+    }
+
+    func testGroomHairlineAbsorptionRequiresATintAndMeasuredRoots() throws {
+        let hair = try part()
+        let chart = try comb(hair)
+        let head = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let guide = try XCTUnwrap(HairlineGuide(roots: [-0.02,0.02].map { x in
+            try XCTUnwrap(HairlineGuide.Root(position: [x,0.036,0.018], inward: [0,1,0]))
+        }))
+        let rig = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.hair,head:.face], hairline: guide))
+        let bald = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.hair], hairline: guide))
+        XCTAssertNil(bald.fittingGroom([id: chart], rootTransmission: .one))
+        for bad: Float in [-0.001,1.001,.nan,.infinity] {
+            XCTAssertNil(rig.fittingGroom([id: chart],rootTransmission: [0,bad,0.2]))
+        }
+        let tint = SIMD3<Float>(0.3,0.2,0.1)
+        let fitted = try XCTUnwrap(rig.fittingGroom([id:chart],rootTransmission:tint))
+        XCTAssertEqual(fitted.rootTransmission,tint)
+        // The underlayer is signed. The side on the cap uses unsigned
+        // distance, so leaving the 20 mm radius cannot paint a second root.
+        func distance(_ x: Float, _ y: Float, part: SceneRenderIdentifier) -> Float {
+            fitted.rootDistance(part,.init(position: [x,0.036+y,0.018], normal: [0,0,1]))
+        }
+        for end: Float in [-0.02,0.02] {
+            XCTAssertLessThan(distance(end,0,part:head), -0.013)
+            XCTAssertGreaterThan(distance(end,0,part:id), 0.013)
+        }
+        XCTAssertEqual(distance(0,0,part:id),0,accuracy:1e-7)
+        XCTAssertLessThan(distance(0,-0.004,part:head),0)
+        XCTAssertGreaterThan(distance(0,-0.004,part:id),0)
+        for offset: Float in [-0.0199,-0.0201,0.0199,0.0201] {
+            XCTAssertGreaterThan(distance(0,offset,part:id),0.013)
+            XCTAssertLessThan(distance(0,offset,part:head),-0.013)
+        }
+        let replaced = try XCTUnwrap(fitted.fittingGroom([id:chart]))
+        XCTAssertNil(replaced.rootTransmission)
+        let point = SceneMesh.Vertex(position: [0,0.0161,0.018],normal: [0,0,1])
+        XCTAssertGreaterThan(replaced.rootDistance(id,point),0.013)
+        XCTAssertLessThan(replaced.rootDistance(head,point),-0.019)
+        XCTAssertEqual(replaced.rootDistance(head,point),rig.rootDistance(head,point))
+        XCTAssertEqual(rig.rootDistance(id,point),rig.rootDistance(head,point))
+        XCTAssertTrue(rig.groom.isEmpty)
+    }
+
+    func testGroomTransmissionAffectsOnlySkinNearTheMeasuredRoots() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let hairID = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let face = try part(tiny: true)
+        let hair = try part(atX: 0.10)
+        let chart = try comb(hair)
+        let budget = try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 2, maximumInstances: 2,
+            maximumResourceBytes: 1<<20, maximumTextures: 2, maximumDrawCalls: 2))
+        func skin(guideY: Float, transmission: Float) throws -> Int {
+            let roots = try [-0.02,0.02].map { x in
+                try XCTUnwrap(HairlineGuide.Root(position: [x,guideY,0.018], inward: [0,1,0]))
+            }
+            let guide = try XCTUnwrap(HairlineGuide(roots: roots))
+            let rig = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face,hairID:.hair],
+                                                hairline: guide, trianglePolicy: .fineDetail))
+            let fit = try XCTUnwrap(rig.fittingGroom([hairID:chart], rootTransmission: .init(repeating: transmission)))
+            let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, staticMeshes: [],
+                parts: [(id,face),(hairID,hair)], portrait: [id:.complexion(profile),hairID:.fiber],
+                rig: fit, budget: budget)
+            let image = try draw(renderer,fieldOfView: 0.006,additionalPart: hairID)
+            return Int(image[(32*64+32)*4+2])
+        }
+        let clear = try skin(guideY: 0.036, transmission: 1)
+        XCTAssertGreaterThan(clear, try skin(guideY: 0.036, transmission: 0.1) + 30)
+        XCTAssertEqual(clear, try skin(guideY: 0.052, transmission: 0.1))
+    }
+
+    func testGroomDirectionControlsHighlightsIndependentlyOfBaseUV() throws {
+        let skin = try part(tint: .init(repeating: 0.25), alpha: 255, paletteUV: .zero)
+        let bare = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .hair]))
+        let old = try make(skin,bare)
+        func surface(horizontal: Bool) throws -> SceneSnapshotRenderer {
+            let fit = try XCTUnwrap(bare.fittingGroom([id:try comb(skin,horizontal:horizontal)]))
+            let result = try make(skin,fit)
+            XCTAssertEqual(result.logicalResourceByteCount,old.logicalResourceByteCount)
+            return result
+        }
+        let vertical = try surface(horizontal:false), horizontal = try surface(horizontal:true)
+        func center(_ image: [UInt8]) -> Double {
+            var sum = 0
+            for y in 20..<44 {
+                for x in 20..<44 { sum += Int(image[(y*64+x)*4+1]) }
+            }
+            return Double(sum)/(24*24)
+        }
+        let side: SIMD3<Float> = [0.72,0,1], top: SIMD3<Float> = [0,0.72,1]
+        let before = try draw(vertical,keyDirection:side)
+        XCTAssertGreaterThan(center(before),try center(draw(horizontal,keyDirection:side))+2)
+        XCTAssertGreaterThan(try center(draw(horizontal,keyDirection:top)),
+                             try center(draw(vertical,keyDirection:top))+2)
+        XCTAssertTrue(try draw(vertical,keyDirection:side) == before)
+        XCTAssertTrue(try draw(old,keyDirection:side) != before)
+        let blocker = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [-1,-1,0.064])!,
+                                                    maximum: WorldPosition(meters: [1,1,0.082])!))
+        let shade = try draw(vertical,keyDirection:side,blocker:blocker,expectLight:false)
+        XCTAssertTrue(shade == (try draw(vertical,intensity:0,keyDirection:side)))
+        XCTAssertTrue(try draw(vertical,keyDirection:side) == before)
+    }
+
+    private func blackSky() throws -> SceneAtmosphere {
+        try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0, wetness: 0,
+            reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+            skylight: .init(zenith: .zero, ground: .zero)))
+    }
+
+    func testGroomBacklightFollowsTintAndDistinguishesSelfShadowFromOcclusion() throws {
+        let sky = try blackSky()
+        let center = (32*64 + 32)*4
+        let rear = SIMD3<Float>(0,0,-1)
+        let card = try part(alpha: 255)
+        let bare = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.hair]))
+        let fit = try XCTUnwrap(bare.fittingGroom([id:try comb(card,kind:.ribbon)]))
+        let reference = try draw(make(card,fit),atmosphere:sky,keyDirection:rear)
+        let renderer = try make(card,fit,bytes:8<<20,shadow:true)
+        let on = try draw(renderer,atmosphere:sky,keyDirection:rear,shadow:true,expectLight:false)
+        XCTAssertGreaterThan(reference[center+2],40)
+        let pigment = try part(tint:.zero,alpha:255)
+        let black = try draw(make(pigment,fit),atmosphere:sky,keyDirection:rear,expectLight:false)
+        let box = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [-1,-1,-0.09])!,
+                                                maximum: WorldPosition(meters: [1,1,-0.06])!))
+        let shade = try draw(renderer,atmosphere:sky,keyDirection:rear,blocker:box,shadow:true,expectLight:false)
+        for c in center..<(center+3) {
+            XCTAssertEqual(on[c],reference[c],accuracy:1)
+            XCTAssertEqual(black[c],0)
+            XCTAssertEqual(shade[c],0)
+        }
+    }
+
+    func testGroomLocalLightingStaysOnTheSameSideOfAGrazingRibbon() throws {
+        let sky = try blackSky()
+        let bare = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.hair]))
+        let center = (32*64+32)*4
+        var returns = [UInt8]()
+        // Sweep through the view tangent. Compare the same lit side at
+        // both origins, then turn off the key to rule out a black patch.
+        for z: Float in [0.0015,0.001775,0.00205,0.00225,0.0025] {
+            let card = try part(normal:[0,-sqrt(1-z*z),z],alpha:255)
+            let fit = try XCTUnwrap(bare.fittingGroom([id:try comb(card,kind:.ribbon,horizontal:true)]))
+            let renderer = try make(card,fit)
+            let key = SIMD3<Float>(0,0.82,-1)
+            func sample(_ y: Double) throws -> [UInt8] {
+                try draw(renderer,atmosphere:sky,keyDirection:key,expectLight:false,litOffsetY:y)
+            }
+            let near = try sample(0), far = try sample(1792)
+            let dark = try draw(renderer,atmosphere:sky,intensity:0,keyDirection:key,litOffsetY:0)
+            XCTAssertGreaterThan(Int(near[center+2])-Int(dark[center+2]),40)
+            returns.append(near[center+2])
+            for c in center..<(center+3) {
+                XCTAssertLessThanOrEqual(abs(Int(near[c])-Int(far[c])),3,"z = \(z)")
+            }
+        }
+        XCTAssertLessThanOrEqual(Int(returns.max()!)-Int(returns.min()!),3)
+    }
+
+    func testGroomCollapsedChartIsFiniteAndDoesNotEmitOrAlterTheMask() throws {
+        let hair = try part(alpha:255, paletteUV:.zero)
+        let bare = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.hair]))
+        let black = try blackSky()
+        for kind: PortraitGroom.Surface in [.scalp,.lock,.ribbon] {
+            let chart = try comb(hair,kind:kind,flat:true)
+            let fit = try XCTUnwrap(bare.fittingGroom([id:chart]))
+            let renderer = try make(hair,fit,bytes:8<<20,shadow:true)
+            let center = (32*64 + 32)*4
+            let on = try draw(renderer,atmosphere:black,shadow:true)
+            XCTAssertLessThan(on[center+2],255)
+            let unlit = try draw(renderer,atmosphere:black,intensity:0,shadow:true)
+            XCTAssertEqual(Array(unlit[center..<(center+3)]),[0,0,0])
+            let cutout = try part(alpha:0, paletteUV:.zero)
+            let clear = try draw(make(cutout,fit,bytes:8<<20,shadow:true),
+                                 atmosphere:black,shadow:true,expectLight:false)
+            XCTAssertEqual(Array(clear[center..<(center+3)]),[0,0,0])
+        }
+    }
+}

@@ -17,6 +17,12 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     // The multipart pass has no material index varying. Keep zero for
     // unbaked surfaces and interpolate the authored coverage within a face.
     p.material = bind[vid].texcoord.w;
+    // Bind data for a combed partition, never the albedo or opacity UV.
+    if (bind[vid].point.w < 0) {
+        p.surface = uint(-bind[vid].point.w);
+        p.grainXZ = float2(bind[vid].normal.w, bind[vid].texcoord.w);
+        p.material = 0;
+    }
     return p;
 }
 
@@ -25,7 +31,7 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
 struct PortraitFit {
     float4 left, right, mouth, aperture;
     float4 expression, eyes, response, surface;
-    float4 margins, negativeRotation, positiveRotation, creases;
+    float4 margins, negativeRotation, positiveRotation, creases, roots;
 };
 
 static float3 portrait_side(float3 p, constant PortraitFit &fit) {
@@ -296,6 +302,38 @@ static float3 skin_lobe_normal(float3 n, float3 view) {
     return n + view*(max(abs(facing),.0001f) - facing);
 }
 
+// Filter the two chart directions independently of procedural bends.
+// Taking derivatives of already filtered noise is undefined at a seam.
+static float groom_noise(float2 flow, float2 span, float2 frequency) {
+    float size = length(span*frequency);
+    return mix(portrait_noise(flow*frequency),.5f,smoothstep(.27f,.96f,size));
+}
+
+struct RootBand { float density, variation; };
+
+static RootBand portrait_roots(float3 rest, float distanceMM, float mm, constant PortraitFit &fit) {
+    // Sweep along the forehead, around both temples. Use the neutral
+    // eye span to keep a continuous stroke across the part and cheeks.
+    float3 offset = rest - 500.f*(fit.left.xyz+fit.right.xyz);
+    float radius = 1350.f*(fit.right.x-fit.left.x);
+    float lateral = radius*atan2(offset.x,max(1.f,radius+offset.z));
+    float side = lateral*rsqrt(42.f+lateral*lateral);
+    float s = lateral - side*distanceMM*(.82f+.027f*distanceMM);
+    float2 flow = float2(s,distanceMM);
+    float2 span = float2(mm);
+    float wave = groom_noise(flow,span,float2(.14f,.082f));
+    flow.x += 1.52f*(wave-.5f);
+    float bunch = groom_noise(flow,span,float2(.58f,.14f));
+    flow.x += .42f*bunch;
+    float wisps = groom_noise(flow,span,float2(2.1f,.23f));
+    float hairs = groom_noise(flow,span,float2(6.7f,.31f));
+    float depth = distanceMM+2.7f*(wave-.5f)+1.45f*(bunch-.5f);
+    float bed = smoothstep(-8.3f,-.72f,depth);
+    float tips = smoothstep(-10.5f,-2.8f,depth);
+    float density = saturate(.40f*bunch + .79f*wisps + .85f*hairs-.57f);
+    return {bed+(1.f-bed)*tips*density,.36f*wave+.20f*bunch+.28f*wisps+.16f*hairs};
+}
+
 static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant float4 *environment,
                           constant float4 *profile, constant PortraitFit &fit,
                           texture2d<float> map, texture2d<float> pigment, texture2d<float> detail,
@@ -468,7 +506,15 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
         float wrap = saturate(-dot(n,incoming)) * (.49f+.51f*saturate(dot(-incoming,v)));
         lit.rgb += p.color.rgb * color * transmittance * radiance * (wrap * oppositeVisibility * unblocked * .22f);
     }
-    if (fit.aperture.w == 1) {
+    if (fit.aperture.w == 1 && fit.roots.w > 0) {
+        // At a grazing temple, adjacent pixels can land on separate
+        // layers. Fade the fine bands before that silhouette.
+        float grazing = 1.f - smoothstep(.08f,.43f,facing.y);
+        RootBand band = portrait_roots(rest,p.tangent.w*1000.f,max(mm,1.85f*grazing),fit);
+        float3 pass = fit.roots.xyz;
+        pass += pass*(1.f-pass)*(.33f-.66f*band.variation);
+        lit.rgb *= mix(float3(1),pass,band.density);
+    } else if (fit.aperture.w == 1) {
         // Sub-millimetre edge wisps between the supplied roots. Match their
         // colour to the absorbing underlayer and retain the scalp silhouette.
         float root = p.tangent.w*1000.f;
@@ -880,19 +926,107 @@ fragment void portrait_fiber_depth(SkinSurface surface [[stage_in]], texture2d<f
     fiber_sample(surface, map);
 }
 
-static float3 fiber_normal(SkinSurface surface, constant Camera &camera) {
+struct FiberFrame { float3 normal, view; };
+
+static FiberFrame fiber_frame(SkinSurface surface, constant Camera &camera,
+                              constant float4 *environment) {
     float3 n = environment_normal(surface.normal);
-    return dot(n,camera.eye.xyz-surface.world) < 0 ? -n : n;
+    // Combed fibres must choose the same side as their diffuse bed.
+    // With local lamps, subtract the eye before interpolation.
+    float3 toEye = camera.eye.xyz-surface.world;
+    if (surface.surface != 0) {
+        float3 view = environment_normal(environment && environment[0].x > 0 ? -surface.eyeRelative : toEye);
+        // Preserve the authored outward direction at grazing incidence.
+        // Reversing the whole vector here swaps reflection and transmission.
+        return {skin_lobe_normal(n,view),view};
+    }
+    return {dot(n,toEye) < 0 ? -n : n,environment_normal(toEye)};
+}
+
+// Lift the artist's constant-across lines onto the moving surface.
+// Tangent sign is arbitrary on mirrored cards. Symmetric lobes keep
+// their hue and width on both sides of the part.
+static float4 portrait_groom(Varying p, constant Camera &camera, constant float4 *environment,
+                             constant PortraitFit &fit, float4 strand, float3 n, float3 v,
+                             float keyVisibility) {
+    float2 flow = p.grainXZ*1000.f;
+    float2 span = max(abs(dfdx(flow)),abs(dfdy(flow)));
+    float tuft = groom_noise(flow,span,float2(.145f,.031f));
+    float lock = groom_noise(flow,span,float2(.47f,.068f));
+    float2 bent = flow + float2(.64f*tuft+.24f*lock,0);
+    float line = groom_noise(bent,span,float2(1.82f,.091f));
+    float hair = groom_noise(bent,span,float2(5.5f,.128f));
+    float wet = saturate(.36f*fit.surface.x+.64f*fit.surface.w);
+    float pattern = .24f*tuft+.23f*lock+.30f*line+.23f*hair;
+    float contrast = .19f+1.55f*pattern;
+    float3 pigment = strand.rgb * (contrast*contrast+.10f) * (1.f-.38f*wet);
+    float roughness = .83f-.08f*wet;
+    float unblocked;
+    p.normal = n;
+    // Looser outer fibres return more of the reflected sky at grazing
+    // angles than the rough bed. Use the scene's indirect visibility.
+    float nv = saturate(dot(n,v));
+    float2 sky = skin_sky_return(float2(nv),float2(roughness));
+    float outside = p.surface == 1 ? .25f : .52f;
+    float coat = outside*(.74f+.52f*line);
+    sky.x = mix(sky.x,.04f+.96f*pow(1.f-nv,5.f),coat);
+    float3 bed = shade_material_normal(p,camera,float2(0,roughness),pigment,n,keyVisibility,
+        float3(0),float3(0),false,environment,float3(0),float2(0),nullptr,1,false,&unblocked,sky).rgb;
+
+    float3 d = dfdx(p.eyeRelative)*dfdy(flow.x) - dfdy(p.eyeRelative)*dfdx(flow.x);
+    d -= n*dot(n,d);
+    float d2 = dot(d,d);
+    float3 sheen = float3(0);
+    if (d2 > 1e-24f && isfinite(d2)) {
+        float3 t = d * rsqrt(d2);
+        float3 l = directionalLightDirection(camera,float3(0,0,1));
+        float3 h = environment_normal(l+v);
+        float th = saturate(abs(dot(t,h)));
+        float sinTL = sqrt(saturate(1.f-dot(t,l)*dot(t,l)));
+        float width = (1+.46f*wet)*(.77f+.56f*tuft);
+        float cuticle = th - .074f*(lock-.5f);
+        float primary = exp2(-75.f*cuticle*cuticle*width);
+        float offset = th - (.14f+.06f*lock);
+        float second = exp2(-26.f*offset*offset*width);
+        float3 bounce = sqrt(saturate(p.color.rgb*strand.rgb));
+        float facing = smoothstep(-.18f,.52f,dot(n,l))*smoothstep(.015f,.3f,dot(n,v));
+        float3 highlight = facing*(.013f*primary + .023f*bounce*second);
+        float through = saturate(-dot(l,v))*saturate(-dot(n,l));
+        float3 scatter = through * bounce * (p.surface == 3 ? .22f:.033f);
+        float variation = max(.08f,.47f*lock+.75f*line+.97f*hair-.47f);
+        float3 source = directionalLightRadiance(camera,float3(0))*keyVisibility*unblocked;
+        sheen = source*sinTL*strand.a*(highlight*(1+.55f*wet)+scatter)*variation;
+    }
+
+    float rim = p.surface == 1 ? 1.f-smoothstep(.0f,6.f,abs(1000.f*p.tangent.w)) : 0;
+    float scale = p.surface == 2 ? 1.21f : 1.f;
+    float3 body = bed*float3(.53f,.46f,.42f)*(.61f+.78f*pattern)*(1.f-.17f*wet);
+    float3 result = (body + sheen*scale)*(1.f-.09f*rim);
+    if (p.surface == 1 && fit.roots.w > 0) {
+        // Carry the same fine root field up over the lower edge of the
+        // cap. Keep the coverage test identical in depth and colour.
+        float3 rest = p.tangent.xyz*1000.f;
+        float mm = max(length(dfdx(rest)),length(dfdy(rest)));
+        float depth = 1000.f*p.tangent.w;
+        RootBand band = portrait_roots(rest,depth,mm,fit);
+        float tuftDepth = abs(depth)+4.f*(band.variation-.5f);
+        float base = 1.f-smoothstep(.15f,8.2f,tuftDepth);
+        float3 root = bed*float3(.52f,.45f,.415f)*(1.64f-1.13f*band.variation);
+        result = mix(result,root,.92f*base);
+    }
+    return portrait_finish(result,p,camera,environment);
 }
 
 static float4 fiber_response(SkinSurface surface, constant Camera &camera, constant float4 *environment,
                              constant float2 &factors, constant PortraitFit &fit, texture2d<float> map,
-                             float keyVisibility) {
+                             float keyVisibility, FiberFrame frame) {
     float4 strand = fiber_sample(surface, map);
     Varying p = surface.center();
-    float3 n = fiber_normal(surface,camera);
-    float3 v = environment_normal(camera.eye.xyz - p.world);
+    float3 n = frame.normal, v = frame.view;
     if (fit.aperture.w > 0) p.normal = n;
+    if (fit.aperture.w == 4 && p.surface != 0) {
+        return portrait_groom(p,camera,environment,fit,strand,n,v,keyVisibility);
+    }
     if (fit.aperture.w == 8) {
         // Low-frequency creases and a much finer weave follow the rest
         // coordinates even as the cloth and skeleton move independently.
@@ -1005,7 +1139,7 @@ fragment float4 portrait_fiber(
         SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 *environment [[buffer(2)]], constant float2 &factors [[buffer(1)]],
         constant PortraitFit &fit [[buffer(11)]], texture2d<float> map [[texture(0)]]) {
-    return fiber_response(surface,camera,environment,factors,fit,map,1);
+    return fiber_response(surface,camera,environment,factors,fit,map,1,fiber_frame(surface,camera,environment));
 }
 
 fragment float4 portrait_fiber_receiver(
@@ -1014,9 +1148,16 @@ fragment float4 portrait_fiber_receiver(
         constant float4x4 &projection [[buffer(3)]], constant float4 &parameters [[buffer(4)]],
         constant PortraitFit &fit [[buffer(11)]], depth2d<float> depth [[texture(3)]],
         texture2d<float> map [[texture(0)]]) {
-    float3 receiver = surface.world + fiber_normal(surface,camera) * (1.8f * parameters.z);
+    FiberFrame frame = fiber_frame(surface,camera,environment);
+    float3 bias = frame.normal;
+    // A two-sided card receives any transmitted lobe from the side
+    // facing the key. A view-side offset can put it behind its own depth.
+    if (surface.surface != 0 && dot(bias,directionalLightDirection(camera,float3(0,0,1))) < 0) {
+        bias = -bias;
+    }
+    float3 receiver = surface.world + bias * (1.8f * parameters.z);
     float visibility = portrait_visibility_at(receiver,projection,parameters,depth);
-    return fiber_response(surface,camera,environment,factors,fit,map,visibility);
+    return fiber_response(surface,camera,environment,factors,fit,map,visibility,frame);
 }
 
 // A single bilinear lookup at the centre of each 2 x 2 block averages

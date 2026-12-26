@@ -459,7 +459,8 @@ conversion or file-format change happens automatically.
    occupies the lower half of the lid chart. Use a constant opaque fiber
    texture for generated lashes. Use `.fineDetail` explicitly for fine
    parts at ingestion and in the rig. Standard triangle checks remain the
-   default. An authored root line and fitted cards are optional.
+   default. An authored root line, fitted cards and a
+   [comb chart](#combing-a-fitted-portrait) are optional.
 4. Build `SceneSnapshotRenderer` with the same skeleton on all parts.
    Include one nonmetallic textured material per portrait part, without
    authored tangents. Assign `.complexion` to skin, mouth and lid margin,
@@ -647,6 +648,39 @@ still apply. A fold, empty result, invalid input or budget denial returns
 `nil`. Keep the original binding as the fallback. A smooth neutral patch
 can still self-intersect after animation. Inspect all authored extremes,
 especially the upper and lower lip seams at closure.
+
+### Combing a fitted portrait
+
+Build a [PortraitGroom](../../Sources/Render/PortraitGroom.swift) on the
+final neutral binding of each `.hair` partition. Assign one sample to
+every vertex in order, including seam copies. Use `.scalp` for the bed,
+`.lock` for a section such as a braid, and `.ribbon` for a narrow card.
+Every triangle needs a single treatment. Split vertices at transitions
+and chart seams. The renderer checks the vertex and index arrays again
+at admission. A change of skeleton weights alone does not move a line
+on the neutral geometry, but needs a fresh motion check.
+
+Supply both coordinates in metres within −2 to 2. A line of constant
+`acrossMetres` follows the shaft. Increase `alongMetres` down the shaft.
+For a straight 0.22 mm wide, 15 mm long card with normalised UVs, one
+choice is `(u * 0.00022, v * 0.015)`. This card needs explicit
+`.fineDetail` at ingestion and editing. Offset the first coordinate per
+lock to vary the pattern. Keep the original pigment and opacity UVs.
+A flat across coordinate loses the directional highlight. Check the
+direction from both sides of the part under a moving key.
+
+Call `rig.fittingGroom(charts, rootTransmission: transmission)` once with
+every hair part keyed by its scene ID. Pass `nil` for the existing skin
+finish. To shade the forehead under a measured
+[hairline](../../Sources/Core/HairlineGuide.swift), supply the fraction of
+linear RGB light transmitted to the skin under the roots. Each channel
+must be in 0–1. Both sides fade near the last 14 mm of a guide and
+the outer 6 mm of its 20 mm search radius. A short guide or coarse
+mesh can therefore lose coverage. Test both temples. Keep the
+original rig for fallback if the fit fails. The chart reuses the neutral
+vertex stream and adds no draw or per-frame search. It steers highlights
+and the wet response. It cannot grow fibres, fix a detached cap, or
+supply missing motion.
 
 ### Fitting a garment edge
 

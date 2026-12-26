@@ -41,6 +41,13 @@ uses the spare component of the existing bind stream for persistent
 cavities, separate from direct shadows. The optional 2× reduction uses
 caller-owned targets and a separate fullscreen draw.
 
+An optional [comb chart](../development/character-lab.md#combing-a-fitted-portrait)
+steers the fibre response on a hair partition independently of pigment
+and coverage. The chart uses spare bind components, including the
+visibility channel that only skin can consume. Hair triangles carry a
+single surface type. The skin can separately use a calibrated fraction
+of light under the roots. Neither operation changes cutout coverage.
+
 Linear skinning remains the default. A rigid dual-quaternion fit selects
 one deformation for the whole actor. For linear fits only, invert the
 weighted joint basis to convert the accepted displacement of a

@@ -123,6 +123,8 @@ public struct PortraitRig: Sendable {
     public let correctives: [SceneRenderIdentifier: PoseCorrectives]
     public let creases: FaceCreases?
     var skinVisibility = [SceneRenderIdentifier: PortraitSkinVisibility]()
+    var groom = [SceneRenderIdentifier: PortraitGroom]()
+    var rootTransmission: SIMD3<Float>?
 
     public init?(anatomy: PortraitAnatomy, regions: [SceneRenderIdentifier: Region],
                  atlas: FaceAtlas? = nil, hairline: HairlineGuide? = nil,
@@ -169,7 +171,16 @@ public struct PortraitRig: Sendable {
 extension PortraitRig {
     func rootDistance(_ id: SceneRenderIdentifier, _ vertex: SceneMesh.Vertex) -> Float {
         guard let zone = regions[id], zone == .face || zone == .hair else { return 0 }
-        return hairline?.distance(at: vertex.position) ?? (zone == .face ? -0.024 : 0.024)
+        guard let sample = hairline?.sample(at: vertex.position) else { return zone == .face ? -0.024 : 0.024 }
+        let fitted = zone == .face ? rootTransmission != nil : groom[id] != nil
+        guard fitted else { return sample.distance }
+        // Fade toward the unshaded side both at the ends of the guide
+        // and before its 20 mm cutoff. The bed needs unsigned distance:
+        // crossing zero during interpolation would paint a second root.
+        let t = min(1, sample.endInset / 0.014, max(0, (0.020-sample.radius) / 0.006))
+        let density = t*t*(3-2*t)
+        if zone == .hair { return 0.016 + (sample.radius - 0.016)*density }
+        return -0.016 + (min(0.003,sample.distance) + 0.016)*density
     }
 }
 
@@ -189,6 +200,7 @@ final class PortraitPlayer {
     private let reference: SkinBinding
     private let deformation: StreetMeshSkin.Deformation
     private let transmits: Bool
+    private let roots: SIMD4<Float>
     var pose = PortraitExpression.neutral
     var condition = CharacterSurfaceState()
     var adjusted = Set<ID>()
@@ -200,6 +212,7 @@ final class PortraitPlayer {
         self.correctives = correctives
         self.creases = creases
         creaseIDs = rig.creases?.targetIDs ?? []
+        roots = rig.rootTransmission.map { SIMD4($0,1) } ?? .zero
         anatomy = rig.anatomy
         regions = rig.regions
         policy = rig.trianglePolicy
@@ -230,6 +243,7 @@ final class PortraitPlayer {
         var negativeRotation = SIMD4<Float>.zero
         var positiveRotation = SIMD4<Float>.zero
         var creases = SIMD4<Float>.zero
+        var roots = SIMD4<Float>.zero
     }
 
     func uniforms(_ id: ID) -> Uniforms {
@@ -248,6 +262,6 @@ final class PortraitPlayer {
                      margins: [low.x,low.y,high.x,high.y],
                      negativeRotation: anatomy.eyeRotation(positive: false, pose: pose).vector,
                      positiveRotation: anatomy.eyeRotation(positive: true, pose: pose).vector,
-                     creases: creaseWeights[id] ?? .zero)
+                     creases: creaseWeights[id] ?? .zero, roots: roots)
     }
 }

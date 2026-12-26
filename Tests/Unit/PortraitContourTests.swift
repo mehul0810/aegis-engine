@@ -34,6 +34,10 @@ final class PortraitContourTests: XCTestCase {
         XCTAssertEqual(guide.distance(at: [0.005,0,0.003]), 0.003)
         let bend = try XCTUnwrap(HairlineGuide(roots: [root(0),root(0.01),root(0.01,0.01),root(-0.005,0.01)]))
         XCTAssertEqual(bend.distance(at: [-0.005,0.01,0]), 0)
+        XCTAssertEqual(bend.sample(at: [-0.005,0.01,0])?.endInset, 0)
+        XCTAssertEqual(try XCTUnwrap(bend.sample(at: [0.01,0.008,0.004])).endInset, 0.017, accuracy: 1e-7)
+        XCTAssertEqual(try XCTUnwrap(bend.sample(at: [0,0.01,0.002])).endInset, 0.005, accuracy: 1e-7)
+        XCTAssertNil(bend.sample(at: [.nan,0,0]))
         XCTAssertNil(try HairlineGuide(roots: [root(0),root(0)]))
     }
 
