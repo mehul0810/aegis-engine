@@ -139,7 +139,7 @@ final class SkeletalMeasurementReferenceTests: XCTestCase {
         XCTAssertNil(try body(tall: false, swapAttachment: true).compareMeasurements(to: expected))
         XCTAssertNil(try body(tall: false, extraLandmark: true).compareMeasurements(to: expected))
         let candidate = try body(tall: false)
-        XCTAssertNil(candidate.compareMeasurements(to: expected, pose: body(tall: true).skeleton.restPose))
+        XCTAssertNil(try candidate.compareMeasurements(to: expected, pose: body(tall: true).skeleton.restPose))
         let unmatched = try XCTUnwrap(Reference(version: 1, referenceID: 1,
             kilograms: expected.kilograms, massToleranceKilograms: 0,
             segments: expected.segments,
