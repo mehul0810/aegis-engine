@@ -1,4 +1,5 @@
 import AppKit
+import AegisCore
 
 /// The game supplies localized text, button actions and caption timing.
 /// A menu has an explicit selection. An empty menu is a passive HUD.
@@ -13,11 +14,15 @@ public struct SceneOverlayContent: Equatable, Sendable {
     public let caption: String
     public let textScale: Double
     public let highContrast: Bool
+    public let readingDirection: CaptionCatalog.ReadingDirection
+    public let captionDirection: CaptionCatalog.ReadingDirection
 
     public init?(heading: String, items: [String] = [], selection: Int? = nil,
                  hint: String = "", caption: String = "", textScale: Double = 1,
                  highContrast: Bool = false, disabledItems: Set<Int> = [],
-                 itemIDs: [UInt64]? = nil, menuPageID: UInt64? = nil) {
+                 itemIDs: [UInt64]? = nil, menuPageID: UInt64? = nil,
+                 readingDirection: CaptionCatalog.ReadingDirection = .leftToRight,
+                 captionDirection: CaptionCatalog.ReadingDirection? = nil) {
         func fits(_ string: String, _ limit: Int) -> Bool {
             string.utf8.prefix(limit + 1).count <= limit
         }
@@ -40,6 +45,8 @@ public struct SceneOverlayContent: Equatable, Sendable {
         self.caption = caption
         self.textScale = textScale
         self.highContrast = highContrast
+        self.readingDirection = readingDirection
+        self.captionDirection = captionDirection ?? readingDirection
     }
 }
 
@@ -217,11 +224,22 @@ private final class OverlaySurface: NSView {
         let selected = content.highContrast ? NSColor.white : accent
         scroll.layer?.backgroundColor = (content.highContrast ? NSColor.black : ink).cgColor
         var top: CGFloat = 16
-        func text(_ value: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) {
+        func style(_ direction: CaptionCatalog.ReadingDirection) -> NSParagraphStyle {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.baseWritingDirection = direction == .rightToLeft ? .rightToLeft : .leftToRight
+            paragraph.alignment = direction == .rightToLeft ? .right : .left
+            paragraph.lineBreakMode = .byWordWrapping
+            return paragraph
+        }
+        func text(_ value: String, size: CGFloat, weight: NSFont.Weight, color: NSColor,
+                  direction: CaptionCatalog.ReadingDirection) {
             guard !value.isEmpty else { return }
             let label = NSTextField(wrappingLabelWithString: value)
-            label.font = .systemFont(ofSize: size * scale, weight: weight)
-            label.textColor = color
+            label.attributedStringValue = NSAttributedString(string: value, attributes: [
+                .font: NSFont.systemFont(ofSize: size * scale, weight: weight),
+                .foregroundColor: color, .paragraphStyle: style(direction)
+            ])
+            label.alignment = direction == .rightToLeft ? .right : .left
             label.maximumNumberOfLines = 0
             label.lineBreakMode = .byWordWrapping
             label.preferredMaxLayoutWidth = inner
@@ -230,8 +248,8 @@ private final class OverlaySurface: NSView {
             document.addSubview(label)
             top += height + 8
         }
-        text(content.heading, size: menu ? 23 : 16, weight: .bold, color: .white)
-        text(content.hint, size: 14, weight: .medium, color: selected)
+        text(content.heading, size: menu ? 23 : 16, weight: .bold, color: .white, direction: content.readingDirection)
+        text(content.hint, size: 14, weight: .medium, color: selected, direction: content.readingDirection)
         var focus = NSRect.zero
         for (index, title) in content.items.enumerated() {
             let current = index == content.selection
@@ -247,6 +265,7 @@ private final class OverlaySurface: NSView {
             row.fill = current ? selected : NSColor(white: 0.16, alpha: 1)
             row.label = NSAttributedString(string: (current ? "›  " : "") + title, attributes: [
                 .font: NSFont.systemFont(ofSize: 16 * scale, weight: .semibold),
+                .paragraphStyle: style(content.readingDirection),
                 .foregroundColor: current ? ink : (enabled ? NSColor.white : NSColor(white: 0.72, alpha: 1))
             ])
             let height = row.label.boundingRect(with: NSSize(width: inner - 24, height: 100_000),
@@ -257,9 +276,10 @@ private final class OverlaySurface: NSView {
             top = row.frame.maxY + 6
         }
         if !content.caption.isEmpty { top += 4 }
-        text(content.caption, size: 15, weight: .regular, color: .white)
+        text(content.caption, size: 15, weight: .regular, color: .white, direction: content.captionDirection)
         let height = min(bounds.height - 32, top + 10)
-        scroll.frame = NSRect(x: menu ? floor((bounds.width - width) / 2) : 16,
+        scroll.frame = NSRect(x: menu ? floor((bounds.width - width) / 2) :
+                                (content.readingDirection == .rightToLeft ? bounds.width - width - 16 : 16),
                               y: menu ? floor((bounds.height - height) / 2) : 16,
                               width: width, height: height)
         document.frame = NSRect(x: 0, y: 0, width: width, height: top + 10)
