@@ -201,6 +201,43 @@ final class PortraitRigTests: XCTestCase {
         XCTAssertEqual(try draw(make(skin,empty)), try draw(make(skin,fallback)))
     }
 
+    func testCornealReturnFollowsTheKeyAndDisappearsBehindABlocker() throws {
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.globe]))
+        let renderer = try make(part(eye: true),fit,eye: true)
+        let blocker = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [-1,-1,0.064])!,
+                                                    maximum: WorldPosition(meters: [1,1,0.082])!))
+        let dark = try draw(renderer,eye: true,intensity: 0)
+        func highlightCenter(_ x: Float) throws -> Float {
+            let direction = SIMD3<Float>(x,0,1)
+            let bright = try draw(renderer,eye: true,keyDirection: direction)
+            let shade = try draw(renderer,eye: true,keyDirection: direction,blocker: blocker,expectLight: false)
+            XCTAssertTrue(shade == dark)
+            // In this planar patch the reflected X component increases
+            // with pixel X. Track high-energy pixels, not the brown iris.
+            let pixels = (0..<(64*64)).filter { bright[4*$0+1] > 175 }
+            XCTAssertGreaterThan(pixels.count,16)
+            return Float(pixels.reduce(0) { $0 + ($1%64) }) / Float(max(1,pixels.count))
+        }
+        let left = try highlightCenter(-0.105)
+        let right = try highlightCenter(0.105)
+        XCTAssertGreaterThan(right-left,4)
+        XCTAssertEqual(try highlightCenter(-0.105),left)
+    }
+
+    func testNearZenithKeyDoesNotFlipTheCornealReflection() throws {
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy,regions: [id:.globe]))
+        let reflection = simd_normalize(SIMD3<Float>(0.08,0.9868,0.1406))
+        let n = simd_normalize(reflection + [0,0,1])
+        let renderer = try make(part(eye: true,normal: n),fit,eye: true)
+        func light(_ h: Float) throws -> [UInt8] {
+            try draw(renderer,eye: true,intensity: 1,keyDirection: [0,h,sqrt(1-h*h)])
+        }
+        let a = try light(0.98999), b = try light(0.99001)
+        XCTAssertGreaterThan(a[(32*64+32)*4+1],48)
+        let delta = zip(a,b).map { abs(Int($0)-Int($1)) }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(delta.max()),2)
+    }
+
     func testPupilRespondsAndResetsOnTheSameEyeSurface() throws {
         let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.globe]))
         let renderer = try make(part(eye: true), fit, eye: true)

@@ -16,7 +16,10 @@ Keep the character, authoring data and clip selection with the caller.
 measured Y-up head in metres. Evaluate facial samples and optional
 [attention responses](../../Sources/Core/PortraitActing.swift) in Core.
 Both eye rotations share a fixation. Lids, lashes and the tear margin
-share a closure function. Separate upper and lower dental surfaces allow
+share a closure function. A bounded, optional per-eye profile adjusts
+both margins and lash roots without displacing the globe. Open profiles
+meet at the corners and blend to a common closed seam. Separate upper
+and lower dental surfaces allow
 jaw opening and tongue movement under a lip seal.
 
 Use an optional [PortraitRig](../../Sources/Render/PortraitRig.swift)

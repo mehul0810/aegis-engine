@@ -98,7 +98,7 @@ static float pore_height(float2 uv) {
 // waterline and brow use independent colour, occlusion and surface response.
 struct PortraitSkin {
     float3 color;
-    float roughness, occlusion, oil, fold;
+    float roughness, occlusion, oil, fold, medial;
 };
 
 static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint,
@@ -116,7 +116,7 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
     float mottling = (broad-.5f)*.08f + (spots-.5f)*.13f + (pores-.5f)*.15f*detail;
     float3 tone = texel.rgb * (1.f + mottling * float3(.77f,1,1.15f));
     float rough = clamp(texel.a - .057f, .44f, .81f);
-    float oil = .035f, ao = 1, fold = 0;
+    float oil = .035f, ao = 1, fold = 0, medial = 0;
     if (fit.aperture.w == 1) {
         float front = smoothstep(-18.f, 7.f, p.z);
         float orbital = soften(length(q / float2(17,11))) * front;
@@ -135,6 +135,7 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
         // Fade into the inner socket and nasal vestibule, including indirect
         // light. A bright grazing lobe in either cavity reads as a hole.
         float u = q.x / (fit.aperture.x*scale);
+        medial = soften((u+.95f)/.235f)*soften((q.y+2.6f)/4.2f)*smoothstep(-4.f,6.f,p.z);
         float shape = saturate(1.f-u*u);
         float canthus = (-1.2f + u*.6f) * (1.f-shape);
         float top = fit.aperture.y*scale*shape + canthus;
@@ -157,11 +158,13 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
 
         // Tapered brow bed behind the independently posed fibers.
         float t = saturate((side*x.x-6.f)/48.f);
-        float bow = 17.7f + 4.8f*sin(t*3.66f) - 1.2f*t*t;
-        float band = soften((q.y-bow) / (3.65f-2.15f*t));
-        float brow = band*smoothstep(0.f,.105f,t)*(1-smoothstep(.78f,1.f,t))*front;
-        float grain = portrait_noise(float2(x.x*2.4f-q.y*(.3f+1.8f*t), q.y*.55f));
-        ao *= 1 - (.59f+.36f*grain)*brow;
+        float bow = 17.9f + 4.9f*sin(t*3.75f) - 1.4f*t*t;
+        float depth = q.y-bow;
+        float strand = mix(side*x.x - q.y*.48f, -depth, smoothstep(.12f,.63f,t));
+        float grain = portrait_noise(float2(strand*2.8f,side*x.x*.24f));
+        float band = soften((depth+.71f*(grain-.5f)) / (3.74f-2.21f*t));
+        float brow = band*smoothstep(0.f,.088f,t)*(1-smoothstep(.82f,1.f,t))*front;
+        ao *= 1 - (.57f+.23f*grain)*brow;
 
         float3 lip = (point-fit.mouth.xyz)*scale;
         float a = lip.x / (fit.mouth.w*scale);
@@ -201,7 +204,7 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
         ao *= 1 - max(fold, .30f*depthMask) * (1-smoothstep(.6f,1.25f,footprint));
         fold = max(fold, 5.f*depthMask);
     }
-    return {tone,clamp(rough,.32f,.84f),saturate(ao),saturate(oil),fold};
+    return {tone,clamp(rough,.32f,.84f),saturate(ao),saturate(oil),fold,medial};
 }
 
 // A fitted character owns water retention. Finish the full layered
@@ -225,10 +228,18 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
     float4 data = sample_mapped(map,s,p.uv,&g);
     if (fit.aperture.w == 9) {
         bool upper = p.uv.y < .5f;
-        float4 film = shade_material_normal(p,camera,float2(0,upper ? .62f : .38f),
-            data.rgb,n,visibility,float3(0),float3(0),false,environment,float3(0),
-            float2(upper ? .02f : .24f,.22f),profile,1.f,false);
-        return portrait_finish(film.rgb * (upper ? .19f : .52f),p,camera,environment);
+        float3 eye = portrait_side(p.tangent.xyz,fit);
+        float closure = eye.x == fit.left.x ? fit.eyes.x : fit.eyes.y;
+        float ends = 1-smoothstep(.37f,.50f,abs(p.uv.x-.5f));
+        float duct = soften((p.uv.x-.072f)/.081f);
+        float2 band = float2(p.uv.x,upper ? .25f : .75f);
+        float3 rim = map.sample(s,band,level(0.f)).rgb;
+        float wet = (1-closure)*max(ends,duct)*(.12f+.88f*portrait_noise(float2(p.uv.x*72.f,eye.x*1000.f)));
+        float4 film = shade_material_normal(p,camera,float2(0,upper ? .67f : .51f-.19f*wet),
+            rim*float3(.96f,.82f,.82f),n,visibility,float3(0),float3(0),false,environment,float3(0),
+            float2(upper ? .015f : .42f*wet,.24f),profile,1.f,false);
+        float gain = upper ? .15f : .30f+.22f*wet+.095f*duct;
+        return portrait_finish(film.rgb*gain*(.68f+.32f*ends),p,camera,environment);
     }
     if (fit.aperture.w == 6 || fit.aperture.w == 7 || fit.aperture.w == 10) {
         float band = min(3.f,floor(p.uv.y*4));
@@ -373,6 +384,11 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
         float nasal = soften((seam.y-29.f)/5.f)*soften((abs(seam.x)-7.f)/6.f);
         float rim = (1-smoothstep(.02f,.51f,forward))*saturate(oral+nasal)
                   * smoothstep(-38.f,-24.f,seam.z);
+        // The inner folds of the eyelids also catch grazing rays. Limit
+        // their cool grazing lobe in the same rest frame as the lid masks.
+        float fold = saturate(1.54f*region.medial)*(1-smoothstep(.21f,.65f,forward));
+        lit.rgb = mix(lit.rgb,min(lit.rgb,region.color*float3(.48f,.27f,.27f)),fold);
+        region.occlusion *= 1-.39f*fold;
         // Inside the wet lip the illuminant is mostly a diffuse return.
         // Bound grazing energy by the local pigment. Fade back onto the
         // cheek instead of drawing a black line at the aperture.
@@ -511,6 +527,59 @@ fragment float4 portrait_skin_receiver(
 }
 
 // Refract the view ray through the fitted cap and intersect an iris plane.
+// Keep pigment in the original radial chart. Sample fibers in a circular
+// frame instead of a polar angle so neither eye has a seam at the temple.
+// All radial detail follows dilation. Fade each scale before it aliases.
+static float3 portrait_iris(texture2d<float> map, sampler s, float2 axis, float radial,
+                             float pupil, float aa, float side) {
+    float fine = 1-smoothstep(.006f,.024f,aa);
+    float middle = 1-smoothstep(.017f,.062f,aa);
+    float2 phase = float2(9.f,23.f)*side;
+    float spoke = portrait_noise(axis*13.f + phase);
+    float rim = pupil + .017f*(spoke-.5f)*middle;
+    float r = saturate((radial-rim)/(1-rim));
+    float2 uv = .5f + axis*(.193f+.289f*r);
+    float lod = log2(max(1.45f,aa*float(map.get_width())));
+    float3 pigment = map.sample(s,uv,level(lod)).rgb;
+    float2 radialChart = axis*(10.f+5.f*r)+phase;
+    float patch = portrait_noise(radialChart);
+    float2 bent = axis + float2(-axis.y,axis.x)*(.038f*(patch-.5f)+.015f*r);
+    float bundle = portrait_noise(bent*52.f + phase + r*1.8f);
+    float hairline = portrait_noise(bent*119.f + phase + r*4.2f);
+    float ridge = (bundle-.5f)*middle + (hairline-.5f)*fine*.71f;
+    // The collarette breaks into a raised edge, recessed crypts and a
+    // denser central zone. Keep their colour tied to the supplied iris.
+    float ripple = portrait_noise(radialChart*2.24f);
+    float arc = r-.12f-.28f*spoke-.11f*(ripple-.5f);
+    float recess = soften(arc/.092f)*smoothstep(.29f,.85f,ripple);
+    float crown = soften((arc-.073f)/.047f)*(.42f+patch);
+    float folds = sin(66.f*r+8.f*patch)*smoothstep(.48f,.84f,r);
+    float relief = 1 + middle*(.35f*crown-.73f*recess+.10f*folds+.61f*(patch-.5f));
+    float fringe = 1-smoothstep(-.11f,.12f,arc);
+    float3 iris = pigment*(.92f+1.12f*ridge)*relief;
+    iris *= 1 - float3(.14f,.24f,.28f)*fringe;
+    iris *= 1 - .67f*smoothstep(.77f,1.015f,radial+.034f*ridge);
+    float border = aa+.011f;
+    return mix(float3(.001f,.0008f,.0006f),iris,smoothstep(rim-border,rim+border,radial));
+}
+
+// A few warm capillaries in the globe's own frame. Their visibility
+// increases toward the corners, independent of the iris displacement.
+static float3 portrait_sclera(float2 globe, float side, float aa, float edges) {
+    float2 g = globe + float2(side*3.f,7.f);
+    float coarse = portrait_noise(g*5.f);
+    float fine = portrait_noise(g*float2(14.f,22.f));
+    float arch = globe.y + .055f*fine + .21f*coarse + .14f*globe.x;
+    float fork = .6f*smoothstep(.37f,.85f,abs(globe.x))*(coarse-.3f);
+    float2 paths = abs(fract(5.8f*float2(arch,arch+fork))-.5f);
+    float2 veins = 1-smoothstep(.004f,.065f,paths);
+    float density = (veins.x+.65f*veins.y)*smoothstep(.31f,.72f,fine);
+    density *= (1-smoothstep(.007f,.035f,aa))*edges;
+    float3 white = float3(.57f,.50f,.455f)*(1 - float3(.18f,.41f,.47f)*edges);
+    white *= 1-float3(.052f,.25f,.29f)*density;
+    return white*(.91f+.105f*coarse+.075f*fine);
+}
+
 // The authored radial map contains pigment; the film and glints stay on
 // the moving outer surface. A single chart is shared by cap and sclera.
 static float4 fitted_eye(SkinSurface surface, constant Camera &camera, constant float4 *environment,
@@ -539,41 +608,14 @@ static float4 fitted_eye(SkinSurface surface, constant Camera &camera, constant 
     float2 xy = (local.xy + offset) / radius;
     float radial = length(xy);
     float pupil = mix(.215f,.54f,fit.eyes.z);
-    float r = saturate((radial - pupil)/(1-pupil));
     float2 axis = xy / max(radial,.0001f);
     float aa = clamp(.57f * max(length(ax),length(ay)) / radius,.004f,.16f);
-    float angle = atan2(axis.y,max(1e-6f,abs(axis.x)));
-    float u = r*.59f+.395f;
-    float2 uv = .5f + axis * (u*.49f);
-    float lod = max(0.f,log2(max(.001f,aa*float(map.get_width()))));
-    float3 pigment = map.sample(s, uv, level(lod)).rgb;
-    float2 fibers = axis * (48.f+7.f*r);
-    float scatter = portrait_noise(fibers + 2.5f*portrait_noise(xy*9.f));
-    float strand = portrait_noise(axis*95.f + r*4.f);
-    float resolution = 1-smoothstep(.011f,.048f,aa);
-    float variation = (.68f*scatter+.32f*strand-.5f)*resolution;
-    // Broken collarette around the pupil and shallow radial furrows.
-    // The bands move with the dilating iris and fade before undersampling.
-    float crypt = portrait_noise(21.f*axis + 1.6f*r);
-    float collar = soften((r-.16f-.21f*crypt)/.078f) * resolution;
-    float ring = sin(53.f*r+7.f*crypt)*smoothstep(.55f,.81f,r)*resolution;
-    float3 iris = pigment * (.80f + variation*1.35f - .29f*collar + .075f*ring);
-    iris += float3(.056f,.022f,.006f) * soften((r-.26f)/.32f) * (.5f+scatter);
-    iris *= 1 - .66f*smoothstep(.79f,.99f,radial+.034f*variation);
-    iris = mix(float3(.00095f,.00071f,.00058f),iris,smoothstep(pupil-aa,pupil+aa,radial));
-    float3 aimed = snapshot_rotate(local, center.x == fit.left.x ? fit.negativeRotation : fit.positiveRotation);
-    float2 uvEye = aimed.xy / fit.left.w;
-    float edges = smoothstep(.48f,.97f,abs(uvEye.x));
-    // Branches rotate with the sclera. Fade when they are unresolved.
-    float2 globe = local.xy / fit.left.w;
-    float arch = globe.y + .048f*portrait_noise(globe*16.f) + .14f*portrait_noise(globe*6.f);
-    float vessel = abs(sin(34.f*arch + 4.f*globe.x + angle));
-    float veins = (1-smoothstep(.025f,.22f,vessel))*edges*resolution;
-    float3 white = float3(.59f,.51f,.46f) * (1 - float3(.16f,.38f,.44f)*edges);
-    white *= 1 - float3(.04f,.19f,.21f)*veins;
-    white *= .91f + .17f*portrait_noise(globe*float2(10,27));
-    float3 albedo = mix(iris,white,smoothstep(.97f-aa,1.025f+aa,radial));
     float side = center.x == fit.left.x ? -1.f : 1.f;
+    float3 iris = portrait_iris(map,s,axis,radial,pupil,aa,side);
+    float3 aimed = snapshot_rotate(local, side < 0 ? fit.negativeRotation : fit.positiveRotation);
+    float edges = smoothstep(.41f,.94f,abs(aimed.x/fit.left.w));
+    float3 white = portrait_sclera(local.xy/fit.left.w,side,aa,edges);
+    float3 albedo = mix(iris,white,smoothstep(.945f-aa,1.07f+aa,radial));
     float uLid = side*aimed.x/fit.aperture.x;
     float shape = saturate(1-uLid*uLid);
     float closure = side < 0 ? fit.eyes.x : fit.eyes.y;
@@ -584,41 +626,51 @@ static float4 fitted_eye(SkinSurface surface, constant Camera &camera, constant 
     float height = aimed.y;
     float upper = smoothstep(-.0006f,.0062f,top-height);
     float lower = smoothstep(-.0005f,.0029f,height-bottom);
-    float aperture = (.32f+.68f*upper)*(.67f+.33f*lower)*(1-.48f*edges);
+    float aperture = (.24f+.76f*upper)*(.58f+.42f*lower)*(1-.53f*edges);
     float meniscus = soften((height-bottom-.00021f)/.00021f)*(1-closure);
-    float nasal = smoothstep(.71f,1.f,-uLid);
+    float nasal = smoothstep(.56f,.92f,-uLid);
     albedo = mix(albedo,float3(.47f,.17f,.145f),nasal);
     float3 reflected = reflect(-v,n);
     float3 horizontal = environment_normal(cross(abs(l.y)<.99f ? float3(0,1,0) : float3(1,0,0),l));
     float2 q = float2(dot(reflected,horizontal),dot(reflected,cross(l,horizontal)));
-    float2 panel = q / float2(.124f,.088f);
+    // Integrate a compact rectangular source in reflected light space.
+    // A single divided reflection replaces disconnected modulated dots.
+    // Broaden and attenuate it with the pixel footprint at a distance.
+    float elevation = smoothstep(.53f,.82f,l.y);
+    float2 panel = (q + float2(0,.21f*elevation)) / float2(.143f,.097f+.16f*elevation);
     float2 spread = fwidth(panel);
     float2 size = rsqrt(1+.35f*spread*spread);
     float2 a = abs(panel)*size;
-    float highlight = (1-smoothstep(.31f,1.18f,length(a))) * size.x*size.y;
-    // A smaller return from the low edge of the same window. Keep it
-    // anchored to the world-space light through gaze and camera changes.
-    float3 low = environment_normal(float3(l.x*.47f,l.y*.24f,l.z));
-    float3 across = environment_normal(cross(abs(low.y)<.99f ? float3(0,1,0) : float3(1,0,0),low));
-    float2 pane = float2(dot(reflected,across),dot(reflected,cross(low,across))) / float2(.085f,.069f);
-    float2 footprint = fwidth(pane);
-    float2 attenuation = rsqrt(1+.35f*footprint*footprint);
-    float returnLight = (1-smoothstep(.22f,1.12f,length(pane*attenuation))) * attenuation.x*attenuation.y
-                      * saturate(dot(reflected,low)) * smoothstep(.05f,.35f,abs(l.y));
-    float sky = pow(saturate(dot(reflected,low)),63.f);
-    float bounce = pow(saturate(dot(reflected,reflect(l,float3(1,0,0)))),118.f);
+    float edge = length(max(a-.41f,0.f));
+    float bar = (1-smoothstep(.036f,.18f,abs(panel.x+.31f))) * smoothstep(.35f,.88f,size.x);
+    float highlight = (1-smoothstep(.13f,.61f,edge)) * size.x*size.y * (1-.64f*bar);
+    float facing = saturate(dot(l,reflected));
     float nv = saturate(dot(v,n));
     float film = .024f + .976f*pow(1-nv,5.f);
-    float3 key = radiance * (.59f*highlight + .026f*bounce) * saturate(dot(l,reflected));
+    // At high incident angles the brightest part may pass behind the lid.
+    // Keep a dimmer, wider skirt from the lower part of the same area light.
+    float2 spill = (q+float2(0,.24f))/float2(.17f,.22f);
+    float skirt = exp2(-2.6f*dot(spill,spill))*smoothstep(.39f,.76f,l.y);
+    // A world-up panel has no unique heading at the poles. Resolve a
+    // circular source before the tangent frame changes, with a footprint
+    // independent of either panel axis.
+    float pole = smoothstep(.90f,.984f,abs(l.y));
+    float3 span = fwidth(reflected)/.126f;
+    float cover = 1.f/(1.f+.175f*dot(span,span));
+    float disk = cover*exp2(-2.32f*cover*dot(reflected-l,reflected-l)/(.126f*.126f));
+    float source = mix(highlight+.128f*skirt,disk,pole);
+    float3 key = radiance*(.72f*source+.081f*pow(facing,39.f))*facing;
     // Suppress the opaque substrate's grazing reflection. The outer tear film
     // owns this lobe, including the narrow return at the lower margin.
     float unblocked;
     float4 lit = shade_material_normal(p,camera,float2(0,.81f),albedo,n,upper*visibility,
         float3(0),float3(0),false,environment,float3(0),float2(0),nullptr,1.f,false,&unblocked);
-    float broad = pow(saturate(dot(reflected,normalize(.35f*l+float3(0,.28f,1)))),21.f);
-    float3 window = radiance*(film*max(0.f,reflected.y+.22f)*.31f + .076f*sky + .028f*broad + .39f*returnLight);
-    float3 gloss = (key + window) * nv * coat * (.30f+.70f*upper);
-    gloss += meniscus * radiance * (.008f+.063f*pow(saturate(nv),4.f));
+    float broad = pow(saturate(dot(reflected,normalize(.42f*l+float3(0,.35f,1)))),16.f);
+    float open = smoothstep(0.f,.0014f,top-height)*smoothstep(0.f,.0008f,height-bottom);
+    float3 window = radiance*(film*max(0.f,reflected.y+.24f)*.42f+.022f*broad);
+    float3 gloss = (key + window) * nv * coat * (.34f+.66f*upper) * open;
+    float ripple = portrait_noise(float2(62.f*uLid,side));
+    gloss += meniscus*radiance*coat*(.004f+.047f*pow(nv,4.f))*(.32f+.93f*ripple);
     float3 body = max(float3(0),lit.rgb-float3(.012f)) * aperture;
     return portrait_finish(body+gloss*unblocked,p,camera,environment);
 }

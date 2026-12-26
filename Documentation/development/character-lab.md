@@ -492,6 +492,41 @@ conversion or file-format change happens automatically.
    textures. The destination limit is 1280 × 1792 or 1920 × 1080. Retain
    the ordinary single-sample path if this pass is unavailable.
 
+### Fitting the eye margins
+
+Keep the corneal chart centred and author its colour in sRGB. The fitted
+shader retains that pigment under the film. The pigment bands follow
+pupil dilation. The reflected patch follows the directional light and
+respects scene blockers. Its shape approximates a source around the key.
+
+For an opening with recessed lash roots, call
+[`fittingLids`](../../Sources/Core/PortraitAnatomy.swift) before generating
+the strips and constructing the rig. Provide nine evenly spaced depth
+offsets per eye from nasal to temporal. Each triple gives +Z displacement
+in metres for the open upper rim, open lower rim and shared closed rim.
+Measure from the uncorrected strip to the posed skin at each station
+using the strip's U coordinate from 0 to 1. Keep
+both open values equal at the two corners. Values range from zero to
+3 mm with at most 1.6 mm between adjacent samples per channel. The
+optional medial fold rises up to 2.5 mm from the lower margin, limited
+by the opening. The face and the rotating globe stay independent.
+
+Use the returned anatomy for both the rig and the generated meshes.
+[`fitLash`](../../Sources/Core/PortraitLashes.swift) can also refit a guide
+from an authored ribbon. Supply its neutral root, the fractional station
+from root to tip and the edge on either side along X. It selects the
+nearest supported lid in Y and Z and replaces the ribbon shape and UVs.
+Only roots within 3 mm in Y and 4 mm in Z qualify. The supported bed
+avoids the corners. Express X from the eye centre toward the temple
+in units of half the lid width. With `s` equal to the smaller of one and
+`0.92 * min(0.958, 0.96 * globeRadius/lidHalfWidth) / 0.87`, the range
+is `-0.79*s ..< 0.87*s`. Keep the same root for every station.
+Reject the whole ribbon if any station fails. Bind these
+vertices to the head and tag the part `.eyelashes`. Keep brows in a
+separate `.browAndLashes` part. Check root coverage, blink closure,
+lateral gaze and a side view in both lighting and shadow. The rig
+cannot infer skin clearance from the guide or guarantee visibility.
+
 ### Timing speech on a fitted face
 
 Use the [facial track](../../Sources/Core/FacialPerformance.swift) with a

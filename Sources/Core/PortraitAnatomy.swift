@@ -8,6 +8,8 @@ public struct PortraitAnatomy: Equatable, Sendable {
     public let negativeEye, positiveEye, mouth: SIMD3<Float>
     public let globeRadius, irisRadius, mouthHalfWidth: Float
     public let lidHalfWidth, upperOpening, lowerOpening: Float
+    private var lidProfiles: [[SIMD3<Float>]] = []
+    private(set) var medialFoldHeight: Float = 0
 
     public init?(negativeEye: SIMD3<Float>, positiveEye: SIMD3<Float>,
                  globeRadius: Float, irisRadius: Float,
@@ -34,6 +36,39 @@ public struct PortraitAnatomy: Equatable, Sendable {
         self.lowerOpening = lowerOpening
         self.mouth = mouth
         self.mouthHalfWidth = mouthHalfWidth
+    }
+
+    /// Optional relief in +Z for the generated margins and their lash roots.
+    /// For each eye, sample nine evenly spaced stations from nasal (-1) to
+    /// temporal (+1). Each triple holds the open upper, open lower and shared
+    /// closed offset, in metres. Measure against the posed skin, in head space.
+    /// An optional lower medial fold fills part of the inner corner. It
+    /// recedes into the lid margin at closure and never crosses the upper rim.
+    public func fittingLids(negative: [SIMD3<Float>], positive: [SIMD3<Float>],
+                            medialFoldHeight: Float = 0) -> Self? {
+        guard (0...0.0025).contains(medialFoldHeight) else { return nil }
+        for row in [negative,positive] {
+            guard row.count == 9, row[0].x == row[0].y, row[8].x == row[8].y else { return nil }
+            for (index,value) in row.enumerated() {
+                guard value.indices.allSatisfy({ (0...0.003).contains(value[$0]) }),
+                      index == 0 || simd_reduce_max(abs(value-row[index-1])) <= 0.0016
+                else { return nil }
+            }
+        }
+        var fit = self
+        fit.lidProfiles = [negative,positive]
+        fit.medialFoldHeight = medialFoldHeight
+        return fit
+    }
+
+    func lidOffset(positive: Bool, upper: Bool, across u: Float, closure: Float) -> Float {
+        guard !lidProfiles.isEmpty else { return 0 }
+        let row = lidProfiles[positive ? 1 : 0]
+        let x = max(0,min(8,4*(1+u)))
+        let i = min(7, Int(x))
+        let channels = row[i] + (row[i+1]-row[i])*(x-Float(i))
+        let open = upper ? channels.x : channels.y
+        return open + (channels.z-open)*closure
     }
 
     public enum Region: Sendable {

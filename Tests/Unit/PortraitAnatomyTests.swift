@@ -107,6 +107,40 @@ final class PortraitAnatomyTests: XCTestCase {
         }
     }
 
+    func testLidStripsAreCappedAndMeetAtBothCornersThroughoutTheBlink() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .one))
+        for factor: Float in [0.70,1,1.12] {
+            let fit = try XCTUnwrap(PortraitAnatomy(
+                negativeEye: rig.negativeEye, positiveEye: rig.positiveEye,
+                globeRadius: rig.globeRadius, irisRadius: rig.irisRadius,
+                lidHalfWidth: factor*rig.globeRadius, upperOpening: 0.008, lowerOpening: 0.008,
+                mouth: rig.mouth, mouthHalfWidth: rig.mouthHalfWidth))
+            let mesh = try XCTUnwrap(fit.lidSurface(material: material))
+            var edges = Set<SIMD2<UInt16>>()
+            for triangle in stride(from: 0, to: mesh.indices.count, by: 3) {
+                for edge in 0..<3 {
+                    let a = mesh.indices[triangle+edge], b = mesh.indices[triangle+(edge+1)%3]
+                    if edges.remove([b,a]) == nil { XCTAssertTrue(edges.insert([a,b]).inserted) }
+                }
+            }
+            XCTAssertTrue(edges.isEmpty, "\(edges.count) uncapped edges")
+            let count = mesh.vertices.count/4
+            for blink: Float in [0,0.7,1,0.24,0] {
+                let sample = try expression(gaze: [0.62,-0.7],blink: blink,smile: 0.65)
+                let pose = try XCTUnwrap(PortraitExpression(sample: sample, unilateralClosure: [0,0.3]))
+                let vertices = try mesh.vertices.map { try XCTUnwrap(fit.deform($0,region: .lidMargin,pose: pose)) }
+                XCTAssertNotNil(SceneMesh(vertices: vertices, indices: mesh.indices, materials: mesh.materials,
+                                           submeshes: mesh.submeshes, trianglePolicy: .fineDetail))
+                for eye in [0,2] {
+                    for index in [0,count-8] {
+                        let top = vertices[eye*count+index+6], bottom = vertices[(eye+1)*count+index+2]
+                        XCTAssertLessThan(simd_distance(top.position,bottom.position),0.00001)
+                    }
+                }
+            }
+        }
+    }
+
     func testSilentSmileLiftsBothCornersCheeksAndLowerLidsWithoutOpeningTheLips() throws {
         let smile = try XCTUnwrap(PortraitExpression(sample: expression(smile: 1)))
         func move(_ p: SIMD3<Float>,_ normal: SIMD3<Float>) throws -> SIMD3<Float> {
@@ -182,6 +216,131 @@ extension PortraitAnatomyTests {
             XCTAssertEqual(sealed.position.y,rig.mouth.y,accuracy: 0.00001)
             let open = try XCTUnwrap(rig.deform(lip, region: .face, pose: talking))
             XCTAssertGreaterThan(side*(open.position.y-rig.mouth.y),0.001)
+        }
+    }
+
+    func testMedialFoldStaysInsideTheLidAndWithdrawsAtClosure() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
+        let plain = Array(repeating: SIMD3<Float>.zero,count: 9)
+        let mesh = try XCTUnwrap(rig.lidSurface(material: material))
+        for bad: Float in [-0.0001,.nan,.infinity,0.00251] {
+            XCTAssertNil(rig.fittingLids(negative: plain,positive: plain,medialFoldHeight: bad))
+        }
+        let base = try XCTUnwrap(rig.fittingLids(negative: plain,positive: plain))
+        XCTAssertEqual(try XCTUnwrap(base.lidSurface(material: material)).vertices,mesh.vertices)
+        let fit = try XCTUnwrap(rig.fittingLids(negative: plain,positive: plain,medialFoldHeight: 0.0025))
+        let detailed = try XCTUnwrap(fit.lidSurface(material: material))
+        XCTAssertLessThanOrEqual(detailed.indices.count,4096*3)
+        for blink: Float in [0,0.45,0.98,1,0.2] {
+            let pose = try XCTUnwrap(PortraitExpression(sample: expression(blink: blink)))
+            let count = detailed.vertices.count/4
+            for eye in [0,2] {
+                var lift: Float = 0
+                for index in stride(from: 0,to: count,by: 8) {
+                    let lower = detailed.vertices[(eye+1)*count+index+2]
+                    let upper = detailed.vertices[eye*count+index+6]
+                    let plainY = try XCTUnwrap(base.deform(lower,region: .lidMargin,pose: pose)).position.y
+                    let raised = try XCTUnwrap(fit.deform(lower,region: .lidMargin,pose: pose)).position.y
+                    let ceiling = try XCTUnwrap(fit.deform(upper,region: .lidMargin,pose: pose)).position.y
+                    XCTAssertLessThanOrEqual(raised,ceiling+1e-6)
+                    if lower.uv.x > 0.145 { XCTAssertEqual(raised,plainY) }
+                    lift = max(lift,raised-plainY)
+                }
+                if blink == 1 { XCTAssertEqual(lift,0,accuracy: 1e-6) }
+                else { XCTAssertGreaterThan(lift,0.00001) }
+            }
+        }
+    }
+
+    func testFittedRimsAndLashesShareTheSameDepthAndRejectBadProfiles() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
+        let plain = Array(repeating: SIMD3<Float>.zero,count: 9)
+        var relief = Array(repeating: SIMD3<Float>(0.001,0.001,0.0014), count: 9)
+        for i in 1...7 { relief[i].y = 0.0005 }
+        let fit = try XCTUnwrap(rig.fittingLids(negative: plain,positive: relief))
+        XCTAssertNil(rig.fittingLids(negative: [],positive: relief))
+        XCTAssertNil(rig.fittingLids(negative: plain,positive: relief+relief))
+        for (i,x): (Int,Float) in [(0,0),(4,.nan),(5,-0.0001),(4,0.0031),(4,0.0029),(8,0)] {
+            var invalid = relief
+            invalid[i].x = x
+            XCTAssertNil(rig.fittingLids(negative: invalid,positive: plain))
+        }
+        let strip = try XCTUnwrap(fit.lidSurface(material: material))
+        let lashes = try XCTUnwrap(fit.lashSurface(material: material))
+        for blink: Float in [0,0.5,1,0.25,0] {
+            let pose = try XCTUnwrap(PortraitExpression(sample: expression(blink: blink)))
+            for (mesh,region) in [(strip,PortraitAnatomy.Region.lidMargin),(lashes,.eyelashes)] {
+                var checked = 0
+                for v in mesh.vertices where abs(abs(v.position.x)-0.031) < 0.003 {
+                    let a = try XCTUnwrap(rig.deform(v,region: region,pose: pose))
+                    let b = try XCTUnwrap(fit.deform(v,region: region,pose: pose))
+                    let upper = region == .lidMargin ? v.uv.y < 0.5 : v.uv.x < 0.5
+                    let start: Float = upper ? 0.001 : 0.0005
+                    let expected = v.position.x < 0 ? 0 : start*(1-blink)+0.0014*blink
+                    XCTAssertEqual(b.position.z-a.position.z,expected,accuracy: 1e-6)
+                    checked += 1
+                }
+                XCTAssertGreaterThan(checked,100)
+            }
+        }
+    }
+
+    func testMeasuredStationsCoverTheWholeStripEvenOnWideOpenings() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1),linearColor: .one))
+        let wide = try XCTUnwrap(PortraitAnatomy(negativeEye: rig.negativeEye,positiveEye: rig.positiveEye,
+            globeRadius: rig.globeRadius,irisRadius: rig.irisRadius,lidHalfWidth: rig.globeRadius*1.12,
+            upperOpening: rig.upperOpening,lowerOpening: rig.lowerOpening,
+            mouth: rig.mouth,mouthHalfWidth: rig.mouthHalfWidth))
+        let flat = Array(repeating: SIMD3<Float>.zero,count: 9)
+        var row = flat
+        row[7].x = 0.0015
+        let raised = try XCTUnwrap(wide.fittingLids(negative: flat,positive: row))
+        func station(_ fit: PortraitAnatomy) throws -> SIMD3<Float> {
+            let mesh = try XCTUnwrap(fit.lidSurface(material: material))
+            return try XCTUnwrap(mesh.vertices.first { $0.position.x > 0 && $0.uv == [0.875,0] }).position
+        }
+        let base = try station(wide)
+        XCTAssertEqual(try station(raised).z-base.z,0.0015,accuracy: 1e-6)
+        let a = try XCTUnwrap(wide.fitLash(root: base,station: 0,positiveEdge: true))
+        let b = try XCTUnwrap(raised.fitLash(root: base,station: 0,positiveEdge: true))
+        XCTAssertEqual(b.position.z-a.position.z,0.0015,accuracy: 1e-6)
+    }
+
+    func testLashSelectionUsesTheClosestAdmissibleProfileInDepthAndHeight() throws {
+        let small = try XCTUnwrap(PortraitAnatomy(negativeEye: rig.negativeEye,positiveEye: rig.positiveEye,
+            globeRadius: rig.globeRadius,irisRadius: rig.irisRadius,lidHalfWidth: rig.lidHalfWidth,
+            upperOpening: 0.001,lowerOpening: 0.001,mouth: rig.mouth,mouthHalfWidth: rig.mouthHalfWidth))
+        let flat = Array(repeating: SIMD3<Float>.zero,count: 9)
+        var row = flat
+        row[3].x = 0.0015
+        row[4].x = 0.003
+        row[5].x = 0.0015
+        let fit = try XCTUnwrap(small.fittingLids(negative: flat,positive: row))
+        let reference = try XCTUnwrap(small.fitLash(root: rig.positiveEye+[0,-0.001,0.013],station: 0,positiveEdge: true))
+        for dz: Float in [0,-0.0015] {
+            let root = SIMD3<Float>(rig.positiveEye.x,rig.positiveEye.y+0.00005,reference.position.z+dz)
+            let fitted = try XCTUnwrap(fit.fitLash(root: root,station: 0,positiveEdge: true))
+            XCTAssertEqual(fitted,reference)
+        }
+        let high = try XCTUnwrap(fit.fitLash(root: rig.positiveEye+[0,-0.00005,0.016],station: 0,positiveEdge: true))
+        XCTAssertLessThan(high.uv.x,0.5)
+    }
+
+    func testFittingAuthoredLashesRejectsDetachedRootsAndReusesTheLidChart() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .one))
+        let mesh = try XCTUnwrap(rig.lashSurface(material: material))
+        let pose = try XCTUnwrap(PortraitExpression(sample: expression(gaze: [0,0.8],blink: 0.74)))
+        for start in stride(from: 0,to: mesh.vertices.count,by: 10) {
+            let root = (mesh.vertices[start].position + mesh.vertices[start+1].position)*0.5
+            XCTAssertNil(rig.fitLash(root: root+[0,0,0.009],station: 0,positiveEdge: true))
+            XCTAssertNil(rig.fitLash(root: root+[0,0.02,0],station: 0,positiveEdge: true))
+            XCTAssertNil(rig.fitLash(root: root,station: .nan,positiveEdge: true))
+            for step in 0..<10 {
+                let point = try XCTUnwrap(rig.fitLash(root: root,station: Float(step/2)/4,positiveEdge: step%2 != 0))
+                let a = try XCTUnwrap(rig.deform(point,region: .eyelashes,pose: pose))
+                let b = try XCTUnwrap(rig.deform(mesh.vertices[start+step],region: .eyelashes,pose: pose))
+                XCTAssertLessThan(simd_distance(a.position,b.position),0.00001)
+            }
         }
     }
 
