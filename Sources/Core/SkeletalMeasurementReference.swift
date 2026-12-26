@@ -48,19 +48,38 @@ extension SkeletalBody {
             }
         }
 
+        /// Independent whole-body centre in the same declared pose/frame;
+        /// distinct from the individual segment rows and their tolerances.
+        public struct CenterOfMass: Sendable {
+            public let pointMetres: SIMD3<Float>
+            public let toleranceMetres: Double
+
+            public init(pointMetres: SIMD3<Float>, toleranceMetres: Double) {
+                self.pointMetres = pointMetres
+                self.toleranceMetres = toleranceMetres
+            }
+        }
+
         public let referenceID: UInt64
         public let kilograms: Double
         public let massToleranceKilograms: Double
         public let segments: [Segment]
         public let landmarks: [Landmark]
+        public let centerOfMass: CenterOfMass?
 
         /// Freeze the reference and limits before evaluating the candidate.
         /// One row per contributing joint and one row per landmark; helper
         /// joints without mass need not contribute segment measurements.
         public init?(version: Int, referenceID: UInt64, kilograms: Double,
-                     massToleranceKilograms: Double, segments: [Segment], landmarks: [Landmark]) {
+                     massToleranceKilograms: Double, segments: [Segment], landmarks: [Landmark],
+                     centerOfMass: CenterOfMass? = nil) {
             guard version == 1, (1...256).contains(segments.count), (1...256).contains(landmarks.count),
                   kilograms.isNormal, kilograms > 0, Self.tolerance(massToleranceKilograms) else { return nil }
+
+            if let centerOfMass {
+                guard Self.finite(centerOfMass.pointMetres),
+                      Self.tolerance(centerOfMass.toleranceMetres) else { return nil }
+            }
 
             // Canonical order ensures identical accumulation and reporting
             // regardless of ordering in the external reference catalog.
@@ -92,6 +111,7 @@ extension SkeletalBody {
             self.massToleranceKilograms = massToleranceKilograms
             self.segments = orderedSegments
             self.landmarks = orderedLandmarks
+            self.centerOfMass = centerOfMass
         }
 
         private static func tolerance(_ value: Double) -> Bool { value.isFinite && value >= 0 }
@@ -121,11 +141,13 @@ extension SkeletalBody {
         public let candidateSource: Source
         public let totalMassDifferenceKilograms: Double
         public let totalMassAccepted: Bool
+        public let centerOfMassDistanceMetres: Double?
+        public let centerOfMassAccepted: Bool?
         public let segmentErrors: [SegmentError]
         public let landmarkErrors: [LandmarkError]
 
         public var accepted: Bool {
-            totalMassAccepted && segmentErrors.allSatisfy(\.accepted) && landmarkErrors.allSatisfy(\.accepted)
+            totalMassAccepted && centerOfMassAccepted != false && segmentErrors.allSatisfy(\.accepted) && landmarkErrors.allSatisfy(\.accepted)
         }
     }
 
@@ -178,10 +200,18 @@ extension SkeletalBody {
                                             && angle <= expected.axisToleranceRadians))
         }
 
+        let centerDistance: Double? = reference.centerOfMass.map {
+            simd_distance(actual.sample.centerOfMass, SIMD3<Double>($0.pointMetres))
+        }
+        let centerAccepted: Bool? = reference.centerOfMass.map {
+            guard let centerDistance else { return false }
+            return centerDistance.isFinite && centerDistance <= $0.toleranceMetres
+        }
         let difference = abs(kilograms - reference.kilograms)
         return .init(referenceID: reference.referenceID, skeletonID: skeleton.id,
                      candidateSource: source, totalMassDifferenceKilograms: difference,
                      totalMassAccepted: difference <= reference.massToleranceKilograms,
+                     centerOfMassDistanceMetres: centerDistance, centerOfMassAccepted: centerAccepted,
                      segmentErrors: segmentErrors, landmarkErrors: landmarkErrors)
     }
 }
