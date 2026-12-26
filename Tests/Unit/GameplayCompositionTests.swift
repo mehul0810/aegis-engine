@@ -143,4 +143,29 @@ final class GameplayCompositionTests: XCTestCase {
         }
     }
 
+
+    func testCheckpointRestoresStateWithoutProvidersOrReplayedEffects() throws {
+        var source = try GameplayCompositionDocument.decode(Data(room.utf8))
+        let lease = try source.installProvider(5, expectedRevision: 0)
+        _ = try source.advance(enter, expectedRevision: 1)
+        let bytes = try source.checkpoint(definitionRevision: 7)
+        var fresh = try GameplayCompositionDocument.decode(Data(room.utf8))
+        let oldPlan = try fresh.prepare([enter[0]], expectedRevision: 0)
+        XCTAssertThrowsError(try fresh.restoreCheckpoint(bytes, definitionRevision: 8))
+        XCTAssertThrowsError(try fresh.restoreCheckpoint(Data(bytes.dropLast()), definitionRevision: 7))
+        var badState = bytes
+        badState[badState.count - 1] = 99
+        XCTAssertThrowsError(try fresh.restoreCheckpoint(badState, definitionRevision: 7))
+        XCTAssertEqual(fresh.states().map { $0.state }, [1, 1])
+        XCTAssertEqual(fresh.revision, 0)
+        try fresh.restoreCheckpoint(bytes, definitionRevision: 7)
+        XCTAssertEqual(fresh.states().map { $0.state }, [2, 2])
+        XCTAssertEqual(fresh.revision, 3)
+        XCTAssertEqual(fresh.activeProviderCount, 0)
+        XCTAssertFalse(fresh.isCurrent(lease))
+        XCTAssertThrowsError(try fresh.commit(oldPlan))
+        XCTAssertThrowsError(try fresh.restoreCheckpoint(bytes, definitionRevision: 7))
+        let replacementLease = try fresh.installProvider(5, expectedRevision: 3)
+        XCTAssertNotEqual(replacementLease, lease)
+    }
 }

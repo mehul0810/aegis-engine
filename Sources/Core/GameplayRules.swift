@@ -18,6 +18,7 @@ public struct GameplayRules: Sendable {
         case unsupportedInput, closed
     }
     private let rules: [Rule]
+    private let knownStates: Set<UInt16>
     private var installed: Set<UInt16> = []
     private var closed = false
     public private(set) var state: UInt16
@@ -44,6 +45,7 @@ public struct GameplayRules: Sendable {
         }
         state = start
         self.rules = rules
+        knownStates = known
     }
 
     public mutating func setProvider(_ id: UInt16, available: Bool) throws {
@@ -59,6 +61,13 @@ public struct GameplayRules: Sendable {
         if let id = rule.provider, !installed.contains(id) { throw Failure.providerUnavailable(id) }
         state = rule.to
         return rule.action
+    }
+
+    // Restore state only through the composition's validated checkpoint admission.
+    mutating func restoreCheckpointState(_ state: UInt16) throws {
+        guard !closed else { throw Failure.closed }
+        guard knownStates.contains(state) else { throw Failure.invalidStart }
+        self.state = state
     }
 
     public mutating func close() {
