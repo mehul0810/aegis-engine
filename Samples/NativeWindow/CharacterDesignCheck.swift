@@ -2,7 +2,13 @@ import AppKit
 import CryptoKit
 
 extension CharacterCreator {
-    static func verify(url: URL, project: URL?) throws {
+    enum DesignCheck {
+        case editor
+        case project(URL)
+        case generate(seed: UInt64, actorID: UInt64)
+    }
+
+    static func verify(url: URL, mode: DesignCheck) throws {
         let state = try State(url: url, reduceMotion: true)
         let folder = ProcessInfo.processInfo.environment["AEGIS_WEATHER_EVIDENCE_DIR"].map { URL(fileURLWithPath: $0) }
         let failure = State.Failure.invalidCapture
@@ -19,7 +25,34 @@ extension CharacterCreator {
         func digest(_ bytes: Data) -> String {
             SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         }
-        if let project {
+        if case .generate(let seed, let actor) = mode {
+            guard let folder else { throw failure }
+            var design = state.design
+            guard design.varyFace(seed: seed, actorID: actor) else { throw failure }
+            let original = state.hero
+            let bytes = original.renderer.logicalResourceByteCount
+            try state.apply(.group(.shape))
+            try state.apply(.orbit(0))
+            try state.apply(.edit(design))
+            try check(state.hero === original && state.hero.design == design &&
+                      original.renderer.logicalResourceByteCount == bytes, "generated design")
+            let image = try state.picture()
+            let project = state.project
+            try check(try project.design() == design, "generated settings")
+            if state.canChangeWardrobe {
+                try state.apply(.wardrobe)
+                try check(state.hero.design == design && state.alternate != project.alternate, "generated wardrobe")
+                try state.apply(.wardrobe)
+                try check(try state.picture() == image, "generated return")
+            }
+            // One no-clobber output after all checks. Reopen it with --project
+            // to capture the complete set of views in another process.
+            do { try project.write(folder.appendingPathComponent("generated.character.json"), replace: false) }
+            catch { throw failure }
+            print("generated=v1 actor=\(actor) png=\(digest(image)) resources=\(bytes) presented=0")
+            return
+        }
+        if case .project(let project) = mode {
             let saved = try CharacterDesign.Project.read(project)
             try state.apply(.restore(saved))
             let image = try frame("reopened")

@@ -1,4 +1,5 @@
 import AegisAssets
+import AegisCore
 import Foundation
 
 /// Signed artistic offsets from the selected pack. Never a claim about measured anatomy.
@@ -101,11 +102,44 @@ struct CharacterDesign: Equatable {
         }
     }
 
-    mutating func shape(_ template: Template?) {
-        let preset = template?.traits
-        for t in Trait.allCases where t.group != .colors && t.group != .body {
-            self[t.key] = preset?[t] ?? (template == nil ? Int.random(in: -72...72) : 0)
+    // V1 uses stable trait keys and a fixed column order, independent of the
+    // template menu. Keep cheek and jaw shape together. Let the other regions
+    // vary independently, with less movement near the lid and lip contacts.
+    private static let face = Trait.allCases.filter { $0.group != .colors && $0.group != .body }
+    private static let variation: CharacterVariation? = {
+        let anchors: [Template] = [.oval, .angular, .round, .heart, .long, .square]
+        var controls = [CharacterVariation.Control]()
+        for trait in face {
+            let group: UInt32
+            let spread: Int
+            // Head width already moves the outer cheek. Limit the local
+            // bulge and the vertical pull below the eyes on broad faces.
+            let cheek = trait == .cheeks || trait == .cheekHeight
+            switch trait {
+            case .width ... .chinDepth, .cheeks, .cheekHeight: (group, spread) = (1, cheek ? 10 : 20)
+            case .eyeGap ... .browRidge: (group, spread) = (2, 17)
+            case .noseWidth ... .tipLift: (group, spread) = (3, 22)
+            case .earSize ... .earHeight: (group, spread) = (4, 30)
+            case .lipWidth ... .corners: (group, spread) = (5, 16)
+            default: return nil
+            }
+            let centers = anchors.map { ($0.traits[trait] ?? 0) * (cheek ? 3 : 9) / 10 }
+            guard let control = CharacterVariation.Control(key: trait.key, group: group,
+                                                          centers: centers, spread: spread) else { return nil }
+            controls.append(control)
         }
+        return CharacterVariation(controls: controls)
+    }()
+
+    mutating func shape(_ template: Template) {
+        let preset = template.traits
+        for t in Self.face { self[t.key] = preset[t] ?? 0 }
+    }
+
+    mutating func varyFace(seed: UInt64, actorID: UInt64) -> Bool {
+        guard let offsets = Self.variation?.offsets(seed: seed, actorID: actorID) else { return false }
+        for (key, offset) in offsets { self[key] = offset }
+        return true
     }
 
     /// Small, local and relative to a specific cooked base. No paths, executable

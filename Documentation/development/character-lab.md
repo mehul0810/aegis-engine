@@ -394,6 +394,62 @@ The snapshots use the Metal lab renderer without presenting a window.
 The motor measurements on the original rig do not certify contact or
 garment fit for an arbitrary edited mesh.
 
+### Recreate an editable face
+
+See [ADR 0275](../adr/0275-character-variation.md) for the sampling and
+versioning rules.
+
+**New face** varies 32 shape controls. The jaw and cheeks share a profile.
+Eye, nose, ear and lip adjustments use separate groups. The button preserves
+sculpt points, body, hair and pigment edits. Use Undo to recover the previous
+shape. Save the result as a project to keep hand edits.
+
+For a repeatable starting point, give the lab a world seed and a stable
+nonzero actor number. Both take 1–20 decimal digits in the unsigned
+64-bit range. Use a fresh local output folder for each design.
+
+```sh
+demo=.build/release/aegis-demo
+out=$(mktemp -d)
+AEGIS_WEATHER_EVIDENCE_DIR="$out" "$demo" --character-lab-design-check "$CAST/F00.acl" --generate 70403 17
+AEGIS_WEATHER_EVIDENCE_DIR="$out" "$demo" --character-lab-design-check "$CAST/F00.acl" --project "$out/generated.character.json"
+```
+
+Generation writes only the project and reports the preview digest. It refuses
+to overwrite an existing file. The second command renders the saved settings
+in a fresh process. Check that the PNG digests match. To edit, open the same
+pack in Character Lab and open the project. Matching wardrobes use the same
+controls, with separate pack digests. The seed alone cannot reproduce an
+edited project or a change to the underlying mesh.
+
+Games can use [CharacterVariation](../../Sources/Core/CharacterVariation.swift)
+with their own authored profiles. V1 accepts 1–128 controls, each with a
+unique case-sensitive key (1–48 ASCII letters, digits, dots, underscores or
+hyphens). Give each group a positive UInt32 number and each member the same
+number of centers (1–32). The integer spread must keep every center within
+−100...100 even at its extremes. Use zero spread for coupled values that
+must stay exact.
+
+```swift
+let jaw = CharacterVariation.Control(key: "jaw", group: 1, centers: [-30, 15, 48], spread: 10)
+let cheek = CharacterVariation.Control(key: "cheek", group: 1, centers: [40, 0, -12], spread: 8)
+if let jaw, let cheek, let profile = CharacterVariation(controls: [jaw, cheek]),
+   let settings = profile.offsets(seed: 70403, actorID: 17), let width = settings["jaw"] {
+    // Map the signed values to this character's fitted controls.
+    print(width)
+}
+```
+
+Each aligned block of N IDs uses each of a group's N columns once, in a
+seeded order. Signed detail varies per key. Adding a control or loading
+actors in another order leaves existing values unchanged. Keep the key,
+seed, stable ID and calibration version across reloads. Reserve new versions
+for changes to the columns, spreads or group assignments. Actors can share
+the same settings, and different settings can look alike. Check each base
+for lid and mouth contact, deformation and silhouette in motion. This
+operation samples controls once per design. It does not produce assets,
+validate likeness or increase the number of simultaneously active actors.
+
 ### Rowan master
 
 The Blender authoring helper accepts the trusted detailed F00 wardrobe

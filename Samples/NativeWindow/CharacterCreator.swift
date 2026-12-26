@@ -12,6 +12,7 @@ final class CharacterCreator: NSView {
     var send: ((State.Action) -> Void)?
     var snapshot: (() throws -> Data)?
     private let state: State
+    private let nextSeed: () -> UInt64
     private var saved: CharacterDesign.Project
     private let sections = NSSegmentedControl(labels: ["Face", "Points", "Body", "Style"],
                                               trackingMode: .selectOne, target: nil, action: nil)
@@ -56,8 +57,9 @@ final class CharacterCreator: NSView {
         state.design.values != saved.settings || state.hero.pack.sha256 != saved.source || state.alternate != saved.alternate
     }
 
-    init(state: State) {
+    init(state: State, nextSeed: @escaping () -> UInt64 = { .random(in: .min ... .max) }) {
         self.state = state
+        self.nextSeed = nextSeed
         saved = state.project
         super.init(frame: NSRect(x: 0, y: 0, width: Self.width, height: 734))
         let title = NSTextField(labelWithString: "Character creator")
@@ -236,8 +238,15 @@ final class CharacterCreator: NSView {
         case sectionReset: next.reset(state.group); send?(.edit(next))
         case variation, preset:
             let choice = preset.indexOfSelectedItem - 1
-            guard sender === variation || CharacterDesign.Template.allCases.indices.contains(choice) else { return }
-            next.shape(sender === variation ? nil : CharacterDesign.Template.allCases[choice])
+            if sender === variation {
+                guard next.varyFace(seed: nextSeed(), actorID: 1) else {
+                    refresh(error: "Couldn’t vary this face. Your edits are intact.")
+                    return
+                }
+            } else {
+                guard CharacterDesign.Template.allCases.indices.contains(choice) else { return }
+                next.shape(CharacterDesign.Template.allCases[choice])
+            }
             preset.selectItem(at: 0)
             send?(.group(.shape))
             send?(.edit(next))
@@ -328,7 +337,7 @@ extension CharacterCreator {
     // Operate the real AppKit controls in an unordered panel. No desktop access.
     static func exercisePanel(_ state: State, folder: URL?) throws {
         _ = NSApplication.shared
-        let editor = CharacterCreator(state: state)
+        let editor = CharacterCreator(state: state, nextSeed: { 0 })
         let failure = State.Failure.invalidCapture
         var rejected = false
         editor.send = { [weak editor] action in
@@ -376,6 +385,25 @@ extension CharacterCreator {
         editor.compare.performClick(nil)
         guard state.comparing, state.design["width"] == 23 else { throw failure }
         editor.compare.performClick(nil)
+        editor.reset.performClick(nil)
+        guard state.design.neutral else { throw failure }
+        var custom = CharacterDesign()
+        custom["waist"] = 23
+        custom["dye"] = -42
+        custom.set(.leftJaw, axis: 1, amount: 14, mirror: false)
+        try state.apply(.edit(custom))
+        editor.refresh()
+        editor.variation.performClick(nil)
+        let varied = state.design
+        var kept = varied
+        for group in regions { kept.reset(group) }
+        var expected = custom
+        guard !rejected, varied != custom, kept == custom, expected.varyFace(seed: 0, actorID: 1),
+              varied == expected else { throw failure }
+        editor.undo.performClick(nil)
+        guard state.design == custom else { throw failure }
+        editor.redo.performClick(nil)
+        guard state.design == varied else { throw failure }
         editor.reset.performClick(nil)
         guard state.design.neutral else { throw failure }
         for segment in [2,3,1] {
