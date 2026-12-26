@@ -91,7 +91,8 @@ final class NativeCadenceWindow: @unchecked Sendable {
         lock.withLock {
             guard count >= 8, presentations >= 8, count * 5 >= presentations * 4, !invalid else { return .insufficient }
             // Missing draws and dropped presentations must also prevent promotion.
-            if Double(presentations) * budget < elapsed * 0.8 || late * 10 >= presentations - 1 { return .high }
+            if presentations * 5 < count * 4 ||
+                Double(presentations) * budget < elapsed * 0.8 || late * 10 >= presentations - 1 { return .high }
             if over * 10 >= count { return .high }
             return spare * 20 >= count * 19 ? .spare : .steady
         }
