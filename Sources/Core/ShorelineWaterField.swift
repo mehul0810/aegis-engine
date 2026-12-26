@@ -66,6 +66,54 @@ public struct ShorelineWaterField: Sendable {
         self.foamBandMeters = foamBandMeters
     }
 
+    /// Sides are named in the shared XZ world frame, with north at minimum Z.
+    public enum Edge: Sendable { case north, south, east, west }
+
+    /// Admission preflight for one full same-resolution edge. Two fields must
+    /// occupy opposite sides of exactly the same XZ grid, with identical bed,
+    /// current and foam policy. Use a shared WaterSurface and EnvironmentFrame
+    /// separately when sampling. Mismatched candidates can be rejected before
+    /// replacing a resident sector; this does not mutate either field.
+    /// Cost is bounded by one edge (at most 257 nodes), with no allocations.
+    public func sharesContinuousEdge(_ edge: Edge, with neighbor: Self) -> Bool {
+        guard spacing == neighbor.spacing, foamBandMeters == neighbor.foamBandMeters else { return false }
+        let horizontal = edge == .north || edge == .south
+        let count = horizontal ? width : height
+        guard count == (horizontal ? neighbor.width : neighbor.height) else { return false }
+
+        let opposite: Edge
+        switch edge {
+        case .north: opposite = .south
+        case .south: opposite = .north
+        case .east: opposite = .west
+        case .west: opposite = .east
+        }
+        func node(_ field: Self, _ side: Edge, _ step: Int) -> (SIMD2<Double>, Node) {
+            let x: Int, z: Int
+            switch side {
+            case .north: (x, z) = (step, 0)
+            case .south: (x, z) = (step, field.height - 1)
+            case .east: (x, z) = (field.width - 1, step)
+            case .west: (x, z) = (0, step)
+            }
+            let position = SIMD2(field.origin.meters.x + Double(x) * field.spacing,
+                                 field.origin.meters.z + Double(z) * field.spacing)
+            return (position, field.nodes[z * field.width + x])
+        }
+        var previous: Double?
+        for step in 0..<count {
+            let (a, sampleA) = node(self, edge, step)
+            let (b, sampleB) = node(neighbor, opposite, step)
+            guard a == b, sampleA == sampleB else { return false }
+            // Reject a collapsed intermediate grid point, even if both tile
+            // endpoints survived absolute Double rounding.
+            let tangent = horizontal ? a.x : a.y
+            if let previous, tangent <= previous { return false }
+            previous = tangent
+        }
+        return true
+    }
+
     /// Bilinear corner field, including the maximum edge of the last cell.
     /// Convex interpolation cannot exceed the authored depth/velocity bounds.
     public func bed(at point: WorldPosition) -> BedSample? {
