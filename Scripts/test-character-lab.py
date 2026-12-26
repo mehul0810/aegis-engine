@@ -91,7 +91,8 @@ def verify(demo, directory):
     os.environ.pop("AEGIS_WEATHER_EVIDENCE_DIR", None)
     # Conflicting or repeated framings must fail before emitting pixels.
     for flags in [("--eye", "--hand"), ("--portrait", "--hairline"),
-                  ("--eye", "--fingertips"), ("--hairline", "--hairline")]:
+                  ("--eye", "--fingertips"), ("--hairline", "--hairline"),
+                  ("--gaussian-resolve", "--gaussian-resolve")]:
         p = subprocess.run([demo, "--character-lab-check", first, *flags], timeout=30, capture_output=True)
         if not p.returncode or p.stdout or b"Usage:" not in p.stderr:
             raise RuntimeError(("ambiguous framing accepted", flags, p.returncode, p.stderr[:150]))
@@ -102,7 +103,25 @@ def verify(demo, directory):
                 raise RuntimeError((mode, p.returncode, p.stderr[:150]))
         elif p.returncode != 1 or p.stdout or b"invalidPose" not in p.stderr:
             raise RuntimeError(("unsupported close-up", mode, p.returncode, p.stderr[:150]))
-    print("Rejected four ambiguous framings and verified all three detail modes.", flush=True)
+    # Compare the same moving eyelids, including the actual captured files.
+    # A matching mode label alone cannot tell if the draw used the filter.
+    with tempfile.TemporaryDirectory() as folder:
+        env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=folder)
+        shot = [demo, "--character-lab-check", first, "--eye" if detail else "--portrait"]
+        box = subprocess.run(shot, timeout=60, capture_output=True, env=env, check=True)
+        p = subprocess.run([*shot, "--gaussian-resolve"], timeout=60, capture_output=True, env=env)
+        if detail and b"samples=4 loop=matched" in box.stdout:
+            if p.returncode or b"samples=4 filter=gaussian loop=matched" not in p.stdout:
+                raise RuntimeError(("missing filtered resolve", p.returncode, p.stderr[:150]))
+            for tick in (0, 12, 19, 42, 68):
+                stem = Path(folder) / f"M00-eye-{tick}"
+                if stem.with_suffix(".png").read_bytes() == stem.with_name(stem.name + "-gaussian.png").read_bytes():
+                    raise RuntimeError(("unchanged filtered eye capture", tick))
+        elif b"samples=1 loop=matched" not in box.stdout or p.returncode != 1 or p.stdout or b"unavailable" not in p.stderr:
+            raise RuntimeError(("unsupported filter accepted", p.returncode, p.stderr[:150]))
+        else:
+            print("Direct rendering only. Explicit Gaussian resolve rejected.", flush=True)
+    print("Verified three close-ups, rejected duplicate flags and checked filter selection.", flush=True)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "invalid.acl"
         path.write_bytes(source[:-1])

@@ -3189,14 +3189,18 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(result.submittedTriangles,8)
     }
 
-    func testPortraitResolveAveragesFourLinearSamplesWithoutFlippingRows() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+    private func portraitResolveRenderer(_ device: any MTLDevice) throws -> SceneSnapshotRenderer {
         let base = try stretchingSkin()
         let white = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1, rgba: [255,255,255,255]))
         let quad = makeTexturedQuad(baseColor: white, scalarFactors: true)
         let part = try XCTUnwrap(SkinBinding(skeleton: base.skeleton, mesh: quad, influences: base.influences))
-        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+        return try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
             staticMeshes: [], parts: [(identifier(1),part)], portrait: [identifier(1): .fiber], budget: .standard)
+    }
+
+    func testPortraitResolveAveragesFourLinearSamplesWithoutFlippingRows() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try portraitResolveRenderer(device)
         XCTAssertTrue(renderer.canResolvePortrait)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm_srgb, width: 4, height: 4, mipmapped: false)
@@ -3237,6 +3241,92 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                 XCTAssertLessThanOrEqual(abs(Int(result[4 * index + channel]) - value), 1)
             }
         }
+    }
+
+    func testPortraitGaussianResolveAgainstLinearConvolutionAndBoxFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try portraitResolveRenderer(device)
+        let bytes = renderer.logicalResourceByteCount
+        func texture(_ w: Int, _ h: Int, _ usage: MTLTextureUsage) throws -> any MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm_srgb, width: w, height: h, mipmapped: false)
+            d.usage = usage
+            d.storageMode = .shared
+            return try XCTUnwrap(device.makeTexture(descriptor: d))
+        }
+        let w = 35, h = 9
+        let input = try texture(w*2, h*2, .shaderRead)
+        let output = try texture(w, h, .renderTarget)
+        let wrongSize = try texture(w+1, h, .renderTarget)
+        let badInput = try texture(w*2, h*2, .renderTarget)
+        let frame = try renderer.beginFrame()
+        defer { frame.abandon() }
+        for (source,destination) in [(input,wrongSize),(badInput,output)] {
+            XCTAssertThrowsError(try renderer.encodePortraitResolve(
+                source: source, destination: destination, filter: .gaussian, frame: frame)) {
+                XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidRenderTarget)
+            }
+        }
+        // Each pair flips between fully dark and fully light on a one-pixel
+        // pan. The last row and four corners exercise clamping on both axes.
+        var source = [UInt8]()
+        for y in 0..<(2*h) {
+            for x in 0..<(2*w) {
+                let impulse = (x == 0 || x == w*2-1) && (y == 0 || y == h*2-1)
+                let bar = ((x/2) % 2 == 0) != (y >= h)
+                source += [impulse ? 255 : 0, bar ? 255 : 0, UInt8((13*x + 23*y) % 256), 255]
+            }
+        }
+        source.withUnsafeBytes {
+            input.replace(region: MTLRegionMake2D(0,0,w*2,h*2), mipmapLevel: 0,
+                          withBytes: $0.baseAddress!, bytesPerRow: w*8)
+        }
+        func finish(_ f: SceneSnapshotFrame) throws -> [UInt8] {
+            try f.submit()
+            try f.waitUntilCompleted()
+            XCTAssertEqual(f.status, .completed)
+            var result = [UInt8](repeating: 0, count: w*h*4)
+            output.getBytes(&result, bytesPerRow: w*4, from: MTLRegionMake2D(0,0,w,h), mipmapLevel: 0)
+            return result
+        }
+        try renderer.encodePortraitResolve(source: input, destination: output, filter: .gaussian, frame: frame)
+        let actual = try finish(frame)
+        XCTAssertThrowsError(try renderer.encodePortraitResolve(
+            source: input, destination: output, filter: .gaussian, frame: frame))
+
+        // Independent reference with 16 integer-coordinate taps, including
+        // both sides of the sRGB breakpoint. RGB only, alpha stays linear.
+        let taps = [1,7,7,1]
+        for y in 0..<h {
+            for x in 0..<w {
+                let offset = (y*w+x)*4
+                for c in 0..<3 {
+                    var sum = 0.0
+                    for i in 0..<4 {
+                        for j in 0..<4 {
+                            let u = min(2*w-1, max(0, 2*x+i-1))
+                            let v = min(2*h-1, max(0, 2*y+j-1))
+                            let s = Double(source[(v*w*2+u)*4+c])/255
+                            let linear = s <= 0.04045 ? s/12.92 : pow((s+0.055)/1.055, 2.4)
+                            sum += linear * Double(taps[i]*taps[j])/256
+                        }
+                    }
+                    let encoded = sum <= 0.0031308 ? sum*12.92 : 1.055*pow(sum, 1/2.4)-0.055
+                    let expected = Int((255*encoded).rounded())
+                    XCTAssertLessThanOrEqual(abs(Int(actual[offset+c])-expected), 2, "pixel \(x),\(y),\(c)")
+                }
+                XCTAssertEqual(actual[offset+3], 255)
+            }
+        }
+        let next = try renderer.beginFrame()
+        defer { next.abandon() }
+        try renderer.encodePortraitResolve(source: input, destination: output, frame: next)
+        let box = try finish(next)
+        for x in 1..<(w-1) {
+            XCTAssertEqual(box[4*x+1], x.isMultiple(of: 2) ? 255 : 0)
+            XCTAssertTrue((1...254).contains(actual[4*x+1]))
+        }
+        XCTAssertEqual(renderer.logicalResourceByteCount, bytes)
     }
 
     func testPortraitFiberCutoutMatchesCastShadowAndRejectsInvalidMappings() throws {

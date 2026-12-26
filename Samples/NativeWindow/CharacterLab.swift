@@ -243,6 +243,7 @@ final class CharacterLab {
     func draw(
         tick: Int, portrait: Bool, yaw: Float, hand: Bool = false, grazing: Bool = false,
         detail: Detail? = nil, pose supplied: Skeleton.Pose? = nil, shot: CharacterLabShot = .init(),
+        filter: SceneSnapshotRenderer.PortraitResolveFilter = .box,
         pass: MTLRenderPassDescriptor, sharedPass: MTLRenderPassDescriptor? = nil, last: Bool = true,
         finish: (SceneSnapshotFrame) throws -> Void
     ) throws {
@@ -346,6 +347,8 @@ final class CharacterLab {
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         let high = shot.ensemble ? sharedPass : samplingPass(texture)
+        // A requested filter is an explicit lab check. Never report success on a direct fallback.
+        guard high != nil || filter == .box else { throw SceneSnapshotRendererError.unavailable }
         samples = high == nil ? 1 : 4
         let stats = try renderer.encode(
             snapshot: snapshot, viewIdentifier: viewID, pass: high ?? pass, frame: frame,
@@ -354,7 +357,7 @@ final class CharacterLab {
         submittedDraws = stats.drawCalls
         if last, let high {
             guard let source = high.colorAttachments[0].texture else { throw Failure.invalidCapture }
-            try renderer.encodePortraitResolve(source: source, destination: texture, frame: frame)
+            try renderer.encodePortraitResolve(source: source, destination: texture, filter: filter, frame: frame)
             submittedDraws += 1
         }
         try finish(frame)
@@ -366,7 +369,8 @@ final class CharacterLab {
     }
 
     func check(portrait: Bool, sequence: Bool, yaw: Float, hand: Bool = false, grazing: Bool = false,
-               large: Bool = false, detail: Detail? = nil) throws {
+               large: Bool = false, detail: Detail? = nil,
+               filter: SceneSnapshotRenderer.PortraitResolveFilter = .box) throws {
         let w = Self.width * (large ? 2 : 1)
         let h = Self.height * (large ? 2 : 1)
         let bytes = w * h * 4
@@ -392,7 +396,8 @@ final class CharacterLab {
         var start = Data()
         let ticks = sequence ? Array(0...96) : [0, 12, 19, 42, 68, 96]
         for tick in ticks {
-            try draw(tick: tick, portrait: portrait, yaw: yaw, hand: hand, grazing: grazing, detail: detail, pass: pass) { frame in
+            try draw(tick: tick, portrait: portrait, yaw: yaw, hand: hand, grazing: grazing,
+                     detail: detail, filter: filter, pass: pass) { frame in
                 try frame.withBlitCommandEncoder {
                     $0.copy(
                         from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
@@ -412,14 +417,16 @@ final class CharacterLab {
             } else {
                 let view = detail.map { "-" + $0.rawValue + "-" } ?? (hand ? "-hand-" : (portrait ? "-face-" : "-body-"))
                 let light = grazing ? "-grazing" : ""
-                let name = model.name + (yaw < 0 ? "-profile" : "") + light + view + String(tick)
+                let suffix = filter == .gaussian ? "-gaussian" : ""
+                let name = model.name + (yaw < 0 ? "-profile" : "") + light + view + String(tick) + suffix
                 try writeWeatherCaptures([(name, data)], width: w, height: h)
             }
         }
         if !sequence {
             let count = model.bindings.reduce(0) { $0 + $1.1.mesh.indices.count / 3 }
+            let selected = filter == .gaussian ? " filter=gaussian" : ""
             print(
-                "\(model.name) \(renderer.device.name) heightCM=\(model.height) parts=\(model.bindings.count) triangles=\(count) rendererBytes=\(renderer.logicalResourceByteCount) floorErrorCM=\(floorError) samples=\(samples) loop=matched"
+                "\(model.name) \(renderer.device.name) heightCM=\(model.height) parts=\(model.bindings.count) triangles=\(count) rendererBytes=\(renderer.logicalResourceByteCount) floorErrorCM=\(floorError) samples=\(samples)\(selected) loop=matched"
             )
         }
     }

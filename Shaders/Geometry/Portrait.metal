@@ -1385,14 +1385,23 @@ fragment float4 portrait_fiber_receiver(
     return fiber_response(surface,camera,environment,factors,fit,map,visibility,frame);
 }
 
-// A single bilinear lookup at the centre of each 2 x 2 block averages
-// the four samples in linear space. Both render targets are sRGB.
+// Both render targets are sRGB. Filter the decoded samples in linear light.
 vertex float4 portrait_resolve_vertex(uint id [[vertex_id]]) {
     return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
 }
 
 fragment float4 portrait_resolve_fragment(float4 pixel [[position]],
-                                           texture2d<float> image [[texture(0)]]) {
+                                           texture2d<float> image [[texture(0)]],
+                                           constant uint &gaussian [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    return image.sample(s, 2.0f * pixel.xy / float2(image.get_width(),image.get_height()));
+    float2 size(image.get_width(),image.get_height());
+    float2 centre = 2.f * pixel.xy;
+    if (!gaussian) return image.sample(s, centre / size);
+
+    // The centre is halfway between the inner texels. Move another
+    // 1/8 texel outward to give each pair a 7:1 bilinear split. Four
+    // lookups implement the separable [1,7,7,1]/16 kernel in one draw.
+    float2 a(.625f,.625f), b(.625f,-.625f);
+    return .25f * (image.sample(s, (centre-a)/size) + image.sample(s, (centre+a)/size)
+                 + image.sample(s, (centre-b)/size) + image.sample(s, (centre+b)/size));
 }

@@ -753,6 +753,15 @@ public final class SceneSnapshotRenderer {
                                   maximumRetainedObjects: Self.framesInFlight)
     }
 
+    /// Spatial reduction only. Both filters operate on one stored sRGB frame.
+    public enum PortraitResolveFilter: Sendable {
+        /// Equal weights within each 2 × 2 source block.
+        case box
+        /// A short, positive Gaussian kernel across neighbouring blocks.
+        /// Reduces crawling on fine silhouettes at the cost of some contrast.
+        case gaussian
+    }
+
     /// Availability of the optional portrait reduction pass. The caller
     /// owns both attachments and budgets this single extra fullscreen draw
     /// separately from the scene's geometry and shadow submissions.
@@ -763,6 +772,13 @@ public final class SceneSnapshotRenderer {
     /// Use separate, tracked 2D textures without views or heap aliasing.
     public func encodePortraitResolve(source: any MTLTexture, destination: any MTLTexture,
                                       frame: SceneSnapshotFrame) throws {
+        try encodePortraitResolve(source: source, destination: destination, filter: .box, frame: frame)
+    }
+
+    /// As above, with an explicit filter. No previous colour, depth or motion
+    /// is read. Choose the filter per shot, after all actors have been drawn.
+    public func encodePortraitResolve(source: any MTLTexture, destination: any MTLTexture,
+                                      filter: PortraitResolveFilter, frame: SceneSnapshotFrame) throws {
         _ = try frame.commandBuffer(for: self)
         guard let pipeline = portraitResolve else { throw SceneSnapshotRendererError.unavailable }
         let w = destination.width, h = destination.height
@@ -786,6 +802,8 @@ public final class SceneSnapshotRenderer {
         pass.colorAttachments[0].storeAction = .store
         try frame.withRenderCommandEncoder(descriptor: pass) { encoder in
             encoder.setRenderPipelineState(pipeline)
+            var gaussian: UInt32 = filter == .gaussian ? 1 : 0
+            encoder.setFragmentBytes(&gaussian, length: MemoryLayout<UInt32>.size, index: 0)
             encoder.setFragmentTexture(source, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }

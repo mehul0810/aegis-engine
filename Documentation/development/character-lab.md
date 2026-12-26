@@ -315,6 +315,14 @@ light. The offscreen check reports `samples=4` on this path. If the optional
 pipeline or scratch targets are unavailable the lab keeps direct rendering
 at `samples=1` for that size. The original catalog always uses one sample.
 
+For a slow camera move, compare the same detailed fit with and without
+`--gaussian-resolve`. For example, run
+`"$demo" --character-lab-check "$CAST/F00.acl" --eye --gaussian-resolve`.
+Use an ACL3 detailed pair. An explicit filter check requires the double-size
+pass. It fails with `unavailable` if the lab can only render directly.
+The report includes `samples=4 filter=gaussian` on success. Filtered stills
+use the suffix `-gaussian`. With `--sequence` the output remains raw BGRA.
+
 ## Rebuild the cast
 
 Use the [courtyard input layout](courtyard-house.md#courtyard-heads-and-potted-plant)
@@ -580,6 +588,14 @@ conversion or file-format change happens automatically.
    sizes and the extra draw separately. Supply independent tracked sRGB
    textures. The destination limit is 1280 × 1792 or 1920 × 1080. Retain
    the ordinary single-sample path if this pass is unavailable.
+   `encodePortraitResolve(source:destination:filter:frame:)` also accepts
+   `.gaussian` for an opt-in reduction of flicker on thin features.
+   Its four bilinear taps apply the weights `[1, 7, 7, 1] / 16` on each
+   axis in linear light. The filter clamps at the image edge. It trades
+   a small amount of fine contrast for smoother movement, with one draw
+   and the same attachments as the default `.box` filter. Use a single
+   setting across the shot. Neither filter reads history or reconstructs
+   features missed by the original samples.
 
 ### Shading a fitted face
 
