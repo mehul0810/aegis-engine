@@ -109,6 +109,23 @@ public struct VehicleController: Sendable {
                          friction: friction, lateralResistance: lateralResistance)
     }
 
+    /// Admission-specific driver input. Unlike the immediate driver-handle
+    /// overload, an old command cannot survive exit and reentry by the same
+    /// driver. Nil lease/input is valid only for an empty seat (braking).
+    /// Serialize this call and seat transitions on the game simulation executor.
+    @discardableResult
+    public mutating func applyOccupantInput(in world: PhysicsWorld, chassis: PhysicsBody,
+                                           expectedLease: VehicleSeatLease?, seconds: Float,
+                                           input: WheelDrivetrain.Input?, friction: Float,
+                                           lateralResistance: Float) throws -> Int {
+        guard try world.vehicleSeatLease(of: chassis) == expectedLease else {
+            throw PhysicsError.invalidInput
+        }
+        if input != nil && expectedLease == nil { throw PhysicsError.invalidInput }
+        return try apply(in: world, chassis: chassis, seconds: seconds, input: input ?? .disconnected,
+                         friction: friction, lateralResistance: lateralResistance)
+    }
+
     public static let maximumBatchCount = Int(AEGIS_PHYSICS_MAX_VEHICLE_BATCH)
 
     public struct Entry: Sendable {
