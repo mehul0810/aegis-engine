@@ -123,6 +123,61 @@ public struct AudioCueRuntime: Sendable {
         return .queued
     }
 
+    public struct SurfaceStepReceipt: Equatable, Sendable {
+        public let selection: SurfaceStepSoundCatalog.Selection
+        public let impactAdmission: QueueAdmission?
+        public let rustleAdmission: QueueAdmission?
+        /// Last runtime sequence consumed, if any. Caller owns global ordering.
+        public let lastSequence: UInt64?
+    }
+
+    /// Select only actually resident clip IDs and queue one confirmed impact.
+    /// Optional secondary audio has strictly lower priority and is only
+    /// attempted if the primary was admitted; no delayed retries of a strike.
+    /// Each source owns its cursor. Invalid placement, stale sequence and
+    /// inactive runtime are rejected before the cursor advances.
+    public mutating func enqueueSurfaceStep(_ cue: SurfaceStep.Cue, cursor: inout SurfaceStepSoundCursor,
+        soundCatalog: SurfaceStepSoundCatalog, firstSequence: UInt64, generation expectedGeneration: UInt64,
+        height: Float, listener: SIMD3<Float>, listenerRight: SIMD3<Float>, obstruction: Float = 0,
+        impactPriority: UInt8, rustlePriority: UInt8? = nil) throws -> SurfaceStepReceipt? {
+        guard phase == .active, let resident = catalog else { throw Failure.inactive }
+        guard generation == expectedGeneration else { throw Failure.staleGeneration }
+        guard firstSequence > latestSequence else { throw Failure.staleEvent }
+        // Reserve the second sequence before altering cursor/queue state.
+        if let rustlePriority {
+            guard rustlePriority < impactPriority, firstSequence < .max else { throw Failure.invalidConfiguration }
+        }
+        guard cue.spatial(height: height, listener: listener, listenerRight: listenerRight,
+                          obstruction: obstruction) != nil else { throw Failure.invalidGain }
+        var nextCursor = cursor
+        guard let selection = nextCursor.select(cue, catalog: soundCatalog, allowRustle: rustlePriority != nil,
+                                               isResident: { resident.clips[$0] != nil }) else { return nil }
+        let source = SIMD3<Float>(selection.center.x, height, selection.center.y)
+        guard let impact = selection.impact else {
+            cursor = nextCursor
+            return SurfaceStepReceipt(selection: selection, impactAdmission: nil,
+                                      rustleAdmission: nil, lastSequence: nil)
+        }
+        guard let spatial = impact.spatial(at: source, listener: listener, listenerRight: listenerRight,
+                                            obstruction: obstruction) else { throw Failure.invalidGain }
+        // Validate any secondary placement before the first irreversible enqueue.
+        let secondary = selection.rustle?.spatial(at: source, listener: listener, listenerRight: listenerRight,
+                                                   obstruction: obstruction)
+        if selection.rustle != nil, secondary == nil { throw Failure.invalidGain }
+        let primary = try enqueue(.init(generation: generation, sequence: firstSequence,
+                                        clipID: impact.sampleID, placement: .spatial(spatial),
+                                        priority: impactPriority))
+        var optional: QueueAdmission?
+        if primary != .refused, let rustle = selection.rustle, let secondary, let rustlePriority {
+            optional = try enqueue(.init(generation: generation, sequence: firstSequence + 1,
+                                         clipID: rustle.sampleID, placement: .spatial(secondary),
+                                         priority: rustlePriority))
+        }
+        cursor = nextCursor
+        return SurfaceStepReceipt(selection: selection, impactAdmission: primary,
+                                  rustleAdmission: optional, lastSequence: optional == nil ? firstSequence : firstSequence + 1)
+    }
+
     /// Bounded synchronous simulation-side admission; voice pressure is
     /// handled by the existing mixer, not a parallel voice scheduler.
     public mutating func drain(maximumEvents: Int) throws -> [Receipt] {
