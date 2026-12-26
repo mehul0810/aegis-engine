@@ -14,6 +14,7 @@ public final class SceneSnapshotPreviewSession {
 
     public enum Failure: Error, Equatable, Sendable {
         case invalidFrameLimit, closed, staleRevision, framesBusy, unknownMesh, revisionExhausted
+        case invalidReplacementCount, duplicateReplacement
     }
 
     private let device: any MTLDevice
@@ -80,18 +81,56 @@ public final class SceneSnapshotPreviewSession {
     @discardableResult
     public func replaceMesh(_ mesh: SceneMesh, identifier: SceneRenderIdentifier,
                             expecting expected: Revision) throws -> Revision {
+        try replaceMeshes([MeshReplacement(identifier: identifier, mesh: mesh)], expecting: expected)
+    }
+
+    public struct MeshReplacement: Sendable {
+        public let identifier: SceneRenderIdentifier
+        public let mesh: SceneMesh
+
+        public init(identifier: SceneRenderIdentifier, mesh: SceneMesh) {
+            self.identifier = identifier
+            self.mesh = mesh
+        }
+    }
+
+    /// Publish a group of edited meshes together. This keeps related authored
+    /// edits from appearing in different revisions. Validate the entire request
+    /// and keep the current scene intact on failure; no renderer is allocated
+    /// for duplicate or unknown inputs. Unchanged meshes preserve their identity
+    /// and surface policy. Only one staged renderer generation is created.
+    @discardableResult
+    public func replaceMeshes(_ replacements: [MeshReplacement],
+                              expecting expected: Revision) throws -> Revision {
         guard renderer != nil else { throw Failure.closed }
         guard expected == revision else { throw Failure.staleRevision }
-        guard let index = inputs.firstIndex(where: { $0.identifier == identifier }) else { throw Failure.unknownMesh }
-        if inputs[index].mesh == mesh { return revision }
+        guard !replacements.isEmpty, replacements.count <= inputs.count else {
+            throw Failure.invalidReplacementCount
+        }
+        var proposed: [SceneRenderIdentifier: SceneMesh] = [:]
+        proposed.reserveCapacity(replacements.count)
+        for item in replacements {
+            guard proposed.updateValue(item.mesh, forKey: item.identifier) == nil else {
+                throw Failure.duplicateReplacement
+            }
+        }
+        let registered = Set(inputs.map(\.identifier))
+        guard proposed.keys.allSatisfy({ registered.contains($0) }) else { throw Failure.unknownMesh }
+        var next = inputs
+        var changed = false
+        for index in inputs.indices {
+            let previous = inputs[index]
+            guard let mesh = proposed[previous.identifier], previous.mesh != mesh else { continue }
+            var replacement = SceneRenderMesh(identifier: previous.identifier, mesh: mesh,
+                                              vertexTarget: previous.vertexTarget)
+            replacement.surface = previous.surface
+            next[index] = replacement
+            changed = true
+        }
+        guard changed else { return revision }
         try collectRetired()
         guard pending.isEmpty else { throw Failure.framesBusy }
         guard generation < UInt64.max else { throw Failure.revisionExhausted }
-        var next = inputs
-        let previous = inputs[index]
-        var replacement = SceneRenderMesh(identifier: identifier, mesh: mesh, vertexTarget: previous.vertexTarget)
-        replacement.surface = previous.surface
-        next[index] = replacement
         let candidate = try SceneSnapshotRenderer(device: device, color: color, meshes: next,
             budget: budget, lodGroups: lodGroups, sharedBudget: sharedBudget)
         // All admission and GPU allocation finished before swapping owner and
