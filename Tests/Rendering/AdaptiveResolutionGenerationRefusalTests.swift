@@ -68,4 +68,20 @@ final class AdaptiveResolutionGenerationRefusalTests: XCTestCase {
         // A partially allocated replacement must release all of its leases.
         XCTAssertEqual(ledger.snapshot.liveLeaseCount, 6)
     }
+
+    func testDestinationViewsUseTheSameConservativeOwnershipIdentity() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal required") }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: ToneMapPass.outputFormat, width: 64, height: 64, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .pixelFormatView]
+        let root = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let other = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let first = try XCTUnwrap(root.makeTextureView(pixelFormat: ToneMapPass.outputFormat))
+        let second = try XCTUnwrap(root.makeTextureView(pixelFormat: ToneMapPass.outputFormat))
+        let expected = try XCTUnwrap(AdaptiveSceneResolution.destinationIdentity(root))
+        XCTAssertEqual(AdaptiveSceneResolution.destinationIdentity(first), expected)
+        XCTAssertEqual(AdaptiveSceneResolution.destinationIdentity(second), expected)
+        XCTAssertNotEqual(AdaptiveSceneResolution.destinationIdentity(other), expected)
+    }
 }
