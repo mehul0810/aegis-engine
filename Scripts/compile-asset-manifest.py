@@ -84,6 +84,15 @@ def reject_non_json_constant(value):
     raise ManifestError(f"invalid JSON number {value!r}")
 
 
+def require_stable_read(descriptor, before, count, label):
+    """Reject partial or concurrently edited byte streams before publication."""
+    after = os.fstat(descriptor)
+    identity = lambda entry: (entry.st_dev, entry.st_ino, entry.st_size,
+                              entry.st_mtime_ns, entry.st_ctime_ns)
+    if count != before.st_size or identity(before) != identity(after):
+        raise ManifestError(f"{label}: file changed while reading")
+
+
 def read_regular_file(path: Path | str, limit: int, label: str, *, directory_fd=None) -> bytes:
     flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
              | getattr(os, "O_NONBLOCK", 0))
@@ -107,6 +116,7 @@ def read_regular_file(path: Path | str, limit: int, label: str, *, directory_fd=
             total += len(chunk)
         if total > limit:
             raise ManifestError(f"{label}: file exceeds the {limit}-byte limit")
+        require_stable_read(descriptor, metadata, total, label)
         return b"".join(chunks)
     finally:
         os.close(descriptor)
@@ -250,7 +260,8 @@ def canonical_json(document: dict) -> bytes:
 
 
 def hash_regular_file(path: Path, limit: int, label: str) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_NOFOLLOW", 0))
     try:
         descriptor = os.open(path, flags)
     except OSError as error:
@@ -269,6 +280,7 @@ def hash_regular_file(path: Path, limit: int, label: str) -> str:
             total += len(chunk)
         if total > limit:
             raise ManifestError(f"{label}: file exceeds the {limit}-byte limit")
+        require_stable_read(descriptor, metadata, total, label)
         return digest.hexdigest()
     finally:
         os.close(descriptor)

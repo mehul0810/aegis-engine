@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused authoring-boundary controls, not native compiler measurements."""
+import hashlib
 import os
 from pathlib import Path
 import runpy
@@ -14,6 +15,41 @@ COOK = MODULE["compile_pack"]
 
 
 class CookBounds(unittest.TestCase):
+    def test_read_and_hash_fail_closed_when_file_changes(self):
+        readers = (MODULE["read_regular_file"], MODULE["hash_regular_file"])
+        original_read = os.read
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.gltf"
+            for function in readers:
+                for replacement in (b"x", b"abcd" * 2):
+                    with self.subTest(reader=function.__name__, replacement=replacement):
+                        path.write_bytes(b"abcd")
+                        first = True
+
+                        def mutate_after_read(descriptor, length):
+                            nonlocal first
+                            data = original_read(descriptor, length)
+                            if first:
+                                first = False
+                                path.write_bytes(replacement)
+                            return data
+
+                        with patch.object(os, "read", side_effect=mutate_after_read):
+                            with self.assertRaisesRegex(ERROR, "file changed while reading"):
+                                function(path, 64, "fixture")
+
+    def test_hash_rejects_symlink_and_preserves_normal_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "file"
+            source.write_bytes(b"gltf")
+            alias = root / "alias"
+            alias.symlink_to(source)
+            self.assertEqual(MODULE["hash_regular_file"](source, 64, "fixture"),
+                             hashlib.sha256(b"gltf").hexdigest())
+            with self.assertRaises(ERROR):
+                MODULE["hash_regular_file"](alias, 64, "fixture")
+
     def test_descriptor_walk_rejects_intermediate_symlink_and_bounded_leaf(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "inputs"
