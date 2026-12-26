@@ -592,6 +592,26 @@ shader retains that pigment under the film. The pigment bands follow
 pupil dilation. The reflected patch follows the directional light and
 respects scene blockers. Its shape approximates a source around the key.
 
+To focus a directional light through a fitted cornea, call
+[`fittingIris(apexDepthMetres:)`](../../Sources/Render/PortraitRig.swift)
+on the rig before creating the renderer. Measure the common distance from
+the corneal apex to the iris plane in neutral metres. A depth of 3.5 mm
+fits an iris radius of 6 mm. The supported range is 45–65% of iris
+radius. Use the returned rig for both eye parts. A failed fit returns
+`nil` and leaves the original available. Supplying a nil depth restores
+the default.
+
+Only the directional key uses this path. A parabolic cap meets the plane
+at 1.25 iris radii. Four bounded iterations find the entry point. The
+projected area and change in the cross-section of the refracted rays
+set the diffuse intensity, capped at three times the key. Lashes, the
+posed shadow and other blockers still control the light. The reflected
+patch stays on the outer film. The shader fades to opaque shading at a
+distance and near grazing incidence. The model assumes a rigid, uniformly
+scaled globe. It omits internal reflections and transport through the
+sclera. Compare each fitting through a blink, a gaze change and a moving
+side light with both eyes in view.
+
 For an opening with recessed lash roots, call
 [`fittingLids`](../../Sources/Core/PortraitAnatomy.swift) before generating
 the strips and constructing the rig. Provide nine evenly spaced depth

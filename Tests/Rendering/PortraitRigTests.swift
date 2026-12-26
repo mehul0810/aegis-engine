@@ -19,8 +19,8 @@ final class PortraitRigTests: XCTestCase {
     private func part(eye: Bool = false, tiny: Bool = false, normal: SIMD3<Float> = [0,0,1],
                       tint: SIMD3<Float> = .one, atZ: Float = 0.018, atX: Float = 0,
                       alpha: UInt8 = 171, paletteUV: SIMD2<Float>? = nil,
-                      reverse: Bool = false) throws -> SkinBinding {
-        let c: SIMD3<Float> = eye ? anatomy.positiveEye + [0,0,0.012] : [atX,0.036,atZ]
+                      reverse: Bool = false, eyeZ: Float = 0.012) throws -> SkinBinding {
+        let c: SIMD3<Float> = eye ? anatomy.positiveEye + [0,0,eyeZ] : [atX,0.036,atZ]
         let r: Float = tiny ? 0.0004 : (eye ? 0.005 : 0.022)
         let vertices = [SIMD2<Float>(0,0),[1,0],[1,1],[0,1]].map { uv in
             SceneMesh.Vertex(position: c + SIMD3(2*uv-1,0)*r, normal: normal, uv: paletteUV ?? uv)
@@ -80,7 +80,7 @@ final class PortraitRigTests: XCTestCase {
             SceneRenderInstance(identifier: part, entityIdentifier: part, meshIdentifier: part,
                                 previousPose: body, currentPose: body)
         }
-        let at: SIMD3<Double> = eye ? [0.031,0,0.13] : [0,0.036,0.24]
+        let at: SIMD3<Double> = eye ? [mirrorX ? -0.031 : 0.031,0,0.13] : [0,0.036,0.24]
         let position = try XCTUnwrap(WorldPosition(meters: at * Double(scale) + offset))
         let camera = SceneCameraPose(position: position, orientation: .identity)
         let lens = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: fieldOfView ?? (eye ? 0.12 : 0.25),
@@ -474,6 +474,151 @@ final class PortraitRigTests: XCTestCase {
         XCTAssertGreaterThan(a[(32*64+32)*4+1],48)
         let delta = zip(a,b).map { abs(Int($0)-Int($1)) }
         XCTAssertLessThanOrEqual(try XCTUnwrap(delta.max()),2)
+    }
+
+    func testIrisDepthIsAReversibleFitInNeutralMetres() throws {
+        let radius = anatomy.irisRadius
+        let face = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face]))
+        XCTAssertNil(face.fittingIris(apexDepthMetres: 0.5*radius))
+        let binding = try part(eye: true)
+        for region: PortraitRig.Region in [.globe,.iris] {
+            let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:region]))
+            let fitted = try XCTUnwrap(fit.fittingIris(apexDepthMetres: 0.65*radius))
+            XCTAssertNotNil(fitted.fittingIris(apexDepthMetres: 0.45*radius))
+            let stock = try make(binding,fit,eye: true)
+            let renderer = try make(binding,fitted,eye: true)
+            let original = try draw(renderer,eye: true)
+            for value: Float in [0, -radius, (0.45*radius).nextDown, (0.65*radius).nextUp, .nan, .infinity] {
+                XCTAssertNil(fitted.fittingIris(apexDepthMetres: value))
+            }
+            XCTAssertEqual(try draw(renderer,eye: true),original)
+            XCTAssertEqual(renderer.logicalResourceByteCount,stock.logicalResourceByteCount)
+            let removed = try XCTUnwrap(fitted.fittingIris(apexDepthMetres: nil))
+            XCTAssertEqual(try draw(make(binding,removed,eye: true),eye: true),try draw(stock,eye: true))
+            XCTAssertNotEqual(original,try draw(stock,eye: true))
+        }
+    }
+
+    func testIrisLightReachesAcrossThePupilAndRespectsBothShadowPaths() throws {
+        let base = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.globe]))
+        let fit = try XCTUnwrap(base.fittingIris(apexDepthMetres: 0.64*anatomy.irisRadius))
+        let blocker = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [-1,-1,0.064])!,
+                                                    maximum: WorldPosition(meters: [1,1,0.082])!))
+        // At 55 degrees the external glint misses this flat patch.
+        // A bundle entering the cap concentrates on the far side of
+        // the pupil. Compare each texel to itself with the key reversed.
+        func value(_ bytes: [UInt8], _ x: Int) -> Double {
+            var sum = 0
+            for row in 29...34 {
+                for column in (x-1)...(x+1) {
+                    sum += Int(bytes[4*(64*row+column)+2])
+                }
+            }
+            return Double(sum)/18
+        }
+        for shadow in [false,true] {
+            let renderer = try make(part(eye: true),fit,eye: true,bytes: 8<<20,textures: 4,shadow: shadow)
+            let left = SIMD3<Float>(-0.819,0,0.574)
+            let right = SIMD3<Float>(0.819,0,0.574)
+            let a = try draw(renderer,eye: true,keyDirection: left,shadow: shadow)
+            let b = try draw(renderer,eye: true,keyDirection: right,shadow: shadow)
+            XCTAssertGreaterThan(value(a,45)-value(b,45),7)
+            XCTAssertGreaterThan(value(b,18)-value(a,18),7)
+            let dark = try draw(renderer,eye: true,intensity: 0,shadow: shadow)
+            XCTAssertEqual(try draw(renderer,eye: true,keyDirection: left,blocker: blocker,
+                                    shadow: shadow,expectLight: false),dark)
+            let wide = try XCTUnwrap(PortraitExpression(sample: PortraitExpression.neutral.sample,pupil: 1))
+            try renderer.applyPortrait(wide)
+            XCTAssertNotEqual(a,try draw(renderer,eye: true,keyDirection: left,shadow: shadow))
+            try renderer.applyPortrait(.neutral)
+            XCTAssertEqual(a,try draw(renderer,eye: true,keyDirection: left,shadow: shadow))
+        }
+    }
+
+    func testIrisFollowsAMirroredHeadAndPreservesTheKeyReflection() throws {
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy,regions: [id:.iris])?
+            .fittingIris(apexDepthMetres: 0.0031))
+        let renderer = try make(part(eye: true),fit,eye: true)
+        let key = SIMD3<Float>(0.8,0.12,0.60)
+        let a = try draw(renderer,eye: true,keyDirection: key)
+        let b = try draw(renderer,eye: true,keyDirection: [-key.x,key.y,key.z],mirrorX: true)
+        var diff = 0
+        for y in 18...45 {
+            for x in 16...47 {
+                let j = 4*(64*y+x)
+                let k = 4*(64*y+63-x)
+                diff = max(diff,abs(Int(a[j+2])-Int(b[k+2])))
+            }
+        }
+        XCTAssertLessThanOrEqual(diff,2)
+        func meanX(_ k: Float) throws -> Double {
+            let pixels = try draw(renderer,eye: true,keyDirection: [k,0,1])
+            let glints = (0..<4096).filter { pixels[4*$0+1] > 175 }
+            XCTAssertGreaterThan(glints.count,16)
+            return Double(glints.reduce(0) { $0 + $1%64 }) / Double(max(1,glints.count))
+        }
+        let left = try meanX(-0.105)
+        let right = try meanX(0.105)
+        XCTAssertGreaterThan(right-left,4)
+    }
+
+    func testIrisCannotCollectKeyLightThroughTheBackOfTheGlobe() throws {
+        let base = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.globe]))
+        let fit = try XCTUnwrap(base.fittingIris(apexDepthMetres: 0.0031))
+        let patch = try part(eye: true, normal: [0,0,-1], reverse: true, eyeZ: -0.012)
+        let pose = try XCTUnwrap(skeleton.pose(localTransforms: [.init(rotationXYZW: [1,0,0,0])!]))
+        // View a posterior patch in isolation. A key on the other side
+        // must not project the anterior caustic through the eyeball.
+        func rear(_ rig: PortraitRig) throws -> [UInt8] {
+            let renderer = try make(patch,rig,eye: true)
+            return try draw(renderer,eye: true,pose: pose,keyDirection: [0,0,-1],expectLight: false)
+        }
+        let first = try rear(base), second = try rear(fit)
+        let delta = zip(first,second).map { abs(Int($0) - Int($1)) }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(delta.max()),1)
+    }
+
+    func testIrisCentreRemainsDarkAcrossSubmicronPixelFootprints() throws {
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy,regions: [id:.globe])?
+            .fittingIris(apexDepthMetres: 0.0031))
+        let renderer = try make(part(eye: true),fit,eye: true)
+        // The axes of this flat surface are constant. Zooming through
+        // one micrometre per pixel must keep both views inside the pupil.
+        func centre(_ fov: Float) throws -> Int {
+            let pixels = try draw(renderer,eye: true,fieldOfView: fov,
+                                  keyDirection: [0.819,0,0.574],expectLight: false)
+            return Int(pixels[4*(64*32+32)+2])
+        }
+        let a = try centre(0.00048), b = try centre(0.00062)
+        XCTAssertLessThanOrEqual(abs(a-b),2)
+    }
+
+    func testIrisTransitionHonoursPartialSceneVisibility() throws {
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy,regions: [id:.globe])?
+            .fittingIris(apexDepthMetres: 0.0031))
+        let renderer = try make(part(eye: true),fit,eye: true)
+        // At normal incidence the 4 mm receiver bias leaves 3 m to
+        // the slab. A path of half (8 mm + 0.006 * 3000 mm) covers half
+        // the key. Black sky isolates the direct term from sky occlusion.
+        let slab = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [-1,-1,3.016])!,
+                                                 maximum: WorldPosition(meters: [1,1,3.029])!))
+        let sky = try blackSky()
+        let blocked = try draw(renderer,eye: true,atmosphere: sky,intensity: 1.6,
+                               fieldOfView: 0.377,keyDirection: [0,0,1],blocker: slab)
+        let half = try draw(renderer,eye: true,atmosphere: sky,intensity: 0.8,
+                            fieldOfView: 0.377,keyDirection: [0,0,1])
+        var diff = 0, peak = 0
+        // Below the pupil, clear of the upper lid, with a footprint
+        // broad enough to mix the opaque and refracted responses.
+        for y in 36...37 {
+            for x in 27...36 {
+                let i = 4*(64*y+x)+2
+                peak = max(peak,Int(half[i]))
+                diff = max(diff,abs(Int(blocked[i])-Int(half[i])))
+            }
+        }
+        XCTAssertGreaterThan(peak,12)
+        XCTAssertLessThanOrEqual(diff,2)
     }
 
     func testPupilRespondsAndResetsOnTheSameEyeSurface() throws {

@@ -51,6 +51,21 @@ public struct PortraitRig: Sendable {
         }
     }
 
+    /// Set the separation between the corneal apex and the iris plane on
+    /// both eyes. Supply 45–65% of the fitted iris radius, in metres.
+    /// A nil depth restores the original refraction and opaque lighting.
+    public func fittingIris(apexDepthMetres: Float?) -> Self? {
+        if let depth = apexDepthMetres {
+            let radius = anatomy.irisRadius
+            guard (0.45*radius...0.65*radius).contains(depth),
+                  regions.values.contains(.globe) || regions.values.contains(.iris)
+            else { return nil }
+        }
+        var result = self
+        result.irisDepth = apexDepthMetres ?? 0
+        return result
+    }
+
     /// A matte woven textile in the part's unposed coordinates. The pitch
     /// is in metres. Relief controls only the resolved yarn. Sheen sets
     /// the strength of dry fibres and darkening applies at full saturation.
@@ -152,6 +167,7 @@ public struct PortraitRig: Sendable {
     var skinVisibility = [SceneRenderIdentifier: PortraitSkinVisibility]()
     var groom = [SceneRenderIdentifier: PortraitGroom]()
     var rootTransmission: SIMD3<Float>?
+    fileprivate var irisDepth: Float = 0
     fileprivate var fabrics = [SceneRenderIdentifier: WovenFabric]()
 
     public init?(anatomy: PortraitAnatomy, regions: [SceneRenderIdentifier: Region],
@@ -229,6 +245,7 @@ final class PortraitPlayer {
     private let deformation: StreetMeshSkin.Deformation
     private let transmits: Bool
     private let roots: SIMD4<Float>
+    private let irisDepth: Float
     private let fabrics: [ID: PortraitRig.WovenFabric]
     var pose = PortraitExpression.neutral
     var condition = CharacterSurfaceState()
@@ -242,6 +259,7 @@ final class PortraitPlayer {
         self.creases = creases
         creaseIDs = rig.creases?.targetIDs ?? []
         roots = rig.rootTransmission.map { SIMD4($0,1) } ?? .zero
+        irisDepth = rig.irisDepth
         fabrics = rig.fabrics
         anatomy = rig.anatomy
         regions = rig.regions
@@ -290,7 +308,7 @@ final class PortraitPlayer {
                      mouth: SIMD4(a.mouth, a.mouthHalfWidth),
                      aperture: [a.lidHalfWidth, a.upperOpening, a.lowerOpening, zone.shaderID],
                      expression: [s.brow, s.smile, pose.jawOpening, s.round],
-                     eyes: [pose.closure(positive: false), pose.closure(positive: true), pose.pupil, s.gaze.y],
+                     eyes: [pose.closure(positive: false), pose.closure(positive: true), pose.pupil, irisDepth],
                      response: [pose.asymmetry, pose.squint, pose.lipPress, pigment == nil ? 0 : (transmits ? 2 : 1)],
                      surface: [condition.rain, condition.sweat, condition.soil, condition.fabric],
                      margins: [low.x,low.y,high.x,high.y],

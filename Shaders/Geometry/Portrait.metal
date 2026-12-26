@@ -771,6 +771,49 @@ static float3 portrait_sclera(float2 globe, float side, float aa, float edges) {
     return white*(.91f+.105f*coarse+.075f*fine);
 }
 
+// Normalized by the iris radius. The parabolic cap meets the iris plane
+// at 1.25 radii. Find where a parallel beam enters for this point on the
+// iris. Account for both projected area and compression of the ray bundle.
+static float iris_irradiance(float2 target, float3 l, float depth) {
+    const float eta = 1.f/1.376f;
+    float k = depth / (1.25f*1.25f);
+    float2 u = target + (.85f - .32f*l.z) * l.xy * max(0.f,depth-k*dot(target,target));
+    float flux = 0.f;
+    for (uint i=0; i<5; ++i) {
+        float z = depth-k*dot(u,u);
+        float2 m = 2.f*k*u;
+        float area2 = 1.f+dot(m,m);
+        float projection = dot(m,l.xy)+l.z;
+        // Inside direction toward the surface is eta*l + b*(m,1).
+        float c = eta*projection;
+        float root = sqrt(c*c + (1.f-eta*eta)*area2);
+        float b = (root-c)/area2;
+        float2 w = eta*l.xy+b*m;
+        float inverseZ = 1.f/max(.12f,eta*l.z+b);
+        float2 slope = w*inverseZ;
+        float2 delta = u-z*slope-target;
+        // Differentiate the unit-length constraint and the projected hit.
+        float2 gradient = (-2.f*k*b/root)*w;
+        float h = z*inverseZ;
+        float2x2 j = float2x2(1.f-2.f*h*k*b)
+                   + float2x2(m.x*slope,m.y*slope)
+                   - float2x2(gradient.x*(m-slope),gradient.y*(m-slope))*h;
+        float det = determinant(j);
+        if (i<4) {
+            float2 step = float2(j[1].y*delta.x - j[1].x*delta.y,
+                                 j[0].x*delta.y - j[0].y*delta.x)/max(.04f,det);
+            u -= step * rsqrt(max(1.f,4.f*dot(step,step)));
+        } else {
+            float cosIn = saturate(projection*rsqrt(area2));
+            float fresnel = .02504f + .97496f*pow(1.f-cosIn,5.f);
+            float coverage = smoothstep(0.f,.018f,z) * smoothstep(0.f,.052f,det);
+            coverage *= 1.f - smoothstep(.001f,.010f,length(delta));
+            flux = coverage*min(3.f,max(0.f,projection)*(1.f-fresnel)/max(.04f,det));
+        }
+    }
+    return flux;
+}
+
 // The authored radial map contains pigment; the film and glints stay on
 // the moving outer surface. A single chart is shared by cap and sclera.
 static float4 fitted_eye(SkinSurface surface, constant Camera &camera, constant float4 *environment,
@@ -778,24 +821,43 @@ static float4 fitted_eye(SkinSurface surface, constant Camera &camera, constant 
     Varying p = surface.center();
     float3 center = portrait_side(p.tangent.xyz,fit);
     float3 local = p.tangent.xyz - center;
+    bool optics = fit.eyes.w > 0.f;
     float3 n = environment_normal(p.normal);
-    float3 v = environment_normal(camera.eye.xyz-p.world);
+    float3 v = environment_normal(optics ? -p.eyeRelative : camera.eye.xyz-p.world);
     float3 l = directionalLightDirection(camera,float3(0,0,1));
     float3 radiance = directionalLightRadiance(camera,float3(0)) * visibility;
     // The mapping is a rigid rotation. Recover its axes from world and
     // local differentials without assuming a particular camera or head yaw.
-    float3 dx = dfdx(p.world), dy = dfdy(p.world);
+    float3 point = optics ? p.eyeRelative : p.world;
+    float3 dx = dfdx(point), dy = dfdy(point);
     float3 ax = dfdx(local), ay = dfdy(local);
     float3 tangent = environment_normal(1e4f*dx);
     float3 binormal = environment_normal(cross(tangent,dy)*1e4f);
     float3 tx = environment_normal(1e4f*ax);
-    float3 bz = environment_normal(cross(ax,ay)*1.e8f);
+    // Under magnification, the area of a pixel can fall below the
+    // normalizer's floor long before its axes do. Use projected axis
+    // lengths in both spaces and fade if even those become unresolved.
+    float3 localY = cross(tx,ay);
+    float3 bz = optics ? environment_normal(localY*1e4f) : environment_normal(cross(ax,ay)*1.e8f);
+    float confidence = 1.f;
+    if (optics) {
+        float3 worldY = cross(tangent,dy);
+        float width2 = min(dot(dx,dx),dot(ax,ax));
+        float height2 = min(dot(worldY,worldY),dot(localY,localY));
+        confidence = smoothstep(1.e-16f,1.6e-15f,min(width2,height2));
+    }
+    float3 bitangent = cross(binormal,tangent);
+    // A mirrored placement reverses the cross product normal to the
+    // triangle. Tangent and bitangent themselves follow the placement.
+    if (optics && (p.surface & portrait_mirrored) != 0) binormal = -binormal;
     float3 ray = refract(-v,n,1.f/1.376f);
     float3 localRay = dot(ray,tangent)*tx + dot(ray,binormal)*bz
-                    + dot(ray,cross(binormal,tangent))*cross(bz,tx);
+                    + dot(ray,bitangent)*cross(bz,tx);
     float radius = fit.right.w;
-    float depth = clamp(local.z - (fit.left.w - .00215f),0.f,.0036f);
-    float2 offset = localRay.xy * depth / max(.45f,-localRay.z);
+    // The fitted pigment shell peaks 0.78 mm in front of the globe.
+    float depth = optics ? clamp(local.z - (fit.left.w + .00078f - fit.eyes.w),0.f,fit.eyes.w)
+                         : clamp(local.z - (fit.left.w - .00215f),0.f,.0036f);
+    float2 offset = localRay.xy * (depth*confidence) / max(.45f,-localRay.z);
     float2 xy = (local.xy + offset) / radius;
     float radial = length(xy);
     float pupil = mix(.215f,.54f,fit.eyes.z);
@@ -853,9 +915,34 @@ static float4 fitted_eye(SkinSurface surface, constant Camera &camera, constant 
     float3 key = radiance*(.72f*source+.081f*pow(facing,39.f))*facing;
     // Suppress the opaque substrate's grazing reflection. The outer tear film
     // owns this lobe, including the narrow return at the lower margin.
+    // Apply the key to the iris only on the front cap. The same chart
+    // can be sampled on the posterior surface of a complete globe.
+    float transfer = 0.f;
+    float3 focused = 0.f;
+    if (optics && hasConfiguredDirectionalLight(camera) && radial < 1.1f && aa < .12f) {
+        float3 localKey = dot(l,tangent)*tx + dot(l,binormal)*bz
+                        + dot(l,bitangent)*cross(bz,tx);
+        float focus = smoothstep(.04f,.33f,localKey.z)*smoothstep(.025f,.15f,nv);
+        focus *= smoothstep(0.f,.12f*fit.eyes.w,depth);
+        focus *= confidence;
+        focus *= (1.f - smoothstep(.035f,.12f,aa))*(1.f-nasal);
+        transfer = focus * (1.f-smoothstep(.92f-aa,1.04f,radial));
+        if (transfer > 0.f) {
+            float energy = iris_irradiance(xy,localKey,fit.eyes.w/radius);
+            focused = p.color.rgb*iris*(energy*(1.f-film)/M_PI_F)*upper*radiance;
+        }
+    }
     float unblocked;
-    float4 lit = shade_material_normal(p,camera,float2(0,.81f),albedo,n,upper*visibility,
+    float4 lit = shade_material_normal(p,camera,float2(0,.81f),albedo,n,transfer > 0.f ? 0.f : upper*visibility,
         float3(0),float3(0),false,environment,float3(0),float2(0),nullptr,1.f,false,&unblocked);
+    if (transfer > 0.f) {
+        // Blend after shadowing. The opaque key takes the minimum of
+        // posed and scene visibility. Scaling it before that minimum
+        // would count the key twice inside a penumbra.
+        float3 opaque = material_direct(n,v,l,p.color.rgb*albedo,0.f,.81f);
+        opaque *= directionalLightRadiance(camera,float3(0))*min(upper*visibility,unblocked);
+        lit.rgb += mix(opaque,focused*unblocked,transfer);
+    }
     float broad = pow(saturate(dot(reflected,normalize(.42f*l+float3(0,.35f,1)))),16.f);
     float open = smoothstep(0.f,.0014f,top-height)*smoothstep(0.f,.0008f,height-bottom);
     float3 window = radiance*(film*max(0.f,reflected.y+.24f)*.42f+.022f*broad);
