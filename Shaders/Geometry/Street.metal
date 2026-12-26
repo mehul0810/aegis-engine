@@ -1608,14 +1608,20 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                                     float3 emissiveFactor = float3(0.0f),
                                     float2 clearcoat = float2(0.0f),
                                     constant float4 *diffusion = nullptr,
-                                    float wetnessMask = 1.0f) {
+                                    float wetnessMask = 1.0f, bool applyAtmosphere = true,
+                                    thread float *sceneSunVisibility = nullptr) {
+    // Extra optical lobes share the scene blockers with the substrate.
+    // Keep this factor separate from the posed character's own shadow.
+    if (sceneSunVisibility) *sceneSunVisibility = 1;
     float normalLengthSquared = dot(in.normal, in.normal);
     float3 clearcoatNormal = normalLengthSquared > 1e-8f
         ? in.normal * rsqrt(normalLengthSquared) : float3(0, 1, 0);
     float3 base = in.color.rgb * sampledColor;
     float metallic = factors.x;
     float coverage = 0.0f;
-    if (environment) {
+    // A fitted surface can own its exposure history and compose the
+    // remaining optical layers before applying the shared haze once.
+    if (environment && applyAtmosphere) {
         float wet = environment[0].z * saturate(n.y);
         if ((uint(environment[0].y) & 3u) == 2u) wet *= wetnessMask;
         base *= 1.0f - 0.3f * wet * (1.0f - metallic);
@@ -1696,7 +1702,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         // Bounded slab intersections in view-local metres. Use a parallel-axis
         // test instead of dividing by zero for an axis-aligned sun.
         bool indirectEnvironment = skylight || diffuseProbe;
-        if (boxes > 0 && (indirectEnvironment || dot(n, sun) > 0)) {
+        if (boxes > 0 && (indirectEnvironment || dot(n, sun) > 0 || sceneSunVisibility)) {
             float obscurance = 0.f;
             float reflectionOcclusion = 0.f;
             float3 p = in.world + n * 0.004f;
@@ -1735,6 +1741,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                 }
                 float cover = proxy_coverage(lo, hi, sun, inv, parallel, skylight ? 0.015f : 0.f);
                 sunVisibility = min(sunVisibility, 1.f - cover);
+                if (sceneSunVisibility) *sceneSunVisibility = min(*sceneSunVisibility, 1.f - cover);
             }
             lit *= 1.f - 0.78f * obscurance;
             upper *= 1.f - 0.82f * reflectionOcclusion;
@@ -1794,7 +1801,8 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         * (0.04f + 0.96f * pow(1.0f - saturate(dot(clearcoatNormal, v)), 5.0f));
     lit += emissiveFactor * emissionTransmittance;
     // Keep extreme highlights finite in RGBA16Float.
-    float3 output = min(snapshot_haze(lit, distance(in.world, camera.eye.xyz), environment), float3(65504.0f));
+    if (applyAtmosphere) lit = snapshot_haze(lit, distance(in.world, camera.eye.xyz), environment);
+    float3 output = min(lit, float3(65504.0f));
     return float4(output, 1.0f);
 }
 

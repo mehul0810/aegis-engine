@@ -156,15 +156,19 @@ package final class SkinDeformationPass {
 
     // Same indices, weights, UVs and storage. The caller stages every part
     // before changing any shared bytes on the serial encoding thread.
-    func checkRestVertices(_ vertices: [SceneMesh.Vertex]) throws -> SIMD3<Float> {
+    func checkRestVertices(_ vertices: [SceneMesh.Vertex], policy: SceneMesh.TrianglePolicy,
+                           preserveWinding: Bool) throws -> SIMD3<Float> {
         guard !slots.contains(where: { $0.submission?.busy == true }) else {
             throw SceneSnapshotRendererError.frameResourcesBusy
         }
         let mesh = skin.mesh
         guard vertices.count == mesh.vertices.count,
+              !preserveWinding || mesh.preservesWinding(vertices),
               zip(mesh.vertices, vertices).allSatisfy({ $0.tangent == nil && $1.tangent == nil && $0.uv == $1.uv }),
               SceneMesh(vertices: vertices, indices: mesh.indices, materials: mesh.materials,
-                        submeshes: mesh.submeshes) != nil else { throw SceneSnapshotRendererError.invalidPose }
+                        submeshes: mesh.submeshes, trianglePolicy: policy) != nil else {
+            throw SceneSnapshotRendererError.invalidPose
+        }
         return vertices.reduce(.zero) { simd_max($0, simd_abs($1.position)) }
     }
 

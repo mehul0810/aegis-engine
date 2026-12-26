@@ -7,7 +7,10 @@ private typealias SnapshotVertex = SkinDeformationPass.Vertex
 
 private struct SnapshotMaterialPipelineKey: Hashable {
     let kind: SceneMesh.MaterialVariantV1
-    enum Response { case standard, skin, glazing, receiver, complexion, complexionReceiver, eye, fiber }
+    enum Response {
+        case standard, skin, glazing, receiver, complexion, complexionReceiver
+        case eye, eyeReceiver, fiber, fiberReceiver
+    }
     let response: Response
     let tangentInput: Bool
     let blendsVertices: Bool
@@ -21,7 +24,7 @@ private struct SnapshotMaterialPipelineKey: Hashable {
 /// retain their transform slots until Metal completes the command buffer.
 public final class SceneSnapshotRenderer {
     public let device: any MTLDevice
-    package let portraitResolve: (any MTLRenderPipelineState)?
+    private let portraitResolve: (any MTLRenderPipelineState)?
     public let queue: any MTLCommandQueue
     /// Setup requests and successful pipeline creations for this fixed output format.
     public let materialPipelineStatistics: SceneMeshPipelineStatistics
@@ -39,6 +42,7 @@ public final class SceneSnapshotRenderer {
     private struct MaterialResources {
         let tint: SIMD4<Float>
         let eye: Bool
+        let portrait: Bool
         let factors: SceneMesh.MetallicRoughness?
         let mapped: Bool
         let pipeline: any MTLRenderPipelineState
@@ -84,6 +88,7 @@ public final class SceneSnapshotRenderer {
     private let meshes: [SceneRenderIdentifier: MeshResources]
     private let skin: SceneSnapshotSkin?
     private let skinParts: [SceneRenderIdentifier: SceneSnapshotSkin]
+    private let portraitPlayer: PortraitPlayer?
     private let skinShadow: SceneSnapshotSkinShadowPass?
     private let motion: SceneSnapshotMotion?
     private let continuousBlendSources: Set<SceneRenderIdentifier>
@@ -181,6 +186,19 @@ public final class SceneSnapshotRenderer {
                              skinShadow: SceneSnapshotSkinShadow? = nil,
                              budget: SceneSnapshotRendererBudget,
                              sharedBudget: ResourceResidencyBudget? = nil) throws {
+        try self.init(device: device, color: color, staticMeshes: staticMeshes, parts: parts,
+                      portrait: portrait, rig: nil, skinShadow: skinShadow, budget: budget, sharedBudget: sharedBudget)
+    }
+
+    /// Opt-in performance binding. The caller selects anatomical regions and
+    /// supplies the validated fine-geometry policy when the source needs it.
+    public convenience init(device: any MTLDevice, color: MTLPixelFormat,
+                             staticMeshes: [SceneRenderMesh],
+                             parts: [(SceneRenderIdentifier, SkinBinding)],
+                             portrait: [SceneRenderIdentifier: PortraitMaterial], rig fit: PortraitRig?,
+                             skinShadow: SceneSnapshotSkinShadow? = nil,
+                             budget: SceneSnapshotRendererBudget,
+                             sharedBudget: ResourceResidencyBudget? = nil) throws {
         guard (1...24).contains(parts.count), parts.count <= budget.maximumInstances,
               staticMeshes.count <= budget.maximumMeshes - parts.count,
               parts.reduce(0, { $0 + $1.1.mesh.submeshes.count }) <= budget.maximumDrawCalls,
@@ -191,6 +209,13 @@ public final class SceneSnapshotRenderer {
         guard portrait.count <= parts.count, portrait.keys.allSatisfy({ id in
             parts.contains { $0.0 == id }
         }) else { throw SceneSnapshotRendererError.invalidBudget }
+        if let fit {
+            guard fit.regions.allSatisfy({ $0.value.accepts(portrait[$0.key]) }),
+                  parts.allSatisfy({ id, part in
+                      fit.regions[id] == nil || part.mesh.vertices.allSatisfy { $0.tangent == nil }
+                  })
+            else { throw SceneSnapshotRendererError.invalidBudget }
+        }
         let meshes = try parts.map { id, binding in
             var mesh = SceneRenderMesh(identifier: id, mesh: binding.mesh)
             if let finish = portrait[id] {
@@ -207,7 +232,9 @@ public final class SceneSnapshotRenderer {
             return mesh
         }
         try self.init(device: device, color: color, meshes: staticMeshes + meshes, budget: budget,
-                      sharedBudget: sharedBudget, requireArtifact: false, shadow: skinShadow, parts: parts, portrait: portrait)
+                      sharedBudget: sharedBudget, requireArtifact: false, shadow: skinShadow, parts: parts,
+                      portrait: portrait, fit: fit)
+        if fit != nil { try applyPortrait(.neutral) }
     }
 
     /// For packaged scenes. A nonempty scene requires the verified Metal library.
@@ -242,6 +269,7 @@ public final class SceneSnapshotRenderer {
                 shadow: SceneSnapshotSkinShadow? = nil,
                 parts: [(SceneRenderIdentifier, SkinBinding)] = [],
                 portrait: [SceneRenderIdentifier: PortraitMaterial] = [:],
+                fit: PortraitRig? = nil,
                 sessionQueue: (any MTLCommandQueue)? = nil,
                 skinLimits: SceneSnapshotSkinLimits = .lab) throws {
         guard let device else { throw SceneSnapshotRendererError.unavailable }
@@ -311,12 +339,13 @@ public final class SceneSnapshotRenderer {
         }
 
         let shadowTextures = shadow == nil ? 0 : 1
-        let textures = Self.textureObjectCount(meshInputs).map { $0 + shadowTextures } ?? Int.max
+        let atlasTextures = fit?.atlas == nil ? 0 : 2
+        let textures = Self.textureObjectCount(meshInputs).map { $0 + shadowTextures + atlasTextures } ?? Int.max
         guard textures <= budget.maximumTextures else {
             throw SceneSnapshotRendererError.tooManyTextures(actual: textures, limit: budget.maximumTextures)
         }
         let plannedBytes = try Self.admittedLogicalResourceBytes(meshInputs, budget: budget)
-            + shadowTextures * SceneSnapshotSkinShadow.logicalTextureBytes
+            + shadowTextures * SceneSnapshotSkinShadow.logicalTextureBytes + (fit?.atlas?.mipByteCount ?? 0)
         guard plannedBytes <= budget.maximumResourceBytes else {
             throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
                                                                     limit: budget.maximumResourceBytes)
@@ -351,12 +380,27 @@ public final class SceneSnapshotRenderer {
         var streams = [SceneRenderIdentifier: SceneSnapshotSkin]()
         var total = plannedBytes + (skin?.logicalBytes ?? 0)
         for (id, binding) in parts {
-            let stream = try SceneSnapshotSkin(identifier: id, binding: binding, deformation: .linear, queue: queue,
+            let stream = try SceneSnapshotSkin(identifier: id, binding: binding,
+                deformation: fit?.deformation ?? .linear, queue: queue,
                 budgetBytes: budget.maximumResourceBytes - total, ledger: sharedBudget)
             streams[id] = stream
             total += stream.logicalBytes
         }
         skinParts = streams
+        if let fit {
+            var pigment, detail: (any MTLTexture)?
+            if let atlas = fit.atlas {
+                pigment = try Self.uploadTexture(device: device, width: atlas.edge, height: atlas.edge,
+                    rgba: atlas.pigment, format: .rgba8Unorm_srgb, mipmapped: true,
+                    portrait: atlas, label: "Portrait / pigment")
+                let normal = atlas.normalRoughness
+                detail = try Self.uploadTexture(device: device, width: normal.width, height: normal.height,
+                    rgba: atlas.packedDetail, format: .rgba8Unorm, mipmapped: true, label: "Portrait / relief")
+            }
+            portraitPlayer = PortraitPlayer(rig: fit, parts: parts, pigment: pigment, detail: detail)
+        } else {
+            portraitPlayer = nil
+        }
         logicalResourceByteCount = total
         // Material equality can visit texture bytes. Bound that work by admission first.
         continuousBlendSources = sources.filter { id in
@@ -501,7 +545,8 @@ public final class SceneSnapshotRenderer {
             let mesh = meshInput.mesh
             let packedVertices = mesh.vertices.map { vertex in
                 SnapshotVertex(point: SIMD4(vertex.position, 1), normal: SIMD4(vertex.normal, 0),
-                               texcoord: [vertex.uv.x, vertex.uv.y, 0, 0])
+                               texcoord: [vertex.uv.x, vertex.uv.y,
+                                          fit?.rootDistance(meshInput.identifier, vertex) ?? 0, 0])
             }
             let vertexBytes = packedVertices.count * MemoryLayout<SnapshotVertex>.stride
             let indexBytes = mesh.indices.count * MemoryLayout<UInt16>.stride
@@ -562,6 +607,8 @@ public final class SceneSnapshotRenderer {
                 let receiver: (any MTLRenderPipelineState)?
                 if shadow != nil && response == .complexion {
                     receiver = try pipeline(key(.complexionReceiver))
+                } else if shadow != nil, fit?.regions[meshInput.identifier] != nil, response == .eye || response == .fiber {
+                    receiver = try pipeline(key(response == .eye ? .eyeReceiver : .fiberReceiver))
                 } else {
                     receiver = receives ? try pipeline(key(.receiver)) : nil
                 }
@@ -602,7 +649,8 @@ public final class SceneSnapshotRenderer {
                 }
 
                 materialResources[material.handle] = MaterialResources(
-                    tint: SIMD4(material.linearColor, 1), eye: response == .eye, factors: factors,
+                    tint: SIMD4(material.linearColor, 1), eye: response == .eye,
+                    portrait: portrait[meshInput.identifier] != nil, factors: factors,
                     mapped: mapped, pipeline: standard, receiver: receiver, baseColor: baseTexture,
                     metallicRoughness: metallicRoughnessTexture, normalMap: normalTexture,
                     hasNormalMap: material.normalMap != nil, normalScale: material.normalScale,
@@ -655,6 +703,44 @@ public final class SceneSnapshotRenderer {
         return SceneSnapshotFrame(command: command, renderer: self,
                                   slotPool: frameSlotPool, maximumSlots: frameBuffers.count,
                                   maximumRetainedObjects: Self.framesInFlight)
+    }
+
+    /// Availability of the optional portrait reduction pass. The caller
+    /// owns both attachments and budgets this single extra fullscreen draw
+    /// separately from the scene's geometry and shadow submissions.
+    public var canResolvePortrait: Bool { portraitResolve != nil }
+
+    /// Reduce a stored, double-size portrait into a caller-supplied sRGB
+    /// target in linear light. Encode after the last character on that frame.
+    /// Use separate, tracked 2D textures without views or heap aliasing.
+    public func encodePortraitResolve(source: any MTLTexture, destination: any MTLTexture,
+                                      frame: SceneSnapshotFrame) throws {
+        _ = try frame.commandBuffer(for: self)
+        guard let pipeline = portraitResolve else { throw SceneSnapshotRendererError.unavailable }
+        let w = destination.width, h = destination.height
+        guard (w <= 1280 && h <= 1792) || (w <= 1920 && h <= 1080),
+              source.width == 2*w, source.height == 2*h,
+              !source.isFramebufferOnly, source.usage.contains(.shaderRead),
+              destination.usage.contains(.renderTarget) else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
+        for texture in [source,destination] {
+            guard texture.device === device, texture.textureType == .type2D,
+                  texture.pixelFormat == .bgra8Unorm_srgb, texture.mipmapLevelCount == 1,
+                  texture.parent == nil, texture.buffer == nil, texture.heap == nil,
+                  texture.hazardTrackingMode != .untracked, texture.storageMode != .memoryless,
+                  !frame.isScheduledGraphTexture(texture)
+            else { throw SceneSnapshotRendererError.invalidRenderTarget }
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = destination
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        try frame.withRenderCommandEncoder(descriptor: pass) { encoder in
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentTexture(source, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
     }
 
     /// Builds an optional index for all layers and registered LODs. Nil leaves the ordinary
@@ -739,7 +825,7 @@ public final class SceneSnapshotRenderer {
     private var finishes = [SceneRenderIdentifier: Finish]()
 
     package func editParts(_ replacements: [SceneRenderIdentifier: PartEdit]) throws {
-        guard !skinParts.isEmpty, replacements.count == skinParts.count else {
+        guard portraitPlayer == nil, !skinParts.isEmpty, replacements.count == skinParts.count else {
             throw SceneSnapshotRendererError.invalidPose
         }
         var pending = [(SceneSnapshotSkin, PartEdit, SIMD3<Float>)]()
@@ -757,6 +843,45 @@ public final class SceneSnapshotRenderer {
         }
         for (skin, edit, extent) in pending { skin.installEdit(edit.vertices, extent: extent) }
         finishes = next
+    }
+
+    /// Update every fitted region as one transaction between frames. Busy
+    /// buffers or a rejected triangle leave geometry and surface state intact.
+    /// Supply bind-space corrections for the hair, clothing and exposed
+    /// body only. Omission restores those parts to their neutral geometry.
+    public func applyPortrait(_ pose: PortraitExpression, condition: CharacterSurfaceState = .init(),
+                              contours: [SceneRenderIdentifier: SkinContour] = [:]) throws {
+        guard let player = portraitPlayer, contours.count <= player.regions.count,
+              contours.keys.allSatisfy({ player.regions[$0]?.shape == nil && player.regions[$0] != nil })
+        else { throw SceneSnapshotRendererError.invalidPose }
+        var pending = [(SceneSnapshotSkin, [SceneMesh.Vertex], SIMD3<Float>)]()
+        for (id, region) in player.regions {
+            guard region.shape != nil || contours[id] != nil || player.adjusted.contains(id) else { continue }
+            guard let stream = skinParts[id], let source = player.bind[id] else {
+                throw SceneSnapshotRendererError.invalidPose
+            }
+            let vertices: [SceneMesh.Vertex]
+            if let shape = region.shape {
+                vertices = try source.map { vertex in
+                    guard let next = player.anatomy.deform(vertex, region: shape, pose: pose)
+                    else { throw SceneSnapshotRendererError.invalidPose }
+                    return next
+                }
+            } else if let contour = contours[id] {
+                vertices = try source.map { vertex in
+                    guard let next = contour.apply(vertex) else { throw SceneSnapshotRendererError.invalidPose }
+                    return next
+                }
+            } else {
+                vertices = source
+            }
+            let extent = try stream.validateEdit(vertices, policy: player.policy, preserveWinding: region.shape == nil)
+            pending.append((stream, vertices, extent))
+        }
+        for (stream, vertices, extent) in pending { stream.installEdit(vertices, extent: extent) }
+        player.pose = pose
+        player.condition = condition
+        player.adjusted = Set(contours.keys)
     }
 
     /// Every part must be present exactly once at the same placement. Validate
@@ -1216,6 +1341,13 @@ public final class SceneSnapshotRenderer {
                 encoder.setRenderPipelineState(receiver == nil ? material.pipeline : material.receiver ?? material.pipeline)
                 var tint = material.tint
                 let finish = finishes.isEmpty ? nil : finishes[group.meshIdentifier]
+                if material.portrait {
+                    encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 5)
+                    var values = portraitPlayer?.uniforms(group.meshIdentifier) ?? PortraitPlayer.Uniforms()
+                    encoder.setFragmentBytes(&values, length: MemoryLayout<PortraitPlayer.Uniforms>.stride, index: 11)
+                    encoder.setFragmentTexture(portraitPlayer?.pigment ?? material.baseColor, index: 4)
+                    encoder.setFragmentTexture(portraitPlayer?.detail ?? material.baseColor, index: 5)
+                }
                 if material.eye {
                     let radii = finish?.radii ?? .zero
                     var mask = (finish?.centers ?? .zero, SIMD4<Float>(radii.x, radii.y, 0, 0),
@@ -1457,7 +1589,8 @@ public final class SceneSnapshotRenderer {
     private static func makePipeline(device: any MTLDevice, library: any MTLLibrary,
                                      color: MTLPixelFormat,
                                      key: SnapshotMaterialPipelineKey) throws -> any MTLRenderPipelineState {
-        let vertexName = key.blendsVertices ? "street_snapshot_vertex_blend"
+        let portrait = [.complexion, .complexionReceiver, .eye, .eyeReceiver, .fiber, .fiberReceiver].contains(key.response)
+        let vertexName = portrait ? "portrait_vertex" : key.blendsVertices ? "street_snapshot_vertex_blend"
             : key.tangentInput ? "street_snapshot_vertex_tangent" : "street_snapshot_vertex"
         let fragmentName: String
         switch key.kind {
@@ -1476,7 +1609,9 @@ public final class SceneSnapshotRenderer {
             case .complexion: fragmentName = "portrait_skin"
             case .complexionReceiver: fragmentName = "portrait_skin_receiver"
             case .eye: fragmentName = "portrait_eye"
+            case .eyeReceiver: fragmentName = "portrait_eye_receiver"
             case .fiber: fragmentName = "portrait_fiber"
+            case .fiberReceiver: fragmentName = "portrait_fiber_receiver"
             default: fragmentName = "street_snapshot_fragment_material_textured"
             }
         case .mapped:
@@ -1517,9 +1652,15 @@ public final class SceneSnapshotRenderer {
 
     private static func uploadTexture(device: any MTLDevice, width: Int, height: Int,
                                       rgba: [UInt8], format: MTLPixelFormat, mipmapped: Bool,
-                                      cutout: Bool = false, label: String) throws -> any MTLTexture {
+                                      cutout: Bool = false, portrait: PortraitRig.FaceAtlas? = nil,
+                                      label: String) throws -> any MTLTexture {
         let levels: [MaterialMipChain.Level]
-        if mipmapped {
+        if let portrait {
+            guard let generated = MaterialMipChain.makePortrait(portrait) else {
+                throw SceneSnapshotRendererError.resourceAllocation
+            }
+            levels = generated
+        } else if mipmapped {
             let encoding: MaterialMipChain.Encoding = format == .rgba8Unorm_srgb ? .sRGB : .linear
             let generated = cutout
                 ? MaterialMipChain.makeCutout(width: width, height: height, rgba: rgba, cutoff: 0.31, factor: 1)

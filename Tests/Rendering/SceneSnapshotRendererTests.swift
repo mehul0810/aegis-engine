@@ -3197,7 +3197,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         let part = try XCTUnwrap(SkinBinding(skeleton: base.skeleton, mesh: quad, influences: base.influences))
         let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
             staticMeshes: [], parts: [(identifier(1),part)], portrait: [identifier(1): .fiber], budget: .standard)
-        let pipeline = try XCTUnwrap(renderer.portraitResolve)
+        XCTAssertTrue(renderer.canResolvePortrait)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm_srgb, width: 4, height: 4, mipmapped: false)
         descriptor.usage = .shaderRead
@@ -3216,18 +3216,20 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         descriptor.height = 2
         descriptor.usage = .renderTarget
         let output = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = output
-        pass.colorAttachments[0].storeAction = .store
-        let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
-        let encoder = try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: pass))
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentTexture(input, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        XCTAssertEqual(command.status, .completed)
+        let frame = try renderer.beginFrame()
+        defer { frame.abandon() }
+        descriptor.pixelFormat = .bgra8Unorm
+        let linear = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        for invalid in [input,linear] {
+            XCTAssertThrowsError(try renderer.encodePortraitResolve(source: input, destination: invalid, frame: frame)) {
+                XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidRenderTarget)
+            }
+        }
+        try renderer.encodePortraitResolve(source: input, destination: output, frame: frame)
+        try frame.submit()
+        try frame.waitUntilCompleted()
+        XCTAssertEqual(frame.status, .completed)
+        XCTAssertThrowsError(try renderer.encodePortraitResolve(source: input, destination: output, frame: frame))
         var result = [UInt8](repeating: 0, count: 16)
         output.getBytes(&result, bytesPerRow: 8, from: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0)
         for (index, value) in [0,137,188,255].enumerated() {
@@ -3270,7 +3272,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
             XCTAssertThrowsError(try make([identifier(1): .fiber]))
             XCTAssertThrowsError(try make([identifier(2): .complexion(wrong)]))
             let renderer = try make([identifier(2): .fiber])
-            XCTAssertNil(renderer.portraitResolve)
+            XCTAssertFalse(renderer.canResolvePortrait)
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             _ = try renderer.encode(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
@@ -3295,6 +3297,14 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
     }
 
     func testPortraitSkinReceivesPosedShadowAndRecoversAfterZeroKey() throws {
+        try checkPortraitShadow(garment: false)
+    }
+
+    func testFittedGarmentReceivesPosedShadowAndRecoversAfterZeroKey() throws {
+        try checkPortraitShadow(garment: true)
+    }
+
+    private func checkPortraitShadow(garment: Bool) throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let rig = try stretchingSkin().skeleton
         let weights = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1,0,0,0]))
@@ -3311,15 +3321,25 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         }
         let profile = try XCTUnwrap(SkinDiffuseProfile(material: .init(rawValue: 0),
             radius: 22, lengths: [2.45,1.05,0.56]))
-        let renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, staticMeshes: [],
-            parts: [(identifier(1),try panel(size: 3, z: 0, opacity: 145)),
-                    (identifier(2),try panel(size: 0.5, z: 1, opacity: 255))],
-            portrait: [identifier(1): .complexion(profile), identifier(2): .fiber],
-            skinShadow: try XCTUnwrap(SceneSnapshotSkinShadow(radiusMeters: 2)), budget: .standard)
+        let anatomy = try XCTUnwrap(PortraitAnatomy(
+            negativeEye: [-0.031,0,0], positiveEye: [0.031,0,0], globeRadius: 0.012,
+            irisRadius: 0.0055, lidHalfWidth: 0.012, upperOpening: 0.004, lowerOpening: 0.004,
+            mouth: [0,-0.058,0.026], mouthHalfWidth: 0.021))
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [identifier(1):.garment]))
+        func make(_ shadow: SceneSnapshotSkinShadow?) throws -> SceneSnapshotRenderer {
+            try SceneSnapshotRenderer(device: device, color: .rgba16Float, staticMeshes: [],
+                parts: [(identifier(1),try panel(size: 3, z: 0, opacity: 145)),
+                        (identifier(2),try panel(size: 0.5, z: 1, opacity: 255))],
+                portrait: [identifier(1): garment ? .fiber : .complexion(profile), identifier(2): .fiber],
+                rig: garment ? fit : nil, skinShadow: shadow, budget: .standard)
+        }
+        let shaded = try make(XCTUnwrap(SceneSnapshotSkinShadow(radiusMeters: 2)))
+        let direct = try make(nil)
         let pass = makePass(color: try XCTUnwrap(makeTarget(device: device, format: .rgba16Float, size: 256)),
                             depth: try XCTUnwrap(makeTarget(device: device, format: .depth32Float, size: 256)))
         let readback = try XCTUnwrap(device.makeBuffer(length: 2048, options: .storageModeShared))
-        func row(_ intensity: Float) throws -> [Float] {
+        func row(_ intensity: Float, withoutShadow: Bool = false) throws -> [Float] {
+            let renderer = withoutShadow ? direct : shaded
             let light = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [-1,0,1],
                 linearColor: [1,1,1], intensity: intensity))
             let view = makeView(1, directionalLight: light)
@@ -3329,7 +3349,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
             defer { frame.abandon() }
             let stats = try renderer.encode(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
                                             frame: frame, multipartPose: rig.restPose)
-            XCTAssertEqual(stats.drawCalls, intensity == 0 ? 2 : 4)
+            XCTAssertEqual(stats.drawCalls, intensity == 0 || withoutShadow ? 2 : 4)
             try frame.withBlitCommandEncoder {
                 $0.copy(from: pass.colorAttachments[0].texture!, sourceSlice: 0, sourceLevel: 0,
                         sourceOrigin: MTLOrigin(x: 0, y: 128, z: 0), sourceSize: MTLSize(width: 256, height: 1, depth: 1),
@@ -3346,7 +3366,13 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         let lit = try row(3)
         XCTAssertGreaterThan(lit[83], lit[172] + 0.02)
         let dark = try row(0)
-        XCTAssertEqual(dark[83], dark[172], accuracy: 0.001)
+        if !garment { XCTAssertEqual(dark[83], dark[172], accuracy: 0.001) }
+        // Fabric varies spatially, even in indirect light. Compare each
+        // location against the same texel without a shadow pass.
+        let unoccluded = try row(3, withoutShadow: true)
+        XCTAssertEqual(dark, try row(0, withoutShadow: true))
+        XCTAssertEqual(lit[83], unoccluded[83], accuracy: 0.001)
+        XCTAssertLessThan(lit[172], unoccluded[172] - 0.02)
         XCTAssertEqual(try row(3), lit)
     }
 

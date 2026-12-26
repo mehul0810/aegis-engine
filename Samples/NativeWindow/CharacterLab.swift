@@ -182,7 +182,7 @@ final class CharacterLab {
     }
 
     func samplingPass(_ target: any MTLTexture) -> MTLRenderPassDescriptor? {
-        guard model.detailed, renderer.portraitResolve != nil,
+        guard model.detailed, renderer.canResolvePortrait,
               (target.width <= 1280 && target.height <= 1792)
                 || (target.width <= 1920 && target.height <= 1080),
               target.pixelFormat == .bgra8Unorm_srgb else { return nil }
@@ -352,17 +352,10 @@ final class CharacterLab {
             multipartPose: pose)
         guard stats.drawCalls == visible.count + model.bindings.count else { throw Failure.invalidCapture }
         submittedDraws = stats.drawCalls
-        if last, let high, let resolve = renderer.portraitResolve {
+        if last, let high {
+            guard let source = high.colorAttachments[0].texture else { throw Failure.invalidCapture }
+            try renderer.encodePortraitResolve(source: source, destination: texture, frame: frame)
             submittedDraws += 1
-            let destination = MTLRenderPassDescriptor()
-            destination.colorAttachments[0].texture = texture
-            destination.colorAttachments[0].loadAction = .dontCare
-            destination.colorAttachments[0].storeAction = .store
-            try frame.withRenderCommandEncoder(descriptor: destination) { encoder in
-                encoder.setRenderPipelineState(resolve)
-                encoder.setFragmentTexture(high.colorAttachments[0].texture, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            }
         }
         try finish(frame)
         try frame.submit()

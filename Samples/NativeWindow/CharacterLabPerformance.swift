@@ -78,6 +78,12 @@ private enum LabTake {
 }
 
 extension CharacterLabAsset {
+    static func authoredTurn(actor: Int, tick: Int) -> FacialPerformance.Sample? {
+        guard LabTake.tracks.indices.contains(actor), (0..<96).contains(tick) else { return nil }
+        let local = (tick + 96 - actor * 32) % 96
+        return LabTake.tracks[actor]?.sample(audioFrame: UInt64(local * 2000), sampleRate: 48000, ticksPerSecond: 24)
+    }
+
     static func conversationPlacement(_ index: Int) -> V {
         let side = Float(index - 1)
         return [side * 0.74, 0, abs(side) * 0.24]
@@ -132,18 +138,19 @@ extension CharacterLabAsset {
         }
         if group {
             let t = (now + 96 - role * 32) % 96
-            guard let face = LabTake.tracks[role]?.sample(
-                audioFrame: UInt64(t * 2000), sampleRate: 48000, ticksPerSecond: 24)
-            else { throw Failure.invalidPose }
             guard attention.count == 3, attention[role].count == 96 else { throw Failure.invalidPose }
             let response = attention[role][now]
-            let focusCM = response.focusCM
-            let aim = response.pose
+            let aim = response.acting
+            let face = aim.expression.sample
+            let focusCM = aim.expression.focusMetres * 100
             func ease(_ v: Float) -> Float {
                 let f = min(1, max(0, v))
                 return f * f * (3 - 2 * f)
             }
-            let breath = sin(Float(t) * (.pi / 48))
+            // Return smoothly to the authored loop at a manual scrub wrap.
+            let blend = ease(Float(min(now,96-now)) / 8)
+            let authoredBreath = sin(Float(t) * (.pi / 48))
+            let breath = authoredBreath + 0.48 * blend * (aim.breath - authoredBreath)
             let beat = ease(Float(t) / 10) * ease(Float(31 - t) / 14)
             let nod = ease(1 - abs(Float(t - 52 - role * 3)) / 8)
             try adjust(1, y, aim.torso.x)
@@ -158,7 +165,7 @@ extension CharacterLabAsset {
             try adjust(PerformanceJoint.hair.rawValue, x, 0, [drift, 0, 0.18 * nod])
             try adjust(PerformanceJoint.fabric.rawValue, x, 0, [0.25 * drift, 0, 0.19 * breath])
             try adjust(PerformanceJoint.forehead.rawValue, x, 0, [0, 0, -0.095 * max(0, face.brow)])
-            let pitch = aim.eyes.y + face.gaze.y * 0.22
+            let pitch = face.gaze.y * 0.30
             guard let lids = face.eyelidTravel(pitchRadians: pitch) else { throw Failure.invalidPose }
             // Narrow the mouth briefly at authored lip contacts, never at silent rest.
             var seal: Float = 0
@@ -171,7 +178,7 @@ extension CharacterLabAsset {
                 // Both eyes focus at the conversational distance. Track down-gaze
                 // with the upper lid while preserving the authored closed endpoint.
                 let convergence = atan2(abs(joints[base + 6].x), focusCM)
-                try adjust(base + 6, y, aim.eyes.x + face.gaze.x * 0.16 - side * (convergence - Self.restingVergence))
+                try adjust(base + 6, y, face.gaze.x * 0.44 - side * (convergence - Self.restingVergence))
                 try adjust(base + 6, x, -pitch)
                 let upper = lids.upper
                 try adjust(base + 7, x, 0, [0, -upper, upper * 0.16])

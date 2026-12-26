@@ -428,3 +428,75 @@ making the master. Supply the primary F00.acl unchanged alongside that
 generated alternate. The master cook adds iris pigment in the original
 eye chart. All four example projects use F00 or its alternate. The other
 two adult bases remain available as independent scene partners.
+
+## Fitted portraits
+
+The native conversation uses [PortraitActing](../../Sources/Core/PortraitActing.swift)
+at 24 ticks per second with authored blinks. It keeps the ACL fit and
+centimetre convention. The engine also accepts a separately fitted actor
+in metres through the experimental
+[PortraitRig](../../Sources/Render/PortraitRig.swift) overload. No ACL
+conversion or file-format change happens automatically.
+
+1. Measure a neutral head with +Y up and +Z forward. Supply the two eye
+   centres in increasing X order and the centre of the lip seam. The mesh
+   needs real openings and independent lid and lip edges. Use
+   `PortraitAnatomy.fitEye` once on the globe and pigment cap. The eye
+   finish reads a centred circular iris image. Use a consistent rigid
+   head attachment for both eyes, the facial surface and the mouth.
+2. Preserve the original UVs and include every split vertex when fitting
+   seams. Use `SkinBinding.anchoring` for a measured neck transition,
+   `redirecting` for selected stray influences and `stitched` for explicit
+   seam pairs. These calls return new bindings and can reject the fit.
+   `SkinContour` accepts one to 32 local controls. It cannot repair a missing
+   panel or certify garment clearance.
+3. Optional `lidSurface`, `lashSurface` and `mouthSurface` meshes need
+   separate part IDs and matching region tags. Bind them to the head in
+   the same rest frame. The mouth palette has four equal horizontal bands
+   from low to high V for cavity, gum, enamel and tongue. The upper margin
+   occupies the lower half of the lid chart. Use a constant opaque fiber
+   texture for generated lashes. Use `.fineDetail` explicitly for fine
+   parts at ingestion and in the rig. Standard triangle checks remain the
+   default. An authored root line and fitted cards are optional.
+4. Build `SceneSnapshotRenderer` with the same skeleton on all parts.
+   Include one nonmetallic textured material per portrait part, without
+   authored tangents. Assign `.complexion` to skin, mouth and lid margin,
+   `.eye` to both ocular surfaces and `.fiber` to brows, lashes, scalp
+   and garments. A face atlas takes square straight-alpha sRGB pigment up
+   to 2048² and a linear detail map with increasing-UV normal XY and
+   roughness in alpha. Optional thickness uses tenths of a millimetre per
+   detail texel. Zero means opaque. Both mip chains count toward admission.
+5. Step the actor on consecutive fixed ticks at 24–120 Hz. Use the
+   existing PCM-aligned facial sample, the selected attention target and
+   the caller's measured focus distance. Apply additive head and torso
+   offsets once. Reset the driver on a seek and replay the desired history.
+   Advance `CharacterSurfaceState` with exposure to weather, shelter,
+   exertion and soil. Pass that state on each update where it should persist.
+6. Call `applyPortrait` between completed frames, before encoding the
+   common multipart pose. Omitted contours revert to neutral. A refused
+   edit retains the previous state. For a [secondary guide](secondary-surface.md#driving-a-linear-skin),
+   use linear deformation. For rigid joints with limited relative twist,
+   `.rigidDualQuaternion` is an optional volume-preserving blend. It rejects
+   scale. Test extreme poses separately because relative rotations crossing
+   180° can reverse the selected arc.
+7. For a close inspection, check `canResolvePortrait` and optionally call
+   `encodePortraitResolve` once after the last actor. Budget both target
+   sizes and the extra draw separately. Supply independent tracked sRGB
+   textures. The destination limit is 1280 × 1792 or 1920 × 1080. Retain
+   the ordinary single-sample path if this pass is unavailable.
+
+For regression checks run the following from the repository root.
+
+```sh
+swift test -j 2 --filter 'Portrait|SkinAttachment|SkinSeam|SkeletalStance|CharacterSurface|SecondarySurface'
+python3 Scripts/test-character-scenarios.py .build/release/aegis-demo "$CAST"
+```
+
+The second command checks the existing three-person cast with both
+wardrobes. Inspect new fits separately at rest, on a full blink, during a
+lateral glance, with the lips sealed and during speech. Compare all of
+those views with the globe or oral interior hidden to detect leaks.
+Check backlighting with and without thickness and vary the key across
+the eyes. A deterministic offscreen readback does not establish natural
+acting, display timing or a production character. See
+[ADR 0274](../adr/0274-fitted-portrait.md) for the boundary.

@@ -26,8 +26,24 @@ enum MaterialMipChain {
         return reduce(width: width, height: height, rgba: rgba, encoding: .sRGB, cutoff: first == 0 ? nil : first)
     }
 
-    private static func reduce(width: Int, height: Int, rgba: [UInt8], encoding: Encoding, cutoff: Int?) -> [Level]? {
-        guard let dimensions = SceneSnapshotMaterialTexturePolicyV1.mipDimensions(width: width, height: height),
+    /// Only a validated face atlas can supply the extra top level.
+    static func makePortrait(_ atlas: PortraitRig.FaceAtlas) -> [Level]? {
+        let n = atlas.edge
+        let first = (width: n, height: n)
+        let tail = n == 1 ? [] : SceneSnapshotMaterialTexturePolicyV1.mipDimensions(width: n/2, height: n/2)
+        guard let tail else { return nil }
+        return reduce(width: n, height: n, rgba: atlas.pigment, encoding: .sRGB,
+                      cutoff: nil, dimensions: [first] + tail, associateAlpha: true)
+    }
+
+    private static func encodeSRGB(_ value: Double) -> Double {
+        value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1 / 2.4) - 0.055
+    }
+
+    private static func reduce(width: Int, height: Int, rgba: [UInt8], encoding: Encoding, cutoff: Int?,
+                               dimensions supplied: [(width: Int, height: Int)]? = nil,
+                               associateAlpha: Bool = false) -> [Level]? {
+        guard let dimensions = supplied ?? SceneSnapshotMaterialTexturePolicyV1.mipDimensions(width: width, height: height),
               rgba.count == width * height * 4 else { return nil }
         let coverage = cutoff.map { threshold in
             stride(from: 3, to: rgba.count, by: 4).reduce(0) { $0 + (Int(rgba[$1]) >= threshold ? 1 : 0) }
@@ -36,7 +52,19 @@ enum MaterialMipChain {
             let value = Double(byte) / 255
             return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
         }
-        var levels = [Level(width: width, height: height, rgba: rgba)]
+        var base = rgba
+        if associateAlpha {
+            // Associate colour in linear light before even the first
+            // hardware bilinear sample. Unpainted texels carry no pigment.
+            for i in stride(from: 0, to: rgba.count, by: 4) where rgba[i+3] < 255 {
+                let alpha = Double(rgba[i+3]) / 255
+                for c in 0..<3 {
+                    let value = decode[Int(rgba[i+c])] * alpha
+                    base[i+c] = UInt8(clamping: Int((255 * encodeSRGB(value)).rounded()))
+                }
+            }
+        }
+        var levels = [Level(width: width, height: height, rgba: base)]
         for nextDimensions in dimensions.dropFirst() {
             let source = levels[levels.count - 1]
             let w = nextDimensions.width, h = nextDimensions.height
@@ -64,7 +92,7 @@ enum MaterialMipChain {
                         let divisor = cutoff != nil && channel < 3 ? sums.w : weight
                         var value = divisor == 0 ? 0 : sums[channel] / divisor
                         if encoding == .sRGB && channel < 3 {
-                            value = value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1 / 2.4) - 0.055
+                            value = encodeSRGB(value)
                         }
                         output[offset + channel] = UInt8(max(0, min(255, Int((value * 255).rounded()))))
                     }

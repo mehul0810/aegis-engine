@@ -7,7 +7,7 @@ enum CharacterLabAttention {
     typealias Attention = ConversationAttention
     struct Frame {
         let pose: Attention.Sample
-        let focusCM: Float
+        let acting: PortraitActing.Frame
         let lag: Float
     }
 
@@ -28,12 +28,12 @@ enum CharacterLabAttention {
                   switchMargin: 0.15, eyes: eyes, head: head, torso: torso,
                   headShare: 0.73, torsoShare: 0.17, fullDistance: 5, reducedDistance: 8, reducedStride: 3),
               var attention = Attention(listenerID: UInt64(actor + 1), profile: profile),
+              var acting = PortraitActing(actorID: UInt64(actor+1), ticksPerSecond: 24, blinks: .authored),
               let line = DialoguePlayback.Line(caption: "Silent turn", frames: 64_000),
               let turn = DialoguePlayback(revision: 1, lines: [line], sampleRate: 48_000)
         else { return [] }
         var result = [Frame]()
         let origin = CharacterLabAsset.conversationPlacement(actor)
-        var focus: Float = 100
         var previous: Float = 0
         // Warm through two wraps before retaining a single cycle.
         for tick in 0..<288 {
@@ -80,10 +80,13 @@ enum CharacterLabAttention {
                 delta.y = heights[peer] - heights[actor]
                 distance = simd_length(delta)
             }
-            focus += 0.38 * (distance - focus)
+            guard let authored = CharacterLabAsset.authoredTurn(actor: actor, tick: now),
+                  let response = acting.advance(tick: UInt64(tick), authored: authored,
+                    attention: pose, focusMetres: distance/100, speaking: actor == speaker, illumination: 0.6)
+            else { return [] }
             let lag = max(-0.9, min(0.9, (previous - pose.head.x) * 3))
             previous = pose.head.x
-            if tick >= 192 { result.append(Frame(pose: pose, focusCM: focus, lag: lag)) }
+            if tick >= 192 { result.append(Frame(pose: pose, acting: response, lag: lag)) }
         }
         return result
     }

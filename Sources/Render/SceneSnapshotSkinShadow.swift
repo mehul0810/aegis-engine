@@ -4,7 +4,8 @@ import simd
 
 /// A single light-space window for an opaque, posed mesh. The center follows
 /// the instance origin with a world-axis offset in metres. Outside the window
-/// there is no additional shadow. Only standard PBR surfaces receive it.
+/// there is no additional shadow. Standard PBR receivers, complexion
+/// surfaces and fitted portrait eyes and fibers can receive the shadow.
 public struct SceneSnapshotSkinShadow: Equatable, Sendable {
     public static let resolution = 512
     public static let logicalTextureBytes = resolution * resolution * 4

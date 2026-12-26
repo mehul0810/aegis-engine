@@ -182,7 +182,7 @@ final class CharacterLabSession {
         var gpu = 0.0, available = true, draws = 0, cpu = 0.0
         // One shared colour/depth pair for the entire conversation. Resolve
         // only after the last speaker so earlier actors still occlude it.
-        let high = scenario == .conversation && labs.allSatisfy({ $0.renderer.portraitResolve != nil })
+        let high = scenario == .conversation && labs.allSatisfy({ $0.renderer.canResolvePortrait })
             ? hero.samplingPass(target) : nil
         let destination = high ?? pass
         tiers.removeAll(keepingCapacity: true)

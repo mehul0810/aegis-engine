@@ -42,8 +42,9 @@ final class SceneSnapshotSkin {
     private let pass: SkinDeformationPass
     private var extent: SIMD3<Float>
 
-    func validateEdit(_ vertices: [SceneMesh.Vertex]) throws -> SIMD3<Float> {
-        try pass.checkRestVertices(vertices)
+    func validateEdit(_ vertices: [SceneMesh.Vertex], policy: SceneMesh.TrianglePolicy = .standard,
+                      preserveWinding: Bool = false) throws -> SIMD3<Float> {
+        try pass.checkRestVertices(vertices, policy: policy, preserveWinding: preserveWinding)
     }
 
     func installEdit(_ vertices: [SceneMesh.Vertex], extent: SIMD3<Float>) {

@@ -51,11 +51,29 @@ there is no automatic material, topology, layering or self-collision.
 
 Regression sources include moving pins and reduced/full iteration
 continuity, reset, impossible stretch/collision constraints, fallback and
-subsequent recovery, malformed input and disconnected topology. No
-tests/builds have been run for this draft.
+subsequent recovery, malformed input and disconnected topology. See
+[SecondarySurfaceTests](../../Tests/Unit/SecondarySurfaceTests.swift).
 
 Remaining qualification under #81: independently authored hair cards and
 layered garments, dynamic proxy and self/layer collision correctness,
 near/far visual transitions, native upload and pressure/unload lifetime
 evidence, frozen physical quality/performance budgets in independently
 pinned games. No production qualification or capability promotion.
+
+## Driving a linear skin
+
+After a successful step, call `linearControl(at:for:radii:)` with the
+free particle index, the exact accepted pose and the bind-space radii in
+metres. The result maps its displacement through the inverse of its
+weighted linear skinning transform. An outdated pose, a pinned point, a
+determinant magnitude at or below 0.000001, a matrix 1-norm condition
+number above 10,000, a falloff that includes a pin or an excessive
+correction returns nil. On fallback, omit the correction and use the animated mesh.
+
+Build one [SkinContour](../../Sources/Core/SkinContour.swift) per
+affected region with up to 32 controls. Use disjoint falloffs when
+centres need to follow the guides exactly. Pass the contour to
+`SceneSnapshotRenderer.applyPortrait` for the corresponding garment,
+hair or exposed body ID. Validate the resulting triangles and coverage
+under motion. The guide residual measures the sampled points only.
+Dual-quaternion deformation needs a different mapping.
