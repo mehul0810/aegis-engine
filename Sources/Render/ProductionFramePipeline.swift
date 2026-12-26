@@ -178,6 +178,21 @@ public final class ProductionFramePipeline {
         }
     }
 
+    /// Draws consume the same immutable shared partition used by the cull
+    /// pass; callers must keep offsets and indirect baseInstance (zero)
+    /// unchanged until GPU completion.
+    static func batchesMatchCullPartition(_ batches: [BatchDraw], plan: GPUCullPlan,
+                                          offsets: any MTLBuffer, device: any MTLDevice) -> Bool {
+        guard !batches.isEmpty, batches.count <= plan.batchCount,
+              offsets.device === device, offsets.storageMode == .shared,
+              offsets.length >= plan.batchCount * MemoryLayout<UInt32>.stride else { return false }
+        let values = offsets.contents().bindMemory(to: UInt32.self, capacity: plan.batchCount)
+        return batches.allSatisfy { batch in
+            (0..<plan.batchCount).contains(batch.batchIndex) &&
+            values[batch.batchIndex] == batch.batchBaseOffset
+        }
+    }
+
     public struct Configuration: Equatable, Sendable {
         public let width: Int
         public let height: Int
@@ -380,8 +395,8 @@ public final class ProductionFramePipeline {
         shadowIndirectArgsBuffer: (any MTLBuffer)? = nil,
         exposureOverride: ToneMapPass.Exposure? = nil
     ) -> Bool {
-        guard !batches.isEmpty,
-              batches.allSatisfy({ (0..<cullPlan.batchCount).contains($0.batchIndex) }),
+        guard Self.batchesMatchCullPartition(batches, plan: cullPlan,
+                  offsets: batchBaseOffsetsBuffer, device: command.device),
               output.width == configuration.width,
               output.height == configuration.height,
               command.device === device else { return false }

@@ -187,6 +187,33 @@ public final class ProductionForwardV2Pass {
     private let depthState: any MTLDepthStencilState
     private let glassDepthState: any MTLDepthStencilState
 
+    // The fixed pyramid is mutable, so a new access must not race an
+    // earlier command whose execution order is not established.
+    struct HiZHistoryKey: Equatable {
+        let viewProjection: simd_float4x4
+        let frustum: GPUCullPlan.FrustumPlanes
+        let occluderRevision: UInt64
+        let instanceCount, batchCount: Int
+
+        static func permitsReuse(requested: Bool, prior: Self?, current: Self?,
+                                 previousCompleted: Bool, pyramidIdle: Bool) -> Bool {
+            requested && pyramidIdle && previousCompleted && current != nil && prior == current
+        }
+    }
+    private struct HiZReceipt {
+        let key: HiZHistoryKey
+        let command: any MTLCommandBuffer
+    }
+    private var hizLastAccess: (any MTLCommandBuffer)?
+    private var hizReceipt: HiZReceipt?
+
+    /// Invalidate history after bypassing this renderer, before external
+    /// pyramid access (which must independently synchronize), or on cuts.
+    /// This does not retire an outstanding command. Recreate this pass if
+    /// an encoded pyramid command is abandoned without submission.
+    /// Invoke on the serial encoding owner.
+    public func invalidateHiZHistory() { hizReceipt = nil }
+
     public init(device: any MTLDevice,
                 width: Int,
                 height: Int,
@@ -361,6 +388,12 @@ public final class ProductionForwardV2Pass {
 
     /// Encodes a complete Forward+ V2 frame: optional Hi-Z cull -> optional 4-cascade shadow pass ->
     /// Forward+ MRT (HDR + `rg16Float` velocity) -> Hi-Z pyramid update -> HDRBloomPass -> ToneMapPass(.agx).
+    ///
+    /// A nonzero `hiZOccluderRevision` certifies the same depth-producing
+    /// scene. Change it after any geometry, transform, material depth/alpha,
+    /// visibility/LOD, streaming or cut change. Keep this pyramid exclusive
+    /// to the serial encoding owner. Omitting the revision (default)
+    /// intentionally keeps ordinary culling rather than trusting stale depth.
     @discardableResult
     public func encodeFrame(
         command: any MTLCommandBuffer,
@@ -398,23 +431,52 @@ public final class ProductionForwardV2Pass {
         output: any MTLTexture,
         rebuildHiZAfterRender: Bool = true,
         resolveToneMap: Bool = true,
-        exposureOverride: ToneMapPass.Exposure? = nil
+        exposureOverride: ToneMapPass.Exposure? = nil,
+        hiZOccluderRevision: UInt64? = nil
     ) -> Bool {
-        guard !batches.isEmpty, (!resolveToneMap || (output.width == width && output.height == height)) else { return false }
+        let previousReceipt = hizReceipt
+        invalidateHiZHistory()
+        guard command.device === device, command.status == .notEnqueued, command.retainedReferences,
+              ProductionFramePipeline.batchesMatchCullPartition(batches, plan: cullPlan,
+                  offsets: batchBaseOffsetsBuffer, device: device),
+              translucentBatches.isEmpty || ProductionFramePipeline.batchesMatchCullPartition(
+                  translucentBatches, plan: cullPlan, offsets: batchBaseOffsetsBuffer, device: device),
+              (!resolveToneMap || (output.width == width && output.height == height)) else { return false }
 
-        // 1. Cull (optional conservative Hi-Z occlusion against previous frame's depth pyramid).
-        if useHiZOcclusion {
+        // Depth history requires identical projection and an explicit
+        // caller-certified unchanged depth-producing scene. Missing
+        // provenance falls back to ordinary frustum/LOD culling.
+        let historyKey: HiZHistoryKey?
+        if let revision = hiZOccluderRevision, revision != 0,
+           camera.eyeWorld.w == Float(width), camera.viewportAndFlags.x == Float(height),
+           (0..<4).allSatisfy({ column in (0..<4).allSatisfy { camera.viewProjection[column][$0].isFinite } }) {
+            historyKey = HiZHistoryKey(viewProjection: camera.viewProjection, frustum: frustum,
+                occluderRevision: revision, instanceCount: cullPlan.instanceCount,
+                batchCount: cullPlan.batchCount)
+        } else {
+            historyKey = nil
+        }
+        let pyramidIdle = hizLastAccess == nil || hizLastAccess?.status == .completed || hizLastAccess?.status == .error
+        let useCompletedHistory = HiZHistoryKey.permitsReuse(requested: useHiZOcclusion,
+            prior: previousReceipt?.key, current: historyKey,
+            previousCompleted: previousReceipt?.command.status == .completed, pyramidIdle: pyramidIdle)
+
+        // 1. Cull against a completed, compatible pyramid only.
+        var didUseHiZ = false
+        if useCompletedHistory {
             let hiz = GPUCullPass.HiZParameters(viewProjection: camera.viewProjection,
                                                 viewportWidth: width, viewportHeight: height,
                                                 maxMipLevel: hiZPass.mipLevels - 1)
-            guard cullPass.encodeHiZ(command: command, plan: cullPlan, frustum: frustum, hiz: hiz,
+            didUseHiZ = cullPass.encodeHiZ(command: command, plan: cullPlan, frustum: frustum, hiz: hiz,
                                      hiZPyramid: hiZPass.pyramidTexture, boundsBuffer: boundsBuffer,
                                      batchBaseOffsetsBuffer: batchBaseOffsetsBuffer,
                                      batchCapacitiesBuffer: batchCapacitiesBuffer,
                                      visibleIndicesBuffer: visibleIndicesBuffer,
                                      batchCountsBuffer: batchCountsBuffer,
-                                     indirectArgsBuffer: indirectArgsBuffer) else { return false }
-        } else {
+                                     indirectArgsBuffer: indirectArgsBuffer)
+            if didUseHiZ { hizLastAccess = command }
+        }
+        if !didUseHiZ {
             guard cullPass.encode(command: command, plan: cullPlan, frustum: frustum,
                                   boundsBuffer: boundsBuffer, batchBaseOffsetsBuffer: batchBaseOffsetsBuffer,
                                   batchCapacitiesBuffer: batchCapacitiesBuffer,
@@ -493,23 +555,31 @@ public final class ProductionForwardV2Pass {
         }
         enc.endEncoding()
 
-        // 3. Rebuild Hi-Z depth pyramid for next frame's occlusion culling.
-        if rebuildHiZAfterRender {
+        // 3. Skip rebuild when prior access is in flight or provenance
+        // is absent. The same command may read then rebuild, in sequence.
+        var rebuilt = false
+        if rebuildHiZAfterRender && pyramidIdle && historyKey != nil {
             guard hiZPass.encode(depthSource: depthTexture, command: command) else { return false }
+            hizLastAccess = command
+            rebuilt = true
         }
 
-        guard resolveToneMap else { return true }
-
         // 4. HDR Bloom -> AgX resolve.
-        return toneMapPass.encodeWithBloom(sourceHDR: sceneHDRTexture,
-                                           bloomPass: bloomPass,
-                                           scratchHalfA: bloomHalfA,
-                                           scratchHalfB: bloomHalfB,
-                                           compositedHDR: compositedHDRTexture,
-                                           output: output,
-                                           bloomSettings: bloomSettings,
-                                           command: command,
-                                           exposureOverride: exposureOverride)
+        if resolveToneMap {
+            guard toneMapPass.encodeWithBloom(sourceHDR: sceneHDRTexture,
+                                               bloomPass: bloomPass,
+                                               scratchHalfA: bloomHalfA,
+                                               scratchHalfB: bloomHalfB,
+                                               compositedHDR: compositedHDRTexture,
+                                               output: output,
+                                               bloomSettings: bloomSettings,
+                                               command: command,
+                                               exposureOverride: exposureOverride) else { return false }
+        }
+        if rebuilt, let key = historyKey {
+            hizReceipt = HiZReceipt(key: key, command: command)
+        }
+        return true
     }
 
     /// Renders all cascades (1...4) into slices of a `depth2d_array` texture with per-cascade
@@ -535,7 +605,8 @@ public final class ProductionForwardV2Pass {
         guard shadowArray.textureType == .type2DArray,
               shadowArray.pixelFormat == .depth32Float,
               shadowArray.arrayLength >= plan.cascades.count,
-              !batches.isEmpty else { return false }
+              ProductionFramePipeline.batchesMatchCullPartition(batches, plan: cullPlan,
+                offsets: batchBaseOffsetsBuffer, device: command.device) else { return false }
 
         for (slice, cascade) in plan.cascades.enumerated() {
             let lightFrustum = GPUCullPlan.FrustumPlanes(viewProjection: cascade.viewProjection)
