@@ -77,7 +77,7 @@ final class NativeFrameCadenceTests: XCTestCase, @unchecked Sendable {
         record(steady, count: 1, cpu: 0.01, gpu: 0.001)
         assertLoad(steady, .steady)
         let bounded = NativeCadenceWindow(fps: 60)
-        presented(bounded, fps: 60)
+        presented(bounded, fps: 60, count: 512)
         record(bounded, count: 512, cpu: 0.001, gpu: 0.001)
         record(bounded, count: 100, cpu: 1, gpu: 1)
         assertLoad(bounded, .spare)
@@ -101,6 +101,12 @@ final class NativeFrameCadenceTests: XCTestCase, @unchecked Sendable {
         assertLoad(window, .high)
         window.presented(at: 0)
         assertLoad(window, .insufficient)
+        // Even regular display callbacks do not prove that nearly all
+        // completed new frames reached presentation.
+        let unpresented = NativeCadenceWindow(fps: 60)
+        record(unpresented, count: 100, cpu: 0.001, gpu: 0.002)
+        presented(unpresented, fps: 60)
+        XCTAssertEqual(unpresented.load(elapsed: 1), .high)
         let sparse = NativeCadenceWindow(fps: 60)
         presented(sparse, fps: 60)
         record(sparse, count: 47, cpu: 0.001, gpu: 0.002)
