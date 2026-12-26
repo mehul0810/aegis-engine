@@ -235,8 +235,11 @@ private final class OverlaySurface: NSView {
                   direction: CaptionCatalog.ReadingDirection) {
             guard !value.isEmpty else { return }
             let label = NSTextField(wrappingLabelWithString: value)
+            // Attributed text alone leaves the control's font at the AppKit default.
+            let font = NSFont.systemFont(ofSize: size * scale, weight: weight)
+            label.font = font
             label.attributedStringValue = NSAttributedString(string: value, attributes: [
-                .font: NSFont.systemFont(ofSize: size * scale, weight: weight),
+                .font: font,
                 .foregroundColor: color, .paragraphStyle: style(direction)
             ])
             label.alignment = direction == .rightToLeft ? .right : .left

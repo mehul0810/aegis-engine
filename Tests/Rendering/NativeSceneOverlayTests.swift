@@ -42,10 +42,15 @@ final class NativeSceneOverlayTests: XCTestCase {
 
     func testHUDMirrorsWithExplicitDirectionAndIndependentFallbackCaption() throws {
         let content = try XCTUnwrap(SceneOverlayContent(heading: "إعدادات", hint: "اختر",
-            caption: "English fallback", readingDirection: .rightToLeft, captionDirection: .leftToRight))
+            caption: "English fallback", textScale: 1.5, readingDirection: .rightToLeft, captionDirection: .leftToRight))
         let (overlay, parent, scroll, document) = fixture(content)
         let labels = document.subviews.compactMap { $0 as? NSTextField }
         XCTAssertEqual(labels.map(\.alignment), [.right, .right, .left])
+        let expected: [CGFloat] = [24, 21, 22.5]
+        XCTAssertEqual(labels.compactMap { $0.font?.pointSize }, expected)
+        XCTAssertEqual(labels.compactMap {
+            ($0.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize
+        }, expected)
         let directions = labels.compactMap {
             ($0.attributedStringValue.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
                 as? NSParagraphStyle)?.baseWritingDirection
