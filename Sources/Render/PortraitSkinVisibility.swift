@@ -7,6 +7,14 @@ struct PortraitSkinVisibility: Sendable {
     let vertices: [SceneMesh.Vertex]
     let indices: [UInt16]
     let samples: [UInt8]
+    var projectsLocalHorizon = false
+
+    /// A single sign for the entire part keeps interpolation linear
+    /// at a split. Unoccluded vertices are zero in either mode.
+    func bindCoverage(at index: Int) -> Float {
+        let coverage = Float(255 - samples[index]) / 255
+        return projectsLocalHorizon ? -coverage : coverage
+    }
 
     func matches(_ mesh: SceneMesh) -> Bool {
         vertices == mesh.vertices && indices == mesh.indices
@@ -14,6 +22,21 @@ struct PortraitSkinVisibility: Sendable {
 }
 
 extension PortraitRig {
+    /// Estimate a soft horizon for local lights in the folds of a baked
+    /// surface. The estimate is azimuth independent. Use it for a recess
+    /// surrounded on all sides, never to locate a specific occluder.
+    /// A new bake restores the default indirect-only behavior.
+    public func usingSkinVisibilityForLocalLights(_ enabled: Bool) -> Self? {
+        guard !enabled || !skinVisibility.isEmpty else { return nil }
+        var copy = self
+        copy.skinVisibility = skinVisibility.mapValues { visibility in
+            var updated = visibility
+            updated.projectsLocalHorizon = enabled
+            return updated
+        }
+        return copy
+    }
+
     /// Estimate short-range occlusion once, before renderer creation. Use
     /// only for connected skin that stays together during animation, such
     /// as the partitions of one head. Supply the final neutral mesh in metres.

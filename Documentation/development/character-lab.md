@@ -579,11 +579,29 @@ available for the unshaded fallback.
 
 The result stores one byte per vertex plus references to the neutral
 geometry. Renderer creation checks the part IDs, vertices and indices.
-Coverage occupies the spare fourth texture coordinate in the existing
-bind buffer and attenuates indirect lighting only. Use it for surfaces
-that remain close as the character moves. It cannot track a moving
-collar, a hand approaching the face or changing contact between actors.
-Keep the posed skin shadow and scene blockers for direct lighting.
+By default, coverage occupies the spare fourth texture coordinate in
+the existing bind buffer and attenuates indirect lighting only. Use it
+for surfaces that remain close as the character moves. It cannot track a
+moving collar, a hand approaching the face or changing contact between
+actors. Keep the posed skin shadow and scene blockers for direct lighting.
+
+For a recessed fold that also leaks light from nearby lamps, call
+[`usingSkinVisibilityForLocalLights(true)`](../../Sources/Render/PortraitSkinVisibility.swift)
+on the baked rig before creating the renderer. An unbaked rig refuses
+the request. The estimate uses the signed coverage lane for every
+baked partition. It reduces the direct contribution of point and spot
+lights near the local horizon, using the posed surface normal before
+fine detail. Grazing highlights fade below the estimated horizon.
+A wider transition lets a limited diffuse response through. This
+cannot add light above the original surface response. The directional
+key and sky settings are unchanged. Passing `false` removes the
+effect. Baking again resets it.
+
+The approximation treats the obstruction as a uniform band around the
+surface. It cannot distinguish the open and closed sides of a one-sided
+crease. Check the lit and shaded profiles as the actor turns, especially
+where an open surface needs a grazing reflection. Keep the default for
+surfaces where that assumption fails.
 
 ### Fitting the eye margins
 

@@ -64,11 +64,12 @@ final class PortraitRigTests: XCTestCase {
                       pose: Skeleton.Pose? = nil, keyDirection: SIMD3<Float> = [0.6,0.3,1],
                       blocker: SceneSunBlocker? = nil, shadow: Bool = false, expectLight: Bool = true,
                       additionalPart: SceneRenderIdentifier? = nil, scale: Float = 1,
-                      litOffsetY: Double? = nil, mirrorX: Bool = false) throws -> [UInt8] {
+                      litOffsetY: Double? = nil, mirrorX: Bool = false,
+                      localLights: SceneLocalLightSet? = nil) throws -> [UInt8] {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
         let offset = SIMD3<Double>(0, litOffsetY ?? 0, 0)
         let object = try XCTUnwrap(WorldPosition(meters: offset))
-        let lights = try litOffsetY.map { _ in
+        let lights = try localLights ?? litOffsetY.map { _ in
             let lamp = try XCTUnwrap(WorldPosition(meters: offset + [0,0.12,0.2]))
             let fill = try XCTUnwrap(SceneLocalLight(identifier: id, position: lamp, linearColor: .one,
                                                       intensity: 0.000001, rangeMeters: 1))
@@ -327,6 +328,93 @@ final class PortraitRigTests: XCTestCase {
         let outsideRange = try scene(clear, first: receiver)
         XCTAssertEqual(try draw(outsideRange, atmosphere: sky, intensity: 0, fieldOfView: 0.02,
                                 additionalPart: other), before)
+    }
+
+    func testSkinHorizonOnlyAttenuatesBakedLocalGrazingLight() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let other = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let skin = try part(tiny: true)
+        // The second patch spans x = 2...46 mm, 6 mm above the first.
+        // A lamp at (200, 0, 30) mm relative to the centre ray meets
+        // the patch at x = 40 mm. An overhead ray misses it.
+        let cover = try part(normal: [0,0,-1],atZ: 0.024,atX: 0.024)
+        let parts = [(id,skin),(other,cover)]
+        let sky = try blackSky()
+        let centre = 4*(64*32+32)+2
+        let spot = try XCTUnwrap(SceneSpotCone(direction: [-1,0,-0.15],innerCosine: 0.9,outerCosine: 0.7))
+        func lamp(_ x: Double, _ z: Double, range: Float = 1, spot: SceneSpotCone? = nil) throws -> SceneLocalLightSet {
+            let p = try XCTUnwrap(WorldPosition(meters: [x,0.036,0.018+z]))
+            let light = try XCTUnwrap(SceneLocalLight(identifier: id,position: p,linearColor: .one,
+                                                      intensity: 4,rangeMeters: range,spotCone: spot))
+            return try XCTUnwrap(SceneLocalLightSet([light]))
+        }
+        func scene(_ fit: PortraitRig, parts: [(SceneRenderIdentifier,SkinBinding)] = parts) throws -> SceneSnapshotRenderer {
+            try SceneSnapshotRenderer(device: device,color: .bgra8Unorm_srgb,staticMeshes: [],
+                parts: parts,portrait: [id:.complexion(profile),other:.complexion(profile)],
+                rig: fit,budget: .standard)
+        }
+        func render(_ r: SceneSnapshotRenderer, _ source: SceneLocalLightSet?) throws -> [UInt8] {
+            try draw(r,atmosphere: sky,intensity: 0,fieldOfView: 0.02,additionalPart: other,localLights: source)
+        }
+        // At the silhouette the shading normal is reflected toward the
+        // camera. The contact horizon must keep the posed normal. The
+        // ray crosses the 6 mm plane at x = 3 mm and has zero elevation.
+        let tangent = try part(tiny: true,normal: simd_normalize(SIMD3<Float>(2,0,-1)))
+        let folded = [(id,tangent),(other,cover)]
+        let base = try XCTUnwrap(PortraitRig(anatomy: anatomy,regions: [id:.exposedSkin,other:.face],
+                                             trianglePolicy: .fineDetail))
+        let bakedFold = try XCTUnwrap(base.bakingSkinVisibility(for: folded,radiusMetres: 0.08,
+                                                                strength: 1,maximumPairs: 32))
+        let closed = try XCTUnwrap(bakedFold.usingSkinVisibilityForLocalLights(true))
+        let source = try lamp(0.1,0.2)
+        let before = try render(scene(bakedFold,parts: folded),source)
+        let after = try render(scene(closed,parts: folded),source)
+        XCTAssertGreaterThan(before[centre],40)
+        XCTAssertLessThan(after[centre],before[centre]/4)
+        for region in [PortraitRig.Region.face,.exposedSkin] {
+            let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy,regions: [id:region,other:.face],
+                                                trianglePolicy: .fineDetail))
+            XCTAssertNil(fit.usingSkinVisibilityForLocalLights(true))
+            let baked = try XCTUnwrap(fit.bakingSkinVisibility(for: parts,radiusMetres: 0.08,
+                                                               strength: 1,maximumPairs: 32))
+            let limited = try XCTUnwrap(baked.usingSkinVisibilityForLocalLights(true))
+            let off = try XCTUnwrap(limited.usingSkinVisibilityForLocalLights(false))
+            let rebaked = try XCTUnwrap(limited.bakingSkinVisibility(for: parts,radiusMetres: 0.08,
+                                                                     strength: 1,maximumPairs: 32))
+            let plain = try scene(baked), recessed = try scene(limited)
+            XCTAssertEqual(plain.logicalResourceByteCount,recessed.logicalResourceByteCount)
+            let grazing = try lamp(0.20,0.03)
+            let control = try render(plain,grazing)
+            let shaded = try render(recessed,grazing)
+            XCTAssertGreaterThan(Int(control[centre])-Int(shaded[centre]),12)
+            XCTAssertEqual(try render(recessed,lamp(0.20,0.03,spot: spot)),shaded)
+            // Sweep across the horizon. At 200 mm a 1 mm rise is
+            // less than a third of a degree. A binary cutoff would
+            // create a large jump in this sequence.
+            var sweep = [Int]()
+            for mm in 5...75 {
+                let source = try lamp(0.2,Double(mm)*0.001)
+                let sample = try render(recessed,source)
+                sweep.append(Int(sample[centre]))
+            }
+            let jumps = zip(sweep,sweep.dropFirst()).map { abs($1-$0) }
+            XCTAssertGreaterThan(sweep.last! - sweep.first!,40)
+            XCTAssertLessThanOrEqual(try XCTUnwrap(jumps.max()),10)
+            XCTAssertEqual(try render(scene(off),grazing),control)
+            XCTAssertEqual(try render(scene(rebaked),grazing),control)
+            XCTAssertEqual(try render(plain,nil),try render(recessed,lamp(0.2,0.03,range: 0.14)))
+            // The cover itself only has one code of occlusion. Even
+            // its visible back face must retain the unobstructed result.
+            XCTAssertEqual(try XCTUnwrap(baked.skinVisibility[other]?.samples.min()),254)
+            let overhead = try lamp(0,0.2)
+            XCTAssertEqual(try render(plain,overhead),try render(recessed,overhead))
+            // The horizon belongs only to the local lights. Neither
+            // sky nor the key should pay a second occlusion factor.
+            XCTAssertEqual(try draw(plain,fieldOfView: 0.02,additionalPart: other),
+                           try draw(recessed,fieldOfView: 0.02,additionalPart: other))
+            XCTAssertNil(limited.bakingSkinVisibility(for: parts,radiusMetres: .nan,strength: 1,maximumPairs: 32))
+            XCTAssertEqual(try render(recessed,grazing),shaded)
+        }
     }
 
     func testFlatSkinTriangleCannotShadeItselfAfterTranslation() throws {

@@ -576,7 +576,7 @@ public final class SceneSnapshotRenderer {
 
         for meshInput in meshInputs {
             let mesh = meshInput.mesh
-            let visibility = fit?.skinVisibility[meshInput.identifier]?.samples
+            let visibility = fit?.skinVisibility[meshInput.identifier]
             let groom = fit?.groom[meshInput.identifier]
             let packedVertices = mesh.vertices.enumerated().map { index, vertex in
                 // Only portrait_vertex consumes the extra bind lanes. Negative
@@ -589,7 +589,7 @@ public final class SceneSnapshotRenderer {
                 // the first index. Both are exact, validated mesh indices.
                 let tag = edge.map { -4 - Float($0.x) } ?? hair.map { -Float($0.surface.rawValue) } ?? 1
                 let reference = edge.map { Float($0.y) } ?? fit?.rootDistance(meshInput.identifier, vertex) ?? 0
-                let coverage = Float(255 - (visibility?[index] ?? 255))/255
+                let coverage = visibility?.bindCoverage(at: index) ?? 0
                 return SnapshotVertex(point: SIMD4(vertex.position, tag),
                                       normal: SIMD4(vertex.normal, hair?.acrossMetres ?? 0),
                                       texcoord: [vertex.uv.x, vertex.uv.y,

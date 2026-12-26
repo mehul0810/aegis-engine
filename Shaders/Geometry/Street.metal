@@ -1619,7 +1619,8 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                                     float wetnessMask = 1.0f, bool applyAtmosphere = true,
                                     thread float *sceneSunVisibility = nullptr,
                                     float2 integratedSky = float2(-1.f),
-                                    float ambientVisibility = 1.f) {
+                                    float ambientVisibility = 1.f,
+                                    float4 localHorizon = float4(0)) {
     // Extra optical lobes share the scene blockers with the substrate.
     // Keep this factor separate from the posed character's own shadow.
     if (sceneSunVisibility) *sceneSunVisibility = 1;
@@ -1805,8 +1806,24 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                     panelFilm = dot(n, toward) > 0 && dot(n, v) > 0
                         ? footprint * water_fresnel(saturate(dot(n, v))) * (1.0f + dot(p, p)) : 0.0f;
                 }
-                lit += surface_direct(n, v, toward, base, metallic, roughness, coverage,
-                                      clearcoatNormal, clearcoat, diffusion, panelFilm) * radiance;
+                float3 response = surface_direct(n, v, toward, base, metallic, roughness, coverage,
+                                                  clearcoatNormal, clearcoat, diffusion, panelFilm);
+                float height = localHorizon.w;
+                if (height > .035f) {
+                    // The pose supplies a camera-independent normal. A
+                    // cosine-weighted band covers sin² of its elevation.
+                    float elevation = dot(localHorizon.xyz,toward);
+                    float visible = smoothstep(-.12f,.12f,elevation-height);
+                    // A bake cannot distinguish an open side of a fold.
+                    // Give diffuse light a wider penumbra centred at half
+                    // the projected coverage. Cap this estimate by both
+                    // the unshadowed response and a matte surface.
+                    float scattered = smoothstep(0.f,min(1.f,sqrt(2.f)*height),elevation);
+                    float3 matte = min(response,base*(saturate(elevation)/M_PI_F));
+                    float3 shadow = response*visible + matte*max(0.f,scattered-visible);
+                    response = mix(response,shadow,smoothstep(.035f,.14f,height));
+                }
+                lit += response * radiance;
             }
         }
     }

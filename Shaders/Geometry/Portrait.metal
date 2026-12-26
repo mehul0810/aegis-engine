@@ -19,7 +19,8 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     float3 normal = environment_normal(bind[vid].normal.xyz);
     p.grainXZ = normal.xy*normal.xy;
     // The multipart pass has no material index varying. Keep zero for
-    // unbaked surfaces and interpolate the authored coverage within a face.
+    // unbaked surfaces. A negative coverage also enables a local-light
+    // horizon. The same sign applies to the entire skin partition.
     p.material = bind[vid].texcoord.w;
     // Bind data for a combed partition, never the albedo or opacity UV.
     if (bind[vid].point.w < 0) {
@@ -383,7 +384,8 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
     // on the neutral mesh must instead follow its projected footprint.
     float span = max(length(dfdx(p.tangent.xyz)),length(dfdy(p.tangent.xyz)));
     float mm = span*1000.f;
-    float3 n = environment_normal(p.normal);
+    float3 posedNormal = environment_normal(p.normal);
+    float3 n = posedNormal;
     float4 data = sample_mapped(map,s,p.uv,&g);
     // Match shade_material_normal at the view tangent. With local lamps
     // subtracting two interpolated world positions can reverse the sign.
@@ -528,12 +530,12 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
     float unblocked;
     float2 rough = float2(region.roughness + .036f*pit, .36f-.073f*film);
     float3 shading = skin_lobe_normal(n,v);
-    p.normal = skin_lobe_normal(environment_normal(p.normal),v);
+    p.normal = skin_lobe_normal(posedNormal,v);
     float2 facing = float2(dot(shading,v),dot(p.normal,v));
     float4 lit = shade_material_normal(p,camera,float2(0,rough.x),
         color,shading,visibility,float3(0),float3(0),false,environment,float3(0),
         float2(region.oil,rough.y),profile,1.f,false,&unblocked,skin_sky_return(facing,rough),
-        1.f-saturate(p.material));
+        1.f-saturate(abs(p.material)),float4(posedNormal,saturate(-p.material)));
     if (through > 0) {
         // Beer attenuation at three approximate diffusion lengths. Only
         // back illumination enters this lobe. No extra light in darkness.
