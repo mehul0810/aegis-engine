@@ -36,18 +36,20 @@ public final class AudioMixRuntime: @unchecked Sendable {
 
     private let engine: SpatialAudioEngine
     private let lock = NSLock()
+    private let owner = UUID()
     private var voices: [UInt64: ActiveVoice] = [:]
     private var busGains: [Bus: Float] = Dictionary(uniqueKeysWithValues: Bus.allCases.map { ($0, 1.0) })
-    public private(set) var dialogueActive = false
+    private var dialogueState = false
+    public var dialogueActive: Bool { lock.withLock { dialogueState } }
     public let musicDuckFactor: Float
 
     public var voiceCount: Int {
-        lock.withLock { voices.count }
+        lock.withLock { voices.values.filter { engine.ownsMixVoice(owner: owner, id: $0.id) }.count }
     }
 
     public init(engine: SpatialAudioEngine, musicDuckFactor: Float = 0.35) {
         self.engine = engine
-        self.musicDuckFactor = min(max(musicDuckFactor, 0), 1)
+        self.musicDuckFactor = musicDuckFactor.isFinite ? min(max(musicDuckFactor, 0), 1) : 0.35
     }
 
     /// Computes physically bounded Doppler playback pitch factor `[0.5, 2.0]` (speed of sound = 343 m/s).
@@ -76,7 +78,7 @@ public final class AudioMixRuntime: @unchecked Sendable {
 
     public func setDialogueActive(_ active: Bool) {
         lock.withLock {
-            dialogueActive = active
+            dialogueState = active
             recomputeAllGainsLocked()
         }
     }
@@ -90,59 +92,66 @@ public final class AudioMixRuntime: @unchecked Sendable {
                              baseGain: Float = 1.0,
                              occlusion: Float = 0.0,
                              format: AVAudioFormat? = nil) -> Bool {
-        guard baseGain.isFinite, occlusion.isFinite else { return false }
+        guard baseGain.isFinite, occlusion.isFinite, position.x.isFinite,
+              position.y.isFinite, position.z.isFinite else { return false }
+        if let format {
+            guard format.sampleRate.isFinite, format.sampleRate > 0, format.channelCount == 1 else { return false }
+        }
         return lock.withLock {
-            if var existing = voices[id] {
-                existing.baseGain = min(max(baseGain, 0), 1)
-                existing.occlusion = min(max(occlusion, 0), 1)
-                voices[id] = existing
-                engine.updateVoice(id: id, position: position)
-                engine.setVolume(effectiveGainLocked(existing), for: id)
-                return true
-            }
-            if !engine.registerVoice(id: id, position: position, format: format) {
-                guard let victim = voices.values.min(by: { $0.priority < $1.priority }),
-                      victim.priority < priority else {
-                    return false
-                }
-                voices.removeValue(forKey: victim.id)
-                engine.unregisterVoice(id: victim.id)
-                guard engine.registerVoice(id: id, position: position, format: format) else {
-                    return false
-                }
-            }
+            // Remove stale records after external engine stop/unregister. Never
+            // let a reused ID alter a voice owned by another runtime.
+            voices = voices.filter { engine.ownsMixVoice(owner: owner, id: $0.key) }
+            if let existing = voices[id],
+               existing.bus != bus || existing.priority != priority { return false }
             let voice = ActiveVoice(id: id, bus: bus, priority: priority,
                                     baseGain: min(max(baseGain, 0), 1),
                                     occlusion: min(max(occlusion, 0), 1))
+            let victim = voices.values.filter { $0.priority < priority }.min {
+                $0.priority == $1.priority ? $0.id < $1.id : $0.priority < $1.priority
+            }
+            let admission = engine.admitMixVoice(owner: owner, id: id, position: position,
+                gain: effectiveGainLocked(voice), format: format, victim: victim?.id)
+            guard admission.accepted else { return false }
+            if let retired = admission.retired { voices.removeValue(forKey: retired) }
             voices[id] = voice
-            engine.setVolume(effectiveGainLocked(voice), for: id)
             return true
         }
     }
 
     public func effectiveGain(for id: UInt64) -> Float? {
         lock.withLock {
-            voices[id].map { effectiveGainLocked($0) }
+            guard engine.ownsMixVoice(owner: owner, id: id) else { return nil }
+            return voices[id].map { effectiveGainLocked($0) }
         }
     }
 
     public func releaseVoice(id: UInt64) {
         lock.withLock {
-            _ = voices.removeValue(forKey: id)
+            guard voices.removeValue(forKey: id) != nil else { return }
+            engine.releaseContactVoice(owner: owner, id: id)
         }
-        engine.unregisterVoice(id: id)
+    }
+
+    /// Release this mixer's voices while preserving user bus levels. No
+    /// external contact or other mixer voice can be retired by this operation.
+    public func reset() {
+        lock.withLock {
+            for id in voices.keys { engine.releaseContactVoice(owner: owner, id: id) }
+            voices.removeAll(keepingCapacity: true)
+            dialogueState = false
+        }
     }
 
     private func effectiveGainLocked(_ voice: ActiveVoice) -> Float {
         let busGain = busGains[voice.bus] ?? 1.0
-        let duck = (dialogueActive && voice.bus == .music) ? musicDuckFactor : 1.0
+        let duck = (dialogueState && voice.bus == .music) ? musicDuckFactor : 1.0
         let occ = 1.0 - voice.occlusion * 0.75
         return min(max(voice.baseGain * busGain * duck * occ, 0), 1)
     }
 
     private func recomputeAllGainsLocked() {
         for voice in voices.values {
-            engine.setVolume(effectiveGainLocked(voice), for: voice.id)
+            engine.setMixVoiceGain(owner: owner, id: voice.id, gain: effectiveGainLocked(voice))
         }
     }
 }

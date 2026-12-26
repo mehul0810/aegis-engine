@@ -50,3 +50,16 @@ consumer and native backend still need bounded real-time routing, measured
 loudness and intersample peaks, output-change and pause/resume evidence,
 listen checks, predeclared clarity and performance budgets, and physical
 qualification. Do not promote maturity or close #196.
+
+### Native bus voice ownership
+
+`AudioMixRuntime` validates positions and mono format before requesting
+native spatial nodes. Managed tokens distinguish a mix's nodes from other
+game and contact nodes. Admission can retire only a lower-priority node from
+the same mix, breaking equal-priority victim ties by stable numeric ID;
+foreign-ID collisions reject without eviction. Same-ID updates keep their
+original bus and priority; release before changing roles. A reset retires
+owned nodes, clears dialogue attenuation and keeps authored user bus levels.
+External teardown or ID reuse cannot let stale mix state alter foreign gain.
+This addresses native admission/recovery, not physical loudness,
+compression, callback deadlines or audible mixing qualification.

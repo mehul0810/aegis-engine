@@ -149,6 +149,52 @@ public final class SpatialAudioEngine: @unchecked Sendable {
         }
     }
 
+    // Bus admission shares the managed-voice token table used by contact
+    // sources. It may replace only one voice already owned by this mixer.
+    // Returns the actually retired ID, if any, not a speculative victim.
+    struct MixAdmission {
+        let accepted: Bool
+        let retired: UInt64?
+    }
+
+    func admitMixVoice(owner: UUID, id: UInt64, position: SIMD3<Float>, gain: Float,
+                       format: AVAudioFormat?, victim: UInt64?) -> MixAdmission {
+        lock.withLock {
+            if let player = players[id] {
+                guard contactOwners[id] == owner else { return MixAdmission(accepted: false, retired: nil) }
+                if let format, !player.outputFormat(forBus: 0).isEqual(format) {
+                    return MixAdmission(accepted: false, retired: nil)
+                }
+                player.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
+                player.volume = gain
+                return MixAdmission(accepted: true, retired: nil)
+            }
+            var retired: UInt64?
+            if players.count >= limits.maximumVoices {
+                guard let victim, contactOwners[victim] == owner, players[victim] != nil else {
+                    return MixAdmission(accepted: false, retired: nil)
+                }
+                removeVoiceLocked(id: victim)
+                retired = victim
+            }
+            let player = attachVoiceLocked(id: id, position: position, format: format)
+            contactOwners[id] = owner
+            player.volume = gain
+            return MixAdmission(accepted: true, retired: retired)
+        }
+    }
+
+    func ownsMixVoice(owner: UUID, id: UInt64) -> Bool {
+        lock.withLock { contactOwners[id] == owner && players[id] != nil }
+    }
+
+    func setMixVoiceGain(owner: UUID, id: UInt64, gain: Float) {
+        lock.withLock {
+            guard contactOwners[id] == owner else { return }
+            players[id]?.volume = gain
+        }
+    }
+
     public func updateVoice(id: UInt64, position: SIMD3<Float>) {
         guard position.x.isFinite, position.y.isFinite, position.z.isFinite else { return }
         lock.withLock {
