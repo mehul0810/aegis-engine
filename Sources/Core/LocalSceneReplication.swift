@@ -97,12 +97,17 @@ public final class LocalSceneReplication {
     /// that frame was lost, send a full frame on a later tick. A first frame
     /// or a reconnected pair without a receipt always sends a full snapshot.
     /// A smaller full frame is preferred over a larger incremental frame.
+    /// Opt into automatic recovery when this trusted in-process owner needs
+    /// the next admitted frame to independently repair a lost transmission.
+    /// A pending unconfirmed issuance then forces a full frame without relying
+    /// on its eventual delivery. This is not remote acknowledgement routing.
     public func publish(_ state: State, by authority: LocalPeerSession.Member,
-                        topic: UInt32, forceFull: Bool = false) throws -> Packet {
+                        topic: UInt32, forceFull: Bool = false, recoverUnconfirmed: Bool = false) throws -> Packet {
         var changes = state.records.map { Change.set($0) }
         var kind = Kind.full
         var baseTick: UInt64?
-        if !forceFull, authoritativeState != nil, let sent {
+        if !forceFull, authoritativeState != nil, let sent,
+           !recoverUnconfirmed || sent.tick == acceptedTick {
             let delta = Self.difference(from: sent.state, to: state)
             if delta.count < changes.count {
                 changes = delta
