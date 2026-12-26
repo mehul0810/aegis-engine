@@ -115,6 +115,41 @@ final class FoliagePlacementPlanTests: XCTestCase {
         XCTAssertTrue(fading.proxies.isEmpty)
     }
 
+    func testMergedResidentRosterSharesBudgetsAndRejectsDuplicateGeneration() throws {
+        let origin = try world(0, 0, 0)
+        let profile = try species()
+        func plan(first: Int64, count: Int, layer: UInt64) throws -> Plan {
+            try Plan(patch: patch(first: first, count: count), layer: layer, referenceCell: [0, -1],
+                anchor: origin, spacingMeters: 1, species: [profile]) { _ in 0 }
+        }
+        let west = try plan(first: 0, count: 2, layer: 1)
+        let east = try plan(first: 2, count: 2, layer: 1)
+        let all = try plan(first: 0, count: 4, layer: 1)
+        let merged = try Plan.merging([east, west], maximumInstances: 4)
+        XCTAssertEqual(merged.instanceCount, 4)
+        let budget = try policy(draws: 2, proxies: 4)
+        let calm = try weather(wind: 0)
+        let reference = try all.select(viewer: origin, collisionObserver: origin, policy: budget,
+                                       weather: calm, elapsedMilliseconds: 1)
+        XCTAssertEqual(try merged.select(viewer: origin, collisionObserver: origin, policy: budget,
+                                         weather: calm, elapsedMilliseconds: 1), reference)
+        XCTAssertThrowsError(try merged.select(viewer: origin, collisionObserver: origin,
+            policy: policy(draws: 0, proxies: 3), weather: calm, elapsedMilliseconds: 1)) {
+            XCTAssertEqual($0 as? Plan.Failure, .proxyCapacity)
+        }
+        XCTAssertThrowsError(try Plan.merging([west, east], maximumInstances: 3))
+        XCTAssertThrowsError(try Plan.merging([west, west]))
+
+        let secondLayer = try plan(first: 0, count: 2, layer: 2)
+        let layers = try Plan.merging([secondLayer, west])
+        let reversed = try Plan.merging([west, secondLayer])
+        let tight = try policy(draws: 1)
+        XCTAssertEqual(try layers.select(viewer: origin, collisionObserver: origin, policy: tight,
+                                         weather: calm, elapsedMilliseconds: 1),
+                       try reversed.select(viewer: origin, collisionObserver: origin, policy: tight,
+                                           weather: calm, elapsedMilliseconds: 1))
+    }
+
     func testInvalidGroundSpeciesAndExtremeCellOffsetsAreRejected() throws {
         let origin = try world(0, 0, 0)
         let profile = try species()
