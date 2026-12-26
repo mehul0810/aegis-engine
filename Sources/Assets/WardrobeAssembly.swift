@@ -120,10 +120,10 @@ public enum WardrobeAssembly {
     /// The result is returned atomically; any refusal leaves the previous
     /// consumer-owned combination unchanged.
     public static func admit(combinationID: UInt64, parts: [Part], fits: [Fit], seams: [Seam],
-                             sampleTimes: [Double], limits: Limits,
+                             sampleTimes: [Double], limits: Limits, layerFits: [Fit] = [],
                              packLimits: SkinnedMeshPack.Limits = .lab) throws -> Result {
         guard (3...16).contains(parts.count), (2...64).contains(sampleTimes.count),
-              (1...4096).contains(seams.count), fits.count <= 14 else { throw Rejection.invalidSelection }
+              (1...4096).contains(seams.count), fits.count <= 14, layerFits.count <= 14 else { throw Rejection.invalidSelection }
         let ordered = parts.sorted { $0.id < $1.id }
         var seen = Set<UInt64>(), slots = Set<UInt32>()
         var bodyID: UInt64?, faceID: UInt64?
@@ -171,6 +171,30 @@ public enum WardrobeAssembly {
             }
             try charge(fit.triangles.count, times: 6)
         }
+        // Keep body/face coverage mandatory. An optional outer garment may
+        // additionally name one inner garment with the same strict authored
+        // correspondence. Reject a cyclic layer ordering before decoding.
+        var innerByOuter: [UInt64: UInt64] = [:]
+        for fit in layerFits {
+            guard garmentIDs.contains(fit.garmentID), garmentIDs.contains(fit.referenceID),
+                  fit.garmentID != fit.referenceID, innerByOuter[fit.garmentID] == nil,
+                  !fit.triangles.isEmpty, fit.minimumClearanceMetres.isFinite,
+                  fit.maximumGapMetres.isFinite, fit.minimumClearanceMetres >= 0,
+                  fit.maximumGapMetres >= fit.minimumClearanceMetres else {
+                throw Rejection.invalidFit(partID: fit.garmentID)
+            }
+            innerByOuter[fit.garmentID] = fit.referenceID
+            try charge(fit.triangles.count, times: 6)
+        }
+        for outer in innerByOuter.keys.sorted() {
+            var visited: Set<UInt64> = [outer]
+            var current = outer
+            while let inner = innerByOuter[current] {
+                guard visited.insert(inner).inserted else { throw Rejection.invalidFit(partID: outer) }
+                current = inner
+            }
+        }
+        let allFits = fits + layerFits
         try charge(seams.count, times: 2)
 
         var admitted: [AdmittedPart] = []
@@ -205,7 +229,7 @@ public enum WardrobeAssembly {
         // Reject partial, duplicate, inconsistent vertex correspondences
         // before sampling. A split garment can share a reference vertex
         // across seams; one garment vertex cannot map to different sources.
-        for fit in fits {
+        for fit in allFits {
             guard let gi = indices[fit.garmentID], let ri = indices[fit.referenceID] else {
                 throw Rejection.invalidFit(partID: fit.garmentID)
             }
@@ -248,7 +272,7 @@ public enum WardrobeAssembly {
                 return positions
             }
 
-            for fit in fits {
+            for fit in allFits {
                 guard let gi = indices[fit.garmentID], let ri = indices[fit.referenceID] else {
                     throw Rejection.invalidFit(partID: fit.garmentID)
                 }
