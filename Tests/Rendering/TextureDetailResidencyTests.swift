@@ -101,6 +101,47 @@ final class TextureDetailResidencyTests: XCTestCase {
         XCTAssertEqual(budget.snapshot.currentLogicalByteCount, 4)
     }
 
+    func testGroupPublicationKeepsBothMapsUntilEveryCandidateIsReady() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), device.hasUnifiedMemory,
+              let queue = device.makeCommandQueue() else { throw XCTSkip("Unified Metal unavailable") }
+        let manifest = try XCTUnwrap(TextureDetailManifest(contentRevision: 4, width: 4, height: 4, encoding: .linear))
+        let cooked = try XCTUnwrap(manifest.cookOpaque(rgba: Array(repeating: 127, count: 64)))
+        let coarse = try estimatedBytes(manifest, first: 2, device: device)
+        let fine = try estimatedBytes(manifest, first: 0, device: device)
+        let total = 8 * max(coarse, fine) + 512
+        let budget = try ledger(total: total, retirement: total)
+        func slot() throws -> TextureDetailResidency {
+            try TextureDetailResidency(device: device, budget: budget, manifest: manifest,
+                baseFirstLevel: 2, orderedLevels: [cooked[2]], residentEstimatedBytes: coarse,
+                stagingEstimatedBytes: coarse + 4)
+        }
+        let color = try slot(), normal = try slot()
+        let c = try XCTUnwrap(color.request(firstLevel: 0)), n = try XCTUnwrap(normal.request(firstLevel: 0))
+        func replacement(_ slot: TextureDetailResidency, _ request: TextureDetailResidency.Request,
+                         levels: [Data]) -> TextureDetailResidency.Replacement {
+            .init(slot: slot, request: request, orderedLevels: levels,
+                  residentEstimatedBytes: fine, stagingEstimatedBytes: fine + 84)
+        }
+        let first = replacement(color, c, levels: cooked)
+        XCTAssertThrowsError(try TextureDetailResidency.publishGroup([first, first]))
+        XCTAssertThrowsError(try TextureDetailResidency.publishGroup([first, replacement(normal, n, levels: [])]))
+        XCTAssertEqual([color.residentFirstLevel, normal.residentFirstLevel], [2,2])
+        XCTAssertEqual(budget.snapshot.currentLogicalByteCount, 8)
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertEqual(TextureDetailResidency.textures(for: [color,normal], command: command)?.map { $0.width }, [1,1])
+        try TextureDetailResidency.publishGroup([first, replacement(normal, n, levels: cooked)])
+        XCTAssertEqual([color.residentFirstLevel, normal.residentFirstLevel], [0,0])
+        XCTAssertEqual(budget.snapshot.inFlightRetirement.logicalByteCount, 8)
+        let next = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertEqual(TextureDetailResidency.textures(for: [color,normal], command: next)?.map { $0.width }, [4,4])
+        XCTAssertNil(TextureDetailResidency.textures(for: [color,color], command: next))
+        let completed = expectation(description: "Both previous texture maps retired")
+        command.addCompletedHandler { _ in completed.fulfill() }
+        command.commit(); command.waitUntilCompleted()
+        wait(for: [completed], timeout: 2)
+        XCTAssertEqual(budget.snapshot.inFlightRetirement.logicalByteCount, 0)
+    }
+
     func testRetirementCapacityRefusalDoesNotReplaceBinding() throws {
         guard let device = MTLCreateSystemDefaultDevice(), device.hasUnifiedMemory else { throw XCTSkip("Unified Metal unavailable") }
         let manifest = try XCTUnwrap(TextureDetailManifest(contentRevision: 2, width: 4, height: 4, encoding: .sRGB))

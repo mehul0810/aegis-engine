@@ -54,7 +54,7 @@ public final class TextureDetailResidency {
     }
 
     public enum Rejection: Error, Equatable {
-        case unsupportedDevice, invalidLevels, invalidEstimate, staleRequest, allocation
+        case unsupportedDevice, invalidLevels, invalidEstimate, staleRequest, allocation, incompatibleGroup
     }
 
     private final class Generation: @unchecked Sendable {
@@ -160,16 +160,59 @@ public final class TextureDetailResidency {
     /// generation and token for an explicit retry with bounded estimates.
     public func publish(_ request: Request, orderedLevels: [Data], residentEstimatedBytes: Int,
                         stagingEstimatedBytes: Int) throws {
-        guard pending == request, request.owner == owner else { throw Rejection.staleRequest }
-        let candidate = try Self.upload(device: device, budget: budget, manifest: manifest,
-            firstLevel: request.firstLevel, orderedLevels: orderedLevels,
-            residentEstimatedBytes: residentEstimatedBytes, stagingEstimatedBytes: stagingEstimatedBytes)
-        // The existing ledger transitions the previous immutable generation
-        // to retirement before publishing the new slot. Both remain charged
-        // while an in-flight command retains the old generation.
-        guard try budget.retireResidents([active.lease]) else { throw Rejection.staleRequest }
-        active = candidate
-        pending = nil
+        try Self.publishGroup([Replacement(slot: self, request: request, orderedLevels: orderedLevels,
+            residentEstimatedBytes: residentEstimatedBytes, stagingEstimatedBytes: stagingEstimatedBytes)])
+    }
+
+    /// One independently stored suffix of a material's synchronized set.
+    /// Caller supplies immutable, already validated content on its serial executor.
+    public struct Replacement {
+        public let slot: TextureDetailResidency
+        public let request: Request
+        public let orderedLevels: [Data]
+        public let residentEstimatedBytes, stagingEstimatedBytes: Int
+
+        public init(slot: TextureDetailResidency, request: Request, orderedLevels: [Data],
+                    residentEstimatedBytes: Int, stagingEstimatedBytes: Int) {
+            self.slot = slot
+            self.request = request
+            self.orderedLevels = orderedLevels
+            self.residentEstimatedBytes = residentEstimatedBytes
+            self.stagingEstimatedBytes = stagingEstimatedBytes
+        }
+    }
+
+    /// Prepare a complete material generation (e.g. base color, normal and
+    /// roughness) before changing any binding. All slots must share the same
+    /// Metal device, ledger and serial owner. No encoding or independent slot
+    /// mutation may interleave with this transaction or grouped acquisition.
+    /// All candidates stay charged beside the old generation; retirement is
+    /// one atomic ledger operation. Failed uploads or retirement leave every
+    /// old slot and request intact for retry. Source Data is caller-budgeted.
+    public static func publishGroup(_ replacements: [Replacement]) throws {
+        guard let first = replacements.first, replacements.count <= 16,
+              Set(replacements.map { ObjectIdentifier($0.slot) }).count == replacements.count,
+              replacements.allSatisfy({ $0.slot.device === first.slot.device &&
+                  $0.slot.budget === first.slot.budget })
+        else { throw Rejection.incompatibleGroup }
+        guard replacements.allSatisfy({ $0.slot.pending == $0.request &&
+            $0.request.owner == $0.slot.owner }) else { throw Rejection.staleRequest }
+
+        var candidates: [Generation] = []
+        candidates.reserveCapacity(replacements.count)
+        for replacement in replacements {
+            let slot = replacement.slot
+            candidates.append(try upload(device: slot.device, budget: slot.budget, manifest: slot.manifest,
+                firstLevel: replacement.request.firstLevel, orderedLevels: replacement.orderedLevels,
+                residentEstimatedBytes: replacement.residentEstimatedBytes,
+                stagingEstimatedBytes: replacement.stagingEstimatedBytes))
+        }
+        guard try first.slot.budget.retireResidents(replacements.map { $0.slot.active.lease })
+        else { throw Rejection.staleRequest }
+        for (replacement, generation) in zip(replacements, candidates) {
+            replacement.slot.active = generation
+            replacement.slot.pending = nil
+        }
     }
 
     /// Acquire the current texture for an unsubmitted command. Its returned
@@ -182,6 +225,21 @@ public final class TextureDetailResidency {
         let pin = CompletionPin(generation)
         command.addCompletedHandler { [pin] _ in pin.finish() }
         return generation.texture
+    }
+
+    /// Acquire a coherent set on the same serial owner; order matches slots.
+    /// Reject duplicates, wrong command/device/ledger before registering any pins.
+    public static func textures(for slots: [TextureDetailResidency], command: any MTLCommandBuffer)
+        -> [any MTLTexture]? {
+        guard let first = slots.first, slots.count <= 16, command.device === first.device,
+              command.status == .notEnqueued,
+              Set(slots.map { ObjectIdentifier($0) }).count == slots.count,
+              slots.allSatisfy({ $0.device === first.device && $0.budget === first.budget })
+        else { return nil }
+        let generations = slots.map { $0.active }
+        let pins = generations.map(CompletionPin.init)
+        command.addCompletedHandler { [pins] _ in pins.forEach { $0.finish() } }
+        return generations.map { $0.texture }
     }
 
     private static func upload(device: any MTLDevice, budget: ResourceResidencyBudget,
