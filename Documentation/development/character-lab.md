@@ -705,6 +705,43 @@ still apply. A fold, empty result, invalid input or budget denial returns
 can still self-intersect after animation. Inspect all authored extremes,
 especially the upper and lower lip seams at closure.
 
+### Rounding a curve across mesh parts
+
+Use [`SkinBinding.refiningCurves`](../../Sources/Core/SkinPatch.swift)
+when the silhouette crosses a UV split or an asset partition. Work on
+the neutral rig before fitting indexed correctives or binding groom
+samples. The caller identifies all participating parts, including
+unselected neighbours at the join.
+
+```swift
+let fitted = SkinBinding.refiningCurves(
+    in: [(left, leftSelection), (right, rightSelection)],
+    maximumInsertionsPerPart: 48, maximumLiftMetres: 0.0005, strength: 1
+) ?? [left, right]
+```
+
+Supply one to four bindings on the same ordered skeleton of at most
+256 joints. They must have no tangents. Select both endpoints on both
+sides. Each position pair must have exactly two faces with opposite
+edge directions across the supplied parts. The face and vertex normal
+tests above still apply. Positions and normals must match exactly
+across copies and all four skin rows must match. A split shares the
+new position, normal and skin row. Each side interpolates its own UV.
+
+The fitter tries the largest cubic midpoint deviations first. It
+reserves space on both sides or skips that edge. Select 1–256 new
+vertices per part, a lift cap of 0–2 mm per pass and strength from zero
+(linear split) to one (cubic midpoint). The default triangle checks
+remain in effect. A trusted fit for an existing fine-detail binding
+must opt in again with `trianglePolicy: .fineDetail`.
+
+The result preserves input order. If no edge fits, a child reverses
+direction or validation fails, keep all original parts together.
+A second pass needs a fresh selection and budget. Check the result in
+profile, under rotation and at expression extremes. Matching weights
+cannot keep a seam closed if later targets move its sides differently.
+See [the design decision](../adr/0277-curved-skin-joins.md).
+
 ### Combing a fitted portrait
 
 Build a [PortraitGroom](../../Sources/Render/PortraitGroom.swift) on the
