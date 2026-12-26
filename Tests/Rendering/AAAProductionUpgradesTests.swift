@@ -164,6 +164,25 @@ final class AAAProductionUpgradesTests: XCTestCase {
         audio.stop()
     }
 
+    func testContactBridgeOwnershipSurvivesResetAndExternalVoiceReuse() {
+        let audio = SpatialAudioEngine(limits: .init(maximumVoices: 2)!)
+        let bridge = ContactAudioBridge(audio: audio)
+        XCTAssertTrue(audio.registerVoice(id: 1, position: .zero))
+        XCTAssertNil(bridge.handle(.init(sourceID: 1, position: .zero, impulse: 5, timestampSeconds: 1)))
+        bridge.release(sourceID: 1)
+        XCTAssertEqual(audio.activeVoiceCount, 1)
+        XCTAssertNotNil(bridge.handle(.init(sourceID: 2, position: .zero, impulse: 5, timestampSeconds: 1)))
+        audio.unregisterVoice(id: 2)
+        XCTAssertTrue(audio.registerVoice(id: 2, position: .zero))
+        XCTAssertNil(bridge.handle(.init(sourceID: 2, position: .zero, impulse: 5, timestampSeconds: 2)))
+        bridge.reset()
+        XCTAssertEqual(audio.activeVoiceCount, 2)
+        audio.stop()
+        XCTAssertNotNil(bridge.handle(.init(sourceID: 3, position: .zero, impulse: 5, timestampSeconds: 3)))
+        bridge.reset()
+        XCTAssertEqual(audio.activeVoiceCount, 0)
+    }
+
     func testProductionAssetBudgetPresets() {
         XCTAssertGreaterThan(SkinnedMeshPack.Limits.production.maximumBytes, SkinnedMeshPack.Limits.lab.maximumBytes)
         XCTAssertGreaterThan(StaticMeshPack.productionMaximumBytes, StaticMeshPack.maximumBytes)
