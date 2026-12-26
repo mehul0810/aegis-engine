@@ -370,6 +370,19 @@ public struct TechniqueCatalog: Sendable {
         var attempted = Set<String>()
         var dependencySelectability: [String: Bool] = [:]
 
+        // A legacy caller may supply individually queried feature facts
+        // without an aggregate device state. Explicit device failure or
+        // absence, however, must override otherwise positive feature data.
+        // CPU-only techniques declare no device features and stay eligible.
+        func deviceFact(_ feature: String) -> Fact {
+            switch environment.deviceAvailability {
+            case .unavailable, .failed, .unsupported:
+                return environment.deviceAvailability
+            case .available, .supported, .unknown:
+                return environment.deviceSupport[feature] ?? .unknown
+            }
+        }
+
         // The validated registry is a DAG. Memoizing each node keeps a shared dependency graph
         // within O(nodes + edges) work instead of re-traversing every path through the DAG.
         func isSelectable(_ id: String) -> Bool {
@@ -390,7 +403,7 @@ public struct TechniqueCatalog: Sendable {
                 }
             }
             guard technique.requiredAPIs.allSatisfy({ environment.apiAvailability[$0] == .available }),
-                  technique.requiredDeviceFeatures.allSatisfy({ environment.deviceSupport[$0] == .supported }),
+                  technique.requiredDeviceFeatures.allSatisfy({ deviceFact($0) == .supported }),
                   technique.requiredResources.allSatisfy({ environment.resourceAvailability[$0] == .available }) else {
                 dependencySelectability[id] = false
                 return false
@@ -438,8 +451,8 @@ public struct TechniqueCatalog: Sendable {
                 rejections.append(.unmetAPI(api, environment.apiAvailability[api] ?? .unknown))
                 return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
             }
-            for feature in technique.requiredDeviceFeatures where environment.deviceSupport[feature] != .supported {
-                rejections.append(.unmetDeviceFeature(feature, environment.deviceSupport[feature] ?? .unknown))
+            for feature in technique.requiredDeviceFeatures where deviceFact(feature) != .supported {
+                rejections.append(.unmetDeviceFeature(feature, deviceFact(feature)))
                 return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
             }
             for resource in technique.requiredResources where environment.resourceAvailability[resource] != .available {
