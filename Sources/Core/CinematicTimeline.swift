@@ -39,6 +39,7 @@ public struct CinematicTimeline: Sendable {
     private let ends: [UInt64]
     private let markers: [Marker]
     private var nextMarker = 0
+    var consumedMarkerCount: Int { nextMarker }
     public let sampleRate: Int
     public let duration: UInt64
     public private(set) var frame: UInt64 = 0
@@ -104,6 +105,19 @@ public struct CinematicTimeline: Sendable {
     private mutating func move(to target: UInt64) {
         frame = target
         while nextMarker < markers.count, markers[nextMarker].frame <= target { nextMarker += 1 }
+    }
+
+    /// Restore a committed marker high-water count, which may be ahead
+    /// of the cursor after a backward scrub.
+    mutating func restore(frame target: UInt64, consumedMarkers: Int, paused: Bool) -> Bool {
+        guard target <= duration, (0...markers.count).contains(consumedMarkers),
+              consumedMarkers == markers.count || markers[consumedMarkers].frame > target
+        else { return false }
+        frame = target
+        nextMarker = consumedMarkers
+        self.paused = paused
+        interrupted = true
+        return true
     }
 
     /// Both controls preserve the owner's pause and interruption flags.

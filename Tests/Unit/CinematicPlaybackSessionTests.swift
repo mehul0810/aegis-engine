@@ -1,4 +1,5 @@
 import AegisCore
+import Foundation
 import XCTest
 
 final class CinematicPlaybackSessionTests: XCTestCase {
@@ -103,5 +104,26 @@ final class CinematicPlaybackSessionTests: XCTestCase {
         let fresh = try Session(timeline: editable, catalog: catalog)
         XCTAssertEqual(fresh.state.frame, 0)
         XCTAssertNil(fresh.state.sample)
+    }
+
+    func testRestoreAfterBackwardSeekDoesNotReplayMarkers() throws {
+        var source = try session()
+        try source.apply(.interrupt(false)) { _ in }
+        try source.apply(.advance(to: 10)) { _ in }
+        try source.apply(.seek(to: 0)) { _ in }
+        let checkpoint = try source.checkpoint(definitionRevision: 42)
+        var restored = try session()
+        XCTAssertThrowsError(try restored.restoreCheckpoint(checkpoint, definitionRevision: 43))
+        var corrupt = checkpoint
+        corrupt[25] = 255
+        XCTAssertThrowsError(try restored.restoreCheckpoint(corrupt, definitionRevision: 42))
+        try restored.restoreCheckpoint(checkpoint, definitionRevision: 42)
+        XCTAssertNil(restored.state.sample)
+        XCTAssertEqual(restored.state.frame, 0)
+        XCTAssertThrowsError(try restored.restoreCheckpoint(checkpoint, definitionRevision: 42))
+        let resumed = try restored.apply(.interrupt(false)) { _ in }
+        XCTAssertEqual(resumed.acquire, [.camera(1), .animation(7), .dialogue(3)])
+        XCTAssertTrue(try restored.apply(.advance(to: 10)) { _ in }.markers.isEmpty)
+        XCTAssertEqual(try restored.apply(.advance(to: 30)) { _ in }.markers.map(\.id), [3])
     }
 }

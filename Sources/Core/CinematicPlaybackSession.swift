@@ -1,3 +1,5 @@
+import Foundation
+
 /// Single-owner transactional controller for the existing PCM-frame timeline.
 /// It does not own renderer, animation or sound handles. The game commits its
 /// resource bindings and marker consequences together before the cursor moves.
@@ -17,7 +19,7 @@ public struct CinematicPlaybackSession: Sendable {
     }
 
     public enum Failure: Error, Equatable, Sendable {
-        case invalidCatalog, missingResource(Resource), rejectedCommand
+        case invalidCatalog, missingResource(Resource), rejectedCommand, invalidCheckpoint
     }
 
     public struct State: Equatable, Sendable {
@@ -39,6 +41,7 @@ public struct CinematicPlaybackSession: Sendable {
 
     public static let maximumCatalogResources = 1024
     private var timeline: CinematicTimeline
+    private var hasApplied = false
     public var state: State { Self.state(of: timeline) }
     public var duration: UInt64 { timeline.duration }
     public var sampleRate: Int { timeline.sampleRate }
@@ -103,7 +106,48 @@ public struct CinematicPlaybackSession: Sendable {
                                 markers: markers)
         try commit(change)
         timeline = candidate
+        hasApplied = true
         return change
+    }
+
+    /// Versioned cursor and consumed marker count for a consumer-owned
+    /// authenticated save. Bind the definition revision to the complete
+    /// authored edit, marker catalog and resource versions, not its duration.
+    public func checkpoint(definitionRevision: UInt64) throws -> Data {
+        guard definitionRevision != 0 else { throw Failure.invalidCheckpoint }
+        var bytes = Data("AEGCIN01".utf8)
+        for number in [definitionRevision, timeline.frame] {
+            withUnsafeBytes(of: number.bigEndian) { bytes.append(contentsOf: $0) }
+        }
+        withUnsafeBytes(of: UInt16(timeline.consumedMarkerCount).bigEndian) {
+            bytes.append(contentsOf: $0)
+        }
+        bytes.append(timeline.paused ? 1 : 0)
+        return bytes
+    }
+
+    /// Restore exactly once into a fresh interrupted owner. No resources or
+    /// markers are dispatched while loading; explicitly resume afterward
+    /// using the normal transaction callback to acquire current bindings.
+    public mutating func restoreCheckpoint(_ data: Data, definitionRevision: UInt64) throws {
+        guard !hasApplied, definitionRevision != 0, data.count == 27 else {
+            throw Failure.invalidCheckpoint
+        }
+        let bytes = Array(data)
+        func number(_ offset: Int, _ width: Int) -> UInt64 {
+            bytes[offset..<offset + width].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        }
+        guard bytes.prefix(8).elementsEqual("AEGCIN01".utf8),
+              number(8, 8) == definitionRevision, bytes[26] <= 1 else {
+            throw Failure.invalidCheckpoint
+        }
+        var candidate = timeline
+        guard candidate.restore(frame: number(16, 8), consumedMarkers: Int(number(24, 2)),
+                                paused: bytes[26] == 1) else {
+            throw Failure.invalidCheckpoint
+        }
+        timeline = candidate
+        hasApplied = true
     }
 
     private static func state(of timeline: CinematicTimeline) -> State {
