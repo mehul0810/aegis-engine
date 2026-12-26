@@ -22,16 +22,31 @@ public struct WeatherConsequenceState: Equatable, Sendable {
         self.puddleWetness = puddleWetness
     }
 
-    /// Advances puddle accumulation (wetting under rain, drying under clear wind).
+    /// Advances moisture toward rain intensity, preventing overshoot and
+    /// wet/dry oscillation under steady weather. Invalid nonfinite inputs
+    /// leave every consequence unchanged. Negative durations remain a
+    /// zero-duration update; finite target values retain their clamping rules.
     public func stepped(deltaSeconds dt: Float, targetRain: Float, targetFog: Float, targetWindMPS: Float) -> WeatherConsequenceState {
-        let clampedDT = max(dt, 0)
+        guard dt.isFinite, targetRain.isFinite, targetFog.isFinite, targetWindMPS.isFinite else {
+            return self
+        }
+        let clampedDT = Double(max(dt, 0))
         let rain = min(max(targetRain, 0), 1)
         let fog = min(max(targetFog, 0), 1)
         let wind = max(targetWindMPS, 0)
-        let rate: Float = rain > puddleWetness ? 0.08 * rain : -0.015 * (1 + wind * 0.05)
-        let nextWetness = min(max(puddleWetness + rate * clampedDT, 0), 1)
+        let current = Double(puddleWetness)
+        let equilibrium = Double(rain)
+        // Work in Double to avoid overflow even for extreme finite Float
+        // durations and wind inputs. Stop exactly at the target rather than
+        // changing wetting/drying direction on the next simulation step.
+        let nextWetness: Double
+        if equilibrium > current {
+            nextWetness = min(equilibrium, current + 0.08 * equilibrium * clampedDT)
+        } else {
+            nextWetness = max(equilibrium, current - 0.015 * (1 + Double(wind) * 0.05) * clampedDT)
+        }
         return WeatherConsequenceState(rainIntensity: rain, fogDensity: fog,
-                                       windSpeedMPS: wind, puddleWetness: nextWetness)!
+                                       windSpeedMPS: wind, puddleWetness: Float(nextWetness)) ?? self
     }
 
     /// Tyre traction multiplier `[0.55, 1.0]` used by vehicle physics.
