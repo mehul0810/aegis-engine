@@ -122,6 +122,7 @@ public struct PortraitRig: Sendable {
     public let deformation: StreetMeshSkin.Deformation
     public let correctives: [SceneRenderIdentifier: PoseCorrectives]
     public let creases: FaceCreases?
+    var skinVisibility = [SceneRenderIdentifier: PortraitSkinVisibility]()
 
     public init?(anatomy: PortraitAnatomy, regions: [SceneRenderIdentifier: Region],
                  atlas: FaceAtlas? = nil, hairline: HairlineGuide? = nil,

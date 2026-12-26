@@ -370,6 +370,10 @@ public final class SceneSnapshotRenderer {
                                 submeshes: mesh.submeshes, trianglePolicy: fit.trianglePolicy) != nil
                 else { throw SceneSnapshotRendererError.invalidPose }
             }
+            for (id, visibility) in fit.skinVisibility {
+                guard let part = parts.first(where: { $0.0 == id }), visibility.matches(part.1.mesh)
+                else { throw SceneSnapshotRendererError.invalidPose }
+            }
             for (id, program) in fit.correctives {
                 guard let part = parts.first(where: { $0.0 == id }),
                       let bound = program.bound(to: part.1) else { throw SceneSnapshotRendererError.invalidPose }
@@ -568,10 +572,12 @@ public final class SceneSnapshotRenderer {
 
         for meshInput in meshInputs {
             let mesh = meshInput.mesh
-            let packedVertices = mesh.vertices.map { vertex in
+            let visibility = fit?.skinVisibility[meshInput.identifier]?.samples
+            let packedVertices = mesh.vertices.enumerated().map { index, vertex in
                 SnapshotVertex(point: SIMD4(vertex.position, 1), normal: SIMD4(vertex.normal, 0),
                                texcoord: [vertex.uv.x, vertex.uv.y,
-                                          fit?.rootDistance(meshInput.identifier, vertex) ?? 0, 0])
+                                          fit?.rootDistance(meshInput.identifier, vertex) ?? 0,
+                                          Float(255 - (visibility?[index] ?? 255))/255])
             }
             let vertexBytes = packedVertices.count * MemoryLayout<SnapshotVertex>.stride
             let indexBytes = mesh.indices.count * MemoryLayout<UInt16>.stride

@@ -17,13 +17,14 @@ final class PortraitRigTests: XCTestCase {
     ], maximumJoints: 1)!
 
     private func part(eye: Bool = false, tiny: Bool = false, normal: SIMD3<Float> = [0,0,1],
-                      tint: SIMD3<Float> = .one) throws -> SkinBinding {
-        let c: SIMD3<Float> = eye ? anatomy.positiveEye + [0,0,0.012] : [0,0.036,0.018]
+                      tint: SIMD3<Float> = .one, atZ: Float = 0.018, atX: Float = 0,
+                      alpha: UInt8 = 171) throws -> SkinBinding {
+        let c: SIMD3<Float> = eye ? anatomy.positiveEye + [0,0,0.012] : [atX,0.036,atZ]
         let r: Float = tiny ? 0.0004 : (eye ? 0.005 : 0.022)
         let vertices = [SIMD2<Float>(0,0),[1,0],[1,1],[0,1]].map { uv in
             SceneMesh.Vertex(position: c + SIMD3(2*uv-1,0)*r, normal: normal, uv: uv)
         }
-        let image = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1, rgba: [143,90,58,171]))
+        let image = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1, rgba: [143,90,58,alpha]))
         let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: tint,
             baseColor: image, metallicRoughness: .init(metallic: 0, roughness: 0.6),
             clearcoatFactor: eye ? 1 : 0, clearcoatRoughnessFactor: 0.17))
@@ -60,14 +61,24 @@ final class PortraitRigTests: XCTestCase {
                       atmosphere: SceneAtmosphere? = nil, intensity: Float = 3, fieldOfView: Float? = nil,
                       pose: Skeleton.Pose? = nil, keyDirection: SIMD3<Float> = [0.6,0.3,1],
                       blocker: SceneSunBlocker? = nil, shadow: Bool = false, expectLight: Bool = true,
-                      additionalPart: SceneRenderIdentifier? = nil) throws -> [UInt8] {
+                      additionalPart: SceneRenderIdentifier? = nil, scale: Float = 1,
+                      litOffsetY: Double? = nil) throws -> [UInt8] {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
-        let body = try XCTUnwrap(SceneRenderPose(position: origin, orientation: .identity))
+        let offset = SIMD3<Double>(0, litOffsetY ?? 0, 0)
+        let object = try XCTUnwrap(WorldPosition(meters: offset))
+        let lights = try litOffsetY.map { _ in
+            let lamp = try XCTUnwrap(WorldPosition(meters: offset + [0,0.12,0.2]))
+            let fill = try XCTUnwrap(SceneLocalLight(identifier: id, position: lamp, linearColor: .one,
+                                                      intensity: 0.000001, rangeMeters: 1))
+            return try XCTUnwrap(SceneLocalLightSet([fill]))
+        }
+        let body = try XCTUnwrap(SceneRenderPose(position: object, orientation: .identity, scale: .init(repeating: scale)))
         let instances = [id,additionalPart].compactMap { $0 }.map { part in
             SceneRenderInstance(identifier: part, entityIdentifier: part, meshIdentifier: part,
                                 previousPose: body, currentPose: body)
         }
-        let position = try XCTUnwrap(WorldPosition(meters: eye ? [0.031,0,0.13] : [0,0.036,0.24]))
+        let at: SIMD3<Double> = eye ? [0.031,0,0.13] : [0,0.036,0.24]
+        let position = try XCTUnwrap(WorldPosition(meters: at * Double(scale) + offset))
         let camera = SceneCameraPose(position: position, orientation: .identity)
         let lens = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: fieldOfView ?? (eye ? 0.12 : 0.25),
             aspectRatio: 1, nearPlaneMeters: 0.055, farPlaneMeters: 10))
@@ -75,11 +86,11 @@ final class PortraitRigTests: XCTestCase {
                                                              linearColor: .one, intensity: intensity))
         let view = try XCTUnwrap(SceneRenderView(identifier: id, previousCameraPose: camera,
             currentCameraPose: camera, projection: lens, worldOrigin: origin,
-            maximumAxisOffsetMeters: 16, directionalLight: key))
+            maximumAxisOffsetMeters: litOffsetY == nil ? 16 : 2048, directionalLight: key))
         let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: instances.count,
                                                                maximumLogicalBytes: 16384))
         let snapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
-            views: [view], instances: instances, budget: budget, localLights: nil, atmospheres: atmosphere.map { [id:$0] } ?? [:],
+            views: [view], instances: instances, budget: budget, localLights: lights, atmospheres: atmosphere.map { [id:$0] } ?? [:],
             rain: nil, glazing: nil, bouncePanels: [], sunBlockers: blocker.map { [$0] } ?? []))
         let size = 64
         func target(_ format: MTLPixelFormat) throws -> any MTLTexture {
@@ -102,6 +113,7 @@ final class PortraitRigTests: XCTestCase {
         let stats = try renderer.encode(snapshot: snapshot, viewIdentifier: id, pass: pass, frame: frame,
                                          multipartPose: pose ?? skeleton.restPose)
         XCTAssertEqual(stats.drawCalls, instances.count * (shadow && intensity > 0 ? 2 : 1))
+        XCTAssertEqual(stats.submittedLocalLights, lights == nil ? 0 : 1)
         if abandon {
             XCTAssertThrowsError(try renderer.applyPortrait(.neutral)) {
                 XCTAssertEqual($0 as? SceneSnapshotRendererError, .frameResourcesBusy)
@@ -130,6 +142,202 @@ final class PortraitRigTests: XCTestCase {
         XCTAssertThrowsError(try draw(renderer, pose: scaled))
         XCTAssertEqual(try draw(renderer),original)
         XCTAssertNotEqual(try draw(control, pose: scaled),original)
+    }
+
+    // Integrate the engine's direct GGX term over a unit white hemisphere.
+    // Uniform light directions are independent of the half-vector fit in the shader.
+    private func hemisphericalReturn(cosView v: Double, roughness: Double) -> Double {
+        let count = 256
+        let a2 = pow(roughness, 4)
+        let glancing = sqrt(1-v*v)
+        let gv = v + sqrt(a2 + (1-a2)*v*v)
+        var total = 0.0
+        for y in 0..<count {
+            let l = (Double(y) + 0.5) / Double(count)
+            let side = glancing * sqrt(1-l*l)
+            let gl = l + sqrt(a2 + (1-a2)*l*l)
+            for x in 0..<count {
+                let azimuth = (Double(x) + 0.5) * .pi / Double(count)
+                let vh = sqrt((1 + v*l + side*cos(azimuth)) * 0.5)
+                let nh = (v + l) / (2 * vh)
+                let f = 0.04 + 0.96 * pow(1-vh, 5)
+                let d = 1 + (a2-1)*nh*nh
+                total += f * l / (d*d*gl*gv)
+            }
+        }
+        return 2*a2*total / Double(count*count)
+    }
+
+    func testFittedSkinInUniformSkyMatchesIntegratedLightAtGrazingAndHeadOn() throws {
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .exposedSkin]))
+        let sky = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0, wetness: 0,
+            reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+            skylight: .init(zenith: .one, ground: .one)))
+        let center = 4*(64*32+32)
+        let cases: [(Double, UInt8)] = [(0.04,171), (0.19,171), (0.52,171), (0.95,171), (0.12,116), (0.12,231)]
+        for (cosine, alpha) in cases {
+            let normal = SIMD3<Float>(Float(sqrt(1-cosine*cosine)), 0, Float(cosine))
+            // No tint, dye or key light. Only the substrate and its thin oil film return the sky.
+            let skin = try part(normal: normal, tint: .zero, alpha: alpha)
+            let renderer = try make(skin, fit)
+            let skyOnly = try draw(renderer, atmosphere: sky, intensity: 0)
+            let roughness = min(0.81, max(0.44, Double(alpha)/255.0 - 0.057))
+            let substrate = hemisphericalReturn(cosView: cosine, roughness: roughness)
+            let oil = 0.035 * hemisphericalReturn(cosView: cosine, roughness: 0.36)
+            let expected = substrate * (1-oil) + oil
+            for index in center..<(center+3) {
+                let encoded = Double(skyOnly[index])/255
+                let linear = pow((encoded + 0.055) / 1.055, 2.4)
+                // Includes the half-pixel offset of the centre ray, 8-bit quantization and fit error.
+                XCTAssertEqual(linear, expected, accuracy: 0.01, "N.V = \(cosine)")
+            }
+            if cosine == 0.04 {
+                let legacy = try draw(make(skin, nil), atmosphere: sky, intensity: 0)
+                XCTAssertGreaterThan(legacy[center], 220)
+                XCTAssertEqual(try draw(renderer, intensity: 0)[center], 0)
+            }
+        }
+    }
+
+    func testFittedSkinKeepsTheSameLightAcrossGrazingNormals() throws {
+        let sky = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0, wetness: 0,
+            reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+            skylight: .init(zenith: [0.49,0.55,0.67], ground: [0.19,0.16,0.15])))
+        for region in [PortraitRig.Region.exposedSkin, .face] {
+            let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: region]))
+            // Both smooth normals point down, on opposite sides of the view
+            // tangent. Neither should suddenly see the upper sky or the key.
+            let offsets: [Float] = [-0.012, 0.012]
+            let patches = try offsets.map { z in
+                try make(part(normal: [0, -sqrt(1-z*z), z]), fit)
+            }
+            let center = 4*(64*32+32)
+            let key = SIMD3<Float>(-0.7,0.82,1)
+            let ground = try draw(patches[0], atmosphere: sky, intensity: 0, keyDirection: key)
+            for patch in patches {
+                let lit = try draw(patch, atmosphere: sky, intensity: 2.9, keyDirection: key)
+                for index in center..<(center+3) {
+                    XCTAssertGreaterThan(ground[index], 35)
+                    XCTAssertLessThanOrEqual(abs(Int(lit[index]) - Int(ground[index])), 3)
+                }
+            }
+
+            // A dim local lamp selects the eye-relative path. Near the
+            // tangent, both sides of the lighting call must use that view.
+            let z: Float = 0.001775
+            let patch = try make(part(normal: [0, -sqrt(1-z*z), z]), fit)
+            let near = try draw(patch, atmosphere: sky, intensity: 2.9, keyDirection: key, litOffsetY: 0)
+            let far = try draw(patch, atmosphere: sky, intensity: 2.9, keyDirection: key, litOffsetY: 1792)
+            for index in center..<(center+3) {
+                XCTAssertLessThanOrEqual(abs(Int(near[index]) - Int(ground[index])), 3)
+                XCTAssertLessThanOrEqual(abs(Int(far[index]) - Int(near[index])), 3)
+            }
+        }
+    }
+
+    func testUnresolvedSkinGrainUsesBindFootprintAfterScaling() throws {
+        let fit = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .exposedSkin]))
+        let renderer = try make(part(), fit)
+        // Same projected patch and view rays in both cases. Each pixel covers
+        // 0.31 mm in the rest mesh, even on an instance at one quarter scale.
+        let full = try draw(renderer, fieldOfView: 0.09)
+        let small = try draw(renderer, fieldOfView: 0.09, scale: 0.25)
+        let difference = zip(full, small).map { abs(Int($0) - Int($1)) }
+        XCTAssertLessThanOrEqual(difference.max() ?? 255, 1)
+    }
+
+    func testSkinVisibilityBindsTheFinalPartsAndOnlyDimsIndirectLight() throws {
+        let other = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let receiver = try part(tiny: true, normal: [0.6, 0, 0.8])
+        let cover = try part(normal: [0, 0, -1], atZ: 0.038, atX: 0.024)
+        let parts = [(id, receiver), (other, cover)]
+        let rig = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .exposedSkin, other: .face],
+                                            trianglePolicy: .fineDetail))
+        let baked = try XCTUnwrap(rig.bakingSkinVisibility(for: parts, radiusMetres: 0.08,
+                                                           strength: 1, maximumPairs: 32))
+        let reversed = try XCTUnwrap(rig.bakingSkinVisibility(for: parts.reversed(), radiusMetres: 0.08,
+                                                              strength: 1, maximumPairs: 32))
+        XCTAssertEqual(baked.skinVisibility[id]?.samples, reversed.skinVisibility[id]?.samples)
+        XCTAssertNil(rig.bakingSkinVisibility(for: parts, radiusMetres: 0.08, strength: 1, maximumPairs: 31))
+        XCTAssertNil(rig.bakingSkinVisibility(for: [parts[0], parts[0]], radiusMetres: 0.08, strength: 1, maximumPairs: 32))
+        XCTAssertNil(rig.bakingSkinVisibility(for: parts, radiusMetres: .nan, strength: 1, maximumPairs: 32))
+        XCTAssertNil(rig.bakingSkinVisibility(for: parts, radiusMetres: 0.08, strength: .infinity, maximumPairs: 32))
+        let hair = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .face, other: .hair]))
+        XCTAssertNil(hair.bakingSkinVisibility(for: parts, radiusMetres: 0.08, strength: 1, maximumPairs: 32))
+        let clear = try XCTUnwrap(baked.bakingSkinVisibility(for: parts, radiusMetres: 0.004,
+                                                             strength: 1, maximumPairs: 32))
+        XCTAssertEqual(clear.skinVisibility[id]?.samples, [255, 255, 255, 255])
+
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        func scene(_ fit: PortraitRig, first: SkinBinding) throws -> SceneSnapshotRenderer {
+            try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, staticMeshes: [],
+                parts: [(id, first), (other, cover)], portrait: [id: .complexion(profile), other: .complexion(profile)],
+                rig: fit, budget: .standard)
+        }
+        XCTAssertThrowsError(try scene(baked, first: part(tiny: true, atZ: 0.015))) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidPose)
+        }
+        let original = try scene(rig, first: receiver)
+        let shaded = try scene(baked, first: receiver)
+        XCTAssertEqual(original.logicalResourceByteCount, shaded.logicalResourceByteCount)
+        func light(_ color: SIMD3<Float>) throws -> SceneAtmosphere {
+            try XCTUnwrap(.init(linearHazeColor: .zero, extinctionPerMeter: 0, wetness: 0,
+                reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+                skylight: .init(zenith: color, ground: color)))
+        }
+        // The cover is offset in X, so it cannot occlude the receiver in the depth buffer.
+        let direct = try light(.zero), sky = try light(.one)
+        let center = 4*(64*32+32)+2
+        let before = try draw(original, atmosphere: sky, intensity: 0, fieldOfView: 0.02, additionalPart: other)
+        let after = try draw(shaded, atmosphere: sky, intensity: 0, fieldOfView: 0.02, additionalPart: other)
+        XCTAssertGreaterThan(Int(before[center]) - Int(after[center]), 10)
+        XCTAssertGreaterThan(after[center], 0)
+        XCTAssertEqual(try draw(original, atmosphere: direct, fieldOfView: 0.02, additionalPart: other),
+                       try draw(shaded, atmosphere: direct, fieldOfView: 0.02, additionalPart: other))
+        let outsideRange = try scene(clear, first: receiver)
+        XCTAssertEqual(try draw(outsideRange, atmosphere: sky, intensity: 0, fieldOfView: 0.02,
+                                additionalPart: other), before)
+    }
+
+    func testFlatSkinTriangleCannotShadeItselfAfterTranslation() throws {
+        let rig = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .face],
+                                            trianglePolicy: .fineDetail))
+        let source = try part()
+        let material = source.mesh.materials[0]
+        let slot = try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<3, material: material.handle))
+        // At 10 µm a single Float ULP between a vertex and the average
+        // Z coordinate can create a visible false cavity with smooth normals.
+        for z: Float in [0, -1.53, 0.88, 1023.75] {
+            let points: [SIMD3<Float>] = [[0,0,z], [0.00001,0,z], [0,0.00001,z]]
+            let vertices = points.map { SceneMesh.Vertex(position: $0, normal: [0.6,0,0.8]) }
+            let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0,1,2],
+                materials: [material], submeshes: [slot], trianglePolicy: .fineDetail))
+            let skin = try XCTUnwrap(SkinBinding(skeleton: skeleton, mesh: mesh,
+                                                  influences: Array(source.influences.prefix(3))))
+            let result = try XCTUnwrap(rig.bakingSkinVisibility(for: [(id,skin)], radiusMetres: 0.04,
+                                                                strength: 1, maximumPairs: 3))
+            XCTAssertEqual(result.skinVisibility[id]?.samples, [255,255,255], "z = \(z)")
+        }
+    }
+
+    func testSkinVisibilityPreservesMatchedSeamCopiesAndRejectsInvalidWorkLimits() throws {
+        let twin = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let blocker = try XCTUnwrap(SceneRenderIdentifier(rawValue: 3))
+        let rig = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .face, twin: .face, blocker: .face]))
+        let skin = try part(tiny: true)
+        let cover = try part(normal: [0,0,-1], atZ: 0.031)
+        let parts = [(id,skin), (twin,skin), (blocker,cover)]
+        let shaded = try XCTUnwrap(rig.bakingSkinVisibility(for: parts, radiusMetres: 0.075,
+                                                            strength: 1, maximumPairs: 72))
+        let left = try XCTUnwrap(shaded.skinVisibility[id]?.samples)
+        let right = try XCTUnwrap(shaded.skinVisibility[twin]?.samples)
+        XCTAssertEqual(left, right)
+        XCTAssertTrue(left.allSatisfy { $0 < 255 })
+        XCTAssertTrue(rig.skinVisibility.isEmpty)
+        for cap in [Int.min, 0, 71, 128_000_001, Int.max] {
+            XCTAssertNil(shaded.bakingSkinVisibility(for: parts, radiusMetres: 0.075, strength: 1, maximumPairs: cap))
+        }
+        XCTAssertEqual(shaded.skinVisibility[id]?.samples, left)
     }
 
     func testBacklightingUsesThicknessAndRetainsTheTextureBudget() throws {

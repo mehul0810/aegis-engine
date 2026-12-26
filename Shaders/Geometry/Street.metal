@@ -635,11 +635,12 @@ static float3 clearcoat_over_direct(float3 under, float3 coatNormal, float3 v, f
 // The two-color sky has no prefiltered environment chain. This roughness blend
 // is a bounded reflection approximation, not a split-sum or arbitrary-HDR IBL.
 static float3 clearcoat_over_environment(float3 under, float3 n, float3 v,
-                                         float3 upper, float3 lower, float2 clearcoat) {
+                                         float3 upper, float3 lower, float2 clearcoat,
+                                         float integratedCoat = -1.f) {
     float factor = saturate(clearcoat.x);
     if (factor <= 0.0f) return under;
     float nv = saturate(dot(n, v));
-    float fresnel = 0.04f + 0.96f * pow(1.0f - nv, 5.0f);
+    float fresnel = integratedCoat >= 0.f ? integratedCoat : 0.04f + 0.96f * pow(1.0f - nv, 5.0f);
     float3 mean = (upper + lower) * 0.5f;
     float3 reflected = reflect(-v, n);
     float3 mirrorRadiance = mean + (upper - lower) * (reflected.y * 0.5f);
@@ -649,19 +650,26 @@ static float3 clearcoat_over_environment(float3 under, float3 n, float3 v,
     return under * (1.0f - weight) + coating * weight;
 }
 
+// A caller with a calibrated dielectric can integrate its specular lobe
+// over the sky. All other materials retain the existing grazing response.
+static float3 sky_reflectance(float3 base, float metallic, float nv, float integrated) {
+    if (integrated >= 0.f) return float3(integrated);
+    float3 f0 = mix(float3(0.04f), base, metallic);
+    return f0 + (1.0f - f0) * pow(1.0f - nv, 5.0f);
+}
+
 // Analytic linear sky gradient. Diffuse is the cosine-weighted integral of
 // that gradient; specular is a bounded roughness blend, not split-sum IBL.
 static float3 material_environment(float3 n, float3 v, float3 base, float metallic, float roughness,
-                                   float3 upper, float3 lower) {
+                                   float3 upper, float3 lower, float integrated = -1.f) {
     float nv = saturate(dot(n, v));
-    if (nv <= 0.0f) return float3(0.0f);
+    if (nv <= 0.0f && integrated < 0.f) return float3(0.0f);
     float3 mean = (upper + lower) * 0.5f;
     float3 diffuseIrradiance = mean + (upper - lower) * (n.y / 3.0f);
     float3 reflected = reflect(-v, n);
     float3 mirrorRadiance = mean + (upper - lower) * (reflected.y * 0.5f);
     float3 filtered = mix(mirrorRadiance, diffuseIrradiance, roughness * roughness);
-    float3 f0 = mix(float3(0.04f), base, metallic);
-    float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - nv, 5.0f);
+    float3 fresnel = sky_reflectance(base, metallic, nv, integrated);
     return diffuseIrradiance * base * (1.0f - metallic) * (1.0f - fresnel) + filtered * fresnel;
 }
 
@@ -1609,7 +1617,9 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                                     float2 clearcoat = float2(0.0f),
                                     constant float4 *diffusion = nullptr,
                                     float wetnessMask = 1.0f, bool applyAtmosphere = true,
-                                    thread float *sceneSunVisibility = nullptr) {
+                                    thread float *sceneSunVisibility = nullptr,
+                                    float2 integratedSky = float2(-1.f),
+                                    float ambientVisibility = 1.f) {
     // Extra optical lobes share the scene blockers with the substrate.
     // Keep this factor separate from the posed character's own shadow.
     if (sceneSunVisibility) *sceneSunVisibility = 1;
@@ -1651,13 +1661,12 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         lower = environment[start + 1].rgb;
         hasEnvironment = true;
     }
-    float3 lit = hasEnvironment ? material_environment(n, v, base, metallic, factors.y, upper, lower)
+    float3 lit = hasEnvironment ? material_environment(n, v, base, metallic, factors.y, upper, lower, integratedSky.x)
                                 : base * (1.0f - metallic) * 0.03f;
     if (diffuseProbe && environment) {
         float3 irradiance = diffuse_probe_radiance(n, environment + probeOffset);
         float nv = saturate(dot(n, v));
-        float3 f0 = mix(float3(0.04f), base, metallic);
-        float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - nv, 5.0f);
+        float3 fresnel = sky_reflectance(base, metallic, nv, integratedSky.x);
         float3 diffuse = irradiance * base * (1.0f - metallic) * (1.0f - fresnel);
         if (hasEnvironment) {
             float3 mean = (upper + lower) * 0.5f;
@@ -1755,11 +1764,15 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         lit = mix(lit, environment[1].rgb * (sky * skyWeight) + reflectedScene, reflected);
     }
     if (hasEnvironment) {
-        lit = clearcoat_over_environment(lit, clearcoatNormal, v, upper, lower, clearcoat);
+        lit = clearcoat_over_environment(lit, clearcoatNormal, v, upper, lower, clearcoat, integratedSky.y);
     } else if (clearcoat.x > 0.0f) {
-        float viewFresnel = 0.04f + 0.96f * pow(1.0f - saturate(dot(clearcoatNormal, v)), 5.0f);
+        float viewFresnel = diffuseProbe && integratedSky.y >= 0.f ? integratedSky.y
+            : 0.04f + 0.96f * pow(1.0f - saturate(dot(clearcoatNormal, v)), 5.0f);
         lit *= 1.0f - saturate(clearcoat.x) * viewFresnel;
     }
+    // Static cavity coverage belongs to indirect light only. Key, local
+    // lights, emission and transmitted light retain their own visibility.
+    lit *= ambientVisibility;
     lit += surface_direct(n, v, sun, base, metallic, roughness, coverage, clearcoatNormal, clearcoat, diffusion)
         * directionalLightRadiance(camera, float3(3.0f)) * sunVisibility;
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)

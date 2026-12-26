@@ -492,6 +492,42 @@ conversion or file-format change happens automatically.
    textures. The destination limit is 1280 × 1792 or 1920 × 1080. Retain
    the ordinary single-sample path if this pass is unavailable.
 
+### Shading a fitted face
+
+The fitted `.face` and `.exposedSkin` paths estimate the single-scattering
+return from a dielectric illuminated by the sky. The substrate and thin
+surface film use their own normals and roughness. The fit covers perceptual
+roughness from 0.275 to 0.91 and a normal-incidence reflectance of 0.04.
+The sky gradient retains the existing direction filter. This approximation
+does not integrate a general environment map. With no fit, the original
+complexion material keeps its grazing response.
+
+Fine structure follows the neutral mesh. Keep consistent normals on
+both sides of a split if the surface is smooth. The shader blends three
+projections with the bind normal and fades the grain as the projected
+footprint grows. The lip border and expression lines use the supplied
+eye spacing and mouth location. Inspect them in motion at the intended
+camera distances, including small instances.
+
+For a local fold such as an ear or the underside of a jaw, optionally call
+[`bakingSkinVisibility(for:radiusMetres:strength:maximumPairs:)`](../../Sources/Render/PortraitSkinVisibility.swift)
+on the rig before creating the renderer. Pass one to four distinct
+`.face` or `.exposedSkin` partitions in their final neutral configuration.
+This setup operation projects nearby triangles as disks. Its work limit
+is total vertex count times total triangle count with a hard cap of
+128 million pairs. Choose a smaller budget for smaller meshes. The radius
+is 1 to 100 mm and strength is 0 to 1. A rejected bake returns `nil`.
+A successful one replaces the prior selection. Keep the original rig
+available for the unshaded fallback.
+
+The result stores one byte per vertex plus references to the neutral
+geometry. Renderer creation checks the part IDs, vertices and indices.
+Coverage occupies the spare fourth texture coordinate in the existing
+bind buffer and attenuates indirect lighting only. Use it for surfaces
+that remain close as the character moves. It cannot track a moving
+collar, a hand approaching the face or changing contact between actors.
+Keep the posed skin shadow and scene blockers for direct lighting.
+
 ### Fitting the eye margins
 
 Keep the corneal chart centred and author its colour in sRGB. The fitted

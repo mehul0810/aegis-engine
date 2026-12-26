@@ -33,7 +33,12 @@ the two optional atlas mip chains to the existing texture and byte budgets.
 The [source shader](../../Shaders/Geometry/Portrait.metal) filters
 pigment at different channel radii and uses measured thickness where
 available. The key, shadow receivers, scene blockers and atmosphere also
-apply to the additional optical response. The optional 2× reduction uses
+apply to the additional optical response. Fitted skin estimates sky energy
+by roughness for both the substrate and the surface film. It filters
+microdetail with the bind-space pixel footprint. Optional
+[local visibility](../development/character-lab.md#shading-a-fitted-face)
+uses the spare component of the existing bind stream for persistent
+cavities, separate from direct shadows. The optional 2× reduction uses
 caller-owned targets and a separate fullscreen draw.
 
 Linear skinning remains the default. A rigid dual-quaternion fit selects

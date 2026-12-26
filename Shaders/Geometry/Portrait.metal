@@ -12,6 +12,11 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
         const device Vertex *bind [[buffer(5)]]) {
     Varying p = snapshot_transform(mesh[vid], instances[iid], camera, tint, float4(0,0,0,1));
     p.tangent = float4(bind[vid].point.xyz,bind[vid].texcoord.z);
+    float3 normal = environment_normal(bind[vid].normal.xyz);
+    p.grainXZ = normal.xy*normal.xy;
+    // The multipart pass has no material index varying. Keep zero for
+    // unbaked surfaces and interpolate the authored coverage within a face.
+    p.material = bind[vid].texcoord.w;
     return p;
 }
 
@@ -93,12 +98,45 @@ static float pore_height(float2 uv) {
     return pit*pit*smoothstep(.16f,.9f,density);
 }
 
+// A broad follicle and a finer, slanted network share a local grain.
+// Off-axis, non-uniform spacing breaks rows without screen-space noise.
+// Return cavity weight, relief in millimetres and local pigment variation.
+static float3 skin_grain(float2 mm) {
+    float warp = portrait_noise(mm*.78f);
+    float2 st = float2(mm.x+.19f*mm.y,mm.y-.15f*mm.x);
+    st += float2(.34f,-.28f)*(warp-.5f);
+    float drift = portrait_noise(mm*.48f+19.f);
+    float2 grid = st*float2(2.17f,1.93f)+float2(.37f,.65f)*(drift-.5f);
+    float2 seed = floor(grid);
+    float2 shift = float2(portrait_hash(seed),portrait_hash(seed.yx+9.3f))-.5f;
+    float2 r = fract(grid)-.5f - shift*.51f;
+    r.x += .23f*r.y;
+    float depth = portrait_hash(seed+13.6f);
+    float density = smoothstep(.19f,.87f,warp*.44f+drift*.56f);
+    float pit = saturate(1-dot(r,r)*(33.f + 25.f*shift.x));
+    pit = pit*pit*smoothstep(.25f,.98f,depth)*(.22f+.78f*density);
+    float2 raised = st + float2(.18f,-.14f)*portrait_noise(st*1.43f);
+    float fine = portrait_noise(raised*float2(2.82f,5.37f));
+    float crosswise = portrait_noise(float2(.81f*st.x-.59f*st.y,.59f*st.x+.81f*st.y)*6.3f);
+    float groove = .68f*(fine-.5f)+.32f*(crosswise-.5f);
+    return float3(pit,.009f*pit+.011f*groove,groove);
+}
+
+// Interpolate squared bind normal components across each triangle. A
+// grazing view or joint rotation cannot switch the projection at a seam.
+static float3 portrait_grain(float3 rest, float2 weights) {
+    float3 w = saturate(float3(weights,1.f-weights.x-weights.y));
+    w *= w;
+    return (skin_grain(rest.zy)*w.x + skin_grain(rest.xz)*w.y
+          + skin_grain(rest.xy)*w.z) / max(.25f, w.x+w.y+w.z);
+}
+
 // Fixed in the undeformed head. Masks are scaled by the supplied eye
 // spacing and mouth width. The upper and lower lips, oily T-zone, cheek,
 // waterline and brow use independent colour, occlusion and surface response.
 struct PortraitSkin {
     float3 color;
-    float roughness, occlusion, oil, fold, medial;
+    float roughness, occlusion, oil, fold, medial, lips, lipRelief;
 };
 
 static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint,
@@ -117,13 +155,14 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
     float3 tone = texel.rgb * (1.f + mottling * float3(.77f,1,1.15f));
     float rough = clamp(texel.a - .057f, .44f, .81f);
     float oil = .035f, ao = 1, fold = 0, medial = 0;
+    float lips = 0, lipRelief = 0;
     if (fit.aperture.w == 1) {
         float front = smoothstep(-18.f, 7.f, p.z);
         float orbital = soften(length(q / float2(17,11))) * front;
         float cheek = soften(length((q - float2(5,-26)) / float2(21,14))) * front;
         float bridge = soften(x.x / 13.f)*soften((x.y+14.f)/39.f)*front;
         float forehead = soften(length((x.xy-float2(0,36))/float2(30,20))) * front;
-        float shine = saturate(.82f*bridge + .5f*forehead + .29f*cheek);
+        float shine = saturate(.54f*bridge + .5f*forehead + .29f*cheek);
         float redness = cheek + bridge*.36f;
         tone *= 1 + float3(.12f,-.105f,-.045f) * redness;
         tone *= 1 + float3(-.09f,-.19f,-.14f) * orbital;
@@ -170,21 +209,35 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
         float a = lip.x / (fit.mouth.w*scale);
         float y = lip.y + 1.5f*a*a;
         float width = saturate(1 - a*a);
-        float bowLip = 1.6f * soften((abs(a)-.26f)/.19f);
-        float height = y > 0 ? 7.6f + bowLip : 8.1f;
-        float contour = abs(y) - height*width;
-        float lips = (1-smoothstep(-1.2f,1.5f,contour)) * (1-smoothstep(.86f,1.09f,abs(a))) * front;
-        float ridge = portrait_noise(float2(lip.x*2.3f+sin(lip.y*.36f),lip.y*.53f));
-        float grooves = .25f*(ridge-.5f)*detail;
-        float lipLight = y < 0 ? 1.12f : .93f;
-        tone *= mix(float3(1),float3(1.16f,.75f,.81f)*(lipLight+grooves),lips);
+        float peak = soften((abs(a)-.246f)/.158f);
+        float height = y > 0 ? 6.65f + 1.98f*peak : 8.27f - .55f*a*a;
+        float bend = portrait_noise(float2(lip.x*.36f,lip.y*.31f))-.5f;
+        float flow = lip.x*(1.f + .018f*lip.y) + .13f*sin(lip.y*.62f)+.54f*bend;
+        float ridge = portrait_noise(float2(flow*1.48f,lip.y*.26f));
+        float grooves = portrait_noise(float2(3.65f*flow+.42f*ridge,lip.y*.68f));
+        float contour = abs(y) - height*width + .48f*(ridge-.5f)*detail;
+        lips = (1-smoothstep(-.93f,1.22f,contour)) * (1-smoothstep(.84f,1.08f,abs(a))) * front;
+        float furrow = (.19f*(ridge-.5f)+.16f*(grooves-.5f))*detail;
+        float vermilion = smoothstep(-2.5f,1.4f,y);
+        float3 hue = mix(float3(1.14f,.805f,.92f),float3(.978f,.69f,.82f),vermilion);
+        tone *= mix(float3(1),hue*(1.f+furrow),lips);
+        // The paired ridges end at the peaks of the upper lip. Fade
+        // them toward the nose and at the outer taper of the border.
+        float channel = soften((y-12.3f)/5.4f)*smoothstep(6.f,10.f,y)*front;
+        rough += .042f*channel + .021f*bridge;
+        oil *= 1.f - .27f*channel;
+        float column = soften((abs(a)-.224f+.008f*(y-11.f))/.083f);
+        float groove = channel*(soften(a/.176f)-.51f*column);
+        float rim = soften((contour-.57f)/.65f)*soften(a/.56f)*vermilion*front;
+        tone *= 1.f-.078f*groove+.055f*rim;
+        lipRelief = .13f*groove-.042f*rim-.079f*lips*furrow;
         float cavity = (1-smoothstep(-1.65f,2.8f,lip.z + a*a*12.8f)) * soften(y/7.f);
         float part = soften(y/.84f) * (1-smoothstep(.8f,1.09f,abs(a)));
         float inside = (1-smoothstep(-.8f,.25f,lip.z + a*a*12.f))*(1-smoothstep(4.f,10.f,abs(y)));
         ao *= 1 - .89f * max(cavity,inside)*(1-smoothstep(.78f,1.15f,abs(a))) * smoothstep(-45.f,-23.f,p.z);
         ao *= 1 - .58f*part*front;
-        rough = mix(rough, .44f + grooves, lips);
-        oil += .095f*lips;
+        rough = mix(rough, .463f + .034f*vermilion - .41f*furrow, lips);
+        oil += .068f*lips*(1.f-.52f*vermilion);
         float corner = soften((abs(a)-1.f)/.175f)*soften((y+.9f)/2.3f);
         ao *= 1 - .46f*corner*front;
 
@@ -193,18 +246,23 @@ static PortraitSkin portrait_regions(float3 point, float4 texel, float footprint
         float smile = fit.expression.y, browLift = fit.expression.x;
         float laugh = soften((abs(x.x)-15.f+.46f*(x.y+43.f)) / 2.9f)*soften((x.y+55.f)/13.f);
         float crows = soften((q.x-17.f)/5.f)*soften(q.y/6.f);
-        float lines = soften((x.y-39.f+.004f*x.x*x.x)/1.05f)
-                    + .65f*soften((x.y-46.f+.004f*x.x*x.x)/.9f);
-        fold = smoothstep(.03f,1.f,smile) * (.18f*laugh + .18f*crows*pow(abs(sin(q.y*.94f-.22f*q.x)),6.f))
-             + max(0.f,browLift)*.26f*lines*forehead
-             + max(0.f,-browLift)*.22f*soften((abs(x.x)-4.f)/1.f)*soften((x.y-22.f)/9.f);
+        float arc = x.y-38.8f + .0042f*x.x*x.x;
+        float drift = portrait_noise(x.xy*float2(.138f,.072f));
+        float lift = arc + .71f*sin(x.x*.28f) + .48f*(drift-.5f) + .23f*(spots-.5f)*detail;
+        float lines = soften(lift/(.47f+.35f*drift))*(.42f+.51f*drift)
+                    + .40f*soften((arc-6.5f+.6f*cos(x.x*.2f))/.52f)*soften((x.x+7.f)/18.f);
+        float fan = q.y*(.85f-.019f*(q.x-17.f))-.17f*q.x+.72f*(drift-.5f);
+        float strain = soften((abs(x.x)-3.6f+.17f*(x.y-23.f)+.46f*drift)/1.f);
+        fold = smoothstep(.03f,1.f,smile) * (.16f*laugh + .15f*crows*pow(abs(sin(fan)),6.f))
+             + max(0.f,browLift)*.225f*lines*forehead
+             + max(0.f,-browLift)*.155f*strain*soften((x.y-22.f)/7.f);
         fold *= front;
         // The chart and the analytic fallback can cover the same furrow.
         // Keep the stronger occlusion and relief, never two stacked folds.
         ao *= 1 - max(fold, .30f*depthMask) * (1-smoothstep(.6f,1.25f,footprint));
         fold = max(fold, 5.f*depthMask);
     }
-    return {tone,clamp(rough,.32f,.84f),saturate(ao),saturate(oil),fold,medial};
+    return {tone,clamp(rough,.32f,.84f),saturate(ao),saturate(oil),fold,medial,lips,lipRelief};
 }
 
 // A fitted character owns water retention. Finish the full layered
@@ -215,6 +273,29 @@ static float4 portrait_finish(float3 light, Varying p, constant Camera &camera,
     return float4(min(result,float3(65504.f)),1);
 }
 
+// Single-scatter return of material_direct under unit uniform radiance,
+// for the fitted dielectric (F0 = .04). Two quadratics fit the integral
+// over N.V = 0...1 and perceptual roughness from .275 to .91. Both layers
+// use the same fit. The sky gradient still uses the scene's direction filter.
+static float2 skin_sky_return(float2 nv, float2 roughness) {
+    float2 x = saturate(abs(nv));
+    float2 r = clamp(roughness,.275f,.91f) - .275f;
+    float2 p = .430469f + r*(.355126f - .348594f*r)
+             + x*(-.937962f - .012942f*r + .784902f*x);
+    float2 q = 1.f + r*(4.087769f + 15.079311f*r)
+             + x*(-1.533065f + .334761f*r + 7.880908f*x);
+    return saturate(p/q);
+}
+
+// At a curved lip or eyelid the smooth normal can cross the view
+// tangent inside a front-facing triangle. Reflect only its view component.
+// Flipping the whole normal swaps the sky and ground and can turn a dark
+// underside toward the key. Keep a positive cosine at the exact tangent.
+static float3 skin_lobe_normal(float3 n, float3 view) {
+    float facing = dot(n,view);
+    return n + view*(max(abs(facing),.0001f) - facing);
+}
+
 static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant float4 *environment,
                           constant float4 *profile, constant PortraitFit &fit,
                           texture2d<float> map, texture2d<float> pigment, texture2d<float> detail,
@@ -223,7 +304,10 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
     float4 g = surface.gradients();
     float3 dx = dfdx(p.world), dy = dfdy(p.world);
     float2 size = float2(length(dx),length(dy));
-    float mm = 1000.f * max(size.x,size.y);
+    // The texture filter and scatter use world space. Frequencies painted
+    // on the neutral mesh must instead follow its projected footprint.
+    float span = max(length(dfdx(p.tangent.xyz)),length(dfdy(p.tangent.xyz)));
+    float mm = span*1000.f;
     float3 n = environment_normal(p.normal);
     float4 data = sample_mapped(map,s,p.uv,&g);
     if (fit.aperture.w == 9) {
@@ -314,16 +398,20 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
         // fourth linear channel. No color conversion or alpha coverage.
         crease = saturate(dot(sample_mapped(masks,s,p.uv,&g),fit.creases));
     }
-    PortraitSkin region = portrait_regions(p.tangent.xyz,data,mm,fit,crease);
-    float3 v = environment_normal(camera.eye.xyz-p.world);
+    float faceSpan = span*64.f/(fit.right.x-fit.left.x);
+    PortraitSkin region = portrait_regions(p.tangent.xyz,data,faceSpan,fit,crease);
+    // Match shade_material_normal at the view tangent. With local lamps
+    // subtracting two interpolated world positions can reverse the sign.
+    float3 toEye = environment && environment[0].x > 0 ? -p.eyeRelative : camera.eye.xyz - p.world;
+    float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
     // A physical pore field and shallow creases in a stable rest frame.
     float3 rest = p.tangent.xyz*1000.f;
     float2 plane = rest.xy + rest.z * float2(.22f,.31f);
-    float2 uv = plane*2.92f + 2.7f*float2(portrait_noise(plane*.37f),
-                                          portrait_noise(plane*.28f + 13.2f));
-    float amount = 1-smoothstep(.11f,.27f,mm);
-    float micro = pore_height(uv);
-    float pit = micro * amount;
+    float amount = (1-smoothstep(.046f,.145f,mm)) * (1-.96f*region.lips);
+    float3 grain = portrait_grain(rest,p.grainXZ);
+    float pit = grain.x * amount;
+    region.roughness += .032f*grain.z*amount;
+    region.color *= 1.f+.133f*grain.z*amount;
     // Retain exposure across cuts. Water forms beads, sweat collects on
     // the T-zone, and soil desaturates highlights under the same light.
     float rain = fit.surface.x;
@@ -338,19 +426,25 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
     region.color = mix(region.color, float3(.085f,.051f,.026f),dirt*.69f);
     region.roughness = clamp(region.roughness+.14f*dirt-.072f*film-.11f*bead,.275f,.87f);
     region.oil = saturate(region.oil + .132f*film+.28f*bead);
-    float bump = .005f*micro + .004f*portrait_noise(uv);
+    float bump = grain.y;
     float3 gx = cross(dy,n), gy = cross(n,dx);
     float det = dot(dx,gx);
     float3 slope = (gx*dfdx(bump) + gy*dfdy(bump))*(.001f*amount);
+    slope += (gx*dfdx(region.lipRelief)+gy*dfdy(region.lipRelief))*(.001f*(1-smoothstep(.17f,.54f,faceSpan)));
     slope -= (gx*dfdx(droplets) + gy*dfdy(droplets))*(.00003f*beadScale);
-    slope += (gx*dfdx(region.fold)+gy*dfdy(region.fold)) * (.000018f*(1-smoothstep(.6f,1.25f,mm)));
+    slope += (gx*dfdx(region.fold)+gy*dfdy(region.fold)) * (.000018f*(1-smoothstep(.6f,1.25f,faceSpan)));
     slope *= sign(det)/max(abs(det),1e-10f);
     n = normalize(n + clamp(slope,-.17f,.17f)*smoothstep(.2f,.65f,dot(n,v)));
-    float3 color = region.color*(1.f - .07f*pit - .038f*film);
+    float3 color = region.color*(1.f - .114f*pit - .038f*film);
     float unblocked;
-    float4 lit = shade_material_normal(p,camera,float2(0,region.roughness + .036f*pit),
-        color,n,visibility,float3(0),float3(0),false,environment,float3(0),
-        float2(region.oil, .36f-.073f*film),profile,1.f,false,&unblocked);
+    float2 rough = float2(region.roughness + .036f*pit, .36f-.073f*film);
+    float3 shading = skin_lobe_normal(n,v);
+    p.normal = skin_lobe_normal(environment_normal(p.normal),v);
+    float2 facing = float2(dot(shading,v),dot(p.normal,v));
+    float4 lit = shade_material_normal(p,camera,float2(0,rough.x),
+        color,shading,visibility,float3(0),float3(0),false,environment,float3(0),
+        float2(region.oil,rough.y),profile,1.f,false,&unblocked,skin_sky_return(facing,rough),
+        1.f-saturate(p.material));
     if (through > 0) {
         // Beer attenuation at three approximate diffusion lengths. Only
         // back illumination enters this lobe. No extra light in darkness.
