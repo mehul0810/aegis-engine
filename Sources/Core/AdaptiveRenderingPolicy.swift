@@ -63,6 +63,7 @@ public struct AdaptiveRenderingPolicy: Sendable {
     /// inferred from a device marketing name or nominal installed RAM.
     public mutating func select(width: Int, height: Int, feedback: Feedback?,
                                 underPressure: Bool = false, allowRecovery: Bool = true,
+                                currentBottleneck: OptionalWorkOrchestrator.Coordinator.Bottleneck? = nil,
                                 atUptime now: Double) -> Decision? {
         guard (1...8192).contains(width), (1...8192).contains(height), now.isFinite, now >= 0,
               lastUptime.map({ now >= $0 }) ?? true else { return nil }
@@ -71,10 +72,18 @@ public struct AdaptiveRenderingPolicy: Sendable {
         if last?.output != output {
             resolution.reset(); detail = AdaptiveDetail(); rejected = false; last = nil
         }
+        // The current owner decision is valid even when no predecessor has completed.
+        // Do not apply a stale generation's bottleneck after resize or reset.
+        let bottleneck = currentBottleneck ?? feedback.flatMap { sample in
+            last?.generation == sample.generation ? sample.bottleneck : nil
+        }
+        let pressure = underPressure || bottleneck == .memory || bottleneck == .thermal
+        let mayRecover = allowRecovery && !pressure && bottleneck != .telemetryUnavailable
+            && bottleneck != .cpu && bottleneck != .storage
         let usable = feedback.flatMap { sample -> Double? in
             guard let last, sample.generation == last.generation,
-                  sample.bottleneck != .cpu, sample.bottleneck != .storage,
-                  sample.bottleneck != .telemetryUnavailable else { return nil }
+                  bottleneck != .cpu, bottleneck != .storage,
+                  bottleneck != .telemetryUnavailable else { return nil }
             guard let ms = sample.gpuMilliseconds, ms.isFinite, ms > 0 else { return nil }
             return ms
         }
@@ -83,10 +92,10 @@ public struct AdaptiveRenderingPolicy: Sendable {
             && width.isMultiple(of: 2) && height.isMultiple(of: 2)
         let atFloor = !scalable || last?.internalSize == SIMD2(width / 2, height / 2)
         detail.observe(gpuMS: usable, budgetMS: budgetMilliseconds, atResolutionFloor: atFloor,
-                       underPressure: underPressure, allowRecovery: allowRecovery && !underPressure)
+                       underPressure: pressure, allowRecovery: mayRecover)
         let input = resolution.input(width: width, height: height, spatialAvailable: scalable,
                                      previousGPUTimeMS: usable,
-                                     allowIncrease: allowRecovery && !underPressure && detail.tier == .full,
+                                     allowIncrease: mayRecover && detail.tier == .full,
                                      uptime: now)
         let route: GraphicsRoute = input == nil ? .native : reconstructionRoute
         let size = input ?? output
