@@ -61,3 +61,17 @@ layout, font resources, regional variants, larger language/plural coverage,
 number formatting, measured cost, and independently pinned consumer acceptance
 remain outstanding for #150. Direction metadata alone is not proof of visible
 bidirectional layout or accessibility. No capability qualification is changed.
+
+### Native overlay direction
+
+Pass the resolved menu language's `readingDirection` to
+`SceneOverlayContent`; supply an independent `captionDirection` from the
+actual `ResolvedCaption.direction` when a translated key falls back to another
+language. The default retains existing left-to-right layout. The AppKit
+overlay sets base paragraph direction and alignment for heading, hints,
+menu rows and captions, and mirrors the passive HUD anchor for RTL menus.
+The game still owns localized text and navigation ordering; it must not
+reverse strings manually. Regression source exercises language switches,
+mixed-direction fallback captions and the HUD anchor. Visual shaping,
+font coverage, performance, localized consumer acceptance and physical
+viewpoint checks are not yet qualified.

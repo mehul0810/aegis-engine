@@ -40,6 +40,24 @@ final class NativeSceneOverlayTests: XCTestCase {
         XCTAssertNil(nav.selection)
     }
 
+    func testHUDMirrorsWithExplicitDirectionAndIndependentFallbackCaption() throws {
+        let content = try XCTUnwrap(SceneOverlayContent(heading: "إعدادات", hint: "اختر",
+            caption: "English fallback", readingDirection: .rightToLeft, captionDirection: .leftToRight))
+        let (overlay, parent, scroll, document) = fixture(content)
+        let labels = document.subviews.compactMap { $0 as? NSTextField }
+        XCTAssertEqual(labels.map(\.alignment), [.right, .right, .left])
+        let directions = labels.compactMap {
+            ($0.attributedStringValue.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
+                as? NSParagraphStyle)?.baseWritingDirection
+        }
+        XCTAssertEqual(directions, [.rightToLeft, .rightToLeft, .leftToRight])
+        XCTAssertEqual(scroll.frame.maxX, parent.bounds.maxX - 16)
+        overlay.present(SceneOverlayContent(heading: "Settings", caption: "English fallback"))
+        parent.layoutSubtreeIfNeeded()
+        parent.subviews[0].layoutSubtreeIfNeeded()
+        XCTAssertEqual(scroll.frame.minX, 16)
+    }
+
     func testContentBounds() {
         XCTAssertNil(SceneOverlayContent(heading: "", items: []))
         XCTAssertNil(SceneOverlayContent(heading: "Menu", items: ["a"], selection: nil))
