@@ -66,7 +66,7 @@ enum MetalShaderResources {
             case .street: SceneSnapshotShaderLibraryLoader.sourceSHA256
             case .productionForward: "c57823eb7f990225f60305310022c51b4dba660763d5169e05cdf542d7d81209"
             case .productionForwardV2: "7e387c64c99fb7730a8559429eaff627a2ee3e5f966cf49650ede6140fe4e983"
-            case .portrait: "bb5f887b5f1a607f28510ab3911a5fe41e30d47a4723f2c09848d014dbe5ee64"
+            case .portrait: "964a2012f531991b735736f39d7266ee1050681882a4b38a8ff1926fd3d4d4e5"
             case .streetMotion: "06241d428231dc36ac74d5409e74d0eb0d944b73de13d4d1a8c4f36471d6223f"
             case .contactOcclusion: "834b740a6bf53f65730f84f1bb6b778ac3df788d1e064eb457d85db0c8f9000e"
             case .proceduralSky: "27ecab8e2d9aeba6706517347b99387cae57c92dcfcbed5ac9656f6b36830f7f"

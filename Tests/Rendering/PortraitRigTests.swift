@@ -979,6 +979,73 @@ extension PortraitRigTests {
         XCTAssertEqual(clear, try skin(guideY: 0.052, transmission: 0.1))
     }
 
+    // Subtract the untinted view to isolate the roots on a uniform patch.
+    private func rootSignal(centre: SIMD3<Float>, turn: simd_quatf, fov: Float) throws -> [Int] {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let hairID = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let hair = try part(atX: 0.32)
+        let chart = try comb(hair)
+        let budget = try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 2, maximumInstances: 2,
+            maximumResourceBytes: 1<<20, maximumTextures: 2, maximumDrawCalls: 2))
+        let original = try part(paletteUV: .zero)
+        let points = original.mesh.vertices.map { v -> SceneMesh.Vertex in
+            let offset = (v.position - [0,0.036,0.018]) * 0.25
+            return .init(position: centre + turn.act(offset), normal: turn.act(v.normal), uv: v.uv)
+        }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: points, indices: original.mesh.indices,
+            materials: original.mesh.materials, submeshes: original.mesh.submeshes))
+        let patch = try XCTUnwrap(SkinBinding(skeleton: skeleton, mesh: mesh, influences: original.influences))
+        let roots = try [-Float(0.037),0.037].map { dx in
+            try XCTUnwrap(HairlineGuide.Root(position: centre + turn.act([dx,0.005,0]), inward: [0,1,0]))
+        }
+        let line = try XCTUnwrap(HairlineGuide(roots: roots))
+        let rig = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face,hairID:.hair], hairline: line))
+        let transform = try XCTUnwrap(Skeleton.Transform(
+            translation: [0,0.036,0.018] - turn.inverse.act(centre), rotationXYZW: turn.inverse.vector))
+        let pose = try XCTUnwrap(skeleton.pose(localTransforms: [transform]))
+        func tone(_ transmission: Float) throws -> [Int] {
+            let fit = try XCTUnwrap(rig.fittingGroom([hairID:chart], rootTransmission: .init(repeating: transmission)))
+            let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, staticMeshes: [],
+                parts: [(id,patch),(hairID,hair)], portrait: [id:.complexion(profile),hairID:.fiber],
+                rig: fit, budget: budget)
+            let pixels = try draw(renderer,fieldOfView: fov,pose: pose,additionalPart: hairID)
+            return (0..<4096).map { Int(pixels[$0*4+2]) }
+        }
+        let plain = try tone(1), shaded = try tone(0.1)
+        return zip(plain,shaded).map { $0 - $1 }
+    }
+
+    func testRootStrandsStayDistinctAroundBothTemplesAndAcrossTheNape() throws {
+        let angles: [Float] = [-.pi/2, .pi/2, -2 * .pi/3, 2 * .pi/3, .pi]
+        for angle in angles {
+            let turn = simd_quatf(angle: angle, axis: [0,1,0])
+            let centre = SIMD3<Float>(0,0.036,-0.112) + turn.act([0,0,0.072])
+            let signal = try rootSignal(centre: centre, turn: turn, fov: 0.046)
+            var steps = [Int]()
+            for y in 28..<36 {
+                for x in 9..<55 {
+                    let i = y*64+x
+                    steps.append(abs(signal[i]-signal[i-1]))
+                }
+            }
+            steps.sort()
+            XCTAssertGreaterThan(steps[steps.count*3/4], 2, "root direction collapsed at \(angle)")
+        }
+    }
+
+    func testRootSignalNearTheCrownHasNoPoleOrOneMillimetreRing() throws {
+        let turn = simd_quatf(angle: 0, axis: [0,1,0])
+        func sample(_ radius: Float) throws -> Int {
+            let bind = SIMD3<Float>(0,0.036,-0.0837 + radius)
+            return try rootSignal(centre: bind, turn: turn, fov: 0.006)[32*64+32]
+        }
+        let centre = try sample(0)
+        XCTAssertGreaterThan(centre, 5)
+        for r: Float in [-0.00101,-0.00099,0.00099,0.00101] {
+            XCTAssertEqual(try sample(r), centre, accuracy: 2, "radius \(r)")
+        }
+    }
+
     func testGroomDirectionControlsHighlightsIndependentlyOfBaseUV() throws {
         let skin = try part(tint: .init(repeating: 0.25), alpha: 255, paletteUV: .zero)
         let bare = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id: .hair]))

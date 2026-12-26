@@ -329,12 +329,7 @@ static float groom_noise(float2 flow, float2 span, float2 frequency) {
 
 struct RootBand { float density, variation; };
 
-static RootBand portrait_roots(float3 rest, float distanceMM, float mm, constant PortraitFit &fit) {
-    // Sweep along the forehead, around both temples. Use the neutral
-    // eye span to keep a continuous stroke across the part and cheeks.
-    float3 offset = rest - 500.f*(fit.left.xyz+fit.right.xyz);
-    float radius = 1350.f*(fit.right.x-fit.left.x);
-    float lateral = radius*atan2(offset.x,max(1.f,radius+offset.z));
+static RootBand root_strokes(float lateral, float distanceMM, float mm) {
     float side = lateral*rsqrt(42.f+lateral*lateral);
     float s = lateral - side*distanceMM*(.82f+.027f*distanceMM);
     float2 flow = float2(s,distanceMM);
@@ -350,6 +345,30 @@ static RootBand portrait_roots(float3 rest, float distanceMM, float mm, constant
     float tips = smoothstep(-10.5f,-2.8f,depth);
     float density = saturate(.40f*bunch + .79f*wisps + .85f*hairs-.57f);
     return {bed+(1.f-bed)*tips*density,.36f*wave+.20f*bunch+.28f*wisps+.16f*hairs};
+}
+
+static RootBand portrait_roots(float3 rest, float distanceMM, float mm, constant PortraitFit &fit) {
+    // A clamped frontal projection collapses the comb behind the temples.
+    // Use overlapping angular charts, each away from its own branch cut.
+    float3 offset = rest - 500.f*(fit.left.xyz+fit.right.xyz);
+    float radius = 1350.f*(fit.right.x-fit.left.x);
+    float z = radius+offset.z;
+    float r = length(float2(offset.x,z));
+    // At the pole the angle has no preferred direction. Filter to the
+    // mean density before the angular frequency becomes unresolvable.
+    if (r < 1.f) return root_strokes(0,distanceMM,12.f);
+    // All four bands are fully filtered at 6.4 mm. Reach that
+    // limit continuously, even at extreme magnification.
+    float floorMM = 6.4f*(1.f-smoothstep(1.f,3.f,r));
+    float span = max(floorMM,mm*max(1.f,radius/r));
+    if (z >= 0) return root_strokes(radius*atan2(offset.x,z),distanceMM,span);
+    float f = smoothstep(.48f,.87f,-z/r);
+    float back = radius*atan2(-offset.x,-z);
+    if (f >= 1) return root_strokes(back,distanceMM,span);
+    RootBand a = root_strokes(radius*atan2(offset.x,z),distanceMM,span);
+    if (f <= 0) return a;
+    RootBand b = root_strokes(back,distanceMM,span);
+    return {mix(a.density,b.density,f),mix(a.variation,b.variation,f)};
 }
 
 static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant float4 *environment,

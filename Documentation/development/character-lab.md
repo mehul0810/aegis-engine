@@ -775,6 +775,42 @@ vertex stream and adds no draw or per-frame search. It steers highlights
 and the wet response. It cannot grow fibres, fix a detached cap, or
 supply missing motion.
 
+#### Where the cap meets the skin
+
+The edge of a solid hair cap can be several millimetres inside the
+head. For a temple with intersecting surfaces, prepare ordered
+[sections](../../Sources/Core/HairlineSection.swift) through the two
+neutral surfaces. Point an approximate `HairlineGuide.Root` from the
+bare side into the hair. Supply the outward unit normal of the head at
+that section. The two directions must be perpendicular to within 0.01
+in normalized dot product. Use the same local coordinates in metres.
+
+```swift
+guard let roots = HairlineGuide.crossingRoots(
+    at: sections, skin: skinMeshes, cap: solidCapMeshes,
+    radiusMetres: 0.018, maximumTriangleTests: 300_000
+), let line = HairlineGuide(roots: roots) else { return previousFit }
+```
+
+Supply 2–96 sections and 1–16 meshes on each side. Exclude outer
+ribbons, lashes and separate ornaments. The search square extends
+1–50 mm each way from the approximate root. For each section the fitter
+checks the frontmost intersection in the supplied outward direction and
+requires skin in front before it and hair in front after it. Keep at least
+0.25 mm of continuous surface on each side. Tangent or coplanar
+sections, disjoint material, ambiguity and excess work can reject the
+fit. Use measured roots for overhangs and caps that never enter the skin.
+
+Budget the sum of the two triangle counts times the section count.
+The hard ceiling is 4,000,000 triangle tests. Each cut also has a limit
+of 128 line segments per surface and 32 candidate intersections including
+coincident edge hits. Run once during setup. Keep the prior guide on
+failure. Join the returned roots with the authored fringe and check the
+resulting guide, end fades and coverage on the ear. The tinted treatment
+uses two overlapping angular projections to retain fine strokes at the
+temples and nape. Check a slow camera turn and a close blink before
+accepting a fit. Moving the neutral mesh requires a fresh fit.
+
 ### Fitting a rounded lock
 
 Use [FiberLock](../../Sources/Core/FiberLock.swift) at bind time for a
