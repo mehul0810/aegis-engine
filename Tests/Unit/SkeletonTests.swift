@@ -25,6 +25,28 @@ final class SkeletonTests: XCTestCase {
         XCTAssertNil(rig.blendedPose(from: gait, to: other.restPose, subtreeRoot: 1, weight: 0))
     }
 
+    func testEquivalentSubtreeRotationsPreserveBindWithoutHidingMotion() throws {
+        let q = SIMD4<Float>(0, 0.1534, 0, 0.9881)
+        let a = try XCTUnwrap(Skeleton.Transform(rotationXYZW: q))
+        let b = try XCTUnwrap(Skeleton.Transform(rotationXYZW: -q))
+        XCTAssertEqual(a.rotationXYZW, -b.rotationXYZW)
+        let rig = try XCTUnwrap(Skeleton(id: 2, joints: [
+            .init(id: 1, parentIndex: nil, restLocal: a)
+        ], maximumJoints: 1))
+        let target = try XCTUnwrap(rig.pose(localTransforms: [b]))
+        for weight: Float in [0, 0.25, 0.5, 0.9, 1] {
+            let pose = try XCTUnwrap(rig.blendedPose(from: rig.restPose, to: target, subtreeRoot: 0, weight: weight))
+            XCTAssertEqual(pose.locals[0], weight == 1 ? b : a)
+        }
+        for (position, scale): (SIMD3<Float>, SIMD3<Float>) in [([2, 0, 0], .one), (.zero, [1, 3, 1])] {
+            let moving = try XCTUnwrap(Skeleton.Transform(translation: position, rotationXYZW: -q, scale: scale))
+            let goal = try XCTUnwrap(rig.pose(localTransforms: [moving]))
+            let half = try XCTUnwrap(rig.blendedPose(from: rig.restPose, to: goal, subtreeRoot: 0, weight: 0.5))
+            XCTAssertEqual(half.locals[0].translation, position * 0.5)
+            XCTAssertEqual(half.locals[0].scale, (.one + scale) * 0.5)
+        }
+    }
+
     func testSubtreeRejectsOverflowEvenWithTwoValidInputs() throws {
         let zero = try XCTUnwrap(Skeleton.Transform())
         let far = try XCTUnwrap(Skeleton.Transform(translation: [.greatestFiniteMagnitude,0,0]))

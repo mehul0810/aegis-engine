@@ -11,11 +11,47 @@ contact lifecycle without changing the default rig or creating another solver.
 Bind one controller to one authored rigid `SkeletalBody` (256 joints maximum)
 and its palm landmark. Provide that landmark's target point and full wrist
 orientation in the local frame of the prop. Supply one to five distinct
-two-link digit bindings, with pad points in distal joint coordinates, bend
-directions in palm coordinates, allowed joint rotations, and each desired pad
-point in prop-local metres. Use appropriately fitted anchors for each
-independently authored hand size. The controller owns no rigid bodies or
-game rules and does not infer anatomical correctness from anchor data.
+digit bindings, with pad points in distal joint coordinates, bend directions
+in palm coordinates, allowed joint rotations, and each desired pad point in
+prop-local metres. Fit the anchors for each hand size and contact surface.
+The controller owns no rigid bodies or game rules and does not infer
+anatomical correctness from anchor data.
+
+### Fitting a fingertip
+
+The original `DigitAnchor` initializer takes two joints below the palm.
+A finger with a third joint can instead supply a `MovingPropGrip.TipBend`.
+Both kinds of digit can share a grip. In either case `distal` is the **index**
+of the last joint carrying the pad. A palm landmark uses an **ID**.
+
+```swift
+guard let bend = MovingPropGrip.TipBend(axis: localHinge, radians: flexion),
+      let finger = MovingPropGrip.DigitAnchor(
+          distal: tipIndex, pad: localPad, propPoint: objectAnchor,
+          palmBendDirection: bendGuide, maximumAngles: firstTwoLimits,
+          tipBend: bend
+      ) else { return nil }
+```
+
+Author the unit hinge axis in the tip's local rest frame. The signed
+angle is in −π/2…π/2. With a bend, even zero, the chain must have exactly
+three joints below the palm. Place the pad relative to the tip and retain
+the rigid bind offsets. At binding the tip transform carries the pad
+into the second joint’s frame. The same two-link solver can now aim the folded
+chain at the prop. The last angle is prescribed, so the solve needs no
+search for a third angle. `maximumAngles` limits the first two joints at
+the fitted endpoint. Bind `SkeletalBody.JointLimit` constraints to check
+the live animation, full target and transition samples. Even if both
+endpoints are within range, a shortest-arc blend can leave that range.
+Invalid blends fall back to the validated base or start opening.
+
+Choose the thumb and finger contacts on opposing sides of the actual
+object. Check the skinned surface along the approach and release as well
+as during the hold. A different profile can leave a visible gap even
+when the original anchor error is zero. Author a new set of contacts
+when the profile changes.
+
+### Updating a grip
 
 - Call `begin(targetID:)` with a stable nonzero lifetime ID when the game
   requests a new grip. The ID must distinguish an unloaded/despawned object
@@ -27,8 +63,9 @@ game rules and does not infer anatomical correctness from anchor data.
   Recompute the palm target and full wrist orientation from the current prop
   frame. Transform each prop-local digit anchor into the fitted palm frame,
   then reuse the existing bounded, analytic digit fit. Revalidate the whole
-  body and its optional coupled limits. Never feed the prior grip pose back
-  as the next base animation sample.
+  body and its optional coupled limits. Pad error uses the final joint in
+  the returned pose, including during acquisition. Never feed the prior
+  grip pose back as the next base animation sample.
 - Acquisition eases the local arm subtree over the game-selected 1–240 ticks.
   At full weight, the already sampled endpoint is used directly. Return
   actual palm position, furthest pad and full wrist rotation errors **on the
@@ -62,8 +99,18 @@ attach or move an object.
 `MovingPropGripTests` adds fictional two-hand-size numeric fixtures checking
 rotating/translating prop anchors, bounded pose residuals, unrelated joint
 preservation, interruption, unreachable targets, reacquisition, duplicate
-binding and invalid tick rejection. The owner requested draft source
-without manual tests or builds; no execution evidence is claimed.
+binding and invalid tick rejection. The mixed two- and three-joint tests
+measure the returned pad through a rotated bind, check the release against
+the live pose and reject duplicate roots, invalid bends, collapsed reach
+vectors and limits that forbid the requested tip angle.
+
+```sh
+swift test --filter 'MovingPropGripTests|DigitContactTests|DigitCurlTests'
+```
+
+The separate [native grip study](skinned-mesh.md#five-digit-grip) still
+uses its own two-joint fixtures. Its cup and handle checks do not exercise
+the three-joint option.
 
 Before qualification, pin an independent consumer with two distinct
 fictional hand rigs and ordinary cup and handle assets. Freeze the contact,

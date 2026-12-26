@@ -157,6 +157,15 @@ public struct Skeleton: Sendable {
                 let selected = index == subtree || (joints[index].parentIndex.map { included[$0] } ?? false)
                 included.append(selected)
                 if !selected { locals.append(a); continue }
+                // A live subtree can change quaternion sign at a locked joint.
+                // Blending equivalent rotations may round it off the bind axis.
+                // Keep the exact endpoint at weight one and leave the full-pose
+                // sampler used for playback checkpoints unchanged.
+                if weight < 1, a.rotationXYZW == -b.rotationXYZW,
+                   a.translation == b.translation, a.scale == b.scale {
+                    locals.append(a)
+                    continue
+                }
             }
             if weight == 1 {
                 locals.append(b)

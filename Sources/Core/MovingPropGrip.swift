@@ -22,15 +22,40 @@ public struct MovingPropGrip: Sendable {
         fileprivate func point(_ local: SIMD3<Float>) -> SIMD3<Float> { position + rotation.act(local) }
     }
 
+    /// Authored bend of a third joint about a unit axis in its local rest frame.
+    /// The first two joints remain responsible for reaching the prop.
+    public struct TipBend: Sendable {
+        public let axis: SIMD3<Float>
+        public let radians: Float
+
+        public init?(axis: SIMD3<Float>, radians: Float) {
+            guard abs(simd_length_squared(axis) - 1) <= 1e-5,
+                  (-Float.pi / 2...Float.pi / 2).contains(radians) else { return nil }
+            self.axis = simd_normalize(axis)
+            self.radians = radians
+        }
+    }
+
     public struct DigitAnchor: Sendable {
         public let distal: Int
         public let pad, propPoint, palmBendDirection: SIMD3<Float>
+        /// Limits on the two solved links at the fitted endpoint. Bind
+        /// SkeletalBody joint limits for bounds throughout a transition.
         public let maximumAngles: SIMD2<Float>
+        public let tipBend: TipBend?
 
         /// Pad and bend axes match Skeleton.DigitContact; propPoint stays in
         /// the object's authored local frame, including while it turns.
         public init?(distal: Int, pad: SIMD3<Float>, propPoint: SIMD3<Float>,
                      palmBendDirection: SIMD3<Float>, maximumAngles: SIMD2<Float>) {
+            self.init(distal: distal, pad: pad, propPoint: propPoint, palmBendDirection: palmBendDirection,
+                      maximumAngles: maximumAngles, tipBend: nil)
+        }
+
+        /// With a bend, distal names the third joint and pad is in that
+        /// joint's coordinates. maximumAngles still limits the first two.
+        public init?(distal: Int, pad: SIMD3<Float>, propPoint: SIMD3<Float>,
+                     palmBendDirection: SIMD3<Float>, maximumAngles: SIMD2<Float>, tipBend: TipBend?) {
             guard Skeleton.DigitContact(distal: distal, pad: pad, goal: propPoint,
                 bendDirection: palmBendDirection, maximumAngles: maximumAngles) != nil else { return nil }
             self.distal = distal
@@ -38,6 +63,46 @@ public struct MovingPropGrip: Sendable {
             self.propPoint = propPoint
             self.palmBendDirection = palmBendDirection
             self.maximumAngles = maximumAngles
+            self.tipBend = tipBend
+        }
+    }
+
+    /// Fold the fixed tip into the second link once at binding time.
+    /// Keep the original anchor for measuring the actual returned pose.
+    private struct BoundDigit: Sendable {
+        let anchor: DigitAnchor
+        let second: Int
+        let reachPad: SIMD3<Float>
+        let tip: Skeleton.Transform?
+
+        init?(_ anchor: DigitAnchor, rig: Skeleton) {
+            guard rig.joints.indices.contains(anchor.distal) else { return nil }
+            self.anchor = anchor
+            if let bend = anchor.tipBend {
+                let joint = rig.joints[anchor.distal]
+                let rest = joint.restLocal
+                guard let parent = joint.parentIndex, simd_length_squared(rest.translation).isNormal
+                else { return nil }
+                // Re-normalizing a locked bind can move it off its exact axis.
+                let local: Skeleton.Transform
+                if bend.radians == 0 {
+                    local = rest
+                } else {
+                    let delta = simd_quatf(angle: bend.radians, axis: bend.axis)
+                    let turn = simd_quatf(vector: rest.rotationXYZW) * delta
+                    guard let bent = Skeleton.Transform(translation: rest.translation, rotationXYZW: turn.vector)
+                    else { return nil }
+                    local = bent
+                }
+                second = parent
+                tip = local
+                reachPad = local.translation + simd_quatf(vector: local.rotationXYZW).act(anchor.pad)
+                guard simd_length_squared(reachPad).isNormal else { return nil }
+            } else {
+                second = anchor.distal
+                tip = nil
+                reachPad = anchor.pad
+            }
         }
     }
 
@@ -65,7 +130,7 @@ public struct MovingPropGrip: Sendable {
     private let palm, armRoot: Int
     private let propPalmPoint: SIMD3<Float>
     private let propPalmOrientation: SIMD4<Float>
-    private let digits: [DigitAnchor]
+    private let digits: [BoundDigit]
     private let palmTolerance, padTolerance, angleTolerance: Float
     private let acquireTicks, releaseTicks: Int
 
@@ -94,10 +159,12 @@ public struct MovingPropGrip: Sendable {
               let elbow = rig.joints[palm].parentIndex, let root = rig.joints[elbow].parentIndex
         else { return nil }
         var bases = Set<Int>()
+        var bound = [BoundDigit]()
         for digit in digits {
-            guard rig.joints.indices.contains(digit.distal),
-                  let base = rig.joints[digit.distal].parentIndex,
+            guard let binding = BoundDigit(digit, rig: rig),
+                  let base = rig.joints[binding.second].parentIndex,
                   rig.joints[base].parentIndex == palm, bases.insert(base).inserted else { return nil }
+            bound.append(binding)
         }
         self.body = body
         self.palmLandmark = palmLandmark
@@ -105,7 +172,7 @@ public struct MovingPropGrip: Sendable {
         armRoot = root
         self.propPalmPoint = relativePalm.translation
         propPalmOrientation = relativePalm.rotationXYZW
-        self.digits = digits.sorted { $0.distal < $1.distal }
+        self.digits = bound.sorted { $0.anchor.distal < $1.anchor.distal }
         palmTolerance = palmToleranceMetres
         padTolerance = padToleranceMetres
         angleTolerance = wristToleranceRadians
@@ -193,15 +260,22 @@ public struct MovingPropGrip: Sendable {
         let inverse = simd_quatf(matrix).inverse
         var contacts = [Skeleton.DigitContact]()
         contacts.reserveCapacity(digits.count)
-        for digit in digits {
+        var locals = hand.locals
+        for binding in digits {
+            let digit = binding.anchor
+            if let tip = binding.tip {
+                guard locals[digit.distal].translation == tip.translation else { return nil }
+                locals[digit.distal] = tip
+            }
             let goal = inverse.act(target.point(digit.propPoint) - SIMD3(p.x, p.y, p.z))
-            guard let request = Skeleton.DigitContact(distal: digit.distal, pad: digit.pad, goal: goal,
+            guard let request = Skeleton.DigitContact(distal: binding.second, pad: binding.reachPad, goal: goal,
                 bendDirection: digit.palmBendDirection, maximumAngles: digit.maximumAngles) else { return nil }
             contacts.append(request)
         }
         // Reuse the bounded analytic solver and the same bound body limits on
         // the combined wrist/finger pose before publication.
-        guard let fitted = rig.fittingDigits(hand, palm: palm, contacts: contacts, toleranceMetres: padTolerance),
+        guard let prepared = rig.pose(localTransforms: locals),
+              let fitted = rig.fittingDigits(prepared, palm: palm, contacts: contacts, toleranceMetres: padTolerance),
               let sampled = body.sample(fitted) else { return nil }
         return (fitted, sampled)
     }
@@ -210,7 +284,8 @@ public struct MovingPropGrip: Sendable {
         guard let point = result.landmarks[palmLandmark]?.point else { return nil }
         let palmError = simd_distance(SIMD3<Double>(point), SIMD3<Double>(target.point(propPalmPoint)))
         var padError = 0.0
-        for digit in digits {
+        for binding in digits {
+            let digit = binding.anchor
             let actual = result.globals[digit.distal] * SIMD4(digit.pad, 1)
             let error = simd_distance(SIMD3<Double>(Double(actual.x), Double(actual.y), Double(actual.z)),
                                       SIMD3<Double>(target.point(digit.propPoint)))
