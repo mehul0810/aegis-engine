@@ -234,21 +234,93 @@ final class ContinuityRoute {
         return Data(bytes: buffer.contents(), count: bytes)
     }
 
+    /// Re-establish the same support and draw invariants on both sides of a restart.
+    private func checkedScene(_ tick: Int, entity: RouteEntity, crossings: Int) throws
+        -> (RenderSceneSnapshot, WorldPosition, Bool) {
+        let point = entity.position
+        let x = point.meters.x - Self.base.meters.x
+        let cell = Int(x) - Int(active.manifest.sectorID) * 2
+        guard active.manifest.contains(point), active.manifest.generationID == UInt64(crossings + 1),
+              active.render.payload === assets.required,
+              case .path = active.walkability.payload.route(from: [0, 0], to: [cell, 0], maximumExpansions: 2),
+              let local = point.relative(to: frameOrigin, maximumAxisOffsetMeters: 16),
+              frameOrigin.offset(by: Point(local)) == point,
+              let hit = try collision.raycast(from: local, displacement: [0, -2, 0]),
+              hit.body == floor, abs(hit.position.y + 1.25) <= 0.001,
+              let worldHit = frameOrigin.offset(by: Point(hit.position)),
+              simd_distance(worldHit.meters, point.meters - [0, 0.875, 0]) <= 0.001
+        else { throw RenderError.badCommand("Collision origin mismatch") }
+        try ground.check(worldHit)
+        guard let renderID = entity.renderID else { throw RenderError.resources }
+        let cut = (12...20).contains(tick)
+        let snapshot = try scene(tick, position: point, origin: frameOrigin, renderID: renderID, cut: cut)
+        guard let lane = snapshot.instances.first(where: { $0.entityIdentifier.rawValue == 101 }),
+              lane.currentPose.position == active.manifest.origin,
+              lane.currentPose.position.offset(by: [1, -0.5, 0]) == active.collision.payload,
+              point.meters.x - lane.currentPose.position.meters.x == x.truncatingRemainder(dividingBy: 2)
+        else { throw RenderError.badCommand("Sector alignment mismatch") }
+        guard snapshot.instances.filter({ $0.entityIdentifier == Self.boxID && $0.currentPose.position == point }).count == 1
+        else { throw RenderError.resources }
+        return (snapshot, worldHit, cut)
+    }
+
+    private struct Progress {
+        var reached: Bool
+        var visited: UInt8?
+
+        mutating func visit(_ x: Double) {
+            reached = reached || x >= 3
+            visited = visited.map { $0 | (1 << Int(x)) }
+        }
+    }
+
+    private func checkpointState(at tick: Int, player: RouteEntity, progress: Progress) throws -> RouteCheckpoint {
+        var state = RouteCheckpoint(tick: tick, player: player.position.meters,
+                                    sector: active.manifest.sectorID, reached: progress.reached)
+        if let visited = progress.visited {
+            state.world = RouteWorldSave(actor: try player.capture(at: tick),
+                                         generation: active.manifest.generationID, visitedCells: visited)
+        }
+        return state
+    }
+
+    private func restore(_ state: RouteCheckpoint) async throws {
+        guard let position = WorldPosition(meters: state.player) else { throw RenderError.resources }
+        let player = try RouteEntity(start: position, continuing: state.world == nil ? nil : state)
+        if state.sector == 1 {
+            guard let origin = Self.base.offset(by: [4, 0, 0]) else { throw RenderError.resources }
+            let first = try scene(state.tick, position: player.position, origin: origin)
+            try await switchSector(1, origin: origin, snapshot: first, corrupt: false)
+        } else if let world = state.world, state.sector == 0 {
+            // The initial session already owns the returned sector's mesh,
+            // floor and origin. Restore its logical generation as a unit.
+            active = try Self.sector(active.render.payload, index: 0, generation: world.generation)
+        } else { throw CheckpointStore.Failure.invalid }
+
+        var clock = FixedStepClock()
+        var progress = Progress(reached: state.reached, visited: state.world?.visitedCells)
+        for tick in state.tick...(state.tick + (state.world == nil ? 0 : 1)) {
+            let successor = tick != state.tick
+            if successor {
+                guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60).fixedSteps == 1 else {
+                    throw RenderError.resources
+                }
+                _ = try await player.advance(tick, origin: frameOrigin, runtime: runtime)
+                progress.visit(player.position.meters.x - Self.base.meters.x)
+            }
+            let observed = try checkpointState(at: tick, player: player, progress: progress)
+            guard successor || observed == state else { throw CheckpointStore.Failure.invalid }
+            // Each legacy bookmark was recorded immediately after one outbound crossing.
+            let crossings = state.world == nil ? 1 : player.crossings
+            let (restored, _, _) = try checkedScene(tick, entity: player, crossings: crossings)
+            let pixels = try await draw(restored, display: false, scheduled: true)
+            try observed.report(pixels, successor: successor)
+        }
+    }
+
     func traverse(checkpoint: RouteCheckpoint.Mode?, visual: RouteVisualCheck?, cycle: Int, fourK: Route4KCheck?) async throws {
         if case .restore(let state) = checkpoint {
-            guard let position = WorldPosition(meters: state.player),
-                  let origin = Self.base.offset(by: [4, 0, 0]) else { throw RenderError.resources }
-            let player = try RouteEntity(start: position)
-            let first = try scene(state.tick, position: player.position, origin: origin)
-            try await switchSector(Int(state.sector), origin: origin, snapshot: first, corrupt: false)
-            guard let identity = player.renderID, active.manifest.contains(player.position),
-                  let local = player.position.relative(to: frameOrigin, maximumAxisOffsetMeters: 16),
-                  try collision.raycast(from: local, displacement: [0, -2, 0])?.body == floor else { throw RenderError.resources }
-            let restored = try scene(state.tick, position: player.position, origin: frameOrigin,
-                renderID: identity, cut: state.reached)
-            let pixels = try await draw(restored, display: false, scheduled: true)
-            try RouteCheckpoint(tick: state.tick, player: player.position.meters,
-                sector: active.manifest.sectorID, reached: state.reached).report(pixels)
+            try await restore(state)
             return
         }
         var history = RoutePixelHistory()
@@ -259,12 +331,18 @@ final class ContinuityRoute {
         if case .measure(let probe, let store) = checkpoint {
             comparison = probe
             if let store {
+                let includeWorld = probe.includeWorld
                 writer = try CheckpointWriter(store: store, runtime: runtime,
                     estimatedMemoryBytes: CheckpointWriter.minimumReservation,
-                    validate: { _ = try RouteCheckpoint.decode($0) })
+                    validate: { bytes in
+                        if includeWorld { _ = try RouteWorldSave.decode(bytes) }
+                        else { _ = try RouteCheckpoint.decode(bytes) }
+                    })
             }
         }
-        var reached = false
+        var progress = Progress(reached: false, visited: comparison?.includeWorld == true ? 0 : nil)
+        let saveTicks = comparison?.ticks ?? [8, 16]
+        let observations = comparison?.observations ?? saveTicks
         let start = Self.base.offset(by: [1, -0.375, -5.75])!
         func sample(_ tick: Int) async throws -> Data {
             try await draw(scene(1, position: start, origin: Self.base, rigTick: tick), display: false)
@@ -315,26 +393,8 @@ final class ContinuityRoute {
                 try await switchSector(index, origin: origin, snapshot: snapshot, corrupt: false)
                 crossings += 1
             }
-            let cell = Int(x) - Int(active.manifest.sectorID) * 2
-            guard active.manifest.contains(point), active.manifest.generationID == UInt64(crossings + 1),
-                  active.render.payload === assets.required,
-                  case .path = active.walkability.payload.route(from: [0, 0], to: [cell, 0], maximumExpansions: 2),
-                  let local = point.relative(to: frameOrigin, maximumAxisOffsetMeters: 16),
-                  frameOrigin.offset(by: Point(local)) == point,
-                  let hit = try collision.raycast(from: local, displacement: [0, -2, 0]),
-                  hit.body == floor, abs(hit.position.y + 1.25) <= 0.001,
-                  let worldHit = frameOrigin.offset(by: Point(hit.position)),
-                  simd_distance(worldHit.meters, point.meters - [0, 0.875, 0]) <= 0.001
-            else { throw RenderError.badCommand("Collision origin mismatch") }
-            try ground.check(worldHit)
-            guard let renderID = entity.renderID else { throw RenderError.resources }
-            let cut = (12...20).contains(tick)
-            let snapshot = try scene(tick, position: point, origin: frameOrigin, renderID: renderID, cut: cut)
-            guard let lane = snapshot.instances.first(where: { $0.entityIdentifier.rawValue == 101 }),
-                  lane.currentPose.position == active.manifest.origin,
-                  lane.currentPose.position.offset(by: [1, -0.5, 0]) == active.collision.payload,
-                  point.meters.x - lane.currentPose.position.meters.x == x.truncatingRemainder(dividingBy: 2)
-            else { throw RenderError.badCommand("Sector alignment mismatch") }
+            guard entity.crossings == crossings else { throw RenderError.resources }
+            let (snapshot, worldHit, cut) = try checkedScene(tick, entity: entity, crossings: crossings)
             if tick == 8 {
                 let lighting = try RouteLighting(device: renderer.device, snapshot: snapshot)
                 try await lighting.exposure(presentation: presentation)
@@ -349,8 +409,6 @@ final class ContinuityRoute {
                 guard uncut != changed, snapshot.views[0].previousCameraPose == snapshot.views[0].currentCameraPose
                 else { throw RenderError.badCommand("Camera cut pose or output mismatch") }
             }
-            guard snapshot.instances.filter({ $0.entityIdentifier == Self.boxID && $0.currentPose.position == point }).count == 1
-            else { throw RenderError.resources }
             if tick == 21 { quality = try RouteQuality(device: renderer.device, ledger: assets.ledger) }
             if [21, 22, 27, 28].contains(tick) {
                 guard let width = try quality?.extent(device: renderer.device, ledger: assets.ledger, load: tick == 22),
@@ -422,12 +480,13 @@ final class ContinuityRoute {
                     else { throw RenderError.badCommand("Invisible ground tile") }
                 }
             }
-            reached = reached || x >= 3
-            if checkpoint != nil, tick == 8 || tick == 16 {
-                let state = RouteCheckpoint(tick: tick, player: entity.position.meters,
-                    sector: active.manifest.sectorID, reached: reached)
-                saves.append((state, raw))
-                try comparison?.begin(state, writer: writer, display: presentation)
+            if checkpoint != nil {
+                progress.visit(x)
+                if observations.contains(tick) {
+                    let state = try checkpointState(at: tick, player: entity, progress: progress)
+                    saves.append((state, raw))
+                    if saveTicks.contains(tick) { try comparison?.begin(state, writer: writer, display: presentation) }
+                }
             }
             previous = raw
         }
@@ -438,7 +497,7 @@ final class ContinuityRoute {
         try await comparison?.finish(saves, saving: writer != nil)
         if case .record(let store) = checkpoint {
             for (state, pixels) in saves {
-                try store.save(JSONEncoder().encode(state), validate: { _ = try RouteCheckpoint.decode($0) })
+                try store.save(state.sortedJSON(), validate: { _ = try RouteCheckpoint.decode($0) })
                 try state.report(pixels)
             }
         }
@@ -450,9 +509,9 @@ final class ContinuityRoute {
         print("32 \(window == nil ? "offscreen" : "presented") ticks, 2 crossings, 2 invalid origins rejected, exact reference pixels")
     }
 
-    static func compareAutosave(preview: Bool) async throws {
+    static func compareAutosave(preview: Bool, includeWorld: Bool = false) async throws {
         guard case .record(let store) = try RouteCheckpoint.Mode.open(record: true) else { throw RenderError.resources }
-        let probe = RouteCheckpoint.Comparison()
+        let probe = RouteCheckpoint.Comparison(includeWorld: includeWorld)
         try await sessions(visible: preview, preview: preview, checkpoint: .measure(probe, nil))
         try await sessions(visible: preview, preview: preview, checkpoint: .measure(probe, store))
         try probe.report(visible: preview)

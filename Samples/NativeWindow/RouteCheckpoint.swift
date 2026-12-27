@@ -5,26 +5,37 @@ import CryptoKit
 import Foundation
 import QuartzCore
 
-/// Two fixed inspection points on the outbound leg. The objective is to reach x = 3.
-struct RouteCheckpoint: Codable, Equatable {
+/// The objective is to reach x = 3. V1 records outbound inspection points only.
+struct RouteCheckpoint: Codable, Equatable, Sendable {
     let tick: Int
     let player: SIMD3<Double>
     let sector: UInt64
     let reached: Bool
+    var world: RouteWorldSave? = nil
 
     static func decode(_ data: Data) throws -> Self {
-        let value = try JSONDecoder().decode(Self.self, from: data)
-        guard value.tick == 8 || value.tick == 16, value.sector == 1,
+        // Legacy writers emit four named fields with no string values.
+        // Count separators before decoding so duplicate and unknown fields
+        // cannot silently disappear when a V1 record is upgraded.
+        guard (1...512).contains(data.count), !data.contains(0),
+              data.reduce(0, { $0 + ($1 == 0x3a ? 1 : 0) }) == 4,
+              let value = try? JSONDecoder().decode(Self.self, from: data),
+              value.world == nil, value.tick == 8 || value.tick == 16, value.sector == 1,
               value.player == [1e12 + 1 + Double(value.tick) / 8, -0.375, -1e12 - 5.75],
               value.reached == (value.tick == 16) else { throw CheckpointStore.Failure.invalid }
         return value
     }
 
-    func report(_ pixels: Data) throws {
-        let digest = SHA256.hash(data: pixels).map { String(format: "%02x", $0) }.joined()
+    func sortedJSON() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        print("Checkpoint", getpid(), digest, String(decoding: try encoder.encode(self), as: UTF8.self))
+        return try encoder.encode(self)
+    }
+
+    func report(_ pixels: Data, successor: Bool = false, reference: Bool = false) throws {
+        let digest = SHA256.hash(data: pixels).map { String(format: "%02x", $0) }.joined()
+        let name = reference ? "Reference" : (successor ? "Successor" : "Checkpoint")
+        print(name, getpid(), digest, String(decoding: try sortedJSON(), as: UTF8.self))
     }
 
     enum Mode {
@@ -32,9 +43,12 @@ struct RouteCheckpoint: Codable, Equatable {
         case restore(RouteCheckpoint)
         case measure(Comparison, CheckpointStore?)
 
-        static func open(record: Bool) throws -> Self {
-            let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        static var directory: URL {
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                 .appendingPathComponent("aegis-route-disposable")
+        }
+
+        static func open(record: Bool) throws -> Self {
             if record {
                 // Exclusive creation. Never overwrite a pre-existing slot.
                 guard mkdir(directory.path, 0o700) == 0 else { throw CheckpointStore.Failure.unavailable }
@@ -57,6 +71,17 @@ extension RouteCheckpoint {
             let first, second: Int?
             let presentedMS: Double?
         }
+        let includeWorld: Bool
+        let ticks: [Int]
+        let observations: [Int]
+
+        init(includeWorld: Bool) {
+            self.includeWorld = includeWorld
+            ticks = includeWorld ? [8, 28] : [8, 16]
+            // The uninterrupted goal pair is also the oracle for V1 migration.
+            observations = includeWorld ? [8, 9, 16, 17, 28, 29] : ticks
+        }
+
         private var intervals: [Interval] = []
         private var control: [(RouteCheckpoint, Data)] = []
         private var start: (tick: Int, wall: Double, submission: Double, ordinal: Int?, stamp: Double?)?
@@ -69,7 +94,10 @@ extension RouteCheckpoint {
                 try result.get()
             }
             let wall = CACurrentMediaTime()
-            if let writer { ticket = try writer.submit(JSONEncoder().encode(state)) }
+            if let writer {
+                let payload = try includeWorld ? RouteWorldSave.encode(state) : state.sortedJSON()
+                ticket = try writer.submit(payload)
+            }
             let submission = writer == nil ? 0 : (CACurrentMediaTime() - wall) * 1000
             start = (state.tick, wall, submission, display?.count, display?.previous)
         }
@@ -92,7 +120,7 @@ extension RouteCheckpoint {
         }
 
         func finish(_ saves: [(RouteCheckpoint, Data)], saving: Bool) async throws {
-            guard saves.map({ $0.0.tick }) == [8, 16], start == nil else { throw RenderError.resources }
+            guard saves.map({ $0.0.tick }) == observations, start == nil else { throw RenderError.resources }
             if !saving {
                 control = saves
                 return
@@ -103,7 +131,9 @@ extension RouteCheckpoint {
                 guard reference.0 == sample.0, reference.1 == sample.1 else {
                     throw RenderError.badCommand("Autosave changed state or pixels")
                 }
-                try sample.0.report(sample.1)
+                let tick = sample.0.tick
+                try sample.0.report(sample.1, successor: ticks.contains(tick - 1),
+                                    reference: !ticks.contains(tick) && !ticks.contains(tick - 1))
             }
         }
 
@@ -111,7 +141,7 @@ extension RouteCheckpoint {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             print("Autosave intervals", String(decoding: try encoder.encode(intervals), as: UTF8.self))
-            guard intervals.map(\.tick) == [8, 16, 8, 16],
+            guard intervals.map(\.tick) == ticks + ticks,
                   intervals.map(\.saving) == [false, false, true, true] else { throw RenderError.resources }
             for (baseline, save) in zip(intervals.prefix(2), intervals.suffix(2)) {
                 guard save.submitMS <= 5 else { throw RenderError.badCommand("Autosave submission exceeded 5 ms") }

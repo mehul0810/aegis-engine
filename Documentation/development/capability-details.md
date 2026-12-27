@@ -6,6 +6,8 @@ Use the exact supported scope, evidence, exclusions and revisions in the [regist
 
 The offscreen snapshot route reconstructs two outbound inspection frames across fresh processes and falls back after a truncated newest generation. A serialized owner can publish two checksummed save generations. The native sector sample restores player position, objective and resident sector IDs and migrates a legacy payload.
 
+The [extended snapshot sample](snapshot-route.md#entity-and-sector-continuation) also restores one entity, its two components, sector generation and visited cells. It compares the next committed tick and raw frame after restoration. This internal offscreen path is separate from qualification of the two replay bookmarks.
+
 Private single-writer directory, 64 KiB payload. Process interruption only. No power-loss, concurrent writer, arbitrary entity or independent game guarantee.
 
 ## engine_lifecycle

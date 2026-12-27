@@ -252,8 +252,8 @@
     },
     "Sources/Persistence": {
       "status": "Implemented elsewhere",
-      "entry": "Samples/PinnedScene/Sources/PinnedScene/main.swift",
-      "notes": "The sample owns a local checkpoint example. The engine has no reusable save or migration module."
+      "entry": "Sources/Assets/CheckpointStore.swift",
+      "notes": "AegisAssets owns the two-generation checkpoint store, queued writer and generation-bound replacement. Consumers own the save schema and migration rules."
     },
     "Shaders/Materials": {
       "status": "Implemented elsewhere",

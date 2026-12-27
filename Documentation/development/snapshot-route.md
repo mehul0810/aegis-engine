@@ -320,6 +320,53 @@ scene timestamps fail the run. Two samples in fixed order cannot separate
 cache warming or display scheduling from I/O cost. This is a diagnostic,
 not sustained pacing, frame-rate or independent consumer evidence.
 
+### Entity and sector continuation
+
+Run the [restart check](../../Scripts/test-snapshot-restart.py) in a release build on a local Mac with Metal.
+
+```sh
+swift build -c release --jobs 2 --force-resolved-versions
+python3 -B Scripts/test-snapshot-restart.py .build/release/aegis-demo --world
+```
+
+The script owns a new temporary directory. Keep the working directory
+private and the owner serialized if invoking the commands directly.
+Each command uses `aegis-route-disposable` under that directory.
+
+| `aegis-demo --snapshot-route-check --world-slot` operation | Effect |
+| --- | --- |
+| `autosave` | Exclusively create a new slot. Run control and save sessions. Commit ticks 8 and 28 through the runtime writer. |
+| `restore` | Validate the latest intact generation and rebuild the actor, rendered sector, collision and navigation in a fresh session. Simulate the next tick directly. Leave the files unchanged. |
+| `migrate` | Convert a valid legacy bookmark to the current sample schema through [generation-bound replacement](checkpoint-versioned-replacement.md). Refuse a changed prior, unsupported version or repeated conversion. |
+| `interrupt` | Test process only. Exit 73 after sync and before rename on a legacy migration. The next successful write reclaims the staging file. |
+
+The original `--record-slot`, `--restore-slot` and `--autosave-slot`
+commands retain the four-field outbound format. Writers sort keys for
+repeatable bytes. The reader still accepts historical key order and
+migration preserves the exact previous generation. A legacy bookmark at
+tick 8 or 16 implies one crossing, known components and a fixed set of
+visited cells. The [new reader](../../Samples/NativeWindow/RouteWorldSave.swift)
+can reconstruct those fields in memory without rewriting the file.
+New records wrap the state in a canonical V2 envelope. Only the two
+outbound inspection points and the return point at tick 28 are supported.
+The actor's persistent ID is rebound to a new handle. One local ECS tick
+is added to the saved tick offset on continuation. No input prefix runs.
+
+Actual state and 640×360 offscreen pixel hashes for 8→9 and 28→29 must
+match the uninterrupted run. Use the additional 16→17 control frames
+to check migration across the turnaround. Submissions must take at most 5 ms, storage
+operations at most 100 ms, and a restart including setup and teardown at
+most 15 seconds. Allow 30 seconds for the two paired sessions. Limit each
+payload to 512 bytes, the directory to 4 KiB and observed child RSS to
+less than 512 MiB. The writer reserves 1 MiB. The script checks interruption,
+checksum damage, truncation, valid checksums on invalid state, migration,
+retry and refusal to overwrite. The reader can recover a torn generation.
+It stops on an intact generation with an unrecognized or inconsistent payload.
+
+These bounds apply to this two-sector sample. Display timing, independent
+consumer integration, concurrent writers, hostile storage and power failure
+require separate evidence. See [ADR 0285](../adr/0285-entity-sector-continuation.md).
+
 ### Compare independent consumer PNG exports
 
 For two fresh local exports of the same route, specify the expected width, height
