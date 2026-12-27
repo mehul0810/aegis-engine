@@ -33,8 +33,11 @@ class NativeChecks(unittest.TestCase):
 
     def test_native_commands_retain_hardware_and_revision_checks(self):
         calls = []
+        compiled = []
 
         def record(*command, **options):
+            if command[:2] == ("swift", "test") and "--sanitize=address" not in command:
+                compiled.append(options["env"]["AEGIS_TEST_PRODUCTION_METALLIB"])
             calls.append(tuple(map(str, command)))
             if "--show-bin-path" in command:
                 return str(products)
@@ -59,6 +62,9 @@ class NativeChecks(unittest.TestCase):
         self.assertIn("--require-metal", command_for("Scripts/run-clean-room-candidate.py"))
         self.assertEqual(command_for("Scripts/run-clean-room-candidate.py")[-2:], ("--engine-revision", REVISION))
         self.assertTrue(command_for("--metalfx-pilot"))
+        self.assertEqual(command_for("--hi-z")[-2:], ("--visibility-check", "--hi-z"))
+        build = command_for("Scripts/compile-production-metallib.py")
+        self.assertEqual(compiled, [build[build.index("--out") + 1]])
         for script in ("run-parser-corpus.py", "test-pinned-scene-packaging.py", "compile-metal-shaders.py",
                        "test-jolt-admission.sh", "test-sector-checkpoint.py", "test-static-gltf-compiler.py"):
             self.assertTrue(command_for("Scripts/" + script))
@@ -66,6 +72,18 @@ class NativeChecks(unittest.TestCase):
             if command[0] == "swift":
                 self.assertIn("--force-resolved-versions", command)
                 self.assertEqual(command[command.index("--jobs") + 1], "2")
+
+    def test_clean_runner_does_not_use_inherited_shader_artifacts_or_capture_paths(self):
+        inherited = {"AEGIS_TEST_PRODUCTION_METALLIB": "other-build", "AEGIS_CLUSTER_LOD_CAPTURE_DIR": "unrelated"}
+        with patch.dict(suite.os.environ, inherited, clear=True), \
+                patch.object(suite.sys, "platform", "darwin"), \
+                patch.object(suite.sys, "argv", ["verify-macos.py", "--phase", "release"]), \
+                patch.object(suite, "clean_revision", return_value=REVISION), \
+                patch.object(suite, "verify") as verify, contextlib.redirect_stdout(io.StringIO()):
+            suite.main()
+            verify.assert_called_once_with("release", REVISION)
+            for name in inherited:
+                self.assertNotIn(name, suite.os.environ)
 
     def test_direct_child_faults_stay_distinct_and_redacted(self):
         path = "/private-test-name/command"

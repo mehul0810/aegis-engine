@@ -1,5 +1,5 @@
 import AegisCore
-import AegisMetal
+@testable import AegisMetal
 import Metal
 import simd
 import XCTest
@@ -25,7 +25,7 @@ final class ProductionForwardV2Tests: XCTestCase {
     private static func buf<T>(_ device: any MTLDevice, _ array: [T]) -> any MTLBuffer {
         if array.isEmpty { return device.makeBuffer(length: 16, options: .storageModeShared)! }
         return array.withUnsafeBytes {
-            device.makeBuffer(bytes: $0.baseAddress!, length: max($0.count, 16), options: .storageModeShared)!
+            device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)!
         }
     }
 
@@ -200,11 +200,56 @@ final class ProductionForwardV2Tests: XCTestCase {
 
     func testProductionMetalLibraryLoaderVerifiesAndLoads() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
-        let scratch = URL(fileURLWithPath: "/Users/mehulgohil/.gemini/antigravity/brain/3760a54a-a5a9-47e1-b0fa-b7c44ca969ef/scratch/prod-metallib-v2")
-        guard FileManager.default.fileExists(atPath: scratch.appendingPathComponent("ProductionPipeline.json").path) else {
-            throw XCTSkip("Run Scripts/compile-production-metallib.py --out prod-metallib-v2 first")
+        guard let path = ProcessInfo.processInfo.environment["AEGIS_TEST_PRODUCTION_METALLIB"] else {
+            throw XCTSkip("Use Scripts/verify-macos.py --phase tests to build the production library")
         }
-        let pass = try ProductionForwardV2Pass(device: device, width: 32, height: 32, precompiledDirectory: scratch)
-        XCTAssertTrue(pass.usedPrecompiledLibrary)
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let pass = try ProductionForwardV2Pass(device: device, width: 32, height: 32, precompiledDirectory: directory)
+        guard pass.usedPrecompiledLibrary else { return XCTFail("Expected this build's Metal library") }
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let url = scratch.appendingPathComponent("ProductionPipeline.json")
+        let valid = try MetalShaderResources.readOwnedRegularFile(directory.appendingPathComponent(url.lastPathComponent),
+            maximumBytes: ProductionMetalLibraryLoader.maximumManifestBytes, missingReason: .manifestMissing)
+        let library = scratch.appendingPathComponent("ProductionPipeline.metallib")
+        let bytes = try MetalShaderResources.readOwnedRegularFile(directory.appendingPathComponent(library.lastPathComponent),
+            maximumBytes: ProductionMetalLibraryLoader.maximumLibraryBytes, missingReason: .libraryMissing)
+        try bytes.write(to: library)
+        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: valid) as? [String: Any])
+        for target in ["unrelated", "air64-apple-ios14.0", "air64-apple-macos14..0",
+                       "air64-apple-macos14.0-beta", "air64-apple-macos999.0"] {
+            var wrongTarget = manifest
+            wrongTarget["target"] = target
+            try JSONSerialization.data(withJSONObject: wrongTarget).write(to: url)
+            XCTAssertThrowsError(try ProductionMetalLibraryLoader.loadVerified(device: device, directory: scratch))
+        }
+        var sources = try XCTUnwrap(manifest["sourcesSHA256"] as? [String: String])
+        sources["Shaders/Compute/CullInstances.metal"] = String(repeating: "a", count: 64)
+        manifest["sourcesSHA256"] = sources
+        try JSONSerialization.data(withJSONObject: manifest).write(to: url)
+        XCTAssertThrowsError(try ProductionMetalLibraryLoader.loadVerified(device: device, directory: scratch))
+        let fallback = try ProductionForwardV2Pass(device: device, width: 32, height: 32,
+                                                    precompiledDirectory: scratch)
+        XCTAssertFalse(fallback.usedPrecompiledLibrary)
+        try Data(repeating: 0, count: ProductionMetalLibraryLoader.maximumManifestBytes + 1).write(to: url)
+        XCTAssertThrowsError(try ProductionMetalLibraryLoader.loadVerified(device: device, directory: scratch)) {
+            guard case ProductionMetalLibraryLoader.LoadError.sizeExceeded = $0 else {
+                return XCTFail("Expected manifest size rejection")
+            }
+        }
+        try valid.write(to: url)
+        var damaged = bytes
+        damaged[0] ^= 1
+        try damaged.write(to: library)
+        XCTAssertThrowsError(try ProductionMetalLibraryLoader.loadVerified(device: device, directory: scratch))
+        try FileManager.default.removeItem(at: library)
+        try FileManager.default.createSymbolicLink(at: library,
+            withDestinationURL: directory.appendingPathComponent("ProductionPipeline.metallib"))
+        XCTAssertThrowsError(try ProductionMetalLibraryLoader.loadVerified(device: device, directory: scratch))
+        try FileManager.default.removeItem(at: library)
+        try bytes.write(to: library)
+        let restored = try ProductionMetalLibraryLoader.loadVerified(device: device, directory: scratch)
+        XCTAssertTrue(restored.library.functionNames.contains("aegis_cull_instances_hiz_v2"))
     }
 }

@@ -164,6 +164,9 @@ public final class ProductionForwardV2Pass {
     public let width: Int
     public let height: Int
     public let usedPrecompiledLibrary: Bool
+    /// Encoding diagnostic for the serial benchmark. Verify GPU completion
+    /// separately before reporting that a frame consumed this path.
+    package private(set) var lastFrameUsedHiZ = false
     public let cullPass: GPUCullPass
     public let hiZPass: HiZOcclusionPass
     public let bloomPass: HDRBloomPass
@@ -436,6 +439,7 @@ public final class ProductionForwardV2Pass {
     ) -> Bool {
         let previousReceipt = hizReceipt
         invalidateHiZHistory()
+        lastFrameUsedHiZ = false
         guard command.device === device, command.status == .notEnqueued, command.retainedReferences,
               ProductionFramePipeline.batchesMatchCullPartition(batches, plan: cullPlan,
                   offsets: batchBaseOffsetsBuffer, device: device),
@@ -579,6 +583,7 @@ public final class ProductionForwardV2Pass {
         if rebuilt, let key = historyKey {
             hizReceipt = HiZReceipt(key: key, command: command)
         }
+        lastFrameUsedHiZ = didUseHiZ
         return true
     }
 

@@ -166,7 +166,9 @@ final class ClusterLODTests: XCTestCase {
         var farImage: [UInt8]?
         var farBaseline: [UInt8]?
         var previous: SceneSnapshotCameraIndex?
-        for (d, x, shift): (Double, Double, Double) in [(4,0,0),(8,0,0),(16,0,0),(16,0,8),(8,1.6,8),(4,0,0)] {
+        let path: [(Double, Double, Double)] = [(4,0,0),(8,0,0),(16,0,0),(16,0,8),(8,1.6,8),(4,0,0)]
+        for (step, state) in path.enumerated() {
+            let (d, x, shift) = state
             let whole = try scene(false,d,x,shift,omitHidden: false)
             let all = try scene(true,d,x,shift,omitHidden: false)
             let start = now()
@@ -194,6 +196,13 @@ final class ClusterLODTests: XCTestCase {
                 let error = zip(reference,image).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
                 errors.append(Double(error) / Double(reference.count))
                 XCTAssertLessThanOrEqual(error, reference.count * 2)
+            }
+            if let folder = ProcessInfo.processInfo.environment["AEGIS_CLUSTER_LOD_CAPTURE_DIR"] {
+                let directory = URL(fileURLWithPath: folder, isDirectory: true)
+                for (label, bytes) in [("full", reference), ("whole", baseline.1), ("split", candidate.1)] {
+                    let url = directory.appendingPathComponent("lod-\(step)-\(label).bgra8")
+                    try Data(bytes).write(to: url, options: .withoutOverwriting)
+                }
             }
             if d == 16 {
                 XCTAssertEqual(candidate.0.submittedTriangles, 18)

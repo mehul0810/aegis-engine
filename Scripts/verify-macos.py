@@ -42,7 +42,9 @@ def check_metalfx(raw):
 
 def tests(run, revision):
     run(*PYTHON, "Scripts/test-pinned-scene-packaging.py")
-    run("swift", "test", *JOBS, *LOCK)
+    with tempfile.TemporaryDirectory(prefix="aegis-production-shaders-") as directory:
+        run(*PYTHON, "Scripts/compile-production-metallib.py", "--out", directory)
+        run("swift", "test", *JOBS, *LOCK, env=dict(os.environ, AEGIS_TEST_PRODUCTION_METALLIB=directory))
     with tempfile.TemporaryDirectory(prefix="aegis-registration-") as directory:
         probe = Path(directory) / "check-jolt-registration"
         run("xcrun", "--sdk", "macosx", "clang++", "-std=c++17", "-DNDEBUG", "-I", ".build/checkouts/JoltPhysics",
@@ -84,6 +86,7 @@ def release(run, revision):
         run(benchmark, "--metalfx-pilot")
     run(*PYTHON, "Scripts/test-scene-snapshot-lod-technique-evidence.py", benchmark, revision)
     run(benchmark, "--scene-snapshot-culling-report")
+    run(benchmark, "--visibility-check", "--hi-z")
     run(*PYTHON, "Scripts/test-clean-room-consumer.py")
     run("swift", "run", "-c", "release", *JOBS, *LOCK, "--package-path", "Examples/CleanRoomGame", "CleanRoomGame")
     run(*PYTHON, "Scripts/run-clean-room-candidate.py", "--require-metal", "--engine-revision", revision)
@@ -170,7 +173,8 @@ def main():
     args = parser.parse_args()
     if sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") == "true":
         parser.error("Run directly on a local Mac with Xcode and Metal access")
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GITHUB_SHA", "PYTHONOPTIMIZE"):
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GITHUB_SHA", "PYTHONOPTIMIZE",
+                "AEGIS_TEST_PRODUCTION_METALLIB", "AEGIS_CLUSTER_LOD_CAPTURE_DIR"):
         os.environ.pop(key, None)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     # An absent label is valid for a single diagnostic run. Never invent a hardware class.

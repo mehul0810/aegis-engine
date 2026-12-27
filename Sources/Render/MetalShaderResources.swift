@@ -57,7 +57,7 @@ enum MetalShaderResources {
         }
 
         // Bind source to the executable, never a manifest from the resource directory.
-        private var expectedDigest: String {
+        var expectedDigest: String {
             switch self {
             case .boxVolume: "d8dbfa195a305bfad754fcf54becef7dfddc514ee5122de67be0308349ec48a8"
             case .cutout: "ed9980ba9394430c838f2ebd73d27f5b1ee24914cacfa3d56e9f51e97d32fcaa"
@@ -73,8 +73,8 @@ enum MetalShaderResources {
             case .sceneTrace: "773272699e4fe40116231325593f541c18be121c5b59bf34880b306c73254b54"
             case .sceneTraceResolve: "83342fb026b6f0096519111ca540a9c0b0de19cae750b92d83d666ef54685eeb"
             case .toneMap: "7dc2c0b4b5f9bd9080e5755d7f7cdd3ddb5cd1c37f5247f9eabb62ab3dd3c468"
-            case .cullInstances: "7354708c2eaf52470cd46b26253d0a062cf84f5dd9bb9fa13f5eeaa8bd52718d"
-            case .hizPyramid: "9f16d9ff9c564579343715489179c6fa1533ea7e2b3e338c23bc3294c16c28fb"
+            case .cullInstances: "eb68dd9fe79254d93776bcec17b7bec733ee1af442b97f4af079c2d27ddc4d79"
+            case .hizPyramid: "c17472297d3523d7fb732e5d9dd7f6b94d4aa5b2ab722115cf83f22b677ce580"
             case .batchedSkinning: "ee091c0dada536eedd9b9cedf591401363b886bac586046e572b5ed001686726"
             case .screenSpaceEffects: "cf9d48dcf3f07f7d4072786fddb6c99f0eac2d94a40e3e9c30f722742a30b948"
             }
@@ -102,7 +102,8 @@ enum MetalShaderResources {
 
     static func readOwnedRegularFile(_ url: URL,
                                      maximumBytes: Int,
-                                     missingReason: SceneSnapshotShaderLibraryFallbackReason) throws -> Data {
+                                     missingReason: SceneSnapshotShaderLibraryFallbackReason,
+                                     oversized: any Error = SceneSnapshotShaderLibraryFallbackReason.invalidArtifact) throws -> Data {
         guard url.isFileURL, maximumBytes > 0, maximumBytes < Int.max else {
             throw SceneSnapshotShaderLibraryFallbackReason.invalidArtifact
         }
@@ -121,10 +122,10 @@ enum MetalShaderResources {
         var fileInfo = stat()
         guard Darwin.fstat(descriptor, &fileInfo) == 0,
               fileInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-              fileInfo.st_size > 0,
-              fileInfo.st_size <= maximumBytes else {
+              fileInfo.st_size > 0 else {
             throw SceneSnapshotShaderLibraryFallbackReason.invalidArtifact
         }
+        guard fileInfo.st_size <= maximumBytes else { throw oversized }
 
         let size = Int(fileInfo.st_size)
         var ownedBytes = Data()

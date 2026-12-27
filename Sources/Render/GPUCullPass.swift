@@ -26,8 +26,8 @@ public final class GPUCullPass {
 
         public init(viewProjection: simd_float4x4, viewportWidth: Int, viewportHeight: Int, maxMipLevel: Int) {
             self.viewProjection = viewProjection
-            self.viewportSize = SIMD2(Float(max(viewportWidth, 1)), Float(max(viewportHeight, 1)))
-            self.maxMipLevel = UInt32(clamping: maxMipLevel)
+            self.viewportSize = SIMD2(Float(viewportWidth), Float(viewportHeight))
+            self.maxMipLevel = UInt32(exactly: maxMipLevel) ?? .max
             self.reserved = 0
         }
     }
@@ -38,16 +38,41 @@ public final class GPUCullPass {
     private let finalizePipeline: any MTLComputePipelineState
 
     public init(device: any MTLDevice, library: any MTLLibrary) throws {
-        guard let resetFn = library.makeFunction(name: "aegis_reset_cull_counts"),
-              let cullFn = library.makeFunction(name: "aegis_cull_instances"),
+        guard library.device === device,
+              let resetFn = library.makeFunction(name: "aegis_reset_cull_counts"),
+              MemoryLayout<GPUCullPlan.FrustumPlanes>.stride == 12 * MemoryLayout<SIMD4<Float>>.stride,
               let finalizeFn = library.makeFunction(name: "aegis_finalize_indirect_args") else {
             throw NSError(domain: "AegisGPUCullPass", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Missing GPU cull kernels in CullInstances.metal"])
         }
+        let current = library.makeFunction(name: "aegis_cull_instances_v2")
+        let cullFn: any MTLFunction
+        if let current {
+            cullFn = current
+        } else {
+            // A legacy caller may still provide the original library. Use
+            // the bundled plane layout for ordinary culling in that case,
+            // and leave the optional depth path unavailable.
+            guard library.makeFunction(name: "aegis_cull_instances") != nil else {
+                throw ProductionFramePipeline.Failure.shaderMissing("aegis_cull_instances_v2")
+            }
+            let options = MTLCompileOptions()
+            options.fastMathEnabled = false
+            let fallback = try device.makeLibrary(source: MetalShaderResources.Source.cullInstances.load(), options: options)
+            guard let function = fallback.makeFunction(name: "aegis_cull_instances_v2") else {
+                throw ProductionFramePipeline.Failure.shaderMissing("aegis_cull_instances_v2")
+            }
+            cullFn = function
+        }
         resetPipeline = try device.makeComputePipelineState(function: resetFn)
         cullPipeline = try device.makeComputePipelineState(function: cullFn)
-        cullHiZPipeline = try library.makeFunction(name: "aegis_cull_instances_hiz")
-            .map { try device.makeComputePipelineState(function: $0) }
+        let depthFn = current == nil ? nil : library.makeFunction(name: "aegis_cull_instances_hiz_v2")
+        // Failure of an optional function must leave the ordinary path usable.
+        if let depthFn, depthFn.functionType == .kernel {
+            cullHiZPipeline = try? device.makeComputePipelineState(function: depthFn)
+        } else {
+            cullHiZPipeline = nil
+        }
         finalizePipeline = try device.makeComputePipelineState(function: finalizeFn)
     }
 
@@ -71,7 +96,9 @@ public final class GPUCullPass {
               bounds.length >= plan.instanceBoundsBytes, visible.length >= plan.visibleIndexBufferBytes,
               offsets.length >= batchBytes, capacities.length >= batchBytes, counts.length >= batchBytes,
               arguments.length >= plan.indirectArgumentsBytes,
-              [frustum.left, frustum.right, frustum.bottom, frustum.top, frustum.near, frustum.far]
+              [frustum.left, frustum.right, frustum.bottom, frustum.top, frustum.near, frustum.far,
+               frustum.leftScale, frustum.rightScale, frustum.bottomScale, frustum.topScale,
+               frustum.nearScale, frustum.farScale]
                   .allSatisfy({ p in (0..<4).allSatisfy { p[$0].isFinite } })
         else { return false }
         let starts = offsets.contents().bindMemory(to: UInt32.self, capacity: plan.batchCount)
@@ -153,7 +180,27 @@ public final class GPUCullPass {
         return true
     }
 
+    // Reset and compaction overwrite all three outputs. A buffer-backed
+    // texture or a view of one may identify that storage through its parent.
+    private func independentDepth(_ texture: any MTLTexture, counts: any MTLBuffer,
+                                  visible: any MTLBuffer, arguments: any MTLBuffer) -> Bool {
+        var level = texture
+        for _ in 0..<16 {
+            if let buffer = level.buffer {
+                return buffer !== counts && buffer !== visible && buffer !== arguments
+            }
+            guard let parent = level.parent else { return true }
+            level = parent
+        }
+        return false
+    }
+
     /// Encodes reset -> frustum + LOD + Hi-Z occlusion cull -> indirect arg finalize.
+    /// Supply a completed standard-Z MAX pyramid for this exact projection,
+    /// viewport and unchanged depth-producing scene. Its full view chain
+    /// (up to 16 textures including the source) must be independent of the
+    /// output buffers. Do not wrap the same external storage in different
+    /// resources. On refusal, use ordinary frustum culling.
     @discardableResult
     public func encodeHiZ(command: any MTLCommandBuffer,
                           plan: GPUCullPlan,
@@ -171,7 +218,9 @@ public final class GPUCullPass {
               hiZPyramid.device === command.device, hiZPyramid.textureType == .type2D,
               hiZPyramid.pixelFormat == .r32Float, hiZPyramid.sampleCount == 1,
               hiZPyramid.usage.contains(.shaderRead), hiZPyramid.storageMode != .memoryless,
-              hiZPyramid.hazardTrackingMode != .untracked,
+              hiZPyramid.hazardTrackingMode != .untracked, !hiZPyramid.isFramebufferOnly,
+              independentDepth(hiZPyramid, counts: batchCountsBuffer,
+                               visible: visibleIndicesBuffer, arguments: indirectArgsBuffer),
               hiz.viewportSize == SIMD2(Float(hiZPyramid.width), Float(hiZPyramid.height)),
               Int(hiz.maxMipLevel) < hiZPyramid.mipmapLevelCount,
               (0..<4).allSatisfy({ column in (0..<4).allSatisfy { hiz.viewProjection[column][$0].isFinite } }),

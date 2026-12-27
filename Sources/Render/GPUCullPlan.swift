@@ -17,31 +17,44 @@ public struct GPUCullPlan: Sendable {
         public let near: SIMD4<Float>
         public let far: SIMD4<Float>
 
+        // Row subtraction can destroy the scale of the original projection.
+        // Retain the absolute coefficients of both inputs in normalized
+        // plane units. The Metal struct uses this same order.
+        let leftScale, rightScale, bottomScale, topScale, nearScale, farScale: SIMD4<Float>
+
         public init(viewProjection m: simd_float4x4) {
             func row(_ r: Int) -> SIMD4<Float> {
                 SIMD4(m[0][r], m[1][r], m[2][r], m[3][r])
             }
-            func normalizePlane(_ p: SIMD4<Float>) -> SIMD4<Float> {
-                let n = SIMD3(p.x, p.y, p.z)
-                let len = simd_length(n)
-                return len > 1e-8 ? p / len : .zero
+            func plane(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> (SIMD4<Float>, SIMD4<Float>) {
+                let p = a + b
+                let len = simd_length(SIMD3(p.x, p.y, p.z))
+                guard len > 1e-8 else { return (.zero, .zero) }
+                return (p / len, (simd_abs(a) + simd_abs(b)) / len)
             }
             let r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3)
-            left = normalizePlane(r3 + r0)
-            right = normalizePlane(r3 - r0)
-            bottom = normalizePlane(r3 + r1)
-            top = normalizePlane(r3 - r1)
-            near = normalizePlane(r2) // Metal clip Z in [0, 1]
-            far = normalizePlane(r3 - r2)
+            (left, leftScale) = plane(r3, r0)
+            (right, rightScale) = plane(r3, -r0)
+            (bottom, bottomScale) = plane(r3, r1)
+            (top, topScale) = plane(r3, -r1)
+            (near, nearScale) = plane(r2, .zero) // Metal clip Z in [0, 1]
+            (far, farScale) = plane(r3, -r2)
         }
 
         public func intersectsSphere(center: SIMD3<Float>, radius: Float) -> Bool {
             guard radius >= 0, radius.isFinite,
                   center.x.isFinite, center.y.isFinite, center.z.isFinite else { return false }
-            let planes = [left, right, bottom, top, near, far]
-            return planes.allSatisfy { p in
-                simd_dot(SIMD3(p.x, p.y, p.z), center) + p.w >= -radius
+            let point = SIMD4(center, 1)
+            let extent = SIMD4(simd_abs(center) + radius, 1)
+            func inside(_ plane: SIMD4<Float>, _ scale: SIMD4<Float>) -> Bool {
+                // Allow 16 Float ULPs at the scale of the uncombined clip
+                // rows, including the sphere's extent. Uncertainty is visible.
+                let margin = max(1, simd_dot(scale, extent)) * 0x1p-19
+                return !(simd_dot(plane, point) < -radius - margin)
             }
+            return inside(left, leftScale) && inside(right, rightScale)
+                && inside(bottom, bottomScale) && inside(top, topScale)
+                && inside(near, nearScale) && inside(far, farScale)
         }
     }
 

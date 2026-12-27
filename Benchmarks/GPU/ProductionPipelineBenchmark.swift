@@ -25,8 +25,9 @@ func runProductionPipelineReport() throws {
         ))
     }
     func makeBuf<T>(_ array: [T]) -> any MTLBuffer {
-        array.withUnsafeBytes {
-            device.makeBuffer(bytes: $0.baseAddress!, length: max($0.count, 16), options: .storageModeShared)!
+        if array.isEmpty { return device.makeBuffer(length: 16, options: .storageModeShared)! }
+        return array.withUnsafeBytes {
+            device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)!
         }
     }
 
@@ -155,8 +156,9 @@ func runProductionPipeline4KReport() throws {
         ))
     }
     func makeBuf<T>(_ array: [T]) -> any MTLBuffer {
-        array.withUnsafeBytes {
-            device.makeBuffer(bytes: $0.baseAddress!, length: max($0.count, 16), options: .storageModeShared)!
+        if array.isEmpty { return device.makeBuffer(length: 16, options: .storageModeShared)! }
+        return array.withUnsafeBytes {
+            device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)!
         }
     }
 
@@ -195,7 +197,7 @@ func runProductionPipeline4KReport() throws {
     let indirectBuf = makeBuf([MTLDrawIndexedPrimitivesIndirectArguments(indexCount: 6, instanceCount: 0, indexStart: 0, baseVertex: 0, baseInstance: 0)])
     let batches = [ProductionFramePipeline.BatchDraw(batchBaseOffset: 0, batchIndex: 0, indexType: .uint32)]
 
-    print("ProductionForwardV2Pass 1080p & 4K benchmark (Apple M1 Max, 65,536 inst, 256 clustered lights, Probe GI, Hi-Z, MRT Velocity, Bloom+AgX)")
+    print("ProductionForwardV2Pass 1080p & 4K benchmark (\(device.name), 65,536 inst, 256 clustered lights, Probe GI, Hi-Z, MRT Velocity, Bloom+AgX)")
     for (w, h) in [(1920, 1080), (3840, 2160)] {
         let pass = try ProductionForwardV2Pass(device: device, width: w, height: h, iblLUTSize: 128)
         let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: w, height: h, mipmapped: false)
@@ -236,14 +238,16 @@ func runProductionPipeline4KReport() throws {
                 indirectArgsBuffer: indirectBuf, batches: batches, probeGrid: probeUniform,
                 probeSHBuffer: probeBuf, clusterParams: cParams,
                 clusterRangesBuffer: rangesBuf, clusterLightIndicesBuffer: indicesBuf,
-                localLightsBuffer: lightsBuf, output: outTex, rebuildHiZAfterRender: true))
+                localLightsBuffer: lightsBuf, output: outTex, rebuildHiZAfterRender: true, hiZOccluderRevision: 1))
             let cpuMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
             cmd.commit(); cmd.waitUntilCompleted()
             precondition(cmd.status == .completed)
+            precondition(pass.lastFrameUsedHiZ == useHiZ)
             return (cpuMs, (cmd.gpuEndTime - cmd.gpuStartTime) * 1000)
         }
 
-        // Warm up Hi-Z pyramid with frustum pass first.
+        // Geometry, projection, and depth-producing state stay fixed for
+        // the entire benchmark. The first completed frame seeds revision 1.
         _ = runOnce(useHiZ: false)
         for _ in 0..<4 { _ = runOnce(useHiZ: true) }
         var cpu: [Double] = [], gpu: [Double] = []
@@ -277,8 +281,9 @@ func runProductionPipelineMFX4KReport() throws {
         ))
     }
     func makeBuf<T>(_ array: [T]) -> any MTLBuffer {
-        array.withUnsafeBytes {
-            device.makeBuffer(bytes: $0.baseAddress!, length: max($0.count, 16), options: .storageModeShared)!
+        if array.isEmpty { return device.makeBuffer(length: 16, options: .storageModeShared)! }
+        return array.withUnsafeBytes {
+            device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)!
         }
     }
 
@@ -361,7 +366,7 @@ func runProductionPipelineMFX4KReport() throws {
             indirectArgsBuffer: indirectBuf, batches: batches, probeGrid: probeUniform,
             probeSHBuffer: probeBuf, clusterParams: cParams, clusterRangesBuffer: rangesBuf,
             clusterLightIndicesBuffer: indicesBuf, localLightsBuffer: lightsBuf,
-            output: out1080, rebuildHiZAfterRender: true))
+            output: out1080, rebuildHiZAfterRender: true, hiZOccluderRevision: 1))
         precondition(ssfx.encode(sceneHDR: v2.sceneHDRTexture, depthTexture: v2.depthTexture,
                                  parameters: ssParams, command: cmd))
         precondition(mfx.encode(colorHDR: ssfx.outputHDRTexture, depthTexture: v2.depthTexture,
@@ -369,10 +374,11 @@ func runProductionPipelineMFX4KReport() throws {
                                 resetHistory: reset, command: cmd))
         let cpuMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
         cmd.commit(); cmd.waitUntilCompleted()
-        precondition(cmd.status == .completed)
+        precondition(cmd.status == .completed && v2.lastFrameUsedHiZ == useHiZ)
         return (cpuMs, (cmd.gpuEndTime - cmd.gpuStartTime) * 1000)
     }
 
+    // The same static scene and zero jitter certify revision 1 here.
     _ = step(reset: true, useHiZ: false)
     for _ in 0..<4 { _ = step(reset: false, useHiZ: true) }
     var cpu: [Double] = [], gpu: [Double] = []

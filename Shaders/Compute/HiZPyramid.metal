@@ -9,7 +9,11 @@ kernel void aegis_hiz_copy_depth(
     const uint2 size(mip0.get_width(), mip0.get_height());
     if (any(tid >= size)) return;
     const uint2 srcCoord = min(tid, uint2(depthSource.get_width() - 1, depthSource.get_height() - 1));
-    mip0.write(float4(depthSource.read(srcCoord), 0.0f, 0.0f, 1.0f), tid);
+    // Poisoned depth must leave a hole all the way up the MAX pyramid.
+    // Inspect bits before reduction so fast-math cannot assume finite input.
+    const float depth = depthSource.read(srcCoord);
+    const float safeDepth = as_type<uint>(depth) <= 0x3f800000u ? depth : 1.0f;
+    mip0.write(float4(safeDepth, 0.0f, 0.0f, 1.0f), tid);
 }
 
 /// Conservative MAX-depth downsample for standard Metal [0, 1] depth (1.0 = farthest).
