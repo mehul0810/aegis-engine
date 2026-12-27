@@ -433,6 +433,44 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertEqual(try encode(target(256, 256)).mode, .unavailable)
     }
 
+    func testSparseSnapshotChannelsDeadlinesAndRecovery() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+        typealias Samples = NativeFrameDiagnosticCaptureSession.SnapshotSamples
+        func texture(_ format: MTLPixelFormat, width: Int = 3,
+                     storage: MTLStorageMode = .shared) throws -> any MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
+                width: width, height: 2, mipmapped: false)
+            desc.storageMode = storage
+            return try XCTUnwrap(device.makeTexture(descriptor: desc))
+        }
+        let input = try texture(.bgra8Unorm_srgb)
+        let bgra: [UInt8] = [0, 255, 4, 0,  125, 7, 86, 255,  18, 9, 240, 18,
+                             19, 50, 73, 120,  255, 0, 0, 255,  8, 99, 12, 255]
+        let rgba = Data([4, 255, 0, 0,  86, 7, 125, 255,  240, 9, 18, 18,
+                         73, 50, 19, 120,  0, 0, 255, 255,  12, 99, 8, 255])
+        bgra.withUnsafeBytes { raw in
+            input.replace(region: MTLRegionMake2D(0, 0, 3, 2), mipmapLevel: 0,
+                          withBytes: raw.baseAddress!, bytesPerRow: 12)
+        }
+        let expected = try XCTUnwrap(Samples.encodeRGBA(rgba, width: 3, height: 2) { true })
+        for _ in 0..<2 {
+            let pair = try XCTUnwrap(Samples.encode(input) { true })
+            XCTAssertEqual(pair.png, expected.png)
+            XCTAssertEqual(pair.hash, SHA256.hash(data: rgba).map { String(format: "%02x", $0) }.joined())
+            XCTAssertNil(Samples.encode(input) { false })
+            var windowChecks = 0
+            XCTAssertNil(Samples.encode(input) {
+                windowChecks += 1
+                return windowChecks == 1
+            })
+            XCTAssertGreaterThan(windowChecks, 1)
+            XCTAssertNil(try Samples.encode(texture(.rgba8Unorm_srgb)) { true })
+            XCTAssertNil(try Samples.encode(texture(.bgra8Unorm_srgb, width: 3841)) { true })
+            XCTAssertNil(try Samples.encode(texture(.bgra8Unorm_srgb, storage: .private)) { true })
+        }
+        XCTAssertEqual(Samples.encode(input) { true }?.png, expected.png)
+    }
+
     func testSparseSpatialPairsMatchOffscreenOutputAndRequirePresentation() async throws {
         guard let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device)
         else { throw XCTSkip("MetalFX spatial device required") }

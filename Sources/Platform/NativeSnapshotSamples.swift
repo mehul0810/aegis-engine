@@ -1,4 +1,5 @@
 import AegisMetal
+import Accelerate
 import CryptoKit
 import Foundation
 import ImageIO
@@ -52,21 +53,25 @@ extension NativeFrameDiagnosticCaptureSession {
             return samples
         }
 
-        private static func encode(_ texture: any MTLTexture, _ withinWindow: () -> Bool) -> (png: Data, hash: String)? {
+        static func encode(_ texture: any MTLTexture, _ withinWindow: () -> Bool) -> (png: Data, hash: String)? {
             let width = texture.width, height = texture.height
             guard withinWindow(), (1...3840).contains(width), (1...2160).contains(height),
-                  texture.storageMode == .shared, texture.pixelFormat == .bgra8Unorm_srgb else { return nil }
+                  texture.storageMode == .shared, texture.pixelFormat == .bgra8Unorm_srgb,
+                  texture.textureType == .type2D, !texture.isFramebufferOnly else { return nil }
             var pixels = Data(count: width * height * 4)
-            pixels.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
-                texture.getBytes(bytes.baseAddress!, bytesPerRow: width * 4,
+            let converted = pixels.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) -> Bool in
+                guard let pointer = bytes.baseAddress else { return false }
+                texture.getBytes(pointer, bytesPerRow: width * 4,
                     from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-                let p = bytes.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                for i in stride(from: 0, to: bytes.count, by: 4) {
-                    let blue = p[i]
-                    p[i] = p[i + 2]
-                    p[i + 2] = blue
-                }
+                // Exact BGRA → RGBA byte permutation. Equal pointers and row
+                // strides allow in-place conversion on the finalizer's thread.
+                var source = vImage_Buffer(data: pointer, height: vImagePixelCount(height),
+                                           width: vImagePixelCount(width), rowBytes: width * 4)
+                var output = source
+                return vImagePermuteChannels_ARGB8888(&source, &output, [2, 1, 0, 3],
+                                                      vImage_Flags(kvImageDoNotTile)) == kvImageNoError
             }
+            guard converted else { return nil }
             return encodeRGBA(pixels, width: width, height: height, withinWindow)
         }
 
