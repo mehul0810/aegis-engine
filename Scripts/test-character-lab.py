@@ -92,7 +92,7 @@ def verify(demo, directory):
     # Conflicting or repeated framings must fail before emitting pixels.
     for flags in [("--eye", "--hand"), ("--portrait", "--hairline"),
                   ("--eye", "--fingertips"), ("--hairline", "--hairline"),
-                  ("--gaussian-resolve", "--gaussian-resolve")]:
+                  ("--gaussian-resolve", "--gaussian-resolve"), ("--lash-coverage", "--lash-coverage")]:
         p = subprocess.run([demo, "--character-lab-check", first, *flags], timeout=30, capture_output=True)
         if not p.returncode or p.stdout or b"Usage:" not in p.stderr:
             raise RuntimeError(("ambiguous framing accepted", flags, p.returncode, p.stderr[:150]))
@@ -109,6 +109,16 @@ def verify(demo, directory):
         env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=folder)
         shot = [demo, "--character-lab-check", first, "--eye" if detail else "--portrait"]
         box = subprocess.run(shot, timeout=60, capture_output=True, env=env, check=True)
+        p = subprocess.run([*shot, "--lash-coverage"], timeout=60, capture_output=True, env=env)
+        if detail:
+            if p.returncode or b"coverage=lashes loop=matched" not in p.stdout:
+                raise RuntimeError(("missing lash coverage", p.returncode, p.stderr[:150]))
+            for tick in (0, 12, 42, 68):
+                stem = Path(folder) / f"M00-eye-{tick}"
+                if stem.with_suffix(".png").read_bytes() == stem.with_name(stem.name + "-lashes.png").read_bytes():
+                    raise RuntimeError(("unchanged lash coverage", tick))
+        elif p.returncode != 1 or p.stdout or b"invalidPose" not in p.stderr:
+            raise RuntimeError(("unsupported lash coverage", p.returncode, p.stderr[:150]))
         p = subprocess.run([*shot, "--gaussian-resolve"], timeout=60, capture_output=True, env=env)
         if detail and b"samples=4 loop=matched" in box.stdout:
             if p.returncode or b"samples=4 filter=gaussian loop=matched" not in p.stdout:

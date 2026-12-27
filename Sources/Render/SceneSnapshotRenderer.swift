@@ -14,6 +14,7 @@ private struct SnapshotMaterialPipelineKey: Hashable {
     let response: Response
     let tangentInput: Bool
     let blendsVertices: Bool
+    let filteredRibbon: Bool
 }
 
 /// A bounded opaque Metal renderer that consumes game-owned scene snapshots.
@@ -66,6 +67,7 @@ public final class SceneSnapshotRenderer {
         let hasTangents: Bool
         let surface: SceneRenderMesh.Surface
         let fiberMask: (any MTLTexture)?
+        let filteredRibbon: Bool
         var isShell: Bool {
             if case .glazing = surface { return true }
             return false
@@ -101,6 +103,7 @@ public final class SceneSnapshotRenderer {
     private let glassPipeline: SceneRainPipeline?
     private let rainPipeline: SceneRainPipeline?
     private let depthState: any MTLDepthStencilState
+    private let ribbonDepth: (any MTLDepthStencilState)?
     private let materialTextureSampler: (any MTLSamplerState)?
     private let frameBuffers: [any MTLBuffer]
     private let frameSlotPool: SceneSnapshotFrameSlotPool
@@ -199,6 +202,52 @@ public final class SceneSnapshotRenderer {
                              skinShadow: SceneSnapshotSkinShadow? = nil,
                              budget: SceneSnapshotRendererBudget,
                              sharedBudget: ResourceResidencyBudget? = nil) throws {
+        try self.init(device: device, color: color, staticMeshes: staticMeshes, parts: parts,
+                      portrait: portrait, rig: fit, filteredRibbons: [], skinShadow: skinShadow,
+                      budget: budget, sharedBudget: sharedBudget)
+    }
+
+    // The colour vertex shader reads the other side with index ^ 1.
+    // Admit only contiguous pairs forming complete, non-overlapping strips.
+    private static func supportsRibbonCoverage(_ mesh: SceneMesh, material: PortraitMaterial?,
+                                               region: PortraitRig.Region?) -> Bool {
+        guard mesh.materials.count == 1, mesh.submeshes.count == 1,
+              let source = mesh.materials.first, source.resolvedMetallicRoughness?.metallic == 0,
+              mesh.indices.count.isMultiple(of: 6), mesh.vertices.count.isMultiple(of: 2) else { return false }
+        switch material {
+        case .fiber:
+            guard region == nil || region == .eyelashes || region == .browAndLashes,
+                  let tile = source.baseColor, tile.width <= 4, tile.height <= 4, tile.rgba[3] == 255,
+                  tile.rgba.indices.allSatisfy({ tile.rgba[$0] == tile.rgba[$0 % 4] }) else { return false }
+        case nil:
+            guard region == nil, source.variantV1 == .metallicRoughness else { return false }
+        default: return false
+        }
+        var next = 0
+        for i in stride(from: 0, to: mesh.indices.count, by: 6) {
+            let a = Int(mesh.indices[i])
+            // Start a fresh quad or share the last cross-section.
+            guard a == next || a == next - 2,
+                  Int(mesh.indices[i+1]) == a+1, Int(mesh.indices[i+2]) == a+2,
+                  Int(mesh.indices[i+3]) == a+2, Int(mesh.indices[i+4]) == a+1,
+                  Int(mesh.indices[i+5]) == a+3
+            else { return false }
+            next = a + 4
+        }
+        return next == mesh.vertices.count
+    }
+
+    /// Opt into fractional colour coverage for paired, solid-pigment strips.
+    /// Draw them over opaque depth without replacing it. Shadows keep the
+    /// original mesh. Use the serial BGRA sRGB path with glazing disabled.
+    public convenience init(device: any MTLDevice, color: MTLPixelFormat,
+                             staticMeshes: [SceneRenderMesh],
+                             parts: [(SceneRenderIdentifier, SkinBinding)],
+                             portrait: [SceneRenderIdentifier: PortraitMaterial], rig fit: PortraitRig?,
+                             filteredRibbons: Set<SceneRenderIdentifier>,
+                             skinShadow: SceneSnapshotSkinShadow? = nil,
+                             budget: SceneSnapshotRendererBudget,
+                             sharedBudget: ResourceResidencyBudget? = nil) throws {
         guard (1...24).contains(parts.count), parts.count <= budget.maximumInstances,
               staticMeshes.count <= budget.maximumMeshes - parts.count,
               parts.reduce(0, { $0 + $1.1.mesh.submeshes.count }) <= budget.maximumDrawCalls,
@@ -206,6 +255,15 @@ public final class SceneSnapshotRenderer {
               parts.allSatisfy({ $0.1.skeleton.id == rig.id && $0.1.skeleton.joints == rig.joints }),
               staticMeshes.allSatisfy({ $0.vertexTarget == nil })
         else { throw SceneSnapshotRendererError.invalidBudget }
+        guard filteredRibbons.count <= parts.count,
+              filteredRibbons.isEmpty || (color == .bgra8Unorm_srgb && !budget.allowsGlazing) else {
+            throw SceneSnapshotRendererError.invalidBudget
+        }
+        for id in filteredRibbons {
+            guard let part = parts.first(where: { $0.0 == id }),
+                  Self.supportsRibbonCoverage(part.1.mesh, material: portrait[id], region: fit?.regions[id])
+            else { throw SceneSnapshotRendererError.invalidBudget }
+        }
         guard portrait.count <= parts.count, portrait.keys.allSatisfy({ id in
             parts.contains { $0.0 == id }
         }) else { throw SceneSnapshotRendererError.invalidBudget }
@@ -233,7 +291,7 @@ public final class SceneSnapshotRenderer {
         }
         try self.init(device: device, color: color, meshes: staticMeshes + meshes, budget: budget,
                       sharedBudget: sharedBudget, requireArtifact: false, shadow: skinShadow, parts: parts,
-                      portrait: portrait, fit: fit)
+                      portrait: portrait, fit: fit, filteredRibbons: filteredRibbons)
         if fit != nil { try applyPortrait(.neutral) }
     }
 
@@ -270,6 +328,7 @@ public final class SceneSnapshotRenderer {
                 parts: [(SceneRenderIdentifier, SkinBinding)] = [],
                 portrait: [SceneRenderIdentifier: PortraitMaterial] = [:],
                 fit: PortraitRig? = nil,
+                filteredRibbons: Set<SceneRenderIdentifier> = [],
                 sessionQueue: (any MTLCommandQueue)? = nil,
                 skinLimits: SceneSnapshotSkinLimits = .lab) throws {
         guard let device else { throw SceneSnapshotRendererError.unavailable }
@@ -448,6 +507,15 @@ public final class SceneSnapshotRenderer {
             throw SceneSnapshotRendererError.resourceAllocation
         }
         self.depthState = depthState
+        if filteredRibbons.isEmpty {
+            ribbonDepth = nil
+        } else {
+            depthDescriptor.isDepthWriteEnabled = false
+            guard let state = device.makeDepthStencilState(descriptor: depthDescriptor) else {
+                throw SceneSnapshotRendererError.resourceAllocation
+            }
+            ribbonDepth = state
+        }
         let needsMaterialTextureSampler = meshInputs.contains { mesh in
             mesh.mesh.materials.contains { material in
                 material.baseColor != nil || material.metallicRoughnessMap != nil || material.normalMap != nil
@@ -470,7 +538,7 @@ public final class SceneSnapshotRenderer {
         if meshInputs.isEmpty && budget.maximumRainStreaks == 0 && !budget.allowsGlazing {
             library = nil
             shaderLibrarySelection = nil
-        } else if !portrait.isEmpty {
+        } else if !portrait.isEmpty || !filteredRibbons.isEmpty {
             // These extra fragments are private to the lab. Keep the precompiled
             // snapshot ABI and all other source selections unchanged.
             guard !requireArtifact, shaderLibraryMode == .source else {
@@ -576,6 +644,7 @@ public final class SceneSnapshotRenderer {
 
         for meshInput in meshInputs {
             let mesh = meshInput.mesh
+            let filtered = filteredRibbons.contains(meshInput.identifier)
             let visibility = fit?.skinVisibility[meshInput.identifier]
             let groom = fit?.groom[meshInput.identifier]
             let packedVertices = mesh.vertices.enumerated().map { index, vertex in
@@ -646,7 +715,7 @@ public final class SceneSnapshotRenderer {
                 }
                 func key(_ mode: SnapshotMaterialPipelineKey.Response) -> SnapshotMaterialPipelineKey {
                     .init(kind: kind, response: mode, tangentInput: hasTangents,
-                          blendsVertices: meshInput.vertexTarget != nil)
+                          blendsVertices: meshInput.vertexTarget != nil, filteredRibbon: filtered)
                 }
                 let standard = try pipeline(key(response))
                 let receives = shadow != nil && meshInput.identifier != animation?.0
@@ -710,7 +779,7 @@ public final class SceneSnapshotRenderer {
             resourcesByIdentifier[meshInput.identifier] = MeshResources(
                 vertices: vertexBuffer, vertexTarget: meshInput.vertexTarget, indices: indexBuffer, tangents: tangentBuffer,
                 materials: materialResources, submeshes: mesh.submeshes, hasTangents: hasTangents,
-                surface: meshInput.surface, fiberMask: fiberMask
+                surface: meshInput.surface, fiberMask: fiberMask, filteredRibbon: filtered
             )
         }
 
@@ -1006,6 +1075,10 @@ public final class SceneSnapshotRenderer {
               snapshot.instances.count <= budget.maximumInstances,
               let view = snapshot.views.first(where: { $0.identifier == viewIdentifier })
         else { throw SceneSnapshotRendererError.invalidBudget }
+        if ribbonDepth != nil && (pass.colorAttachments[0].loadAction == .dontCare ||
+                                  pass.depthAttachment.loadAction == .dontCare) {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
         if let expected = portraitPlayer?.skeletonPose {
             guard expected.skeletonID == multipartPose.skeletonID, expected.locals == multipartPose.locals
             else { throw SceneSnapshotRendererError.invalidPose }
@@ -1312,7 +1385,7 @@ public final class SceneSnapshotRenderer {
             layerBounds.append((z, z))
             ordered.append((abs(z - eyeZ), index, nil))
         }
-        let opaqueGroups = preparedGroups.filter { !$0.1.isShell }
+        let opaqueGroups = preparedGroups.filter { !$0.1.isShell && !$0.1.filteredRibbon }
         var shellGroups: [(SceneSnapshotMeshGroup, MeshResources)] = []
         for (group, mesh) in preparedGroups where mesh.isShell {
             guard glassPipeline != nil,
@@ -1458,8 +1531,10 @@ public final class SceneSnapshotRenderer {
                 encoder.setRenderPipelineState(receiver == nil ? material.pipeline : material.receiver ?? material.pipeline)
                 var tint = material.tint
                 let finish = finishes.isEmpty ? nil : finishes[group.meshIdentifier]
-                if material.portrait {
+                if material.portrait || mesh.filteredRibbon {
                     encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 5)
+                }
+                if material.portrait {
                     var values = portraitPlayer?.uniforms(group.meshIdentifier) ?? PortraitPlayer.Uniforms()
                     encoder.setFragmentBytes(&values, length: MemoryLayout<PortraitPlayer.Uniforms>.stride, index: 11)
                     encoder.setFragmentTexture(portraitPlayer?.pigment ?? material.baseColor, index: 4)
@@ -1511,6 +1586,16 @@ public final class SceneSnapshotRenderer {
             }
         }
         for (group, mesh) in opaqueGroups { drawGroup(group, mesh) }
+        if let ribbonDepth {
+            // Only the visible pass expands the silhouette. Keep the original
+            // caster and leave opaque depth available behind partial pixels.
+            encoder.setDepthStencilState(ribbonDepth)
+            var size = SIMD2(Float(color.width), Float(color.height))
+            encoder.setVertexBytes(&size, length: MemoryLayout<SIMD2<Float>>.stride, index: 6)
+            for (group, mesh) in preparedGroups where mesh.filteredRibbon {
+                drawGroup(group, mesh)
+            }
+        }
         for entry in ordered {
             if let index = entry.sheet {
                 drawSheets(sheets[index...index])
@@ -1708,7 +1793,8 @@ public final class SceneSnapshotRenderer {
                                      color: MTLPixelFormat,
                                      key: SnapshotMaterialPipelineKey) throws -> any MTLRenderPipelineState {
         let portrait = [.complexion, .complexionReceiver, .eye, .eyeReceiver, .fiber, .fiberReceiver].contains(key.response)
-        let vertexName = portrait ? "portrait_vertex" : key.blendsVertices ? "street_snapshot_vertex_blend"
+        let vertexName = key.filteredRibbon ? "portrait_ribbon_vertex"
+            : portrait ? "portrait_vertex" : key.blendsVertices ? "street_snapshot_vertex_blend"
             : key.tangentInput ? "street_snapshot_vertex_tangent" : "street_snapshot_vertex"
         let fragmentName: String
         switch key.kind {
@@ -1718,7 +1804,8 @@ public final class SceneSnapshotRenderer {
             fragmentName = color == .rgba16Float
                 ? "street_snapshot_fragment_textured_hdr" : "street_snapshot_fragment_textured"
         case .metallicRoughness:
-            fragmentName = key.response == .receiver ? "street_snapshot_receiver_material"
+            fragmentName = key.filteredRibbon ? "portrait_ribbon_solid"
+                : key.response == .receiver ? "street_snapshot_receiver_material"
                 : key.response == .glazing ? "street_snapshot_fragment_shell" : "street_snapshot_fragment_material"
         case .metallicRoughnessTextured:
             switch key.response {
@@ -1744,10 +1831,10 @@ public final class SceneSnapshotRenderer {
         descriptor.vertexFunction = vertex
         descriptor.fragmentFunction = fragment
         descriptor.colorAttachments[0].pixelFormat = color
-        if key.response == .glazing {
+        if key.response == .glazing || key.filteredRibbon {
             let target = descriptor.colorAttachments[0]!
             target.isBlendingEnabled = true
-            target.sourceRGBBlendFactor = .one
+            target.sourceRGBBlendFactor = key.filteredRibbon ? .sourceAlpha : .one
             target.destinationRGBBlendFactor = .oneMinusSourceAlpha
             target.writeMask = [.red,.green,.blue]
         }

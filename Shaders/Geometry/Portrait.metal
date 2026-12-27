@@ -45,6 +45,59 @@ vertex Varying portrait_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     return p;
 }
 
+// Expand only the colour footprint of explicitly paired strips. The other
+// edge belongs to the same posed cross-section, including through a blink.
+constant uint portrait_ribbon = 0x40000000u;
+
+vertex Varying portrait_ribbon_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+        const device Vertex *mesh [[buffer(0)]], const device SnapshotInstance *instances [[buffer(1)]],
+        constant Camera &camera [[buffer(2)]], constant float4 &tint [[buffer(4)]],
+        const device Vertex *bind [[buffer(5)]], constant float2 &size [[buffer(6)]]) {
+    SnapshotInstance instance = instances[iid];
+    Varying p = snapshot_transform(mesh[vid], instance, camera, tint, float4(0,0,0,1));
+    p.tangent = float4(bind[vid].point.xyz,0);
+    p.surface = portrait_ribbon | (instance.scale.w < 0 ? portrait_mirrored : 0u);
+    float4 q = snapshot_transform(mesh[vid ^ 1u], instance, camera, tint, float4(0,0,0,1)).position;
+    // Leave clipping to the rasterizer if the pair straddles the eye.
+    p.grainXZ = float2(0,-1);
+    if (min(p.position.w,q.w) > 1e-6f) {
+        float2 chord = (p.position.xy/p.position.w - q.xy/q.w) * (.5f*size);
+        float length2 = dot(chord,chord);
+        if (isfinite(length2)) {
+            float width = sqrt(length2);
+            float pad = smoothstep(0.f, .001f, width) * 1.5f;
+            p.position.xy += chord * (pad / max(width, 1e-6f)) * (2.f / size) * p.position.w;
+            float radius = .5f * width;
+            // The shared varying is perspective-correct. Compensate for
+            // reciprocal W so screen distances stay affine across the quad.
+            p.grainXZ = float2((vid & 1u ? 1.f : -1.f) * (radius+pad), radius) * p.position.w;
+        }
+    }
+    return p;
+}
+
+// Intersect the original projected interval with a one-pixel footprint.
+// Convert across-strip distance to perpendicular distance on slanted strips.
+static float ribbon_coverage(float2 span) {
+    float scale = length(float2(dfdx(span.x),dfdy(span.x)));
+    if (span.y < 0) return 1.f;
+    if (!isfinite(scale) || scale < 1e-5f) return 0.f;
+    // At grazing angles a perpendicular pixel may extend beyond both
+    // padded edges. Normalize over the footprint we can actually draw.
+    scale = min(scale, 3.f);
+    return saturate(min(2.f*span.y/scale, .5f + (span.y-abs(span.x))/scale));
+}
+
+fragment float4 portrait_ribbon_solid(
+        Varying p [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], constant float4 *environment [[buffer(2)]],
+        constant float4 &emissive [[buffer(7)]], constant float2 &coat [[buffer(8)]]) {
+    float a = ribbon_coverage(p.grainXZ * p.position.w);
+    float4 color = shade_material_normal(p, camera, factors, float3(1), normalize(p.normal), 1.f,
+        float3(0), float3(0), false, environment, emissive.xyz, coat);
+    return float4(color.rgb,a);
+}
+
 // Matches PortraitPlayer.Uniforms. A zero region preserves the original
 // chart-only material, including its authored eye mask and opacity contract.
 struct PortraitFit {
@@ -1052,13 +1105,14 @@ fragment void portrait_fiber_depth(SkinSurface surface [[stage_in]], texture2d<f
     fiber_sample(surface, map);
 }
 
-struct FiberFrame { float3 normal, view; };
+struct FiberFrame { float3 normal, view; float opacity; };
 
 static FiberFrame fiber_frame(thread SkinSurface &surface, constant Camera &camera,
                               constant float4 *environment, bool woven, bool clockwise) {
     // Strip the placement bit before any groom or shadow receiver tests.
     bool mirrored = (surface.surface & portrait_mirrored) != 0;
-    surface.surface &= ~portrait_mirrored;
+    float opacity = (surface.surface & portrait_ribbon) ? ribbon_coverage(surface.grainXZ * surface.position.w) : 1.f;
+    surface.surface &= ~(portrait_mirrored | portrait_ribbon);
     float3 n = environment_normal(surface.normal);
     // Combed fibres must choose the same side as their diffuse bed.
     // With local lamps, subtract the eye before interpolation.
@@ -1071,9 +1125,9 @@ static FiberFrame fiber_frame(thread SkinSurface &surface, constant Camera &came
         float3 view = environment_normal(environment && environment[0].x > 0 ? -surface.eyeRelative : toEye);
         // Preserve the authored outward direction at grazing incidence.
         // Reversing the whole vector here swaps reflection and transmission.
-        return {skin_lobe_normal(n,view),view};
+        return {skin_lobe_normal(n,view),view,opacity};
     }
-    return {dot(n,toEye) < 0 ? -n : n,environment_normal(toEye)};
+    return {dot(n,toEye) < 0 ? -n : n,environment_normal(toEye),opacity};
 }
 
 // Lift the artist's constant-across lines onto the moving surface.
@@ -1364,7 +1418,8 @@ fragment float4 portrait_fiber(
         constant float4 *environment [[buffer(2)]], constant float2 &factors [[buffer(1)]],
         constant PortraitFit &fit [[buffer(11)]], texture2d<float> map [[texture(0)]]) {
     FiberFrame frame = fiber_frame(surface,camera,environment,fit.textile.x > 0,clockwise);
-    return fiber_response(surface,camera,environment,factors,fit,map,1,frame);
+    float4 color = fiber_response(surface,camera,environment,factors,fit,map,1,frame);
+    return float4(color.rgb,frame.opacity);
 }
 
 fragment float4 portrait_fiber_receiver(
@@ -1382,7 +1437,8 @@ fragment float4 portrait_fiber_receiver(
     }
     float3 receiver = surface.world + bias * (1.8f * parameters.z);
     float visibility = portrait_visibility_at(receiver,projection,parameters,depth);
-    return fiber_response(surface,camera,environment,factors,fit,map,visibility,frame);
+    float4 color = fiber_response(surface,camera,environment,factors,fit,map,visibility,frame);
+    return float4(color.rgb,frame.opacity);
 }
 
 // Both render targets are sRGB. Filter the decoded samples in linear light.

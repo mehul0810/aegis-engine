@@ -55,12 +55,15 @@ final class CharacterLab {
     private let instances: [SceneRenderInstance]
     private let budget: SceneRenderSnapshotBudget
     private var frameNumber: UInt64 = 0
+    private let lashCoverage: Bool
 
-    convenience init(url: URL) throws {
-        try self.init(pack: CharacterAssetPack(url: url), scenario: nil, ledger: nil)
+    convenience init(url: URL, lashCoverage: Bool = false) throws {
+        try self.init(pack: CharacterAssetPack(url: url), scenario: nil, ledger: nil, lashCoverage: lashCoverage)
     }
 
-    init(pack: CharacterAssetPack, scenario: CharacterLabScenario?, ledger: ResourceResidencyBudget?, handle: Bool = false) throws {
+    init(pack: CharacterAssetPack, scenario: CharacterLabScenario?, ledger: ResourceResidencyBudget?,
+         handle: Bool = false, lashCoverage: Bool = false) throws {
+        self.lashCoverage = lashCoverage
         self.scenario = scenario
         self.pack = pack
         let base = CharacterLabAsset(pack: pack)
@@ -106,9 +109,18 @@ final class CharacterLab {
         var set = [background]
         let propID = ID(rawValue: 101)!
         if let prop { set.append(SceneRenderMesh(identifier: propID, mesh: prop)) }
+        var ribbons = Set<ID>()
+        if lashCoverage {
+            guard asset.detailed else { throw Failure.invalidPose }
+            for (id, part) in asset.bindings where part.mesh.materials[0].handle.rawValue == 8 {
+                ribbons.insert(id)
+            }
+            guard ribbons.count == 1 else { throw Failure.invalidPack }
+        }
         renderer = try SceneSnapshotRenderer(
             device: device, color: .bgra8Unorm_srgb, staticMeshes: set,
-            parts: asset.bindings, portrait: finishes, skinShadow: shadow, budget: limits, sharedBudget: ledger)
+            parts: asset.bindings, portrait: finishes, rig: nil, filteredRibbons: ribbons,
+            skinShadow: shadow, budget: limits, sharedBudget: ledger)
         var items =
             asset.bindings.map {
                 SceneRenderInstance(
@@ -417,14 +429,14 @@ final class CharacterLab {
             } else {
                 let view = detail.map { "-" + $0.rawValue + "-" } ?? (hand ? "-hand-" : (portrait ? "-face-" : "-body-"))
                 let light = grazing ? "-grazing" : ""
-                let suffix = filter == .gaussian ? "-gaussian" : ""
+                let suffix = (filter == .gaussian ? "-gaussian" : "") + (lashCoverage ? "-lashes" : "")
                 let name = model.name + (yaw < 0 ? "-profile" : "") + light + view + String(tick) + suffix
                 try writeWeatherCaptures([(name, data)], width: w, height: h)
             }
         }
         if !sequence {
             let count = model.bindings.reduce(0) { $0 + $1.1.mesh.indices.count / 3 }
-            let selected = filter == .gaussian ? " filter=gaussian" : ""
+            let selected = (filter == .gaussian ? " filter=gaussian" : "") + (lashCoverage ? " coverage=lashes" : "")
             print(
                 "\(model.name) \(renderer.device.name) heightCM=\(model.height) parts=\(model.bindings.count) triangles=\(count) rendererBytes=\(renderer.logicalResourceByteCount) floorErrorCM=\(floorError) samples=\(samples)\(selected) loop=matched"
             )

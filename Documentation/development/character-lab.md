@@ -323,6 +323,24 @@ pass. It fails with `unavailable` if the lab can only render directly.
 The report includes `samples=4 filter=gaussian` on success. Filtered stills
 use the suffix `-gaussian`. With `--sequence` the output remains raw BGRA.
 
+For eyelash gaps, run the same shot with `--lash-coverage`. This selects
+the solid lash strips of an ACL3 actor. The check reports `coverage=lashes`
+and adds `-lashes` to the still names. It works with the default resolve,
+with `--gaussian-resolve` and on the direct path. An unsupported fit or
+strip layout fails the explicit check. Omit the flag for the original draw.
+
+```sh
+"$demo" --character-lab-check "$CAST/F00.acl" --eye --lash-coverage
+"$demo" --character-lab-check "$CAST/M00.acl" --eye --profile --lash-coverage
+```
+
+For a fitted actor, pass the selected mesh identifiers in `filteredRibbons`
+to the multipart renderer initializer with `rig:`. Supply complete paired
+strips such as `lashSurface`. Keep the fitted `.eyelashes` region and a
+constant opaque `.fiber` texture. See the [layout and depth contract](../adr/0280-ribbon-coverage.md).
+The entire cast, the viewer and unselected parts retain their original
+rendering unless a caller opts in.
+
 ## Rebuild the cast
 
 Use the [courtyard input layout](courtyard-house.md#courtyard-heads-and-potted-plant)
