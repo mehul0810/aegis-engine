@@ -4,7 +4,7 @@ This source and fixtures are copied into a disposable SwiftPM package by `Script
 
 The checked-in source is not part of the exact remote-pinned `Examples/CleanRoomGame` package. These APIs must first appear in an explicitly reviewed AEGIS revision before a consuming game's remote pin can use them. The probe is headless and uses one small game-owned triangle as an API integration fixture; it is not a playable game or graphics-quality result. Metal-less hosts can still verify scene and asset loading. Add `--require-metal` when the host must complete the GPU readback.
 
-On the candidate checkout, `--require-metal` also checks a revision- and fixture-bound technique receipt. The engine-owned synthetic consumer uses `TechniqueCatalog` to select screen-space LOD, submits that choice through `SceneSnapshotRenderer`, and identifies the executed level from distinct-color GPU readback. It then marks the LOD resource unavailable, verifies full-detail fallback was rendered, and rejects a deliberately mismatched selected/observed receipt. This is candidate integration evidence only; it is not the independent production-consumer gate or a Level 3 qualification record. The separately pinned `CleanRoomGame` comparison remains its own CI step.
+With Metal, the sample uses one `TechniqueCatalog` for both mesh admission and screen-space LOD. It first calibrates the two asset sets using separate offscreen readbacks. The selected two-mesh renderer draws the green triangle. A competing resident lease then forces an actual one-byte denial. A full-only renderer must draw the red mesh. After the competing lease retires, the two-mesh path must recover the original pixels. The sample checks the ledger after each step and rejects mismatched renderer execution or an in-budget denial. See [ADR 0292](../../Documentation/adr/0292-renderer-registration-selection.md) for the limits and evidence boundary.
 
 The same consumer runs a synthetic, game-owned segment lifecycle check. It visits eight segment centers from 0 to 999,999,999 in a virtual world of one billion 128 m segments. On each entry it decodes the bundled static scene template and loads its referenced mesh through SceneMeshAssetCatalog; it retains active records and releases records outside the next window. Each frame snapshot holds at most three adjacent instances and uses the camera's absolute position as its view origin. The example applies a 64 KiB encoded source limit and a 1 MiB logical payload limit per sector, with aggregate active-window budgets of 192 KiB source and 3 MiB logical payload. The 2026-11-30 candidate run loaded and released 12 records, peaked at 3,336 source bytes and 2,394 logical scene-plus-mesh bytes across active records, and used 752 snapshot logical bytes. These fixture counters do not measure physical memory or establish a general streaming system. The distant checkpoints are discontinuous; collision, navigation, and traversal continuity remain unverified.
 
@@ -16,11 +16,19 @@ The V5 and binary sessions also resize the completed offscreen target to 256×14
 
 The binary session records CPU encode and submit time, Metal command duration, and device-wide allocation immediately after completion for its two existing offscreen frames. The GPU duration includes the readback copy. Each observation includes the original BGRA8 digest and the digest after conversion to the ledger’s decoded RGBA8 channel order. The receipt labels these observations synthetic and ineligible for physical qualification. It carries no presentation events.
 
-On this Mac, run the full local consumer check with:
+Run the local scene check on a Metal-capable Mac.
 
 ```sh
 python3 Scripts/run-clean-room-candidate.py --require-metal
 ```
+
+For a machine-readable record of the committed version, run
+
+```sh
+python3 Scripts/run-clean-room-candidate.py --engine-revision "$(git rev-parse HEAD)" --technique-report
+```
+
+This option requires Metal. The final line is JSON with the input, archive and debug executable digests, whole scene process time and peak RSS, and a `techniqueEvidence.registration` block. Its frames contain the registration decision, dependent draw decision, actual charges, execution counts and a Base64 BGRA8 buffer in row order. The checker recomputes each digest and dominant color count. Run without `--technique-report` to omit the pixel payload. The device label is descriptive. The decisions use a separate device, OS, fixture and revision binding. The sample provides no displayed frames or independent game qualification.
 
 Add `--engine-revision "$(git rev-parse HEAD)"` for an exact-commit run, or supply a reviewed full commit that matches the checkout. GitHub Actions uses its workflow commit for this check. The runner verifies the Git archive’s recorded commit, stages the engine and fixtures from that archive, and checks that SwiftPM resolves the staged directory before starting either consumer. It logs the archive digest and runs both consumers with the resolved dependency versions. A local run without a declared revision uses the working tree. The reviewed remote pin in `CleanRoomGame` remains a separate check, and independent consumer qualification still requires a separately owned workload.
 

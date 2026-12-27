@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and run the clean-room route against the current AEGIS checkout."""
 
+import base64
 import copy
 import hashlib
 import json
@@ -8,7 +9,9 @@ import argparse
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -16,8 +19,12 @@ from clean_room_reports import unique_fields, validate_driving_route
 
 
 ROOT = Path(__file__).absolute().parents[1]
+sys.path.insert(0, str(ROOT / "Samples/PinnedScene/Scripts"))
+from phase_runner import PhaseError, run_phase
+
 SOURCE = ROOT / "Examples" / "CleanRoomGame" / "Sources" / "CleanRoomGame" / "main.swift"
 SCENE_PROBE_SOURCE = ROOT / "Examples" / "SceneDocumentConsumer" / "main.swift"
+REGISTRATION_SOURCE = SCENE_PROBE_SOURCE.with_name("TechniqueRegistration.swift")
 SCENE_PROBE_FIXTURE = ROOT / "Examples" / "SceneDocumentConsumer" / "scene-v1.json"
 SCENE_MESH_FIXTURE = ROOT / "Examples" / "SceneDocumentConsumer" / "mesh-9.json"
 COOK_SOURCE = ROOT / "Tests" / "Fixtures" / "AssetMaterialDedupV1" / "room-corner.gltf"
@@ -35,8 +42,8 @@ class TechniqueEvidenceError(ValueError):
 
 
 def validate_technique_evidence(report: dict, engine_revision: str, fixture_sha256: str,
-                                expected_device: str) -> None:
-    if not isinstance(report, dict) or report.get("schemaVersion") != 1:
+                                expected_device: str, *, include_pixels: bool = False) -> None:
+    if not isinstance(report, dict) or type(report.get("schemaVersion")) is not int or report["schemaVersion"] != 1:
         raise TechniqueEvidenceError("unsupported consumer technique evidence schema")
     if report.get("engineRevision") != engine_revision or re.fullmatch(r"[0-9a-f]{40}", engine_revision) is None:
         raise TechniqueEvidenceError("consumer technique evidence revision does not match the candidate")
@@ -60,8 +67,9 @@ def validate_technique_evidence(report: dict, engine_revision: str, fixture_sha2
     if (type(selected.get("redVisiblePixelCount")) is not int
             or selected["redVisiblePixelCount"] != 0
             or type(selected.get("greenVisiblePixelCount")) is not int
-            or selected["greenVisiblePixelCount"] <= 100
-            or re.fullmatch(r"[0-9a-f]{64}", str(selected.get("readbackSHA256", ""))) is None):
+            or not 100 < selected["greenVisiblePixelCount"] <= 320 * 180
+            or not isinstance(selected.get("readbackSHA256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", selected["readbackSHA256"]) is None):
         raise TechniqueEvidenceError("selected consumer readback does not prove the LOD path rendered")
 
     fallback = report.get("fallback")
@@ -73,10 +81,11 @@ def validate_technique_evidence(report: dict, engine_revision: str, fixture_sha2
             or fallback.get("selectionReason") != "declared_fallback_selected"):
         raise TechniqueEvidenceError("forced consumer fallback differs from renderer-observed execution")
     if (type(fallback.get("redVisiblePixelCount")) is not int
-            or fallback["redVisiblePixelCount"] <= 100
+            or not 100 < fallback["redVisiblePixelCount"] <= 320 * 180
             or type(fallback.get("greenVisiblePixelCount")) is not int
             or fallback["greenVisiblePixelCount"] != 0
-            or re.fullmatch(r"[0-9a-f]{64}", str(fallback.get("readbackSHA256", ""))) is None):
+            or not isinstance(fallback.get("readbackSHA256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", fallback["readbackSHA256"]) is None):
         raise TechniqueEvidenceError("fallback readback does not prove the full-detail path rendered")
     if report.get("fallbackReason") != "declared_fallback_selected":
         raise TechniqueEvidenceError("catalog did not report its declared fallback decision")
@@ -84,6 +93,98 @@ def validate_technique_evidence(report: dict, engine_revision: str, fixture_sha2
         raise TechniqueEvidenceError("catalog did not reject the unavailable LOD resource")
     if selected["readbackSHA256"] == fallback["readbackSHA256"]:
         raise TechniqueEvidenceError("selected LOD and full-detail fallback readbacks are indistinguishable")
+    validate_registration(report, include_pixels)
+
+
+def validate_registration(report: dict, include_pixels: bool) -> None:
+    registration = report.get("registration")
+    if not isinstance(registration, dict):
+        raise TechniqueEvidenceError("missing renderer registration evidence")
+
+    def integer(row, key, low, high):
+        value = row.get(key)
+        if type(value) is not int or not low <= value <= high:
+            raise TechniqueEvidenceError(f"invalid registration {key}")
+        return value
+
+    integer(registration, "schemaVersion", 1, 1)
+    limit = 4 << 20
+    integer(registration, "residentLimit", limit, limit)
+    full = integer(registration, "fullBytes", 1, limit - 1)
+    lod = integer(registration, "lodBytes", full + 1, limit)
+    competing = limit - lod + 1
+    peak = max(lod, competing + full)
+    integer(registration, "competingBytes", competing, competing)
+    integer(registration, "deniedResidentBytes", limit + 1, limit + 1)
+    integer(registration, "peakResidentBytes", peak, peak)
+    integer(registration, "targetBytes", 1, limit)
+    staging = integer(registration, "peakStagingBytes", 1, limit)
+    # Both sets pack the same largest mesh. The upload scratch is released before drawing.
+    integer(registration, "peakEstimatedBytes", peak + staging, peak + staging)
+    integer(registration, "peakLeases", 3, 3)
+    integer(registration, "elapsedNanoseconds", 1, 120_000_000_000)
+    integer(registration, "peakRSSBytes", 1, 512 << 20)
+    for key in ("finalBytes", "finalEstimatedBytes", "finalLeases"):
+        integer(registration, key, 0, 0)
+
+    binding = registration.get("deviceBindingSHA256")
+    if not isinstance(binding, str) or not re.fullmatch(r"[0-9a-f]{64}", binding):
+        raise TechniqueEvidenceError("invalid registration device binding")
+    scope = hashlib.sha256(
+        f"registration-v1|{report['engineRevision']}|{report['fixtureSHA256']}|{binding}".encode()
+    ).hexdigest()
+    if registration.get("refusedContexts") != [
+        "revision", "workload", "hardware", "api", "device", "format", "queue", "targets", "readback"
+    ]:
+        raise TechniqueEvidenceError("missing registration and draw refusal controls")
+    frames = registration.get("frames")
+    if not isinstance(frames, list) or len(frames) != 3:
+        raise TechniqueEvidenceError("registration must include admission, fallback and recovery")
+    for frame, denied in zip(frames, (False, True, False)):
+        if not isinstance(frame, dict):
+            raise TechniqueEvidenceError("invalid registration frame")
+        renderer = full if denied else lod
+        for key, count in (("registeredMeshes", 1 if denied else 2), ("rendererBytes", renderer),
+                           ("residentBytes", renderer + (competing if denied else 0)),
+                           ("liveLeases", 2 if denied else 1)):
+            integer(frame, key, count, count)
+        reference = report["fallback" if denied else "selected"]
+        for role, preferred, fallback, resource in (
+            ("registration", "mesh.full-and-lod", "mesh.full", "registration"),
+            ("draw", CONSUMER_LOD_ID, CONSUMER_FULL_ID, "consumer-lod-levels"),
+        ):
+            reasons = [{"unavailableResource": {"_0": resource, "_1": "unavailable"}}] if denied else []
+            if frame.get(role) != dict(engineRevision=report["engineRevision"], workloadID=report["workloadID"],
+                                       hardwareScopeID=scope, requestedID=preferred, rejections=reasons,
+                                       selectedID=fallback if denied else preferred, reason=reference["selectionReason"]):
+                raise TechniqueEvidenceError(f"unexpected {role} provenance, decision or reason")
+        execution = frame.get("execution")
+        if execution != reference or execution["readbackSHA256"] != registration.get("fullSHA256" if denied else "lodSHA256"):
+            raise TechniqueEvidenceError("registered frame differs from calibration or execution evidence")
+        for key in ("greenVisiblePixelCount", "redVisiblePixelCount"):
+            integer(execution, key, reference[key], reference[key])
+        if include_pixels:
+            validate_technique_pixels(frame.get("bgra"), execution)
+        elif "bgra" in frame:
+            raise TechniqueEvidenceError("unexpected diagnostic pixels")
+
+
+def validate_technique_pixels(encoded, execution: dict) -> None:
+    byte_count = 320 * 180 * 4
+    if not isinstance(encoded, str) or len(encoded) != byte_count * 4 // 3:
+        raise TechniqueEvidenceError("wrong size for registration BGRA readback")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise TechniqueEvidenceError("invalid registration BGRA encoding") from error
+    if len(data) != byte_count or hashlib.sha256(data).hexdigest() != execution["readbackSHA256"]:
+        raise TechniqueEvidenceError("registration BGRA digest mismatch")
+    red = green = 0
+    for b, g, r in zip(data[0::4], data[1::4], data[2::4]):
+        red += r > 32 and r > max(g, b) + 20
+        green += g > 32 and g > max(r, b) + 20
+    if (red, green) != (execution["redVisiblePixelCount"], execution["greenVisiblePixelCount"]):
+        raise TechniqueEvidenceError("registration BGRA color counts differ from execution")
 
 
 def validate_window_render(report: dict, engine_revision: str, fixture_sha256: str, device: str) -> None:
@@ -237,29 +338,61 @@ def verify_resolved_engine(package: Path, directory: Path, disable_swiftpm_sandb
         raise SystemExit(f"Candidate engine dependency was not verified: {error}") from error
 
 
+def validate_loaded_mesh(report: dict, expected: str) -> None:
+    if not isinstance(report, dict) or report.get("meshSHA256") != expected:
+        raise TechniqueEvidenceError("the decoded mesh does not match the staged fixture")
+
+
+def run_measured_scene(package: Path, build: list[str], environment: dict):
+    # Run the exact executable we hash. Both compact and diagnostic modes
+    # share the same deadline and bounded pipe, independent of build time.
+    result = subprocess.run(build, env=environment, capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit(f"Candidate scene build failed:\n{result.stderr[-4096:]}")
+    binary = (package / ".build/debug/SceneDocumentConsumer").resolve(strict=True)
+    if not binary.is_relative_to(package / ".build") or not binary.is_file() or not 0 < binary.stat().st_size <= 128 << 20:
+        raise SystemExit("Expected a bounded SwiftPM scene executable inside the candidate package.")
+    digest = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    with tempfile.TemporaryFile() as diagnostics:
+        start = time.monotonic_ns()
+        try:
+            output = run_phase("candidate scene", ["/usr/bin/time", "-l", binary], cwd=package,
+                               env=environment, timeout=120, capture_stdout=True, max_stdout_bytes=1 << 20,
+                               stderr_target=diagnostics, quiet=True)
+        except PhaseError as error:
+            diagnostics.seek(0)
+            raise SystemExit(f"Candidate scene failed: {error}\n{diagnostics.read(4096).decode(errors='replace')}") from error
+        elapsed = time.monotonic_ns() - start
+        diagnostics.seek(0)
+        rss = re.search(rb"(\d+)\s+maximum resident set size", diagnostics.read(65_536))
+    if not rss or not 0 < int(rss[1]) <= 512 << 20 or not 0 < elapsed <= 120_000_000_000:
+        raise SystemExit("Missing or out-of-budget scene process measurement.")
+    return output, dict(executableSHA256=digest.hexdigest(), elapsedNanoseconds=elapsed, peakRSSBytes=int(rss[1]))
+
+
 def run_target(package: Path, target: str, disable_swiftpm_sandbox: bool,
-               environment: dict, exact_revision: bool) -> dict:
-    command = ["swift", "run"]
+               environment: dict, exact_revision: bool) -> tuple[dict, Optional[dict]]:
+    scene = target == "SceneDocumentConsumer"
+    command = ["swift", "build" if scene else "run"]
     if disable_swiftpm_sandbox:
         command.append("--disable-sandbox")
     if exact_revision:
         command.append("--force-resolved-versions")
-    command.extend(["-c", "debug", "--jobs", "2", "--package-path", str(package), target])
-    result = subprocess.run(command, check=False, capture_output=True, text=True, env=environment)
-    if result.returncode != 0:
-        raise SystemExit(
-            f"Candidate-checkout consumer {target} build/run failed.\n"
-            f"stdout:\n{result.stdout.strip()}\n"
-            f"stderr:\n{result.stderr.strip()}"
-        )
+    command.extend(["-c", "debug", "--jobs", "2", "--package-path", str(package)])
+    if scene:
+        output, measurement = run_measured_scene(package, [*command, "--product", target], environment)
+    else:
+        result = subprocess.run([*command, target], capture_output=True, text=True, env=environment)
+        if result.returncode:
+            raise SystemExit(f"Candidate-checkout consumer {target} build/run failed.\n{result.stderr[-4096:]}")
+        output, measurement = result.stdout, None
     try:
-        return json.loads(result.stdout, object_pairs_hook=unique_fields)
+        return json.loads(output, object_pairs_hook=unique_fields), measurement
     except ValueError as error:
-        raise SystemExit(
-            f"Candidate-checkout consumer {target} did not emit its JSON report.\n"
-            f"stdout:\n{result.stdout.strip()}\n"
-            f"stderr:\n{result.stderr.strip()}"
-        ) from error
+        raise SystemExit(f"Candidate-checkout consumer {target} emitted invalid JSON: {error}") from error
 
 
 def main() -> None:
@@ -279,7 +412,13 @@ def main() -> None:
         metavar="FULL_COMMIT",
         help="Verify and build committed engine source. The local macOS release checks pass the checkout HEAD.",
     )
+    parser.add_argument(
+        "--technique-report", action="store_true",
+        help="Require Metal and print a final JSON line with registration decisions and three BGRA readbacks.",
+    )
     args = parser.parse_args()
+    if args.technique_report:
+        args.require_metal = True
 
     engine_revision = subprocess.run(
         ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=ROOT, check=True, capture_output=True, text=True
@@ -301,7 +440,8 @@ def main() -> None:
         else:
             engine_directory.symlink_to(ROOT, target_is_directory=True)
         fixture_files = {path: (engine_directory / path.relative_to(ROOT)).read_bytes()
-                         for path in (SOURCE, SCENE_PROBE_SOURCE, SCENE_PROBE_FIXTURE, SCENE_MESH_FIXTURE, COOK_SOURCE)}
+                         for path in (SOURCE, SCENE_PROBE_SOURCE, REGISTRATION_SOURCE,
+                                      SCENE_PROBE_FIXTURE, SCENE_MESH_FIXTURE, COOK_SOURCE)}
         cook_source = fixture_files[COOK_SOURCE]
         fixture_spec = {
             "fixtureID": CONSUMER_LOD_FIXTURE,
@@ -332,6 +472,7 @@ def main() -> None:
         # Keep this @main source out of main.swift. Swift 6.1 treats executable
         # targets with generated resource accessors differently when both are present.
         scene_sources.joinpath("SceneDocumentConsumer.swift").write_bytes(fixture_files[SCENE_PROBE_SOURCE])
+        scene_sources.joinpath(REGISTRATION_SOURCE.name).write_bytes(fixture_files[REGISTRATION_SOURCE])
         scene_sources.joinpath("scene-v1.json").write_bytes(fixture_files[SCENE_PROBE_FIXTURE])
         scene_sources.joinpath("mesh-9.json").write_bytes(fixture_files[SCENE_MESH_FIXTURE])
         scene_sources.joinpath(COOK_SOURCE.name).write_bytes(cook_source)
@@ -365,6 +506,7 @@ let package = Package(
         (package / "Package.swift").write_text(package_manifest, encoding="utf-8")
 
         environment = os.environ.copy()
+        environment["AEGIS_TECHNIQUE_PIXELS"] = "1" if args.technique_report else "0"
         environment["AEGIS_ENGINE_REVISION"] = engine_revision
         environment["AEGIS_CONSUMER_FIXTURE_SHA256"] = fixture_sha256
         environment["AEGIS_WORLD_WINDOW_FIXTURE_SHA256"] = window_fixture_sha256
@@ -379,7 +521,7 @@ let package = Package(
                   f"source=git-archive sha256={archive_sha256}", flush=True)
         else:
             print(f"Candidate engine dependency: source=working-tree checkoutHEAD={engine_revision}", flush=True)
-        report = run_target(package, "CleanRoomGame", args.disable_swiftpm_sandbox, environment, exact_revision)
+        report, _ = run_target(package, "CleanRoomGame", args.disable_swiftpm_sandbox, environment, exact_revision)
         try:
             validate_driving_route(report)
         except ValueError as error:
@@ -388,7 +530,12 @@ let package = Package(
             "Candidate-checkout consumer route passed: "
             f"steps={report['steps']} driving={report['driving']} goalReached={report['goalReached']}"
         )
-        scene_report = run_target(package, "SceneDocumentConsumer", args.disable_swiftpm_sandbox, environment, exact_revision)
+        scene_report, measurement = run_target(package, "SceneDocumentConsumer", args.disable_swiftpm_sandbox,
+                                               environment, exact_revision)
+        try:
+            validate_loaded_mesh(scene_report, fixture_spec["meshSHA256"])
+        except TechniqueEvidenceError as error:
+            raise SystemExit(f"Candidate scene fixture rejected: {error}") from error
         if (scene_report.get("schemaVersion") != 3
                 or scene_report.get("status") != "completed"
                 or scene_report.get("viewCount") != 1
@@ -464,17 +611,28 @@ let package = Package(
             print(f"Candidate-checkout world window render passed: {json.dumps(window_render, sort_keys=True)}")
             technique_evidence = render.get("techniqueEvidence")
             try:
-                validate_technique_evidence(technique_evidence, engine_revision, fixture_sha256, render["device"])
+                validate_technique_evidence(technique_evidence, engine_revision, fixture_sha256, render["device"],
+                                            include_pixels=args.technique_report)
             except TechniqueEvidenceError as error:
                 raise SystemExit(f"Candidate-checkout technique evidence is invalid: {error}") from error
             negative = copy.deepcopy(technique_evidence)
             negative["selected"]["rendererObservedTechniqueID"] = CONSUMER_FULL_ID
             try:
-                validate_technique_evidence(negative, engine_revision, fixture_sha256, render["device"])
+                validate_technique_evidence(negative, engine_revision, fixture_sha256, render["device"],
+                                            include_pixels=args.technique_report)
             except TechniqueEvidenceError:
                 print("Candidate-checkout technique receipt mismatch control rejected.")
             else:
                 raise SystemExit("Candidate-checkout technique receipt accepted mismatched renderer execution.")
+            denial = copy.deepcopy(technique_evidence)
+            denial["registration"]["deniedResidentBytes"] -= 1
+            try:
+                validate_technique_evidence(denial, engine_revision, fixture_sha256, render["device"],
+                                            include_pixels=args.technique_report)
+            except TechniqueEvidenceError:
+                print("Candidate-checkout in-budget denial control rejected.")
+            else:
+                raise SystemExit("Candidate-checkout accepted an unsubstantiated capacity denial.")
             print(
                 "Candidate-checkout technique receipt passed: "
                 f"selected={technique_evidence['selected']['selectedTechniqueID']} "
@@ -514,6 +672,19 @@ let package = Package(
             if args.require_metal:
                 raise SystemExit("Candidate-checkout technique evidence requires a completed Metal readback.")
             print("Candidate-checkout Metal frame skipped: no Metal device is available")
+
+        if args.technique_report:
+            packet = dict(schemaVersion=1, source="git-archive" if exact_revision else "working-tree",
+                          engineArchiveSHA256=archive_sha256 if exact_revision else None,
+                          consumerSourceSHA256=hashlib.sha256(fixture_files[SCENE_PROBE_SOURCE]).hexdigest(),
+                          registrationSourceSHA256=hashlib.sha256(fixture_files[REGISTRATION_SOURCE]).hexdigest(),
+                          sceneProcess=measurement, fixture=fixture_spec, presentedFrames=0,
+                          loadedMeshSHA256=scene_report["meshSHA256"],
+                          techniqueEvidence=render["techniqueEvidence"])
+            line = json.dumps(packet, separators=(",", ":"), sort_keys=True, allow_nan=False)
+            if len(line.encode("utf-8")) > 1 << 20:
+                raise SystemExit("Technique evidence exceeds 1 MiB.")
+            print(line)
 
 
 if __name__ == "__main__":

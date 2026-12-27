@@ -3,31 +3,8 @@ import AegisCore
 import AegisAssets
 import AegisMetal
 import CryptoKit
+import Darwin
 import Metal
-
-private struct TechniqueExecutionEvidence: Encodable {
-    let selectedTechniqueID: String
-    let appliedTechniqueID: String
-    let rendererObservedTechniqueID: String
-    let selectionReason: String
-    let redVisiblePixelCount: Int
-    let greenVisiblePixelCount: Int
-    let readbackSHA256: String
-}
-
-private struct ConsumerTechniqueEvidence: Encodable {
-    let schemaVersion: Int
-    let engineRevision: String
-    let workloadID: String
-    let fixtureID: String
-    let fixtureSHA256: String
-    let hardwareScopeID: String
-    let evidenceScope: String
-    let selected: TechniqueExecutionEvidence
-    let fallback: TechniqueExecutionEvidence
-    let fallbackReason: String
-    let unavailableLODResourceRejected: Bool
-}
 
 private struct FrameRenderReport: Encodable {
     let available: Bool
@@ -58,6 +35,7 @@ private struct SceneLoadReport: Encodable {
     let meshIdentifiers: [UInt64]
     let renderMeshCount: Int
     let vertexCounts: [Int]
+    let meshSHA256: String
     let cookedAsset: CookedAssetReport
     let syntheticWorld: SyntheticWorldReport
     let render: FrameRenderReport
@@ -148,7 +126,7 @@ private struct CookedAssetFrame: Encodable {
     }
 }
 
-private func sha256Hex(_ data: Data) -> String {
+func sha256Hex(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
@@ -220,7 +198,7 @@ private struct LoadedSyntheticSector {
     let logicalByteCount: Int
 }
 
-private enum SceneConsumerError: Error, CustomStringConvertible {
+enum SceneConsumerError: Error, CustomStringConvertible {
     case budget
     case commandFailed(String)
     case cookedAssetMismatch(String)
@@ -249,16 +227,37 @@ enum SceneDocumentConsumer {
     private static let renderWidth = 320
     private static let renderHeight = 180
 
+    /// Hash and decode the same bounded bytes. Preserve the URL loader's
+    /// refusal of a symlink, directory or pipe in a bundle resource slot.
+    private static func fixture(_ url: URL, limit: Int) throws -> Data {
+        guard url.isFileURL, (1...65_536).contains(limit) else { throw SceneConsumerError.budget }
+        let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        }
+        guard descriptor >= 0 else { throw SceneDocumentError.malformed }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard Darwin.fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_size > 0, info.st_size <= limit,
+              let bytes = try file.read(upToCount: limit + 1), bytes.count == info.st_size
+        else { throw SceneDocumentError.malformed }
+        return bytes
+    }
+
     static func main() {
         do {
-            guard let source = Bundle.module.url(forResource: "scene-v1", withExtension: "json") else {
+            guard let source = Bundle.module.url(forResource: "scene-v1", withExtension: "json"),
+                  let meshURL = Bundle.module.url(forResource: "mesh-9", withExtension: "json") else {
                 throw SceneDocumentError.malformed
             }
-            let sceneBytes = try Data(contentsOf: source)
+            let sceneBytes = try fixture(source, limit: 65_536)
             let document = try SceneDocument.decode(sceneBytes)
-            let catalog = try SceneMeshAssetCatalog.load(for: document, resolveURL: { identifier in
-                guard identifier.rawValue == 9 else { return nil }
-                return Bundle.module.url(forResource: "mesh-9", withExtension: "json")
+            let mesh = try fixture(meshURL, limit: 4096)
+            let catalog = try SceneMeshAssetCatalog.load(for: document, resolveData: { identifier, limit in
+                guard identifier.rawValue == 9, mesh.count <= limit else { return nil }
+                return mesh
             })
             guard let snapshot = document.makeSnapshot(frameIdentifier: 1),
                   snapshot.views.count == 1,
@@ -285,10 +284,15 @@ enum SceneDocumentConsumer {
                                          meshIdentifiers: catalog.assets.map { $0.identifier.rawValue },
                                          renderMeshCount: renderMeshes.count,
                                          vertexCounts: renderMeshes.map { $0.mesh.vertices.count },
+                                         meshSHA256: sha256Hex(mesh),
                                          cookedAsset: cookedAsset,
                                          syntheticWorld: syntheticWorld,
                                          render: render)
-            print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            let encoded = try encoder.encode(report)
+            guard encoded.count < 1 << 20 else { throw SceneConsumerError.budget }
+            print(String(decoding: encoded, as: UTF8.self))
         } catch {
             FileHandle.standardError.write(Data("SCENE_DOCUMENT_ERROR: \(error)\n".utf8))
             exit(EXIT_FAILURE)
@@ -530,16 +534,7 @@ enum SceneDocumentConsumer {
     private static func loadSyntheticSector(sceneURL: URL, meshURL: URL,
                                             maximumSourceBytes: Int,
                                             maximumLogicalBytes: Int) throws -> LoadedSyntheticSector {
-        let fileValues = try sceneURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard fileValues.isRegularFile == true,
-              let fileSize = fileValues.fileSize,
-              fileSize > 0, fileSize <= maximumSourceBytes else {
-            throw SceneConsumerError.invalidSyntheticWorld
-        }
-        let source = try Data(contentsOf: sceneURL)
-        guard source.count == fileSize, source.count <= maximumSourceBytes else {
-            throw SceneConsumerError.invalidSyntheticWorld
-        }
+        let source = try fixture(sceneURL, limit: maximumSourceBytes)
         let document = try SceneDocument.decode(source)
         guard let snapshot = document.makeSnapshot(frameIdentifier: 0),
               snapshot.views.count == 1,
@@ -587,8 +582,7 @@ enum SceneDocumentConsumer {
                                                       maximumAggregateLogicalBytes: limit) else {
             throw SceneConsumerError.cookedAssetMismatch("missing fixture or candidate metadata")
         }
-        let source = try Data(contentsOf: sourceURL)
-        guard source.count <= limit else { throw SceneConsumerError.budget }
+        let source = try fixture(sourceURL, limit: limit)
         let v5 = try GLTFStaticMeshCompiler.compile(source)
         let binary = try GLTFStaticMeshCompiler.compileBinary(source)
 
@@ -938,131 +932,12 @@ enum SceneDocumentConsumer {
               ) else {
             throw SceneConsumerError.invalidTechniqueEvidence
         }
-        let lodRenderer = try SceneSnapshotRenderer(
-            device: device, color: .bgra8Unorm_srgb,
-            meshes: [SceneRenderMesh(identifier: fullID, mesh: fullMesh),
-                     SceneRenderMesh(identifier: coarseID, mesh: coarseMesh)],
-            budget: rendererBudget, lodGroups: [lodGroup]
-        )
-        let targetBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 * 1_024 * 1_024)
-        let targets = try SceneSnapshotRenderTargetSet(
-            device: device, colorPixelFormat: .bgra8Unorm_srgb,
-            width: width, height: height, allocationBudgetBytes: 4 * 1_024 * 1_024,
-            residencyBudget: targetBudget
-        )
-        let workloadID = "scene.document.consumer.lod.synthetic.v1"
-        let fullIDString = "scene.snapshot.full-detail"
-        let lodIDString = "scene.snapshot.lod.screen-space"
-        let fullTriangleCount = fullMesh.indices.count / 3
-        let coarseTriangleCount = coarseMesh.indices.count / 3
-        guard let fullMeasurement = TechniqueCatalog.Measurement(
-            engineRevision: revision, workloadID: workloadID, hardwareScopeID: device.name,
-            cost: Double(fullTriangleCount), benefit: 0
-        ), let lodMeasurement = TechniqueCatalog.Measurement(
-            engineRevision: revision, workloadID: workloadID, hardwareScopeID: device.name,
-            cost: Double(coarseTriangleCount), benefit: Double(fullTriangleCount - coarseTriangleCount)
-        ) else {
-            throw SceneConsumerError.invalidTechniqueEvidence
-        }
-        let catalog = try TechniqueCatalog([
-            .init(id: fullIDString, qualification: .qualified,
-                  qualificationEvidence: fullMeasurement),
-            .init(id: lodIDString, qualification: .qualified,
-                  requiredDeviceFeatures: ["metal.offscreen-rendering"],
-                  requiredResources: ["consumer-lod-levels", "consumer-offscreen-targets", "consumer-readback"],
-                  qualificationEvidence: lodMeasurement, fallbackID: fullIDString)
-        ])
-
-        func selection(lodAvailable: Bool) -> TechniqueCatalog.Decision {
-            catalog.select(
-                preferences: [lodIDString, fullIDString],
-                environment: TechniqueCatalog.Environment(
-                    engineRevision: revision, workloadID: workloadID, hardwareScopeID: device.name,
-                    apiAvailability: [:], deviceAvailability: .available,
-                    deviceSupport: ["metal.offscreen-rendering": .supported],
-                    commandQueueAvailability: .available,
-                    resourceAvailability: [
-                        "consumer-lod-levels": lodAvailable ? .available : .unavailable,
-                        "consumer-offscreen-targets": .available,
-                        "consumer-readback": .available
-                    ]
-                )
-            )
-        }
-
-        func render(_ decision: TechniqueCatalog.Decision) throws -> TechniqueExecutionEvidence {
-            guard let selectedID = decision.selectedID else { throw SceneConsumerError.invalidTechniqueEvidence }
-            let appliedID = selectedID
-            let maximumProjectedErrorPixels: Float? = selectedID == lodIDString ? 64 : nil
-            let rowBytes = width * MemoryLayout<UInt32>.stride
-            let byteCount = rowBytes * height
-            guard let readback = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
-                throw SceneConsumerError.readback
-            }
-            let frame = try lodRenderer.beginFrame()
-            let statistics = try lodRenderer.encode(
-                snapshot: lodSnapshot, viewIdentifier: snapshot.views[0].identifier,
-                renderTargets: targets, frame: frame,
-                maximumProjectedErrorPixels: maximumProjectedErrorPixels
-            )
-            try frame.withBlitCommandEncoder { blit in
-                blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
-                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                          sourceSize: MTLSize(width: width, height: height, depth: 1),
-                          to: readback, destinationOffset: 0,
-                          destinationBytesPerRow: rowBytes, destinationBytesPerImage: byteCount)
-            }
-            try frame.submit()
-            try frame.waitUntilCompleted()
-            guard frame.status == .completed, statistics.submittedInstances == 1,
-                  statistics.drawCalls == 1 else {
-                throw SceneConsumerError.invalidTechniqueEvidence
-            }
-            let pixels = Array(UnsafeBufferPointer(
-                start: readback.contents().bindMemory(to: UInt8.self, capacity: byteCount), count: byteCount
-            ))
-            var redPixels = 0
-            var greenPixels = 0
-            for offset in stride(from: 0, to: byteCount, by: 4) {
-                let blue = pixels[offset]
-                let green = pixels[offset + 1]
-                let red = pixels[offset + 2]
-                if red > 32, Int(red) > Int(green) + 20, Int(red) > Int(blue) + 20 { redPixels += 1 }
-                if green > 32, Int(green) > Int(red) + 20, Int(green) > Int(blue) + 20 { greenPixels += 1 }
-            }
-            let observedID: String?
-            if redPixels > 100, greenPixels == 0 { observedID = fullIDString }
-            else if greenPixels > 100, redPixels == 0 { observedID = lodIDString }
-            else { observedID = nil }
-            guard observedID == selectedID else { throw SceneConsumerError.invalidTechniqueEvidence }
-            let readbackSHA256 = SHA256.hash(data: Data(pixels))
-                .map { String(format: "%02x", Int($0)) }.joined()
-            return TechniqueExecutionEvidence(selectedTechniqueID: selectedID,
-                                              appliedTechniqueID: appliedID,
-                                              rendererObservedTechniqueID: observedID!,
-                                              selectionReason: decision.reason.rawValue,
-                                              redVisiblePixelCount: redPixels,
-                                              greenVisiblePixelCount: greenPixels,
-                                              readbackSHA256: readbackSHA256)
-        }
-
-        let selectedDecision = selection(lodAvailable: true)
-        guard selectedDecision.selectedID == lodIDString else { throw SceneConsumerError.invalidTechniqueEvidence }
-        let selected = try render(selectedDecision)
-        let fallbackDecision = selection(lodAvailable: false)
-        guard fallbackDecision.selectedID == fullIDString,
-              fallbackDecision.rejections.contains(.unavailableResource("consumer-lod-levels", .unavailable)) else {
-            throw SceneConsumerError.invalidTechniqueEvidence
-        }
-        let fallback = try render(fallbackDecision)
-        return ConsumerTechniqueEvidence(schemaVersion: 1, engineRevision: revision,
-                                         workloadID: workloadID,
-                                         fixtureID: "scene-document-consumer-lod-v1",
-                                         fixtureSHA256: fixtureSHA256, hardwareScopeID: device.name,
-                                         evidenceScope: "engine_owned_synthetic_candidate_consumer",
-                                         selected: selected, fallback: fallback,
-                                         fallbackReason: fallbackDecision.reason.rawValue,
-                                         unavailableLODResourceRejected: true)
+        return try TechniqueRegistration(
+            device: device, snapshot: lodSnapshot, width: width, height: height,
+            full: SceneRenderMesh(identifier: fullID, mesh: fullMesh),
+            coarse: SceneRenderMesh(identifier: coarseID, mesh: coarseMesh),
+            group: lodGroup, budget: rendererBudget, revision: revision, fixtureSHA256: fixtureSHA256
+        ).run()
     }
 
     private static func subdividedTriangle(_ vertices: [SceneMesh.Vertex]) -> [SceneMesh.Vertex] {
