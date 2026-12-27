@@ -1,4 +1,4 @@
-# ADR 0291. Exercise the scheduled snapshot graph on one Metal 4 queue
+# ADR 0291: Exercise the scheduled snapshot graph on one Metal 4 queue
 
 ## Decision
 
