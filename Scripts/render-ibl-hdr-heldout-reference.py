@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import math
+import runpy
 import struct
 from pathlib import Path
 
@@ -173,15 +174,91 @@ def render(report: dict) -> str:
     return "\n".join(parts) + "\n"
 
 
+def render_tent(reports: list[dict]) -> str:
+    # Reuse the executable's independent checker so a failing or incomplete
+    # approximation cannot be turned into a passing comparison figure.
+    validator = runpy.run_path(str(Path(__file__).with_name("test-ibl-hdr-heldout.py")))
+    flags = ["--tent", "--tent-moving", "--tent-seam"]
+    parts = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1416" height="1080" viewBox="0 0 1416 1080" '
+        'role="img" aria-labelledby="title explanation" font-family="Helvetica,Arial,sans-serif">',
+        '<title id="title">Specular radiance under six HDR environments</title>',
+        '<desc id="explanation">Four roughnesses per view. Within each swatch the left half is '
+        'the converged integral and the right is the worst of eight Metal samples. Each turquoise bar '
+        'is the largest fraction of the permitted per-channel error used by a shift.</desc>',
+        '<rect width="1416" height="1080" fill="#0d1825"/>',
+        svg_text(44, 42, "Specular radiance under six HDR environments", 28, weight="bold"),
+        svg_text(44, 73, "Left shows the reference. Right shows the Metal sample closest to the error limit. "
+                 "The bar shows the share of that limit used.", 16, "#c8d6e3"),
+        svg_text(44, 99, "1,024 samples per proposal    /    160 views and materials    /    8 shifts per case    /    "
+                 "1,280 GPU comparisons", 15, "#72dac5", "bold")
+    ]
+    for group, (mode, report) in enumerate(zip(flags, reports, strict=True)):
+        validator["verify_report"](report, mode)
+        fixtures, poses = validator["fixture_matrix"](mode)
+        for col, fixture in enumerate(fixtures):
+            x, y = 44 + col * 674, 121 + group * 298
+            profile = next(p for p in report["metalProfile"]["profiles"]
+                           if p["fixture"] == fixture and p["samplesPerProposal"] == 1024)
+            pixels = profile["tent"]["shiftedValues"]
+            rows = {(r["view"], r["roughness"]): r["reference"] for r in report["measurements"]
+                    if r["fixture"] == fixture}
+            parts.append(f'<rect x="{x}" y="{y}" width="654" height="282" rx="8" fill="#182939"/>')
+            parts.append(svg_text(x + 18, y + 33, fixture.replace("-", " ").title(), 20, weight="bold"))
+            parts.append(svg_text(x + 18, y + 64, "Roughness", 13, "#c8d6e3"))
+            step = 536 // len(poses)
+            peak = 0.0
+            for i, view in enumerate(poses):
+                left = x + 108 + i * step
+                parts.append(svg_text(left, y + 64, f"View {i + 1}", 13, "#c8d6e3"))
+                for j, r in enumerate(ROUGHNESSES):
+                    top = y + 78 + j * 49
+                    if not i:
+                        parts.append(svg_text(x + 18, top + 20, f"{r:.2f}", 15))
+                    truth = rows[(view, r)]
+
+                    def error(rgb):
+                        return max(abs(a - b) / max(0.01, 0.03 * abs(b)) for a, b in zip(rgb, truth))
+
+                    gpu = max((frame[4 * i + j] for frame in pixels), key=error)
+                    fraction = error(gpu)
+                    peak = max(peak, fraction)
+                    half = (step - 10) // 2
+                    for side, rgb in enumerate((truth, gpu)):
+                        parts.append(f'<rect x="{left + side * (half + 1)}" y="{top}" width="{half}" '
+                                     f'height="28" fill="{display_color(rgb)}"/>')
+                    for ratio, color in ((1, "#374d5d"), (fraction, "#72dac5")):
+                        parts.append(f'<rect x="{left}" y="{top + 32}" width="{(2 * half + 1) * ratio:.2f}" '
+                                     f'height="4" fill="{color}"/>')
+            parts.append(svg_text(x + 490, y + 33, f"Peak {peak:.1%} of limit", 15, "#72dac5"))
+    parts.append(svg_text(44, 1039, "Compared in linear RGB before display mapping. Per-channel limit is the larger of "
+                          "0.01 and 3% of the reference. Camera order follows each report.", 15, "#c8d6e3"))
+    parts.append(svg_text(44, 1064, "The samples use fixed synthetic maps. Scene rendering, frame pacing and "
+                          "display quality require separate measurements.", 14, "#9fb5c8"))
+    return "\n".join(parts + ["</svg>", ""])
+
+
+def read_report(path: Path) -> dict:
+    if len(str(path)) > 4096:
+        raise SystemExit("paths must not exceed 4,096 characters")
+    with path.open("rb") as stream:
+        data = stream.read(8 * 1024**2 + 1)
+    if len(data) > 8 * 1024**2:
+        raise SystemExit("report exceeds 8 MiB")
+    return json.loads(data)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, help="JSON from --ibl-hdr-heldout-report")
     parser.add_argument("output", type=Path, help="destination SVG path")
+    parser.add_argument("--tent", nargs=2, type=Path, metavar=("MOVING", "SEAM"),
+                        help="draw all three tent reports, using the original matrix as report")
     args = parser.parse_args()
     if len(str(args.report)) > 4096 or len(str(args.output)) > 4096:
         raise SystemExit("paths must not exceed 4,096 characters")
-    report = json.loads(args.report.read_text(encoding="utf-8"))
-    svg = render(report)
+    report = read_report(args.report)
+    svg = render_tent([report, *(read_report(path) for path in args.tent)]) if args.tent else render(report)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(svg, encoding="utf-8")
     print(f"Wrote {args.output} ({len(svg.encode('utf-8'))} bytes)")

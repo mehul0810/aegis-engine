@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 import Metal
 import simd
 
@@ -13,7 +14,7 @@ private enum HDRImportanceError: Error, CustomStringConvertible {
     }
 }
 
-private struct SyntheticHDRProbe {
+struct SyntheticHDRProbe {
     let name: String
     let width: Int
     let height: Int
@@ -89,7 +90,8 @@ private enum HDRImportanceDistribution: Equatable {
 
 /// Walker alias table for texel selection. Each 16-byte entry contains the
 /// threshold, alternate texel, and both resulting PMFs, allowing one table
-/// read to return an exact piecewise-constant solid-angle PDF.
+/// read to return the piecewise-constant solid-angle PDF. The tent
+/// experiment uses a single cumulative table instead of the alias table.
 private struct HDRImportanceSampler {
     let probe: SyntheticHDRProbe
     let entries: [HDRAliasEntry]
@@ -97,7 +99,11 @@ private struct HDRImportanceSampler {
     let reconstructionError: Double
     let usedBaselineFallback: Bool
 
-    var logicalTableBytes: Int { entries.count * MemoryLayout<HDRAliasEntry>.stride }
+    let tent: SpecularTentDistribution?
+
+    var logicalTableBytes: Int {
+        entries.count * MemoryLayout<HDRAliasEntry>.stride + (tent?.logicalBytes ?? 0)
+    }
 
     init(probe: SyntheticHDRProbe,
          distribution: HDRImportanceDistribution = .luminanceWithFloor) throws {
@@ -130,7 +136,7 @@ private struct HDRImportanceSampler {
                       usedBaselineFallback: usedBaselineFallback)
     }
 
-    init(probe: SyntheticHDRProbe, productFor material: ProbeMaterial, view: HeldView) throws {
+    init(probe: SyntheticHDRProbe, productFor material: ProbeMaterial, view: HeldView, tent: Bool = false) throws {
         let productMasses = heldOutProductImportanceMasses(probe: probe, material: material, view: view)
         let baselineMasses = Self.baselineImportanceMasses(probe: probe)
         let productMass = productMasses.reduce(0, +)
@@ -138,11 +144,11 @@ private struct HDRImportanceSampler {
         let usedBaselineFallback = productMass <= max(1e-12, baselineMass * 1e-12)
         try self.init(probe: probe,
                       importanceMasses: usedBaselineFallback ? baselineMasses : productMasses,
-                      usedBaselineFallback: usedBaselineFallback)
+                      usedBaselineFallback: usedBaselineFallback, tent: tent)
     }
 
     private init(probe: SyntheticHDRProbe, importanceMasses masses: [Double],
-                 usedBaselineFallback: Bool) throws {
+                 usedBaselineFallback: Bool, tent: Bool = false) throws {
         guard MemoryLayout<HDRAliasEntry>.stride == 16 else {
             throw HDRImportanceError.failed("alias entry layout is not 16 bytes")
         }
@@ -158,6 +164,18 @@ private struct HDRImportanceSampler {
         let sum = probabilities.reduce(0, +)
         guard abs(sum - 1) <= 1e-12 else { throw HDRImportanceError.failed("PMF normalization") }
 
+        if tent {
+            guard let density = SpecularTentDistribution(width: probe.width, height: probe.height,
+                                                          probabilities: probabilities) else {
+                throw HDRImportanceError.failed("tent distribution")
+            }
+            self.tent = density
+            entries = []
+            probabilitySum = density.probabilitySum
+            reconstructionError = density.reconstructionError
+            return
+        }
+        self.tent = nil
         let count = probabilities.count
         var scaled = probabilities.map { $0 * Double(count) }
         var small = [Int]()
@@ -221,6 +239,7 @@ private struct HDRImportanceSampler {
     }
 
     func sample(column: Double, longitude: Double, cosine: Double) -> (direction: SIMD3<Double>, pdf: Double) {
+        if let tent { return tent.sample(column: column, u: longitude, v: cosine) }
         let count = entries.count
         let scaledColumn = min(Double(count) - Double.ulpOfOne, max(0, column)) * Double(count)
         let baseIndex = min(count - 1, Int(scaledColumn))
@@ -243,6 +262,7 @@ private struct HDRImportanceSampler {
     }
 
     func pdf(_ direction: SIMD3<Double>) -> Double {
+        if let tent { return tent.pdf(direction) }
         let index = probe.texelIndex(for: direction)
         return Double(entries[index].directProbability) / probe.texelSolidAngle(at: index)
     }
@@ -335,6 +355,9 @@ enum HDRHeldOutProposalMode: Equatable {
     case product
     case productPower
     case owenScrambled
+    case tent, movingTent, seamTent
+
+    var usesTent: Bool { self == .tent || self == .movingTent || self == .seamTent }
 }
 
 private let heldOutHDRSampleCounts = [32, 64, 128, 256, 512, 1_024]
@@ -791,6 +814,9 @@ private func aliasPDFConsistencyError(_ sampler: HDRImportanceSampler) -> Double
             cosine: splitMixUnit(index, stream: 5)
         )
         let reloadedPDF = sampler.pdf(sample.direction)
+        guard sample.pdf.isFinite, reloadedPDF.isFinite, sample.pdf >= 0, reloadedPDF >= 0 else {
+            return Double.infinity
+        }
         return abs(sample.pdf - reloadedPDF) / max(1e-12, abs(sample.pdf))
     }.max() ?? 0
 }
@@ -903,6 +929,11 @@ private struct HDRHeldOutManifest: Encodable {
     let metalProfile: HDRMetalProfileReport
     let summaries: [HDRHeldOutCountSummary]
     let measurements: [HDRHeldOutCaseMeasurement]
+    var tentTableBytes: Int?
+    var tentIntegralError: Double?
+    var tentControlMilliseconds: Double?
+    var fixtureGenerationMilliseconds: Double?
+    var peakRSSBeforeEncodingBytes: Int64?
 }
 
 private struct HDRGPUCase {
@@ -925,6 +956,7 @@ private struct HDRMetalProfile: Encodable {
     let maximumGPUTimeMilliseconds: Double
     let maximumAbsoluteOutputError: Double
     let maximumRelativeOutputError: Double
+    var tent: SpecularTentProfile?
 }
 
 private struct HDRMetalProfileReport: Encodable {
@@ -1065,8 +1097,9 @@ private func heldOutMetalSamples(
 private func profileHeldOutCandidateOnMetal(
     probes: [SyntheticHDRProbe], samplers: [HDRImportanceSampler], views: [HeldView],
     caseSamplers: [String: HDRImportanceSampler], materials: [ProbeMaterial],
-    proposals: [HDRGGXProposal], owenScramble: Bool
+    proposals: [HDRGGXProposal], owenScramble: Bool, guided: Bool
 ) throws -> HDRMetalProfileReport {
+    let setupStart = ProcessInfo.processInfo.systemUptime
     guard let device = MTLCreateSystemDefaultDevice() else {
         return HDRMetalProfileReport(status: "unavailable", deviceName: nil,
                                      unavailableReason: "MTLCreateSystemDefaultDevice returned nil in this execution context",
@@ -1097,11 +1130,13 @@ private func profileHeldOutCandidateOnMetal(
     let queryCount = views.count * materials.count
     let outputBytes = outputCount * MemoryLayout<SIMD4<Float>>.stride
     let queryBytes = queryCount * MemoryLayout<HDRGPUCase>.stride
-    let maximumSampleBytes = queryCount * 512 * 2 * MemoryLayout<SIMD4<Float>>.stride
+    let profileCounts = guided ? [64, 512, 1_024] : [64, 512]
+    let maximumSampleBytes = queryCount * (guided ? 1_024 : 512) * 2 * MemoryLayout<SIMD4<Float>>.stride
     let maximumBufferBytes = max(outputBytes, queryBytes, maximumSampleBytes)
     let metalByteBudget = outputBytes + queryBytes + maximumSampleBytes
         + probes.reduce(0) { $0 + $1.rgba16FloatBytes }
-    guard device.recommendedMaxWorkingSetSize == 0
+    guard (1...32).contains(queryCount), metalByteBudget <= 32 * 1_024 * 1_024,
+          device.recommendedMaxWorkingSetSize == 0
             || UInt64(metalByteBudget) <= device.recommendedMaxWorkingSetSize / 8,
           UInt64(maximumBufferBytes) <= device.maxBufferLength else {
         throw HDRImportanceError.failed("held-out Metal profile allocation budget")
@@ -1110,6 +1145,8 @@ private func profileHeldOutCandidateOnMetal(
                                          options: .storageModeShared) else {
         throw HDRImportanceError.failed("held-out Metal output allocation")
     }
+
+    let setupMS = (ProcessInfo.processInfo.systemUptime - setupStart) * 1_000
 
     func makeEnvironmentTexture(_ probe: SyntheticHDRProbe) throws -> any MTLTexture {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -1138,9 +1175,19 @@ private func profileHeldOutCandidateOnMetal(
     }
 
     func execute(texture: any MTLTexture, records: any MTLBuffer, queries: any MTLBuffer,
-                 count: Int, proposal: HDRGGXProposal) throws -> (Double, [SIMD4<Float>]) {
-        let params = [UInt32(outputWidth), UInt32(outputHeight), UInt32(views.count * materials.count),
+                 count: Int, proposal: HDRGGXProposal, sparse: Bool = false) throws -> SpecularMetalDispatch {
+        let width = sparse ? queryCount : outputWidth
+        let height = sparse ? 1 : outputHeight
+        let params = [UInt32(width), UInt32(height), UInt32(queryCount),
                       UInt32(count), proposal == .visibleNormalMIS ? UInt32(1) : UInt32(0)]
+        let bytes = output.allocatedSize + queries.allocatedSize + records.allocatedSize + texture.allocatedSize
+        guard (1...32).contains(queryCount), records.length == queryCount * count * 32,
+              queries.length == queryBytes, output.length >= width * height * 16,
+              bytes <= 32 * 1_024 * 1_024 else {
+            throw HDRImportanceError.failed("Metal input layout or working set")
+        }
+        if guided { memset(output.contents(), 0xff, width * height * 16) }
+        let start = ProcessInfo.processInfo.systemUptime
         guard let command = queue.makeCommandBuffer(),
               let encoder = command.makeComputeCommandEncoder() else {
             throw HDRImportanceError.failed("held-out Metal command creation")
@@ -1151,19 +1198,32 @@ private func profileHeldOutCandidateOnMetal(
         encoder.setBuffer(queries, offset: 0, index: 1)
         encoder.setBuffer(output, offset: 0, index: 2)
         encoder.setBytes(params, length: MemoryLayout<UInt32>.stride * params.count, index: 3)
-        encoder.dispatchThreads(MTLSize(width: outputWidth, height: outputHeight, depth: 1),
+        encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
         encoder.endEncoding()
         command.commit()
+        let submitMS = (ProcessInfo.processInfo.systemUptime - start) * 1_000
         command.waitUntilCompleted()
-        guard command.status == .completed else { throw HDRImportanceError.failed("held-out Metal command failed") }
+        let gpuMS = (command.gpuEndTime - command.gpuStartTime) * 1_000
+        guard command.status == .completed, submitMS > 0, submitMS.isFinite,
+              command.gpuStartTime.isFinite, command.gpuStartTime > 0, gpuMS > 0, gpuMS.isFinite else { throw HDRImportanceError.failed("held-out Metal command failed") }
         let values = output.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        return ((command.gpuEndTime - command.gpuStartTime) * 1_000,
-                (0..<(views.count * materials.count)).map { values[$0] })
+        if guided {
+            for index in 0..<(width * height) {
+                let value = values[index]
+                guard value.w == 1, value.x.isFinite, value.y.isFinite, value.z.isFinite,
+                      value == values[(index % width) % queryCount] else {
+                    throw HDRImportanceError.failed("missing, nonfinite or inconsistent IBL pixel")
+                }
+            }
+        }
+        return SpecularMetalDispatch(gpuMS: gpuMS, submitMS: submitMS, allocationBytes: bytes,
+                                   values: Array(UnsafeBufferPointer(start: values, count: queryCount)))
     }
 
     var profiles = [HDRMetalProfile]()
     for (probeIndex, probe) in probes.enumerated() {
+        let uploadStart = ProcessInfo.processInfo.systemUptime
         let texture = try makeEnvironmentTexture(probe)
         let commonSampler = probeIndex < samplers.count ? samplers[probeIndex] : nil
         var queries = [HDRGPUCase]()
@@ -1183,69 +1243,110 @@ private func profileHeldOutCandidateOnMetal(
             raw.baseAddress.flatMap { device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared) }
         }) else { throw HDRImportanceError.failed("held-out Metal query buffer") }
 
+        let uploadMS = (ProcessInfo.processInfo.systemUptime - uploadStart) * 1_000
         for proposal in proposals {
-            for count in [64, 512] {
-                var allRecords = [SIMD4<Float>]()
-                allRecords.reserveCapacity(queries.count * count * 2)
-                for (viewIndex, view) in views.enumerated() {
-                    for (materialIndex, material) in materials.enumerated() {
+            for count in profileCounts {
+                let profile: HDRMetalProfile = try autoreleasepool {
+                    var timing = SpecularTentProfile(pipelineSetupMS: setupMS, fixtureUploadMS: uploadMS)
+
+                    func prepare(shift: Int) throws -> any MTLBuffer {
+                        let start = ProcessInfo.processInfo.systemUptime
+                        var allRecords = [SIMD4<Float>]()
+                        allRecords.reserveCapacity(queries.count * count * 2)
+                        for (viewIndex, view) in views.enumerated() {
+                            for (materialIndex, material) in materials.enumerated() {
+                                let key = "\(probe.name)/\(view.name)/\(material.label)"
+                                guard let sampler = caseSamplers[key] ?? commonSampler else {
+                                    throw HDRImportanceError.failed("held-out Metal environment proposal missing")
+                                }
+                                let seed = seeds[viewIndex * materials.count + materialIndex] + UInt64(shift) * 100_003
+                                allRecords += heldOutMetalSamples(
+                                    probe: probe, sampler: sampler, material: material, view: view, count: count,
+                                    sequenceSeed: seed, proposal: proposal, owenScramble: owenScramble
+                                )
+                            }
+                        }
+                        guard allRecords.count == queryCount * count * 2,
+                              allRecords.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite
+                                  && $0.w.isFinite && $0.w >= 0 }) else {
+                            throw HDRImportanceError.failed("invalid direction or density")
+                        }
+                        let copy = ProcessInfo.processInfo.systemUptime
+                        guard let records = allRecords.withUnsafeBytes({ raw in
+                            raw.baseAddress.flatMap { device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared) }
+                        }) else { throw HDRImportanceError.failed("held-out Metal proposal buffer") }
+                        timing.proposalMS.append((copy - start) * 1_000)
+                        timing.inputUploadMS.append((ProcessInfo.processInfo.systemUptime - copy) * 1_000)
+                        return records
+                    }
+
+                    let records = try prepare(shift: 0)
+                    let warm = try execute(texture: texture, records: records, queries: queryBuffer,
+                                           count: count, proposal: proposal)
+                    var gpuValues = warm.values
+                    for _ in 0..<7 {
+                        let result = try execute(texture: texture, records: records, queries: queryBuffer,
+                                                 count: count, proposal: proposal)
+                        guard !guided || result.values == warm.values else {
+                            throw HDRImportanceError.failed("inconsistent repeated IBL draw")
+                        }
+                        gpuValues = result.values
+                        timing.record(result, sparse: false)
+                    }
+                    if guided && count == 1_024 {
+                        for shift in 0..<8 {
+                            try autoreleasepool {
+                                let inputs = shift == 0 ? records : try prepare(shift: shift)
+                                let sparse = try execute(texture: texture, records: inputs, queries: queryBuffer,
+                                                         count: count, proposal: proposal, sparse: true)
+                                guard shift != 0 || sparse.values == warm.values else {
+                                    throw HDRImportanceError.failed("sparse and repeated IBL diverged")
+                                }
+                                timing.record(sparse, sparse: true)
+                            }
+                        }
+                    }
+                    let elapsed = timing.gpuMS
+                    let ordered = elapsed.sorted()
+                    var maxAbsolute = 0.0
+                    var maxRelative = 0.0
+                    for caseIndex in 0..<queries.count {
+                        let viewIndex = caseIndex / materials.count
+                        let materialIndex = caseIndex % materials.count
+                        let view = views[viewIndex]
+                        let material = materials[materialIndex]
                         let key = "\(probe.name)/\(view.name)/heldout-smooth-metal-\(materialIndex)"
                         guard let sampler = caseSamplers[key] ?? commonSampler else {
-                            throw HDRImportanceError.failed("held-out Metal environment proposal missing")
+                            throw HDRImportanceError.failed("held-out Metal CPU comparison proposal missing")
                         }
-                        allRecords += heldOutMetalSamples(
+                        let cpu = arbitraryHDRMIS(
                             probe: probe, sampler: sampler, material: material, view: view, count: count,
-                            sequenceSeed: seeds[viewIndex * materials.count + materialIndex], proposal: proposal,
+                            sequenceSeed: seeds[caseIndex], proposal: proposal, shiftGGXSamples: true,
                             owenScramble: owenScramble
                         )
+                        let gpu = gpuValues[caseIndex]
+                        guard gpu.w == 1, gpu.x.isFinite, gpu.y.isFinite, gpu.z.isFinite,
+                              cpu.x.isFinite, cpu.y.isFinite, cpu.z.isFinite else {
+                            throw HDRImportanceError.failed("nonfinite IBL comparison")
+                        }
+                        for channel in 0..<3 {
+                            let error = abs(Double(gpu[channel]) - cpu[channel])
+                            maxAbsolute = max(maxAbsolute, error)
+                            maxRelative = max(maxRelative, error / max(1e-5, abs(cpu[channel])))
+                        }
                     }
-                }
-                guard let records = allRecords.withUnsafeBytes({ raw in
-                    raw.baseAddress.flatMap { device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared) }
-                }) else { throw HDRImportanceError.failed("held-out Metal proposal buffer") }
-
-                _ = try execute(texture: texture, records: records, queries: queryBuffer, count: count, proposal: proposal)
-                var elapsed = [Double]()
-                var gpuValues = [SIMD4<Float>]()
-                for _ in 0..<7 {
-                    let result = try execute(texture: texture, records: records, queries: queryBuffer,
-                                             count: count, proposal: proposal)
-                    elapsed.append(result.0)
-                    gpuValues = result.1
-                }
-                let ordered = elapsed.sorted()
-                var maxAbsolute = 0.0
-                var maxRelative = 0.0
-                for caseIndex in 0..<queries.count {
-                    let viewIndex = caseIndex / materials.count
-                    let materialIndex = caseIndex % materials.count
-                    let view = views[viewIndex]
-                    let material = materials[materialIndex]
-                    let key = "\(probe.name)/\(view.name)/heldout-smooth-metal-\(materialIndex)"
-                    guard let sampler = caseSamplers[key] ?? commonSampler else {
-                        throw HDRImportanceError.failed("held-out Metal CPU comparison proposal missing")
-                    }
-                    let cpu = arbitraryHDRMIS(
-                        probe: probe, sampler: sampler, material: material, view: view, count: count,
-                        sequenceSeed: seeds[caseIndex], proposal: proposal, shiftGGXSamples: true,
-                        owenScramble: owenScramble
+                    return HDRMetalProfile(
+                        fixture: probe.name, proposal: proposal.rawValue, samplesPerProposal: count,
+                        outputWidth: outputWidth, outputHeight: outputHeight,
+                        timingSamples: elapsed.count,
+                        medianGPUTimeMilliseconds: ordered[ordered.count / 2],
+                        minimumGPUTimeMilliseconds: ordered.first ?? 0,
+                        maximumGPUTimeMilliseconds: ordered.last ?? 0,
+                        maximumAbsoluteOutputError: maxAbsolute, maximumRelativeOutputError: maxRelative,
+                        tent: guided ? timing : nil
                     )
-                    let gpu = gpuValues[caseIndex]
-                    for channel in 0..<3 {
-                        let error = abs(Double(gpu[channel]) - cpu[channel])
-                        maxAbsolute = max(maxAbsolute, error)
-                        maxRelative = max(maxRelative, error / max(1e-5, abs(cpu[channel])))
-                    }
                 }
-                profiles.append(HDRMetalProfile(
-                    fixture: probe.name, proposal: proposal.rawValue, samplesPerProposal: count,
-                    outputWidth: outputWidth, outputHeight: outputHeight,
-                    timingSamples: elapsed.count,
-                    medianGPUTimeMilliseconds: ordered[ordered.count / 2],
-                    minimumGPUTimeMilliseconds: ordered.first ?? 0,
-                    maximumGPUTimeMilliseconds: ordered.last ?? 0,
-                    maximumAbsoluteOutputError: maxAbsolute, maximumRelativeOutputError: maxRelative
-                ))
+                profiles.append(profile)
             }
         }
     }
@@ -1254,12 +1355,19 @@ private func profileHeldOutCandidateOnMetal(
 }
 
 func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throws {
-    let probes = try makeHeldOutHDRProbes()
-    let views = heldOutHDRViews()
+    let fixtureStart = ProcessInfo.processInfo.systemUptime
+    let probes: [SyntheticHDRProbe]
+    let views: [HeldView]
+    switch mode {
+    case .movingTent: probes = try [makeCityDuskProbe(), makeGalleryProbe()]; views = hdrMovingViews()
+    case .seamTent: probes = try makeSeamHDRProbes(); views = seamHDRViews()
+    default: probes = try makeHeldOutHDRProbes(); views = heldOutHDRViews()
+    }
     let materials = heldOutHDRRoughnesses.enumerated().map { index, roughness in
         ProbeMaterial(label: "heldout-smooth-metal-\(index)", metallic: 1, roughness: roughness)
     }
     let preparationStart = ProcessInfo.processInfo.systemUptime
+    let fixtureMS = (preparationStart - fixtureStart) * 1_000
     var samplers = [HDRImportanceSampler]()
     var caseSamplers = [String: HDRImportanceSampler]()
     switch mode {
@@ -1269,13 +1377,14 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
         samplers = try probes.map {
             try HDRImportanceSampler(probe: $0, distribution: .misCompensatedLuminance)
         }
-    case .product, .productPower:
+    case .product, .productPower, .tent, .movingTent, .seamTent:
         caseSamplers.reserveCapacity(probes.count * views.count * materials.count)
         for probe in probes {
             for view in views {
                 for material in materials {
                     let key = "\(probe.name)/\(view.name)/\(material.label)"
-                    caseSamplers[key] = try HDRImportanceSampler(probe: probe, productFor: material, view: view)
+                    caseSamplers[key] = try HDRImportanceSampler(probe: probe, productFor: material, view: view,
+                                                                    tent: mode.usesTent)
                 }
             }
         }
@@ -1283,8 +1392,21 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
         samplers = try probes.map { try HDRImportanceSampler(probe: $0) }
     }
     let proposalTablePreparationMilliseconds = (ProcessInfo.processInfo.systemUptime - preparationStart) * 1_000
+    let controlStart = ProcessInfo.processInfo.systemUptime
     let uniformControlFallbackStatus: String
-    if mode == .misCompensated {
+    if mode.usesTent {
+        let black = try SyntheticHDRProbe(name: "black-control", width: 8, height: 4,
+                                          pixels: Array(repeating: .zero, count: 32))
+        let fallback = try HDRImportanceSampler(probe: black, productFor: materials[0], view: views[0], tent: true)
+        guard SpecularTentControls.pass(), fallback.usedBaselineFallback,
+              let density = fallback.tent, aliasPDFConsistencyError(fallback) <= 1e-5,
+              SpecularTentControls.integralError(density, width: 8, height: 4) <= 1e-8,
+              arbitraryHDRMIS(probe: black, sampler: fallback, material: materials[0], view: views[0],
+                              count: 1_024, sequenceSeed: 0, proposal: .visibleNormalMIS) == .zero else {
+            throw HDRImportanceError.failed("tent distribution controls")
+        }
+        uniformControlFallbackStatus = "passed"
+    } else if mode == .misCompensated {
         let uniform = try makeUniformControlProbe()
         let fallback = try HDRImportanceSampler(probe: uniform, distribution: .misCompensatedLuminance)
         guard fallback.usedBaselineFallback, aliasPDFConsistencyError(fallback) <= 1e-5 else {
@@ -1297,11 +1419,22 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
     let proposals: [HDRGGXProposal] = mode == .baseline
         ? [.ndfMIS, .visibleNormalMIS] : [.visibleNormalMIS]
     let activeSamplers = caseSamplers.isEmpty ? samplers : Array(caseSamplers.values)
+    var integralError = 0.0
+    if mode.usesTent {
+        for sampler in activeSamplers {
+            guard let density = sampler.tent else { throw HDRImportanceError.failed("missing tent density") }
+            let error = SpecularTentControls.integralError(density, width: sampler.probe.width,
+                                                          height: sampler.probe.height)
+            guard error <= 1e-8 else { throw HDRImportanceError.failed("tent density integral") }
+            integralError = max(integralError, error)
+        }
+    }
     let pdfConsistencyError = activeSamplers.map(aliasPDFConsistencyError).max() ?? 0
     guard pdfConsistencyError <= 1e-5 else {
-        throw HDRImportanceError.failed("held-out alias sample/PDF mismatch \(pdfConsistencyError)")
+        throw HDRImportanceError.failed("held-out directional sample/PDF mismatch \(pdfConsistencyError)")
     }
 
+    let controlMS = (ProcessInfo.processInfo.systemUptime - controlStart) * 1_000
     let oracleStart = ProcessInfo.processInfo.systemUptime
     var oracleResults = [String: (coarse: SIMD3<Double>, fine: SIMD3<Double>, refined: SIMD3<Double>)]()
     for (probe, view, material) in probes.flatMap({ probe in
@@ -1408,7 +1541,8 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
     } else {
         metalProfile = try profileHeldOutCandidateOnMetal(
             probes: probes, samplers: samplers, views: views, caseSamplers: caseSamplers,
-            materials: materials, proposals: proposals, owenScramble: mode == .owenScrambled
+            materials: materials, proposals: proposals, owenScramble: mode == .owenScrambled,
+            guided: mode.usesTent
         )
     }
     let environmentProposalMode: String
@@ -1426,11 +1560,26 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
     case .productPower:
         environmentProposalMode = "Per-case luminance times Cook-Torrance GGX target proxy over piecewise-constant lat-long cells, conditioned on the held-out view and material"
         samplingMethod = "generalized power-heuristic MIS (beta=1.5) between Heitz isotropic GGX visible normals and a per-case HDR-times-GGX product-proxy Walker alias proposal; GGX sequences use shifted radical inverses in bases 2/3, environment uses bases 5/7/11"
+    case .tent, .movingTent, .seamTent:
+        environmentProposalMode = "Per-case GGX product CDF with overlapping linear tents, wrapped longitude and mirrored latitude caps"
+        samplingMethod = "balanced visible-normal MIS and a bilinear tent proposal, shifted radical inverses in bases 2/3 and 5/7/11"
     case .owenScrambled:
         environmentProposalMode = "Uncompensated HDR luminance-times-solid-angle PDF with a 1% mean-luminance floor"
         samplingMethod = "balanced MIS between Heitz isotropic GGX visible normals and the Walker alias environment proposal using nested Owen digit scrambling in bases 2/3/5/7/11"
     }
-    let uniformFallbackStatusDescription = uniformControlFallbackStatus
+    let tableBytes = activeSamplers.reduce(0) { $0 + $1.logicalTableBytes }
+    let manifestProfile: String
+    if mode.usesTent {
+        manifestProfile = "320x180 repeated queries at 64, 512 and 1024 samples per proposal with precomputed local directions and environment PDFs. One warmup, seven timings. Also run all eight shifts as sparse 1024-sample queries. Separate host prep, upload and submit. No scene or display."
+    } else if mode == .productPower {
+        manifestProfile = "CPU-only power-heuristic candidate; no Metal implementation or profile is claimed"
+    } else {
+        manifestProfile = "320x180 repeated queries at 64 and 512 samples per proposal; one warmup and seven timed dispatches; GPU evaluates precomputed local directions and environment PDFs plus GGX BRDF and bilinear RGBA16Float lookup; excludes GPU proposal generation, alias preparation/PDF calculation, uploads, scene passes, temporal work and display costs"
+    }
+    var usage = rusage()
+    if mode.usesTent && getrusage(RUSAGE_SELF, &usage) != 0 {
+        throw HDRImportanceError.failed("missing memory measurement")
+    }
     let manifest = HDRHeldOutManifest(
         schemaVersion: 1,
         scope: "frozen synthetic held-out gate; CPU oracle and candidate comparison, plus an optional compute-only Metal profile; not a runtime IBL result",
@@ -1438,18 +1587,20 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
         samplingMethod: samplingMethod,
         environmentProposalMode: environmentProposalMode,
         proposalTablePreparationMilliseconds: proposalTablePreparationMilliseconds,
-        uniformControlFallbackStatus: uniformFallbackStatusDescription,
+        uniformControlFallbackStatus: uniformControlFallbackStatus,
         tolerance: "per channel abs(error) <= max(0.01 linear radiance, 3% of reference); oracle convergence max(0.005, 1% of finer value)",
-        metalProfileMethod: mode == .productPower
-            ? "CPU-only power-heuristic candidate; no Metal implementation or profile is claimed"
-            : "320x180 repeated queries at 64 and 512 samples per proposal; one warmup and seven timed dispatches; GPU evaluates precomputed local directions and environment PDFs plus GGX BRDF and bilinear RGBA16Float lookup; excludes GPU proposal generation, alias preparation/PDF calculation, uploads, scene passes, temporal work and display costs",
+        metalProfileMethod: manifestProfile,
         sampleCountsPerProposal: heldOutHDRSampleCounts, sequenceShiftsPerCase: 8,
         fixtureDigests: probes.map(heldOutFixtureDigest), fixtures: probes.map(\.name),
         fixtureDimensions: [probes[0].width, probes[0].height], caseCount: measurements.count,
-        aliasTableBytes: activeSamplers.reduce(0) { $0 + $1.logicalTableBytes },
+        aliasTableBytes: mode.usesTent ? 0 : tableBytes,
         aliasPDFConsistencyError: pdfConsistencyError, oracleMilliseconds: oracleMilliseconds,
         candidateMilliseconds: candidateMilliseconds, metalProfile: metalProfile,
-        summaries: summaries, measurements: measurements
+        summaries: summaries, measurements: measurements,
+        tentTableBytes: mode.usesTent ? tableBytes : nil, tentIntegralError: mode.usesTent ? integralError : nil,
+        tentControlMilliseconds: mode.usesTent ? controlMS : nil,
+        fixtureGenerationMilliseconds: mode.usesTent ? fixtureMS : nil,
+        peakRSSBeforeEncodingBytes: mode.usesTent ? Int64(usage.ru_maxrss) : nil
     )
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

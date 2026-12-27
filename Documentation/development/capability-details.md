@@ -140,7 +140,7 @@ The importer is not general glTF; the Blender path accepts only its embedded glT
 
 Level 3 scope only. Planar wet road reflected view at 512 by 288 and bounded versus full captures at 784 by 512, including camera turns.
 
-The lower-budget image estimator misses a smooth-metal case. Both arbitrary-HDR MIS candidates miss the frozen 48-case synthetic gate at 1,024 samples per proposal. The optional M1 Max Metal profile includes the Owen-scrambled candidate and measures only BRDF evaluation with CPU-precomputed directions/PDFs, not GPU proposal generation or a full renderer workload. The analytic MIS path has high isolated 4K cost. The planar view supplies transforms. Consumers own scene submission, clipping, targets and material sampling. Integrated specular IBL, probe blending and residency, SSR and ray tracing remain open.
+The lower-budget image estimator misses a smooth-metal case. Both original arbitrary-HDR MIS candidates miss the frozen 48-case synthetic gate at 1,024 samples per proposal. The [filtered product sampler](../adr/0287-bilinear-specular-sampling.md) passed that grid and two more on six synthetic maps. Its M1 Max Metal benchmark uses CPU-prepared directions and densities, measures setup and upload separately and compares all eight shifts to the oracle. The dense grid repeats 24 or 32 unique queries. The analytic MIS path has high isolated 4K cost. The planar view supplies transforms. Consumers own scene submission, clipping, targets and material sampling. Integrated specular IBL, probe blending and residency, SSR and ray tracing remain open.
 
 ## gpu_visibility_and_lod
 

@@ -49,7 +49,7 @@ The frozen inputs, oracle, tolerance, counts, and eight shifts above did not cha
 | Product proxy with generalized power MIS (`beta=1.5`) | 17/384 misses | 10/384 misses | 10.209–21.389 ms table preparation across two runs; CPU-only quality comparison. |
 | Nested Owen-scrambled low-discrepancy sequences with the baseline environment PDF | 17/384 misses | 6/384 misses | 0.187–0.546 ms sampler preparation across three runs; CPU-only quality comparison. |
 
-Every alternative still misses the zero-miss numerical gate at 1,024 samples per proposal. The remaining baseline and product-proxy misses are on the roughness `0.35` cases; the Owen candidate improves the aggregate count but has not been checked in a representative renderer workload. Product-proxy Metal timings reuse CPU-precomputed directions and PDFs and exclude proposal generation, table construction, uploads, scene passes, temporal work, and display cost. These are diagnostic measurements, not runtime IBL budgets. The experiments do not authorize replacing or enabling a production path. The product-proposal method is informed by [Fast Product Importance Sampling of Environment Maps (SIGGRAPH 2018)](https://history.siggraph.org/wp-content/uploads/2022/09/2018-Talks-Estevez_Fast-Product-Importance-Sampling-of-Environment-Maps.pdf); the normal-independent compensation screen is informed by [MIS Compensation (TOG 2019)](https://cgg.mff.cuni.cz/~jaroslav/papers/2019-mis-compensation/2019-karlik-mis-compensation-paper.pdf).
+Every alternative in this table misses the zero-miss numerical gate at 1,024 samples per proposal. The remaining baseline and product-proxy misses are on the roughness `0.35` cases; the Owen candidate improves the aggregate count but has not been checked in a representative renderer workload. Product-proxy Metal timings reuse CPU-precomputed directions and PDFs and exclude proposal generation, table construction, uploads, scene passes, temporal work, and display cost. These are diagnostic measurements, not runtime IBL budgets. The experiments do not authorize replacing or enabling a production path. The product-proposal method is informed by [Fast Product Importance Sampling of Environment Maps (SIGGRAPH 2018)](https://history.siggraph.org/wp-content/uploads/2022/09/2018-Talks-Estevez_Fast-Product-Importance-Sampling-of-Environment-Maps.pdf); the normal-independent compensation screen is informed by [MIS Compensation (TOG 2019)](https://cgg.mff.cuni.cz/~jaroslav/papers/2019-mis-compensation/2019-karlik-mis-compensation-paper.pdf).
 
 ### Owen Metal evaluation
 
@@ -61,6 +61,12 @@ difference against the same CPU estimator was 0.000089 across these profiles.
 Directions and PDFs for both proposals use the CPU Owen sequence. The GPU
 evaluates the same bounded kernel as the baseline. Agreement between these
 implementations does not resolve the six independent oracle misses at 1,024.
+
+### Filtered product sampling
+
+[ADR 0287](0287-bilinear-specular-sampling.md) retains the same matrix, independent
+quadrature and thresholds. It records the later zero-miss result and the separate
+cost of generating, uploading and evaluating its queries on Metal.
 
 ## Consequences
 
