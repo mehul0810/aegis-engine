@@ -178,7 +178,7 @@ game needs its own measurements for any technique qualification.
 
 ## Compute admission and retirement
 
-The internal SerialComputeGrid is shared by the HDR lookup and deformation
+[SerialComputeGrid](serial-compute-bindings.md) is shared by the HDR lookup and deformation
 passes. Both keep their existing tighter resource limits and require a
 retaining, unsubmitted command on the original queue. Width is 1–4,096,
 height 1–2,048, depth one and total threads at most 1,048,576. The lookup

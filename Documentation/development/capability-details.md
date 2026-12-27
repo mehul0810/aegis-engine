@@ -90,7 +90,7 @@ Finite floating-point precision applies at extreme coordinates. Simulation and g
 
 ## queued_hdr_lighting_lookup
 
-The lookup and deformation passes share bounded same-queue compute admission. The room relights a crop using a same-command lookup and verifies denied update retention. AegisMetal updates a reusable bounded RGBA16Float lookup texture with a trusted consumer compute kernel and finite float4 parameters.
+The lookup and deformation passes share bounded same-queue compute admission. An optional [one-use compute reader](serial-compute-bindings.md#consuming-a-specific-lookup-update) checks that the update is current on the same command. This extension has separate lab coverage and is outside the existing qualification. The room relights a crop using a same-command lookup and verifies denied update retention. AegisMetal updates a reusable bounded RGBA16Float lookup texture with a trusted consumer compute kernel and finite float4 parameters.
 
 The caller encodes and reads on one retaining command from the owning queue. The pass exposes no historical texture versions, cross-queue synchronization, lighting model or projection policy. Logical bytes exclude driver alignment.
 
