@@ -146,6 +146,27 @@ measurements remain future work. Synthetic pack size and compiler invocation
 time are regression evidence only, not production asset or hardware performance
 measurements.
 
+## Cook a second geometric detail level
+
+The same source manifest can produce a separate, opt-in
+[planar level](static-mesh.md#reduce-interior-panel-fans). Build the full
+level first. Choose two new directories and keep both locks.
+
+```sh
+python3 Scripts/compile-asset-manifest.py panels/manifest.v1.json cooked/full --compiler .build/release/aegis-benchmark
+python3 Scripts/compile-asset-manifest.py panels/manifest.v1.json cooked/reduced --compiler .build/release/aegis-benchmark --planar-lod
+```
+
+The option applies to every listed source. If any asset has no supported
+reduction, the build refuses the batch before publishing its directory.
+Keep that asset at full detail or use a manifest containing only eligible
+assets. Input IDs and the manifest schema stay unchanged. The reduced lock
+also binds `compiler.geometryProfile` to `planar-fans-v1`. A trusted
+`--reuse` lock for a different geometry profile forces a rebuild in either
+direction. The unchanged default omits that field. Scope runtime IDs to
+each level when co-registering both. The game owns switching thresholds,
+streaming and retirement.
+
 ## Incremental build contract
 
 The caller can supply `--reuse LOCK SHA256` with a trusted, immutable

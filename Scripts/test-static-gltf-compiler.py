@@ -11,7 +11,7 @@ import tempfile
 import zlib
 
 
-def fixture():
+def fixture(*, planar_fans=False):
     binary = bytearray()
     views = []
     accessors = []
@@ -34,14 +34,23 @@ def fixture():
 
     def indices():
         index = len(accessors)
-        accessor_view = view(struct.pack("<6H", 0, 1, 2, 0, 2, 3), 34963)
-        accessors.append({"bufferView": accessor_view, "componentType": 5123, "count": 6, "type": "SCALAR"})
+        items = (4, 0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0) if planar_fans else (0, 1, 2, 0, 2, 3)
+        accessor_view = view(struct.pack(f"<{len(items)}H", *items), 34963)
+        accessors.append({"bufferView": accessor_view, "componentType": 5123, "count": len(items), "type": "SCALAR"})
         return index
 
-    for left, right in ((0.1, 1.0), (1.0, 1.9)):
-        position = floats([left, 0.5, 9, right, 0.5, 9, right, 4.2, 9, left, 4.2, 9], 4, "VEC3")
-        normal = floats([0, 0, 1] * 4, 4, "VEC3")
-        uv = floats([0, 0, 1, 0, 1, 1, 0, 1], 4, "VEC2")
+    panels = ((0.125, 1.0), (1.0, 1.875)) if planar_fans else ((0.1, 1.0), (1.0, 1.9))
+    for left, right in panels:
+        top = 4.25 if planar_fans else 4.2
+        points = [left, 0.5, 9, right, 0.5, 9, right, top, 9, left, top, 9]
+        texcoords = [0, 0, 1, 0, 1, 1, 0, 1]
+        if planar_fans:
+            points.extend([(left + right) / 2, (top + 0.5) / 2, 9])
+            texcoords.extend([0.5, 0.5])
+        count = len(points) // 3
+        position = floats(points, count, "VEC3")
+        normal = floats([0, 0, 1] * count, count, "VEC3")
+        uv = floats(texcoords, count, "VEC2")
         index = indices()
         material = len(primitives)
         primitives.append({"attributes": {"POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv},
@@ -77,13 +86,15 @@ def check_output_label(result, destination):
         raise SystemExit(f"compiler report disagrees with {destination.name}: {result.stdout}")
 
 
-def invoke(executable, source, destination, *, binary=False, direct_binary=False):
+def invoke(executable, source, destination, *, binary=False, direct_binary=False, planar_lod=False):
     flag = "--compile-static-glb" if source.suffix == ".glb" else "--compile-static-gltf"
     if direct_binary:
         flag += "-binary"
     command = [str(executable), flag, str(source), str(destination)]
     if binary:
         command.append("--binary")
+    if planar_lod:
+        command.append("--planar-lod")
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=20)
     if result.returncode == 0:
         check_output_label(result, destination)
@@ -153,8 +164,8 @@ def synthetic_png(width, height, rgba):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def textured_fixture(pixels=None):
-    document = fixture()
+def textured_fixture(pixels=None, *, planar_fans=False):
+    document = fixture(planar_fans=planar_fans)
     entry = document["buffers"][0]
     prefix = "data:application/octet-stream;base64,"
     binary = bytearray(base64.b64decode(entry["uri"][len(prefix):], validate=True))
@@ -234,6 +245,53 @@ def check_mask(executable, root):
         raise SystemExit("Mask build was not repeatable or overwrote an existing file")
 
 
+def check_planar_lod(executable, root):
+    def source():
+        return textured_fixture(planar_fans=True)[0]
+
+    gltf, glb = root / "fans.gltf", root / "fans.glb"
+    gltf.write_text(json.dumps(source()), encoding="utf-8")
+    glb.write_bytes(make_glb(source()))
+    original = root / "original-fans.mesh.json"
+    invoke(executable, gltf, original).check_returncode()
+    full = json.loads(original.read_bytes())
+    if len(full["vertices"]) != 10 or len(full["indices"]) != 24:
+        raise SystemExit("Default compilation changed the source geometry")
+    expected = dict(full,
+                    vertices=[v for i, v in enumerate(full["vertices"]) if i not in (4, 9)],
+                    indices=[0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+                    submeshes=[dict(indexStart=6*i, indexCount=6, material=i) for i in range(2)])
+    invalid = root / "no-fan.gltf"
+    invalid.write_text(json.dumps(fixture()), encoding="utf-8")
+    malformed = root / "incomplete.glb"
+    malformed.write_bytes(glb.read_bytes()[:-1])
+    for direct in (False, True):
+        dest = root / f"reduced-{direct}"
+        invoke(executable, gltf, dest, direct_binary=direct, planar_lod=True).check_returncode()
+        packed = dest.read_bytes()
+        if direct:
+            parent = root / "original-fans.mesh"
+            invoke(executable, glb, parent, direct_binary=True).check_returncode()
+            if not packed.startswith(b"AEGISMSH") or len(packed) >= parent.stat().st_size:
+                raise SystemExit("No reduction in the sectioned pack")
+        elif json.loads(packed) != expected:
+            raise SystemExit("Unexpected fan geometry, texture, material, winding or range")
+        retry = root / f"retry-{direct}"
+        for bad, reason in ((invalid, "No reducible planar"), (malformed, "malformed")):
+            proc = invoke(executable, bad, retry, direct_binary=direct, planar_lod=True)
+            if proc.returncode != 1 or retry.exists() or reason not in proc.stdout + proc.stderr:
+                raise SystemExit(f"{bad.name} left a partial artifact or did not report {reason}")
+        if (not invoke(executable, glb, dest, direct_binary=direct, planar_lod=True).returncode
+                or dest.read_bytes() != packed):
+            raise SystemExit("A second cook replaced the previous pack")
+        invoke(executable, glb, retry, direct_binary=direct, planar_lod=True).check_returncode()
+        if retry.read_bytes() != packed:
+            raise SystemExit("Fan recovery differs across glTF and GLB")
+    if invoke(executable, gltf, root / "legacy", binary=True, planar_lod=True).returncode == 0:
+        raise SystemExit("Conflicting legacy binary and LOD flags accepted")
+    print("Planar LOD reproduced both material ranges and packs after refusal.")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test-static-gltf-compiler.py /path/to/aegis-benchmark")
@@ -243,6 +301,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="aegis-gltf-") as directory:
         root = pathlib.Path(directory)
         check_mask(executable, root)
+        check_planar_lod(executable, root)
         source = root / "fixture.gltf"
         source.write_text(json.dumps(fixture(), separators=(",", ":")), encoding="utf-8")
         outputs = [root / "one.mesh.json", root / "two.mesh.json"]

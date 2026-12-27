@@ -310,14 +310,18 @@ def publish_staging_directory(staging: Path, destination: Path) -> None:
         os.close(directory_fd)
 
 
-def compile_pack(compiler: Path, asset: dict, source_snapshot: Path, source_bytes: bytes, pack_path: Path) -> bytes:
+def compile_pack(compiler: Path, asset: dict, source_snapshot: Path, source_bytes: bytes,
+                 pack_path: Path, *, planar_lod: bool = False) -> bytes:
     write_new_file(source_snapshot, source_bytes)
     started = time.perf_counter()
     label = f"asset {asset['id']!r} source {asset['source']!r}"
     try:
         # Merge and bound both streams; the existing process-group runner
         # handles deadlines and descendant cleanup before staging is removed.
-        output = run_phase("asset compiler", [compiler, "--compile-static-gltf", source_snapshot, pack_path],
+        command = [compiler, "--compile-static-gltf", source_snapshot, pack_path]
+        if planar_lod:
+            command.append("--planar-lod")
+        output = run_phase("asset compiler", command,
                            timeout=120, capture_stdout=True, max_stdout_bytes=MAX_COMPILER_DIAGNOSTIC_BYTES,
                            stdin_target=subprocess.DEVNULL, stderr_target=subprocess.STDOUT)
     except PhaseOutputLimit as error:
@@ -364,7 +368,7 @@ def previous_assets(path: Path, digest: str, shared: dict) -> dict:
 
 
 def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path,
-                     reuse: tuple[Path, str] | None = None) -> None:
+                     reuse: tuple[Path, str] | None = None, *, planar_lod: bool = False) -> None:
     manifest_bytes = read_regular_file(manifest_path, MAX_MANIFEST_BYTES, "manifest")
     manifest = parse_manifest(manifest_bytes, manifest_path)
     manifest_root = manifest_path.parent.resolve()
@@ -399,6 +403,10 @@ def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path
         "features": manifest["features"],
         "outputFormat": OUTPUT_FORMAT,
     }
+    # Compare the entire compiler binding during reuse. A top-level optional
+    # field would let a full-detail request reuse an optimized lock.
+    if planar_lod:
+        shared["compiler"]["geometryProfile"] = "planar-fans-v1"
     previous = previous_assets(*reuse, shared) if reuse else {}
     inputs = []
     total_source_bytes = 0
@@ -439,7 +447,8 @@ def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path
                 write_new_file(pack_path, pack_bytes)
                 print(f"Asset {asset['id']}: reused verified pack")
             else:
-                pack_bytes = compile_pack(compiler, asset, source_snapshot, source_bytes, pack_path)
+                pack_bytes = compile_pack(compiler, asset, source_snapshot, source_bytes, pack_path,
+                                          planar_lod=planar_lod)
             total_output_bytes += len(pack_bytes)
             if total_output_bytes > MAX_TOTAL_OUTPUT_BYTES:
                 raise ManifestError(f"manifest exceeds the {MAX_TOTAL_OUTPUT_BYTES}-byte aggregate output limit")
@@ -480,12 +489,15 @@ def main() -> int:
     parser.add_argument("output_directory", type=Path, help="new directory for packs and compiled-manifest.v1.json")
     parser.add_argument("--compiler", required=True, type=Path,
                         help="path to the existing aegis-benchmark executable")
+    parser.add_argument("--planar-lod", action="store_true",
+                        help="cook a separate reduced level for every asset, failing if any cannot be reduced")
     parser.add_argument("--reuse", nargs=2, metavar=("LOCK", "SHA256"),
                         help="reuse a trusted prior compiled manifest pinned by digest")
     args = parser.parse_args()
     try:
         compile_manifest(args.manifest, args.output_directory, args.compiler,
-                         (Path(args.reuse[0]), args.reuse[1]) if args.reuse else None)
+                         (Path(args.reuse[0]), args.reuse[1]) if args.reuse else None,
+                         planar_lod=args.planar_lod)
         if sys.platform == "darwin":
             import resource
             for process, kind in (("driver", resource.RUSAGE_SELF), ("compiler", resource.RUSAGE_CHILDREN)):

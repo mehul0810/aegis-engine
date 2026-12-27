@@ -8,7 +8,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
     case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap, meshFormatMismatch
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --offscreen-overlap-check | --world-window-check | --world-stream-check | --world-crossing-check | --skinning-reference | --compile-static-gltf INPUT.gltf OUTPUT [--binary] | --compile-static-gltf-mask INPUT.gltf OUTPUT | --compile-static-glb INPUT.glb OUTPUT [--binary] | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --pbr-neutral-check | --exposure-meter-check | --exposure-sampling-check | --static-mesh-preflight PACK.json | --asset-pipeline-report INPUT [--share-identical-textures] [--share-material-pipelines] [--mesh-budget-bytes BYTES] | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --shadow-image-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --ibl-image-sampling-report | --street-grain-check | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --registered-mesh-motion-report | --combined-mesh-motion-report | --static-mesh-history-report | --static-mesh-subpixel-report | --mixed-temporal-reference | --mixed-temporal-gpu-report | --mixed-temporal-rotation-report | --mixed-temporal-overlap-check | --registered-motion-overlap-check | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --mixed-metalfx-reference | --mixed-metalfx-motion [--stratified [--phase 0|1|2|3 | --reverse]] | --mixed-metalfx-reveal | --mixed-metalfx-quality [--evidence-dir EXISTING_DIR] | --metalfx-capability-check | --metalfx-pilot [--evidence-dir EXISTING_DIR] | --compile-static-gltf-binary INPUT.glb OUTPUT.agmesh | --compile-static-glb-binary INPUT.glb OUTPUT.agmesh | --convert-static-mesh-json INPUT.json OUTPUT.agmesh | --static-mesh-format-check | --scene-environment-check [--stage-timings|--local-light-occlusion] | --scene-snapshot-check | --scene-snapshot-scale-report | --scene-snapshot-lod-report [--engine-revision 40_HEX_SHA] | --scene-snapshot-culling-report | --ibl-hdr-importance-report | --ibl-hdr-heldout-report | --ibl-hdr-heldout-compensated-report | --ibl-hdr-heldout-product-report | --ibl-hdr-heldout-product-power-report | --ibl-hdr-heldout-owen-report"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --offscreen-overlap-check | --world-window-check | --world-stream-check | --world-crossing-check | --skinning-reference | --compile-static-gltf INPUT.gltf OUTPUT [--binary | --planar-lod] | --compile-static-gltf-mask INPUT.gltf OUTPUT | --compile-static-glb INPUT.glb OUTPUT [--binary | --planar-lod] | --compile-static-gltf-binary INPUT.gltf OUTPUT.agmesh [--planar-lod] | --compile-static-glb-binary INPUT.glb OUTPUT.agmesh [--planar-lod] | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --pbr-neutral-check | --exposure-meter-check | --exposure-sampling-check | --static-mesh-preflight PACK.json | --asset-pipeline-report INPUT [--planar-lod] [--share-identical-textures] [--share-material-pipelines] [--mesh-budget-bytes BYTES] | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --shadow-image-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --ibl-image-sampling-report | --street-grain-check | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --registered-mesh-motion-report | --combined-mesh-motion-report | --static-mesh-history-report | --static-mesh-subpixel-report | --mixed-temporal-reference | --mixed-temporal-gpu-report | --mixed-temporal-rotation-report | --mixed-temporal-overlap-check | --registered-motion-overlap-check | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --mixed-metalfx-reference | --mixed-metalfx-motion [--stratified [--phase 0|1|2|3 | --reverse]] | --mixed-metalfx-reveal | --mixed-metalfx-quality [--evidence-dir EXISTING_DIR] | --metalfx-capability-check | --metalfx-pilot [--evidence-dir EXISTING_DIR] | --convert-static-mesh-json INPUT.json OUTPUT.agmesh | --static-mesh-format-check | --scene-environment-check [--stage-timings|--local-light-occlusion] | --scene-snapshot-check | --scene-snapshot-scale-report | --scene-snapshot-lod-report [--engine-revision 40_HEX_SHA] | --scene-snapshot-culling-report | --ibl-hdr-importance-report | --ibl-hdr-heldout-report | --ibl-hdr-heldout-compensated-report | --ibl-hdr-heldout-product-report | --ibl-hdr-heldout-product-power-report | --ibl-hdr-heldout-owen-report"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
@@ -67,7 +67,8 @@ func run() throws {
         let legacyCommand = first == "--compile-static-gltf" || first == "--compile-static-glb"
         let legacyBinary = legacyCommand && args.count == 4 && args[3] == "--binary"
         let binaryOutput = first.hasSuffix("-binary")
-        guard (args.count == 3 || legacyBinary), !args[1].isEmpty, !args[2].isEmpty,
+        let planarLOD = (legacyCommand || binaryOutput) && args.count == 4 && args[3] == "--planar-lod"
+        guard (args.count == 3 || legacyBinary || planarLOD), !args[1].isEmpty, !args[2].isEmpty,
               !args[1].hasPrefix("--"), !args[2].hasPrefix("--"),
               args[1].utf8.count <= 4096, args[2].utf8.count <= 4096 else {
             throw BenchmarkError.invalidArguments
@@ -78,7 +79,7 @@ func run() throws {
         }
         try StaticGLTFCompileCommand.run(sourcePath: args[1], destinationPath: args[2],
                                          isGLB: first.contains("glb"), binary: legacyBinary,
-                                         binaryOutput: binaryOutput)
+                                         binaryOutput: binaryOutput, planarLOD: planarLOD)
         return
     }
     if args.first == "--convert-static-mesh-json" {
@@ -91,8 +92,10 @@ func run() throws {
         return
     }
     if args.first == "--asset-pipeline-report" {
-        let share = args.count > 2 && args[2] == "--share-identical-textures"
-        let pipelineIndex = share ? 3 : 2
+        let planarLOD = args.count > 2 && args[2] == "--planar-lod"
+        let shareIndex = planarLOD ? 3 : 2
+        let share = args.count > shareIndex && args[shareIndex] == "--share-identical-textures"
+        let pipelineIndex = shareIndex + (share ? 1 : 0)
         let sharePipelines = args.count > pipelineIndex && args[pipelineIndex] == "--share-material-pipelines"
         let budgetIndex = pipelineIndex + (sharePipelines ? 1 : 0)
         let hasBudget = args.count == budgetIndex + 2 && args[budgetIndex] == "--mesh-budget-bytes"
@@ -103,7 +106,7 @@ func run() throws {
         let budget = hasBudget ? Int(args[budgetIndex + 1]) : SceneMeshResourceTable.maximumLogicalBytes
         guard let budget, budget >= 0 else { throw BenchmarkError.invalidArguments }
         try runAssetPipelineReport(path: args[1], shareIdenticalTextures: share,
-                                   shareMaterialPipelines: sharePipelines, logicalByteBudget: budget)
+                                   shareMaterialPipelines: sharePipelines, logicalByteBudget: budget, planarLOD: planarLOD)
         return
     }
     if args.first == "--static-mesh-preflight" {

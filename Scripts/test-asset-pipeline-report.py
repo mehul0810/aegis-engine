@@ -62,6 +62,24 @@ def check_tiny_asset(executable, source, *, textured):
 
 def check(executable, directory):
     fixture = runpy.run_path(Path(__file__).with_name("test-static-gltf-compiler.py"))
+    fans = directory / "panels.gltf"
+    fans.write_text(json.dumps(fixture["textured_fixture"](planar_fans=True)[0]), encoding="utf-8")
+    def report_fans(*flags):
+        row = json.loads(subprocess.check_output(
+            [executable, "--asset-pipeline-report", fans, *flags], timeout=20))
+        check_memory(row)
+        return row
+    dense = report_fans()
+    reduced = report_fans("--planar-lod")
+    if ("planarLOD" in dense or reduced.get("planarLOD") is not True
+            or (dense["vertices"], dense["triangles"], reduced["vertices"], reduced["triangles"]) != (10, 8, 8, 4)
+            or dense["logicalMeshBytes"] <= reduced["logicalMeshBytes"]
+            or min(dense["visibleChangedPixels"], reduced["visibleChangedPixels"]) <= 100
+            or any(dense[k] != reduced[k] for k in ["materials", "textureRequests", "logicalTextureUploadedBytes"])):
+        raise SystemExit("LOD report changed texture ownership or did not reduce the registered mesh")
+    again = report_fans("--planar-lod", "--share-identical-textures", "--share-material-pipelines")
+    if any(again[k] != reduced[k] for k in ["previewSHA256", "orbitSHA256"]):
+        raise SystemExit("A repeated LOD changed its rendering")
     gltf = directory / "fixture.gltf"
     glb = directory / "fixture.glb"
     gltf.write_text(json.dumps(fixture["textured_fixture"]()[0]), encoding="utf-8")

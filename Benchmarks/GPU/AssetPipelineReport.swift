@@ -45,6 +45,7 @@ private struct AssetMemoryTrace: Encodable {
 private struct AssetReport: Encodable {
     let schemaVersion = 1
     let sourceFormat: String
+    var planarLOD: Bool?
     let inputBytes: Int
     let jsonBytes: Int
     let binaryBytes: Int
@@ -93,11 +94,17 @@ private func measured<T>(_ run: () throws -> T) rethrows -> (T, Double) {
 }
 
 func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool, shareMaterialPipelines: Bool,
-                            logicalByteBudget: Int) throws {
+                            logicalByteBudget: Int, planarLOD: Bool = false) throws {
     let fileExtension = URL(fileURLWithPath: path).pathExtension.lowercased()
     guard fileExtension == "gltf" || fileExtension == "glb" else { throw AssetPipelineError.invalidExtension }
     let input = try StaticGLTFCompileCommand.readBounded(path: path)
-    let compile = fileExtension == "glb" ? GLTFStaticMeshCompiler.compileGLB : GLTFStaticMeshCompiler.compile
+    let glb = fileExtension == "glb"
+    func compile(_ data: Data) throws -> Data {
+        if planarLOD {
+            return try GLTFStaticMeshCompiler.compilePlanarLOD(data, isGLB: glb, binaryOutput: false)
+        }
+        return try glb ? GLTFStaticMeshCompiler.compileGLB(data) : GLTFStaticMeshCompiler.compile(data)
+    }
     let json = try compile(input)
     let mesh = try StaticMeshPack.decode(json)
     let handle = SceneMeshResourceTable.Handle(rawValue: 1)
@@ -132,6 +139,7 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool, shareMat
                                   compileTimes: compileTimes, jsonTimes: jsonTimes, binaryTimes: binaryTimes,
                                   table: table, handle: handle)
     }
+    if planarLOD { report.planarLOD = true }
     report.memory.afterRelease = MetalMemorySample(device: device)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]

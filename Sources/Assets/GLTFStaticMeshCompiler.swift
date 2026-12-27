@@ -77,28 +77,30 @@ public enum GLTFStaticMeshCompiler {
     /// emissive textures, animation and transforms are rejected. The result is deterministic
     /// JSON, using V8 only when nonzero clearcoat needs the added fields, and is re-decoded before return.
     public static func compile(_ source: Data) throws -> Data {
-        try encodeJSON(compileMesh(try normalizedInput(source), binaryChunk: nil, requiresBinaryChunk: false))
+        try encodeJSON(compileMesh(source, isGLB: false))
     }
 
     /// Compile the same bounded static subset from a GLB 2.0 container with one JSON chunk and one
     /// BIN chunk. The BIN chunk is not decompressed and may contain at most three
     /// zero padding bytes after the declared glTF buffer length.
     public static func compileGLB(_ source: Data) throws -> Data {
-        let chunks = try readGLB(normalizedInput(source))
-        return try encodeJSON(compileMesh(chunks.json, binaryChunk: chunks.binary, requiresBinaryChunk: true))
+        try encodeJSON(compileMesh(source, isGLB: true))
     }
 
     /// Compile the supported glTF subset directly into the bounded binary runtime container.
     public static func compileBinary(_ source: Data) throws -> Data {
-        try StaticMeshBinaryPack.encode(compileMesh(try normalizedInput(source), binaryChunk: nil,
-                                                    requiresBinaryChunk: false))
+        try StaticMeshBinaryPack.encode(compileMesh(source, isGLB: false))
     }
 
     /// Compile the supported GLB subset directly into the bounded binary runtime container.
     public static func compileGLBBinary(_ source: Data) throws -> Data {
-        let chunks = try readGLB(normalizedInput(source))
-        return try StaticMeshBinaryPack.encode(compileMesh(chunks.json, binaryChunk: chunks.binary,
-                                                           requiresBinaryChunk: true))
+        try StaticMeshBinaryPack.encode(compileMesh(source, isGLB: true))
+    }
+
+    /// Optional offline level. The ordinary compiler never drops geometry.
+    package static func compilePlanarLOD(_ source: Data, isGLB: Bool, binaryOutput: Bool) throws -> Data {
+        let mesh = try StaticMeshPlanarLOD.reduce(compileMesh(source, isGLB: isGLB))
+        return try binaryOutput ? StaticMeshBinaryPack.encode(mesh) : encodeJSON(mesh)
     }
 
     /// Data slices can retain a nonzero collection start index. Parser offsets are byte offsets
@@ -120,8 +122,13 @@ public enum GLTFStaticMeshCompiler {
         return try StaticMaskPack.encode(mesh, cutoff: cutoff, factor: factor)
     }
 
-    private static func compileMesh(_ source: Data, binaryChunk: Data?, requiresBinaryChunk: Bool) throws -> SceneMesh {
-        try importMesh(source, binaryChunk: binaryChunk, requiresBinaryChunk: requiresBinaryChunk, maskOnly: false).0
+    private static func compileMesh(_ source: Data, isGLB: Bool) throws -> SceneMesh {
+        let input = try normalizedInput(source)
+        if isGLB {
+            let chunks = try readGLB(input)
+            return try importMesh(chunks.json, binaryChunk: chunks.binary, requiresBinaryChunk: true, maskOnly: false).0
+        }
+        return try importMesh(input, binaryChunk: nil, requiresBinaryChunk: false, maskOnly: false).0
     }
 
     private static func importMesh(_ source: Data, binaryChunk: Data?, requiresBinaryChunk: Bool,

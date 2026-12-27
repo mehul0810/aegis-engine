@@ -36,11 +36,14 @@ enum StaticGLTFCompileCommand {
     }
 
     static func run(sourcePath: String, destinationPath: String,
-                    isGLB: Bool = false, binary: Bool = false, binaryOutput: Bool = false) throws {
-        guard !(binary && binaryOutput) else { throw FileError.output }
+                    isGLB: Bool = false, binary: Bool = false, binaryOutput: Bool = false,
+                    planarLOD: Bool = false) throws {
+        guard !(binary && (binaryOutput || planarLOD)) else { throw FileError.output }
         let input = try readBounded(path: sourcePath)
         var output: Data
-        if binaryOutput, isGLB { output = try GLTFStaticMeshCompiler.compileGLBBinary(input) }
+        if planarLOD {
+            output = try GLTFStaticMeshCompiler.compilePlanarLOD(input, isGLB: isGLB, binaryOutput: binaryOutput)
+        } else if binaryOutput, isGLB { output = try GLTFStaticMeshCompiler.compileGLBBinary(input) }
         else if binaryOutput { output = try GLTFStaticMeshCompiler.compileBinary(input) }
         else if isGLB { output = try GLTFStaticMeshCompiler.compileGLB(input) }
         else { output = try GLTFStaticMeshCompiler.compile(input) }

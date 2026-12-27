@@ -67,6 +67,41 @@ Compiler inputs are bounded to 24 MiB and the embedded buffer to 16 MiB. Decoded
 
 The command reads only a bounded regular file without following a symlink and creates a new output without overwriting an existing file. JSON output is validated again by `StaticMeshPack.decode`. A consumer loads that single mesh with `StaticMeshPack.read(from:)` or `decode(_:)`, then passes it as `decoration:` to `StreetRenderer`, `NativeStreetApp.run`, or `probeWindow`. A multi-material V5–V8 mesh remains one renderer input; materials are selected by its submesh table. Synthetic regressions check deterministic JSON/GLB parity, pack round-trips, range rejection, and visible clearcoat changes with hosted/direct renderer parity when Metal is available; no-device environments skip those checks. The compiler does not generate tangents for normal mapped primitives. No rights-cleared production vehicle/building asset or complete artist export pipeline is included.
 
+## Reduce interior panel fans
+
+For the opaque static subset, opt into the [planar cook](../adr/0284-planar-asset-level.md)
+to remove redundant centre vertices from eligible four-triangle panels.
+Supply a new output path. These examples use equivalent supported source
+encodings.
+
+```sh
+.build/release/aegis-benchmark --compile-static-gltf panels.gltf panels.full.json
+.build/release/aegis-benchmark --compile-static-gltf panels.gltf panels.low.json --planar-lod
+.build/release/aegis-benchmark --compile-static-glb-binary panels.glb panels.low.mesh --planar-lod
+.build/release/aegis-benchmark --asset-pipeline-report panels.gltf --planar-lod
+```
+
+Use `--compile-static-gltf-binary` for sectioned binary from glTF JSON.
+Keep the default full level if the tool reports no eligible fan. The
+legacy `--binary` flag and mask command do not support this option.
+Use the [manifest driver](asset-manifest-v1.md#cook-a-second-geometric-detail-level)
+to bind a full batch to one profile. The optional `planarLOD` field in
+the timing report identifies a reduced mesh. As before, its
+`decodeBinary` and `binaryBytes` fields describe the legacy binary
+re-encoding. Measure sectioned packs separately.
+
+Run the [original room and street comparison](../../Scripts/test-blender-architecture.py)
+on a Metal Mac using Blender 5.3.x. The runner opens fresh background
+processes, disables automatic execution, creates two separate procedural
+exports and compares both geometry levels at two fixed cameras per scene.
+For inspection, pass `--output` with a new private directory to keep the
+sources, versioned manifests, compiled outputs and offscreen previews.
+
+```sh
+swift build -c release -j 2 --only-use-versions-from-resolved-file
+python3 Scripts/test-blender-architecture.py /Applications/Blender.app/Contents/MacOS/Blender .build/release
+```
+
 ## Legacy AEGMSHBN binary encoding
 
 Append `--binary` to either compile command to write a binary pack. A game reads it with

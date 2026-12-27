@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -129,6 +130,57 @@ def check_incremental(root: Path, executable: Path, alternate: Path | None) -> N
     require(contents(build("recovered", 2)) == reference, "failed to recover")
 
 
+def check_planar_reuse(root: Path, executable: Path) -> None:
+    helpers = runpy.run_path(str(Path(__file__).with_name("test-static-gltf-compiler.py")))
+    manifest, source = copy_fixture(root / "fans")
+    data = load_json(manifest)
+    source.write_text(json.dumps(helpers["fixture"](planar_fans=True)))
+    data["assets"][0]["sourceSha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(data))
+
+    def cook(label, reduced, previous=None, expect_hit=False, expected_failure=False):
+        out = root / label
+        command = [sys.executable, str(COMPILER_SCRIPT), str(manifest), str(out), "--compiler", str(executable)]
+        if reduced:
+            command.append("--planar-lod")
+        if previous is not None:
+            command += ["--reuse", str(previous), hashlib.sha256(previous.read_bytes()).hexdigest()]
+        result = subprocess.run(command, capture_output=True, timeout=30)
+        if expected_failure:
+            require(result.returncode != 0 and not out.exists() and b"unreduced" in result.stderr,
+                    f"Expected refusal of the whole LOD batch: {result.stderr}")
+            return
+        require(result.returncode == 0, result.stderr)
+        require(result.stdout.count(b"reused verified pack") == int(expect_hit), "Unexpected LOD reuse")
+        lock = out / "compiled-manifest.v1.json"
+        row = load_json(lock)
+        expected = "planar-fans-v1" if reduced else None
+        require(row["compiler"].get("geometryProfile") == expected, "Wrong cook profile")
+        mesh = load_json(out / row["assets"][0]["pack"])
+        require(len(mesh["indices"]) == (12 if reduced else 24), "Wrong detail level")
+        return lock
+
+    original = cook("dense", False)
+    lod = cook("lod", True, original)
+    repeat = cook("same-lod", True, lod, expect_hit=True)
+    restored = cook("restore-dense", False, repeat)
+    require(original.read_bytes() == restored.read_bytes() and lod.read_bytes() == repeat.read_bytes(),
+            "Detail selection changed the result of an equivalent clean cook")
+    # A successful first asset must not leak a partial batch after the
+    # second asset refuses reduction.
+    extra = source.parent / "unreduced.gltf"
+    extra.write_text(json.dumps(helpers["fixture"]()))
+    data["assets"].append(dict(data["assets"][0], id="unreduced", source=extra.name,
+                               sourceSha256=hashlib.sha256(extra.read_bytes()).hexdigest()))
+    manifest.write_text(json.dumps(data))
+    cook("partial-lod", True, expected_failure=True)
+    data["assets"].pop()
+    manifest.write_text(json.dumps(data))
+    recovered = cook("retry-lod", True)
+    require(lod.read_bytes() == recovered.read_bytes(), "Clean LOD did not recover")
+    print("Planar cook, geometry profile invalidation, atomic refusal and verified same-level reuse passed.")
+
+
 def main() -> None:
     if len(sys.argv) not in (2, 3):
         raise SystemExit("usage: test-asset-manifest.py /path/to/aegis-benchmark [alternate-benchmark]")
@@ -139,6 +191,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="aegis-asset-manifest-") as temporary:
         root = Path(temporary)
         check_incremental(root, executable, Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None)
+        check_planar_reuse(root, executable)
         outputs = [root / "first-build", root / "second-build"]
         elapsed_ms = []
         for output in outputs:
