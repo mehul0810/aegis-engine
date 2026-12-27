@@ -392,6 +392,12 @@ public final class EngineJobSystem: EnginePublicationScheduler, @unchecked Senda
     /// Closes admission, cancels queued work immediately, and requests cancellation of active jobs.
     /// A running operation must cooperate; it continues to own captured resources until return.
     public func stopAdmission() {
+        stopAdmission(deferringCancellation: false)
+    }
+
+    /// Driver callbacks must close the same gate without running user cancellation
+    /// handlers on the callback thread. Only the first close owns delivery.
+    func stopAdmission(deferringCancellation: Bool) {
         let cancellation = synchronized { () -> (queued: [Job], active: [Task<Void, Never>])? in
             guard !isShutDown else { return nil }
             isShutDown = true
@@ -412,10 +418,17 @@ public final class EngineJobSystem: EnginePublicationScheduler, @unchecked Senda
         runningCompletionGroup.notify(queue: .global(qos: .utility)) { [signal = retirementSignal] in
             signal.complete()
         }
-        defer { runningCompletionGroup.leave() }
-        // Task.cancel can synchronously execute the caller's cancellation handler.
-        for task in cancellation.active { task.cancel() }
-        for job in cancellation.queued { job.resolve(.failure(CancellationError())) }
+        let deliver: @Sendable () -> Void = { [runningCompletionGroup] in
+            defer { runningCompletionGroup.leave() }
+            // Task.cancel can synchronously execute the caller's cancellation handler.
+            for task in cancellation.active { task.cancel() }
+            for job in cancellation.queued { job.resolve(.failure(CancellationError())) }
+        }
+        if deferringCancellation {
+            DispatchQueue.global(qos: .utility).async(execute: deliver)
+        } else {
+            deliver()
+        }
     }
 
     // A closed scheduler cannot add more work to the group. Poll the group itself rather

@@ -548,6 +548,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
                           + "resources released \(releasedResourceCount).")
                     finished = true
                 }
+                retiringLifecycle.reportShutdownObservation()
                 if !finished {
                     try? await Task.sleep(for: .seconds(interval))
                     interval = min(interval * 2, 30)
@@ -665,6 +666,7 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
     var submissionMetrics: NativeFrameSubmissionMetrics { submissions.metrics }
 
     func draw(in view: MTKView) {
+        guard !submissions.isClosed else { return }
         cadenceController?.apply(to: view)
         let load = cadenceController?.window
         // The provider can attach capture during this very draw.
@@ -676,7 +678,7 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
     // The offscreen control uses the same admission, encoding and completion path.
     func draw(output: any MTLTexture, drawable: (any CAMetalDrawable)? = nil,
               load: NativeCadenceWindow? = nil, drawStart: Double = 0, view: MTKView? = nil) {
-        guard !drawing, let renderer = rendererHandle.resource else { return }
+        guard !drawing, !submissions.isClosed, let renderer = rendererHandle.resource else { return }
         drawing = true
         defer {
             adaptive?.resolution.discardPreparedOutput()
@@ -685,10 +687,10 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
         let width = output.width, height = output.height
         let graph: SceneSnapshotRenderTargetSet?
         if let adaptive {
+            guard resizeRetryGate.shouldAttempt(width: width, height: height, now: failureClock()) else { return }
             let metrics = submissions.metrics
             guard !metrics.isClosed,
-                  metrics.pendingCount + metrics.reservedCount < adaptive.controls.maximumFramesInFlight,
-                  resizeRetryGate.shouldAttempt(width: width, height: height, now: failureClock()) else { return }
+                  metrics.pendingCount + metrics.reservedCount < adaptive.controls.maximumFramesInFlight else { return }
             do {
                 try adaptive.resolution.prepareNativeOutput(output)
             } catch {
@@ -707,7 +709,8 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
 
         guard width > 0, height > 0,
               let snapshot = snapshotProvider(Float(width) / Float(height), frameIdentifier,
-                                              CACurrentMediaTime() - startTime) else {
+                                              CACurrentMediaTime() - startTime),
+              !submissions.isClosed else {
             return
         }
         frameIdentifier &+= 1
@@ -775,7 +778,7 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
                 }
                 guard acceptedFailure else { return }
                 Task { @MainActor [weak self] in
-                    self?.reportFrameFailure(NativeFrameFailureReceipt(kind: .gpuCommandCompletionFailed))
+                    self?.reportCommandFailure()
                 }
             }
             handlerInstalled = true
@@ -787,23 +790,24 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
 
     func targetSet(width: Int, height: Int, device: any MTLDevice)
         -> SceneSnapshotRenderTargetSet? {
+        guard !submissions.isClosed else { return nil }
         if targets?.width == width, targets?.height == height {
             resizeTiming.clear()
             return targets
         }
         let now = ProcessInfo.processInfo.systemUptime
         resizeTiming.begin(width: width, height: height, at: now)
-        guard resizeRetryGate.shouldAttempt(width: width, height: height, now: now) else { return nil }
+        guard resizeRetryGate.shouldAttempt(width: width, height: height, now: failureClock()) else { return nil }
 
         // Wait without blocking AppKit. A retry proceeds only after every command using the old
         // generation has completed, bounding resize overlap to the old and new target sets.
-        guard submissions.canReplaceTargetGeneration else { return nil }
+        guard submissions.canAdmitTargetReplacement else { return nil }
 
         let allocationStart = ProcessInfo.processInfo.systemUptime
         do {
             let next = try SnapshotTargetRecovery.resize(current: &targets, width: width, height: height,
                                                          device: device, workingSet: workingSet,
-                                                         submissionsDrained: submissions.canReplaceTargetGeneration)
+                                                         submissionsDrained: submissions.canAdmitTargetReplacement)
             self.targets = next
             resizeRetryGate.recordSuccess()
             let now = ProcessInfo.processInfo.systemUptime
@@ -819,17 +823,27 @@ final class SnapshotDriver: NSObject, MTKViewDelegate {
                          next.residencyBudget.peakReservedByteCount))
             return next
         } catch {
-            resizeRetryGate.recordFailure(width: width, height: height, now: ProcessInfo.processInfo.systemUptime)
+            resizeRetryGate.recordFailure(width: width, height: height, now: failureClock())
             reportFrameFailure(NativeFrameFailureReceipt(kind: .renderTargetAllocationFailed))
             return nil
         }
     }
 
+    func reportCommandFailure() {
+        guard submissions.hasGPUFailure else { return }
+        reportFrameFailure(.init(kind: .gpuCommandCompletionFailed))
+    }
+
     private func reportFrameFailure(_ receipt: NativeFrameFailureReceipt) {
+        // A terminal command failure must surface exactly once even if the
+        // most recent resize refusal was within the throttle interval.
+        guard lastFailureReceipt?.kind != .gpuCommandCompletionFailed else { return }
         lastFailureReceipt = receipt
-        let now = failureClock()
-        if let lastFailureReportAt, now - lastFailureReportAt < 1 { return }
-        lastFailureReportAt = now
+        if receipt.kind != .gpuCommandCompletionFailed {
+            let now = failureClock()
+            if let lastFailureReportAt, now - lastFailureReportAt < 1 { return }
+            lastFailureReportAt = now
+        }
         if let data = try? JSONEncoder().encode(receipt), let encoded = String(data: data, encoding: .utf8) {
             failureSink("Generic scene failure receipt: \(encoded)")
         } else {

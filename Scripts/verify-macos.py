@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "Samples/PinnedScene/Scripts"))
-from phase_runner import PhaseError, run_phase
+from phase_runner import PhaseError, PhaseFailure, PhaseOutputLimit, PhaseTimeout, run_phase
 
 PHASE_SECONDS = 25 * 60
 JOBS = ("--jobs", "2")
@@ -64,6 +64,10 @@ def release(run, revision):
         raise ValueError("Unexpected SwiftPM release product location")
     benchmark = products / "aegis-benchmark"
     run("bash", "Scripts/test-jolt-admission.sh", products)
+    if os.uname().machine == "arm64":
+        run(*PYTHON, "Scripts/test-symbolicate-native-fault.py", products / "aegis-demo")
+    else:
+        print("SKIP arm64 symbol lookup on a different architecture", flush=True)
     run(*PYTHON, "Scripts/test-demo-arguments.py", products / "aegis-demo", "--with-metal")
     run(*PYTHON, "Scripts/test-sector-checkpoint.py")
     run(*PYTHON, "Scripts/test-scene-authoring-cli.py", products / "aegis-scene", "--with-metal")
@@ -111,15 +115,47 @@ def clean_revision(expected=None):
     return revision
 
 
+class PhaseDeadline(PhaseError):
+    """The next command could not start within the phase budget."""
+
+
+def failure_receipt(name, revision, step, error):
+    """Classify the direct child only. A shell exit such as 134 does not prove a signal."""
+    receipt = dict(schemaVersion=1, engineRevision=revision, phase=name, step=step)
+    if isinstance(error, PhaseFailure):
+        if error.returncode < 0:
+            receipt.update(outcome="signal", signal=-error.returncode)
+        else:
+            receipt.update(outcome="exit", exitStatus=error.returncode)
+    elif isinstance(error, PhaseDeadline):
+        receipt.update(outcome="phaseDeadline")
+    elif isinstance(error, PhaseTimeout):
+        receipt.update(outcome="timeout")
+    elif isinstance(error, PhaseOutputLimit):
+        receipt.update(outcome="outputLimit")
+    else:
+        receipt.update(outcome="phaseFailure")
+    return receipt
+
+
 def verify(name, revision):
     clean_revision(revision)
     deadline = time.monotonic() + PHASE_SECONDS
 
+    step = 0
+
     def run(*command, **options):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise PhaseError(f"{name} exceeded the {PHASE_SECONDS}s phase budget")
-        return run_phase(name, command, cwd=ROOT, timeout=remaining, **options)
+        nonlocal step
+        step += 1
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PhaseDeadline(f"{name} exceeded the {PHASE_SECONDS}s phase budget")
+            return run_phase(name, command, cwd=ROOT, timeout=remaining, **options)
+        except PhaseError as error:
+            record = failure_receipt(name, revision, step, error)
+            print("Native phase failure: " + json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
+            raise
 
     run("swift", "--version")
     run(*PYTHON, "Scripts/check-security-policy.py")

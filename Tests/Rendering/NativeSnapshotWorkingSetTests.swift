@@ -104,6 +104,14 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertTrue(controls.permitsIncrease(at: 140))
     }
     func testAdaptiveHostSubmissionCutResizeAndDrain() async throws {
+        try await checkAdaptiveHost(failDuringResize: false)
+    }
+
+    func testTerminalCommandDuringAdaptiveResizeDoesNotPrepareNewOutput() async throws {
+        try await checkAdaptiveHost(failDuringResize: true)
+    }
+
+    private func checkAdaptiveHost(failDuringResize: Bool) async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
         let limit = 16 << 20
         let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
@@ -132,6 +140,7 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         }
         let snapshotBox = MutableState(blue)
         var now = 1.0, calls = 0
+        var failDuringRetry: NativeFrameSubmissions.Ticket?
         var failures = [String]()
         let skipBox = MutableState(false)
         var driver: SnapshotDriver? = SnapshotDriver(renderer: handle, submissions: lifecycle.submissions,
@@ -139,7 +148,13 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
                 XCTAssertEqual(aspect, 1)
                 calls += 1
                 return skipBox.value ? nil : snapshotBox.value
-            }, failureClock: { now }, failureSink: { failures.append($0) })
+            }, failureClock: {
+                if let ticket = failDuringRetry {
+                    failDuringRetry = nil
+                    XCTAssertTrue(lifecycle.submissions.failGPUCompletion(ticket))
+                }
+                return now
+            }, failureSink: { failures.append($0) })
         try driver?.enableAdaptive(controls)
         func output(_ side: Int) throws -> any MTLTexture {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
@@ -208,8 +223,20 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         now += 2
         let smaller = try await draw(resized)
         XCTAssertEqual(smaller.output, SIMD2(128, 128))
-        lifecycle.stopAdmission()
         let callsAtStop = calls
+        if failDuringResize {
+            let ticket = try XCTUnwrap(lifecycle.submissions.reserve())
+            XCTAssertTrue(lifecycle.submissions.submit(ticket))
+            let beforeFault = ledger.snapshot
+            failDuringRetry = ticket
+            driver?.draw(output: try output(2048))
+            XCTAssertNil(failDuringRetry)
+            XCTAssertEqual(lifecycle.submissions.metrics.pendingCount, 0)
+            XCTAssertTrue(lifecycle.submissions.hasGPUFailure)
+            XCTAssertEqual(ledger.snapshot, beforeFault)
+            XCTAssertEqual(calls, callsAtStop)
+        }
+        lifecycle.stopAdmission()
         XCTAssertEqual(failures.count, 1)
         let peak = ledger.snapshot.peakEstimatedByteCount
         driver?.draw(output: try output(2048))
@@ -234,9 +261,17 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
             sharedBudget: shared)
         var now = 10.0
         var messages: [String] = []
-        let driver = SnapshotDriver(renderer: handle, submissions: NativeFrameSubmissions(),
+        let frames = NativeFrameSubmissions()
+        var failDuringRetry: NativeFrameSubmissions.Ticket?
+        let driver = SnapshotDriver(renderer: handle, submissions: frames,
             viewIdentifier: try XCTUnwrap(.init(rawValue: 1)), workingSet: workingSet,
-            snapshotProvider: { _, _, _ in nil }, failureClock: { now }, failureSink: { messages.append($0) })
+            snapshotProvider: { _, _, _ in nil }, failureClock: {
+                if let ticket = failDuringRetry {
+                    failDuringRetry = nil
+                    XCTAssertTrue(frames.failGPUCompletion(ticket))
+                }
+                return now
+            }, failureSink: { messages.append($0) })
 
         let original = try XCTUnwrap(driver.targetSet(width: 32, height: 32, device: device))
         XCTAssertNil(driver.targetSet(width: 16_384, height: 16_384, device: device))
@@ -257,6 +292,24 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertEqual(recovered.width, 64)
         XCTAssertEqual(recovered.height, 64)
         XCTAssertEqual(messages.count, 2)
+
+        let previous = shared.snapshot
+        let ticket = try XCTUnwrap(frames.reserve())
+        XCTAssertTrue(frames.submit(ticket))
+        driver.reportCommandFailure()
+        XCTAssertEqual(messages.count, 2)
+        failDuringRetry = ticket
+        XCTAssertNil(driver.targetSet(width: 32, height: 32, device: device))
+        XCTAssertNil(failDuringRetry)
+        XCTAssertTrue(frames.canReplaceTargetGeneration)
+        XCTAssertFalse(frames.canAdmitTargetReplacement)
+        XCTAssertNil(driver.targetSet(width: 64, height: 64, device: device))
+        XCTAssertEqual(shared.snapshot, previous)
+        driver.reportCommandFailure()
+        driver.reportCommandFailure()
+        XCTAssertEqual(messages.count, 3)
+        XCTAssertTrue(messages.last?.contains("gpuCommandCompletionFailed") == true)
+        XCTAssertEqual(driver.lastFailureReceipt?.kind, .gpuCommandCompletionFailed)
     }
 
     private func budget(_ maximum: Int) throws -> ResourceResidencyBudget {

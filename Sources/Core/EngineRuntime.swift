@@ -442,7 +442,14 @@ public final class EngineRuntime: @unchecked Sendable {
         _ = closeAdmission()
     }
 
-    private func closeAdmission(recording fault: EngineRuntimeFault? = nil) -> Bool {
+    /// Close admission before returning to a native completion callback. Caller
+    /// cancellation handlers run separately and remain part of the drain.
+    package func containFaultFromCompletion(_ fault: EngineRuntimeFault) {
+        _ = closeAdmission(recording: fault, deferringCancellation: true)
+    }
+
+    private func closeAdmission(recording fault: EngineRuntimeFault? = nil,
+                                deferringCancellation: Bool = false) -> Bool {
         lifecycleLock.lock()
         sessionGateLock.lock()
         let phase = synchronized { () -> EngineRuntimeState in
@@ -461,7 +468,7 @@ public final class EngineRuntime: @unchecked Sendable {
         lifecycleLock.unlock()
         // The state gates submissions now. Cancel only after unlocking the lifecycle;
         // concurrent stop calls can safely help close the scheduler's idempotent gate.
-        if phase == .stopping { ownedJobSystem?.stopAdmission() }
+        if phase == .stopping { ownedJobSystem?.stopAdmission(deferringCancellation: deferringCancellation) }
         return phase != .starting
     }
 

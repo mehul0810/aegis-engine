@@ -179,6 +179,35 @@ final class NativeStreetLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedCommandInsideCheckpointRequestStopsPublicationAndFutureInput() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        var host: Application!, requested = 0, published = 0
+        let capture = try XCTUnwrap(NativeStreetCheckpointCapture.publishing(contentID: 42, requested: { _ in
+            requested += 1
+            guard let frames = host.lifecycleSubmissions, let ticket = frames.reserve(), frames.submit(ticket) else {
+                XCTFail("Missing frame tracker")
+                return false
+            }
+            XCTAssertTrue(frames.failGPUCompletion(ticket))
+            return true
+        }, publish: { _ in published += 1; return nil }))
+        let presentation = NativeStreetPresentation(update: { _ in "fixture" }, reset: {})
+            .withCheckpointCapture(capture)
+        host = Application(layout: .testStreet, title: "Failed command", presentation: presentation,
+                           decoration: nil, pointLight: nil)
+        defer { host.stopSession(); host = nil }
+        _ = try host.startSession(device: device)
+        _ = host.lifecycleFrameInput(elapsed: 0, takeInput: { (Controls(), false, [], false) })
+        XCTAssertEqual(requested, 1)
+        XCTAssertNil(host.lifecycleFrameInput(elapsed: 1 / 60) {
+            XCTFail("Terminal session consumed more input")
+            return (Controls(), false, [], false)
+        })
+        XCTAssertEqual(requested, 1)
+        XCTAssertEqual(published, 0)
+    }
+
+    @MainActor
     func testQuitInsideCheckpointRequestDoesNotAdmitPublication() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         var host: Application!, replies = [Bool](), publishes = 0

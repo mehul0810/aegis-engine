@@ -160,7 +160,10 @@ private final class Driver: NSObject, MTKViewDelegate {
     private func shutdownReady() -> Bool {
         guard !isPreparingFrame, submissions.metrics.pendingCount == 0,
               checkpointPublication == nil || checkpointPublication?.outcome != nil else { return false }
-        return runtime.shutdown().completed
+        guard runtime.shutdown().completed else { return false }
+        lifecycle.observeShutdown(.stopped, wait: .drained)
+        lifecycle.reportShutdownObservation()
+        return true
     }
 
     func stopSubmissions(onStopped: @escaping @MainActor () -> Void = {}) {
@@ -178,14 +181,19 @@ private final class Driver: NSObject, MTKViewDelegate {
                 let now = CACurrentMediaTime()
                 if now >= nextShutdownReport {
                     if pending > 0 {
+                        lifecycle.observeShutdown(.frames)
                         print("Street shutdown waiting for \(pending) GPU frame(s).")
                     } else if isPreparingFrame {
+                        lifecycle.observeShutdown(.frameCallback)
                         print("Street shutdown waiting for a frame callback to return.")
                     } else if checkpointPublication != nil && checkpointPublication?.outcome == nil {
+                        lifecycle.observeShutdown(.checkpoint)
                         print("Street shutdown waiting for a checkpoint publication.")
                     } else {
+                        lifecycle.observeShutdown(.jobs)
                         print("Street shutdown waiting for \(runtime.jobMetrics?.runningJobCount ?? 0) job(s) or lifecycle retirement.")
                     }
+                    lifecycle.reportShutdownObservation()
                     shutdownReportInterval = min(shutdownReportInterval * 2, 30)
                     nextShutdownReport = now + shutdownReportInterval
                 }
@@ -215,7 +223,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     func frameInput(elapsed dt: CFTimeInterval,
                     takeInput: () -> (Controls, Bool, [CFTimeInterval], Bool),
                     setTitle: (String) -> Void) -> NativeStreetFrameInput? {
-        guard !isPreparingFrame else { return nil }
+        guard !isPreparingFrame, !submissions.isClosed else { return nil }
         isPreparingFrame = true
         defer { isPreparingFrame = false }
         guard let renderer = rendererHandle.resource else { return nil }
@@ -226,6 +234,7 @@ private final class Driver: NSObject, MTKViewDelegate {
             return frame
         }
         let (input, restart, manualPreviewRequestTimes, droppedManualPreviewRequests) = takeInput()
+        guard !submissions.isClosed else { return nil }
         for requestedAt in manualPreviewRequestTimes {
             if let request = manualPreviewReceipts.enqueueRequest(at: requestedAt) {
                 print("Manual asset preview request #\(request.id.rawValue) received from F5.")
@@ -272,13 +281,13 @@ private final class Driver: NSObject, MTKViewDelegate {
     }
 
     private func captureCheckpoint(_ simulation: StreetSimulation) {
-        guard checkpointAdmissionOpen else { return }
+        guard checkpointAdmissionOpen, !submissions.isClosed else { return }
         if let pending = checkpointPublication {
             guard pending.outcome != nil else { return }
             checkpointPublication = nil
         }
         guard let capture = presentation?.checkpointCapture, capture.requested(simulation.snapshot),
-              checkpointAdmissionOpen else { return }
+              checkpointAdmissionOpen, !submissions.isClosed else { return }
         guard let tick = completedStreetTick else {
             checkpointPublication = capture.publish(.failure(.tickOverflow)); return
         }

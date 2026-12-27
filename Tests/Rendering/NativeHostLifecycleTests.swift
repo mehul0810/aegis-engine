@@ -73,6 +73,124 @@ final class NativeHostLifecycleTests: XCTestCase {
         }
     }
 
+    func testFailedCommandClosesRuntimeWithoutCallingUserCancellationOnTheCompletionThread() async throws {
+        let runtime = try makeRuntime(graph: [])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let owner = try runtime.retainResource(MarkerResource())
+        let gate = JobGate()
+        let started = expectation(description: "running job")
+        let cancelStarted = expectation(description: "cancellation delivery")
+        let resumeCancellation = DispatchSemaphore(value: 0)
+        defer { resumeCancellation.signal() }
+        let job = try runtime.submitJob(estimatedMemoryBytes: 1) {
+            await withTaskCancellationHandler {
+                started.fulfill()
+                await gate.pause()
+            } onCancel: {
+                cancelStarted.fulfill()
+                // Model an uncooperative cancellation handler, with an escape
+                // deadline so a broken synchronous delivery fails the test.
+                _ = resumeCancellation.wait(timeout: .now() + 2)
+            }
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let queued = try runtime.submitJob(estimatedMemoryBytes: 1) { 9 }
+        let frames = lifecycle.submissions
+        let patient = try XCTUnwrap(frames.reserve())
+        let failed = try XCTUnwrap(frames.reserve())
+        let reserved = try XCTUnwrap(frames.reserve())
+        XCTAssertTrue(frames.submit(patient))
+        XCTAssertTrue(frames.submit(failed))
+        XCTAssertFalse(frames.failGPUCompletion(reserved))
+        XCTAssertNil(runtime.faultReceipt)
+        let start = ContinuousClock.now
+        let accepted = await Task.detached { frames.failGPUCompletion(failed) }.value
+        XCTAssertTrue(accepted)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+        XCTAssertFalse(frames.failGPUCompletion(failed))
+        XCTAssertFalse(frames.submit(reserved))
+        XCTAssertEqual(runtime.state, .stopping)
+        XCTAssertEqual(runtime.jobMetrics?.queuedJobCount, 0)
+        let first = try XCTUnwrap(runtime.faultReceipt)
+        XCTAssertEqual(first.firstFault, .init(domain: .rendering, cause: .commandFailed))
+        XCTAssertEqual(first.stateAtFirstFault, .running)
+        XCTAssertEqual(first.registeredResourcesAtFirstFault, 1)
+        XCTAssertEqual(first.drainOutcome, .notObserved)
+        var clock = FixedStepClock(configuration: runtime.configuration.fixedStepClock)
+        XCTAssertThrowsError(try runtime.advance(clock: &clock, elapsedSeconds: 1 / 60))
+        XCTAssertThrowsError(try runtime.retainResource(MarkerResource()))
+        XCTAssertThrowsError(try runtime.submitJob(estimatedMemoryBytes: 1) { 3 })
+        await fulfillment(of: [cancelStarted], timeout: 3)
+        _ = await lifecycle.shutdown(timeout: 0.01)
+        let blocked = try XCTUnwrap(lifecycle.shutdownReceipt)
+        XCTAssertEqual(blocked.stage, .frames)
+        XCTAssertEqual(blocked.wait, .timedOut)
+        XCTAssertTrue(blocked.observedGPUFailure)
+        XCTAssertEqual(blocked.pendingFrames, 1)
+        XCTAssertEqual(blocked.runtimeFault, first)
+        XCTAssertNotNil(owner.resource)
+        XCTAssertTrue(frames.failGPUCompletion(patient))
+        _ = await lifecycle.shutdown(timeout: 0.01)
+        XCTAssertEqual(lifecycle.shutdownReceipt?.stage, .jobs)
+        XCTAssertEqual(lifecycle.shutdownReceipt?.wait, .timedOut)
+        XCTAssertNotNil(owner.resource)
+        resumeCancellation.signal()
+        await gate.release()
+        do { try await job.value(); XCTFail("active job published") } catch is CancellationError {}
+        do { _ = try await queued.value(); XCTFail("queued job ran") } catch is CancellationError {}
+        guard case let .stopped(released, metrics, _) = await lifecycle.shutdown(timeout: 3) else {
+            return XCTFail("shutdown did not finish")
+        }
+        XCTAssertEqual(released, 1)
+        XCTAssertNil(owner.resource)
+        XCTAssertEqual(metrics.retiredCount, 2)
+        let final = try XCTUnwrap(lifecycle.shutdownReceipt)
+        XCTAssertEqual(final.stage, .stopped)
+        XCTAssertEqual(final.wait, .drained)
+        XCTAssertEqual(final.registeredResources, 0)
+        XCTAssertEqual(final.runtimeFault?.firstFault, first.firstFault)
+        XCTAssertEqual(final.runtimeFault?.state, .stopped)
+        XCTAssertEqual(final.runtimeFault?.drainOutcome, .drained)
+        _ = await lifecycle.shutdown(timeout: 0)
+        XCTAssertEqual(lifecycle.shutdownReceipt, final)
+        for receipt in [blocked, final] {
+            let data = try JSONEncoder().encode(receipt)
+            XCTAssertLessThanOrEqual(data.count, 1024)
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(Set(fields.keys), ["schemaVersion", "stage", "wait", "pendingFrames",
+                                               "runningJobs", "queuedJobs", "registeredResources",
+                                               "observedGPUFailure", "runtimeFault"])
+        }
+
+        let freshRuntime = try makeRuntime(graph: [])
+        let fresh = NativeHostLifecycle(runtime: freshRuntime)
+        try fresh.start()
+        let next = try XCTUnwrap(fresh.submissions.reserve())
+        XCTAssertTrue(fresh.submissions.submit(next))
+        XCTAssertFalse(fresh.submissions.failGPUCompletion(failed))
+        XCTAssertNil(freshRuntime.faultReceipt)
+        fresh.submissions.complete(next)
+        guard case .stopped = await fresh.shutdown(timeout: 3) else { return XCTFail("fresh shutdown") }
+        XCTAssertEqual(fresh.shutdownReceipt?.observedGPUFailure, false)
+        XCTAssertNil(fresh.shutdownReceipt?.runtimeFault)
+    }
+
+    func testFailureDuringShutdownKeepsTheOriginalRuntimeReason() async throws {
+        let runtime = try makeRuntime(graph: [])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let ticket = try XCTUnwrap(lifecycle.submissions.reserve())
+        XCTAssertTrue(lifecycle.submissions.submit(ticket))
+        let reason = EngineRuntimeFault(domain: .storage, cause: .unavailable)
+        runtime.containFault(reason)
+        lifecycle.stopAdmission()
+        XCTAssertTrue(lifecycle.submissions.failGPUCompletion(ticket))
+        guard case .stopped = await lifecycle.shutdown(timeout: 3) else { return XCTFail("retirement") }
+        XCTAssertEqual(lifecycle.shutdownReceipt?.runtimeFault?.firstFault, reason)
+        XCTAssertEqual(lifecycle.shutdownReceipt?.observedGPUFailure, true)
+    }
+
     func testStalledFrameBoundsShutdownWaitsAndRetainsResourcesThroughCancellation() async throws {
         let runtime = try makeRuntime(graph: [])
         let lifecycle = NativeHostLifecycle(runtime: runtime)
@@ -99,6 +217,7 @@ final class NativeHostLifecycleTests: XCTestCase {
         let overflow = await lifecycle.shutdown(timeout: 3)
         XCTAssertLessThan(start.duration(to: .now), .seconds(2))
         XCTAssertEqual(overflow, .waitingForFrames(frames.metrics))
+        XCTAssertEqual(lifecycle.shutdownReceipt?.wait, .tooManyWaiters)
 
         let cancelled = waits.removeLast()
         let cancellationStart = ContinuousClock.now
@@ -107,6 +226,7 @@ final class NativeHostLifecycleTests: XCTestCase {
         guard case .waitingForFrames = cancelledResult else {
             return XCTFail("Cancelled caller should have returned before retirement")
         }
+        XCTAssertEqual(lifecycle.shutdownReceipt?.wait, .cancelled)
         await expectWaiters(63)
         waits.append(Task { await lifecycle.shutdown(timeout: 20) })
         await expectWaiters(64)

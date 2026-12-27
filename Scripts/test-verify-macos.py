@@ -67,9 +67,44 @@ class NativeChecks(unittest.TestCase):
                 self.assertIn("--force-resolved-versions", command)
                 self.assertEqual(command[command.index("--jobs") + 1], "2")
 
+    def test_direct_child_faults_stay_distinct_and_redacted(self):
+        path = "/private-test-name/command"
+        command = (path, "--label", "private-identifier")
+        for error, fields in (
+            (suite.PhaseFailure("secret", -6, command, path), dict(outcome="signal", signal=6)),
+            (suite.PhaseFailure("secret", 134, command, path), dict(outcome="exit", exitStatus=134)),
+            (suite.PhaseTimeout("secret", 1, 2, command, path), dict(outcome="timeout")),
+            (suite.PhaseOutputLimit("secret", 7), dict(outcome="outputLimit")),
+            (suite.PhaseError(path), dict(outcome="phaseFailure")),
+        ):
+            with patch.object(suite, "clean_revision"), \
+                    patch.object(suite, "run_phase", side_effect=[None, error]) as run, \
+                    contextlib.redirect_stderr(io.StringIO()) as output:
+                with self.assertRaises(suite.PhaseError) as caught:
+                    suite.verify("tests", REVISION)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(run.call_count, 2)
+                line = output.getvalue()
+                self.assertLessEqual(len(line), 256)
+                self.assertTrue(line.startswith("Native phase failure: "))
+                self.assertEqual(json.loads(line.split(": ", 1)[1]),
+                                 dict(schemaVersion=1, phase="tests", step=2, engineRevision=REVISION, **fields))
+
+    def test_deadline_before_launch_is_distinct_from_a_child_timeout(self):
+        with patch.object(suite, "clean_revision"), patch.object(suite, "run_phase") as run, \
+                patch.object(suite.time, "monotonic", side_effect=(0, 1, suite.PHASE_SECONDS)), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            with self.assertRaises(suite.PhaseError):
+                suite.verify("tests", REVISION)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(json.loads(output.getvalue().split(": ", 1)[1]),
+                             dict(schemaVersion=1, phase="tests", step=2, engineRevision=REVISION,
+                                  outcome="phaseDeadline"))
+
     def test_failed_check_stops_the_phase(self):
         with patch.object(suite, "clean_revision"), \
-                patch.object(suite, "run_phase", side_effect=suite.PhaseError("fixture")) as run:
+                patch.object(suite, "run_phase", side_effect=suite.PhaseError("fixture")) as run, \
+                contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(suite.PhaseError):
                 suite.verify("release", REVISION)
             self.assertEqual(run.call_count, 1)

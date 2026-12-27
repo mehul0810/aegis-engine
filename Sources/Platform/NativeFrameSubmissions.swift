@@ -33,6 +33,8 @@ struct NativeFrameSubmissionMetrics: Equatable, Sendable {
     let failedCommitCount: UInt64
     let rejectedCount: UInt64
     let peakPendingCount: Int
+
+    var hasGenerationOwners: Bool { reservedCount != 0 || pendingCount != 0 }
 }
 
 /// Up to three reusable admission slots owned by one native driver. Stop cancels reservations and
@@ -51,7 +53,7 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     }
 
     private enum Slot {
-        case free, reserved(UInt64), committing(UInt64), submitted(UInt64)
+        case free, reserved(UInt64), committing(UInt64), submitted(UInt64), reportingFailure
     }
 
     // Metal can complete on a different thread. Every mutable field is protected by this lock.
@@ -60,6 +62,7 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     private let completionGroup = DispatchGroup()
     private let retirementSignal = EngineRetirementSignal()
     private let owner = Owner()
+    private let containGPUFailure: @Sendable () -> Void
     private var slots: [Slot]
     private var serial: UInt64 = 0
     private var closed = false
@@ -72,7 +75,9 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     private var completionObserverRegistered = false
     private var completionObserverRegistrationCount = 0
 
-    init(maximumInFlight: Int = NativeFrameSubmissions.capacity) {
+    init(maximumInFlight: Int = NativeFrameSubmissions.capacity,
+         containGPUFailure: @escaping @Sendable () -> Void = {}) {
+        self.containGPUFailure = containGPUFailure
         // Public configuration validates this value before host startup.
         precondition((1...Self.capacity).contains(maximumInFlight))
         slots = Array(repeating: .free, count: maximumInFlight)
@@ -186,24 +191,30 @@ final class NativeFrameSubmissions: @unchecked Sendable {
         if retired { completionGroup.leave() }
     }
 
-    /// A failed command makes the current session terminal. Close admission and
-    /// retire its ticket under one lock so no later frame can enter in between.
+    /// A failed command makes the current session terminal. Close admission
+    /// under the ticket lock, report the fault, then finish retiring the ticket.
     /// Other submitted commands retain their slots until their own completions.
     /// A stale, duplicate, or foreign callback cannot close a healthy session.
     @discardableResult
     func failGPUCompletion(_ ticket: Ticket) -> Bool {
         guard ticket.owner === owner else { return false }
-        let result = lock.withLock { () -> (Bool, DispatchGroup?) in
-            guard case .submitted(ticket.serial) = slots[ticket.slot] else { return (false, nil) }
+        let failure = lock.withLock { () -> (first: Bool, observer: DispatchGroup?)? in
+            guard case .submitted(ticket.serial) = slots[ticket.slot] else { return nil }
+            slots[ticket.slot] = .reportingFailure
+            increment(&failedGPUCompletionCount)
+            return (failedGPUCompletionCount == 1, closeLocked())
+        }
+        guard let failure else { return false }
+        // Both polling and asynchronous teardown must see a pending ticket
+        // until the runtime has recorded the fault. Do not nest host locks.
+        if failure.first { containGPUFailure() }
+        lock.withLock {
             slots[ticket.slot] = .free
             increment(&retiredCount)
-            increment(&failedGPUCompletionCount)
-            let group = closeLocked()
-            return (true, group)
         }
-        if result.0 { completionGroup.leave() }
-        notifyRetirement(result.1)
-        return result.0
+        completionGroup.leave()
+        notifyRetirement(failure.observer)
+        return true
     }
 
     /// Cancels pending reservations. Commit-in-progress and committed work retains its accounting
@@ -231,6 +242,8 @@ final class NativeFrameSubmissions: @unchecked Sendable {
         }
     }
 
+    var isClosed: Bool { lock.withLock { closed } }
+
     /// This session has observed a terminal Metal command-buffer error.
     var hasGPUFailure: Bool { lock.withLock { failedGPUCompletionCount != 0 } }
 
@@ -238,10 +251,14 @@ final class NativeFrameSubmissions: @unchecked Sendable {
         metrics.pendingCount
     }
 
-    /// A render-target generation can be replaced only when no draw owns a reservation or command.
-    var canReplaceTargetGeneration: Bool {
+    /// Retirement is possible even after admission has closed.
+    var canReplaceTargetGeneration: Bool { !metrics.hasGenerationOwners }
+
+    /// Check admission and retirement together. A failed completion can close
+    /// the tracker and retire its final ticket between two separate queries.
+    var canAdmitTargetReplacement: Bool {
         let current = metrics
-        return current.reservedCount == 0 && current.pendingCount == 0
+        return !current.isClosed && !current.hasGenerationOwners
     }
 
     var metrics: NativeFrameSubmissionMetrics {
@@ -252,8 +269,7 @@ final class NativeFrameSubmissions: @unchecked Sendable {
                 switch slot {
                 case .free: break
                 case .reserved: reserved += 1
-                case .committing: pending += 1
-                case .submitted: pending += 1
+                case .committing, .submitted, .reportingFailure: pending += 1
             }
             }
             return NativeFrameSubmissionMetrics(isClosed: closed, reservedCount: reserved,
@@ -267,8 +283,12 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     /// Only confirmed retirement permits release. Cancellation, timeout and excess
     /// callers leave the session closed and its outstanding work owned for a retry.
     func waitForRetirement(timeout: TimeInterval) async -> Bool {
-        guard lock.withLock({ closed }) else { return false }
-        return await retirementSignal.wait(timeout: timeout) == .completed
+        await retirementResult(timeout: timeout) == .completed
+    }
+
+    func retirementResult(timeout: TimeInterval) async -> EngineRetirementSignal.WaitResult? {
+        guard lock.withLock({ closed }) else { return nil }
+        return await retirementSignal.wait(timeout: timeout)
     }
 
     var pendingRetirementWaiterCount: Int { retirementSignal.pendingWaiterCount }

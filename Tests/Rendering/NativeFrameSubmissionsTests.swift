@@ -160,6 +160,38 @@ final class NativeFrameSubmissionsTests: XCTestCase {
         XCTAssertEqual(newSession.metrics.retiredCount, 1)
     }
 
+    func testPendingFailureIsCountedUntilFirstFaultPublicationReturns() async throws {
+        let entered = expectation(description: "first failure is reporting")
+        entered.assertForOverFulfill = true
+        let resume = DispatchSemaphore(value: 0)
+        defer { resume.signal() }
+        let frames = NativeFrameSubmissions {
+            entered.fulfill()
+            _ = resume.wait(timeout: .now() + 3)
+        }
+        let first = try XCTUnwrap(frames.reserve())
+        let second = try XCTUnwrap(frames.reserve())
+        XCTAssertTrue(frames.submit(first))
+        XCTAssertTrue(frames.submit(second))
+        let callback = Task.detached { frames.failGPUCompletion(first) }
+        await fulfillment(of: [entered], timeout: 1)
+        XCTAssertTrue(frames.failGPUCompletion(second))
+        frames.complete(first)
+        XCTAssertFalse(frames.failGPUCompletion(first))
+        XCTAssertEqual(frames.pending, 1)
+        XCTAssertFalse(frames.canReplaceTargetGeneration)
+        XCTAssertNil(frames.reserve())
+        let early = await frames.waitForRetirement(timeout: 0.01)
+        XCTAssertFalse(early)
+        resume.signal()
+        let accepted = await callback.value
+        XCTAssertTrue(accepted)
+        let late = await frames.waitForRetirement(timeout: 1)
+        XCTAssertTrue(late)
+        XCTAssertEqual(frames.metrics.retiredCount, 2)
+        XCTAssertEqual(frames.pending, 0)
+    }
+
     func testMetalCompletionClearsPendingWorkAfterClose() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
