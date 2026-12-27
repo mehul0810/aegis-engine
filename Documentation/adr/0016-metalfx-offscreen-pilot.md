@@ -65,6 +65,10 @@ Measured host: Apple M1 Max, 32 GB, macOS 27.0.1, Xcode 27, Swift 6.4, and Metal
 
 ### Local reveal correction at 2x
 
+[ADR 0290](0290-temporal-reveal-phases.md) adds a per-position assessment
+alongside the combined reverse check below. The two commands answer
+different questions. The local filter and its controls are unchanged.
+
 Run `aegis-benchmark --mixed-metalfx-reveal` to test a separate output
 resolve. The existing `--mixed-metalfx-quality` still evaluates the raw
 scaler. Both commands use the same two fixtures, input bridge, reset and
