@@ -719,6 +719,93 @@ class DemoArgumentsTest(unittest.TestCase):
               f"peakSampledProcessBytes={max(row['processBytes'] for row in resources)} "
               f"peakSampledMetalBytes={max(row['metalBytes'] for row in resources)}")
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_metal4_scheduled_snapshot_graph(self):
+        import base64
+        result = subprocess.run([str(DEMO), "--metal4-diagnostic", "--scene-graph", "--include-pixels"],
+                                capture_output=True, timeout=120)
+        self.assertLess(len(result.stdout), 16 << 20)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["schemaVersion"], 1)
+        self.assertEqual(report["qualification"], "not_qualified")
+        self.assertEqual(report["presentedFrames"], 0)
+        self.assertEqual(report["mode"], "native_offscreen_bgra8_srgb")
+        self.assertIs(report["injectMismatch"], False)
+        self.assertNotIn("failedPair", report)
+        if report["status"] in ("unsupported", "unavailable"):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(report["metal4Readbacks"], 0)
+            self.assertEqual(report["status"], report["probe"]["status"])
+            if "gpu" in report["hardware"]:
+                self.assertEqual(report["fallback"], "ordinary")
+                self.assertEqual(report["ordinaryReadbacks"], 2)
+            self.skipTest("No Metal 4 graph on this device")
+        self.assertEqual(result.returncode, 0, (report["stage"], result.stderr[:300]))
+        self.assertEqual((report["status"], report["stage"], report["fallback"]),
+                         ("passed", "complete", "not_run"))
+        self.assertEqual(report["probe"]["status"], "passed")
+        self.assertEqual(report["deviceSupport"]["metal4.command_queue"], "supported")
+        self.assertEqual(report["deviceSupport"]["metal4.family"], "supported")
+        self.assertEqual(report["apiAvailability"]["metal4.os"], "available")
+        self.assertEqual(report["apiAvailability"]["metal4.sdk"], "available")
+        self.assertEqual((report["ordinaryReadbacks"], report["metal4Readbacks"], report["reuses"]),
+                         (195, 193, 191))
+        self.assertEqual(report["remainingHeapBytes"], 0)
+        for name in ("rendererBytes", "peakOrdinaryHeapBytes", "peakMetal4HeapBytes"):
+            self.assertTrue(0 < report[name] <= 16 << 20)
+        rows = report["samples"]
+        self.assertEqual([r["tick"] for r in rows], list(range(12, 192)))
+        self.assertEqual(len(report["memory"]), 6)
+        for field in ("referenceSHA256", "injectedUnavailableSHA256", "injectedRefusalSHA256", "restartSHA256"):
+            self.assertEqual(report[field], rows[0]["ordinarySHA256"])
+        self.assertNotEqual(rows[0]["ordinarySHA256"], rows[-1]["ordinarySHA256"])
+        for row in rows:
+            w, h = (320, 180) if 72 <= row["tick"] < 132 else (640, 360)
+            self.assertEqual((row["width"], row["height"]), (w, h))
+            for key in ("ordinaryCPUMs", "metal4CPUMs", "ordinaryGPUMs", "metal4GPUMs"):
+                self.assertTrue(math.isfinite(row[key]) and row[key] > 0)
+            self.assertEqual(row["ordinarySHA256"], row["metal4SHA256"])
+            self.assertRegex(row["ordinarySHA256"], r"^[0-9a-f]{64}$")
+            if row["tick"] not in (12, 71, 72, 131, 132, 191):
+                self.assertNotIn("ordinaryPixels", row)
+                self.assertNotIn("metal4Pixels", row)
+                continue
+            a = base64.b64decode(row["ordinaryPixels"], validate=True)
+            b = base64.b64decode(row["metal4Pixels"], validate=True)
+            self.assertEqual(len(a), w*h*4)
+            self.assertEqual(sha256(a).hexdigest(), row["ordinarySHA256"])
+            self.assertTrue(a == b)
+            clear = a[:4]
+            self.assertNotEqual(clear[:3], bytes(3))
+            count = sum(px == clear for (px,) in struct.iter_unpack("4s", a))
+            self.assertTrue(w*h*0.01 <= count <= w*h*0.99)
+
+        # A changed clear affects only the candidate. Keep both readbacks
+        # and the failed decision even after successful ordinary recovery.
+        bad = subprocess.run([str(DEMO), "--metal4-diagnostic", "--scene-graph", "--include-pixels",
+                              "--inject-mismatch"], capture_output=True, timeout=120)
+        self.assertEqual(bad.returncode, 1, bad.stderr[:300])
+        refused = json.loads(bad.stdout)
+        self.assertIs(refused["injectMismatch"], True)
+        self.assertEqual((refused["status"], refused["failure"], refused["fallback"]),
+                         ("failed", "parity_mismatch", "ordinary"))
+        self.assertEqual(refused["remainingHeapBytes"], 0)
+        self.assertGreater(refused["peakOrdinaryHeapBytes"], 0)
+        self.assertGreater(refused["peakMetal4HeapBytes"], 0)
+        self.assertEqual((refused["ordinaryReadbacks"], refused["metal4Readbacks"]), (17, 14))
+        self.assertEqual(refused["samples"], [])
+        failure = refused["failedPair"]
+        self.assertEqual((failure["tick"], failure["width"], failure["height"]), (12, 640, 360))
+        self.assertEqual(failure["ordinary"]["sha256"], report["referenceSHA256"])
+        self.assertNotEqual(failure["ordinary"]["sha256"], failure["metal4"]["sha256"])
+        for key in ("ordinary", "metal4"):
+            item = failure[key]
+            self.assertEqual((item["instances"], item["draws"]), (3, 3))
+            self.assertGreater(item["triangles"], 0)
+            pixels = base64.b64decode(item["pixels"], validate=True)
+            self.assertEqual(len(pixels), 640*360*4)
+            self.assertEqual(sha256(pixels).hexdigest(), item["sha256"])
+
     def test_headless_adaptive_report(self):
         result = subprocess.run([str(DEMO), "--adaptive-report"], check=True,
                                 capture_output=True, text=True, timeout=10)
@@ -2638,6 +2725,10 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--snapshot-route-check", "--4k-offscreen", "--system-pressure"],
                  ["--snapshot-route-check", "--4k-offscreen", "--preview"],
                  ["--snapshot-route-check", "--4k-offscreen", "--capture"],
+                 ["--metal4-diagnostic", "--include-pixels"],
+                 ["--metal4-diagnostic", "--scene-graph", "invalid"],
+                 ["--metal4-diagnostic", "--scene-graph", "--inject-mismatch"],
+                 ["--metal4-diagnostic", "--scene-graph", "--include-pixels", "--include-pixels"],
                  ["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
                  ["--snapshot-interaction-lab", "--snapshot-lab"],

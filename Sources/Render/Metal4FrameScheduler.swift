@@ -206,8 +206,11 @@ public final class Metal4Frame {
     }
 
     private final class Hold: @unchecked Sendable {
-        let resources: [AnyObject]
+        private var resources: [AnyObject]
         init(_ resources: [AnyObject]) { self.resources = resources }
+
+        // The queue's one terminal feedback handler has exclusive ownership.
+        func releaseAfterFeedback() { resources.removeAll() }
     }
 
     @available(macOS 26.0, *)
@@ -224,6 +227,34 @@ public final class Metal4Frame {
         if let prior { queue.waitForEvent(prior, value: 1) }
         queue.commit([command], options: options)
         queue.signalEvent(event, value: 1)
+    }
+
+    /// A single Metal 4 command owns the complete graph. It uses the initial
+    /// completion reference, with no legacy tail, events or intermediate work.
+    @available(macOS 26.0, *)
+    func finishGraph(_ command: any MTL4CommandBuffer, resources: [AnyObject],
+                     feedback: Metal4SnapshotGraph.Feedback) throws {
+        guard !closed, encoding, allocatorCount == 1, count == 0, prepared == nil,
+              command.device === device, let queue = queue as? any MTL4CommandQueue else {
+            throw Failure.invalid
+        }
+        let hold = Hold(resources + [queue, command])
+        let options = MTL4CommitOptions()
+        closed = true
+        options.addFeedbackHandler { [completion] result in
+            let ok = feedback.record(succeeded: result.error == nil,
+                                     milliseconds: (result.gpuEndTime - result.gpuStartTime) * 1000)
+            hold.releaseAfterFeedback()
+            completion.end(ok)
+        }
+        queue.commit([command], options: options)
+    }
+
+    /// Wait only for retirement. The receipt reads the device verdict
+    /// separately and never retains the slot, constants or release callback.
+    func graphWaiter() -> (DispatchTime) -> Bool {
+        let group = completion.group
+        return { group.wait(timeout: $0) == .success }
     }
 
     // An encoder can abandon the final command before commit. Return its slot

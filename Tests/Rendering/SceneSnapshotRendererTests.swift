@@ -4294,3 +4294,202 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         )
     }
 }
+
+extension SceneSnapshotRendererTests {
+    private func graphOutput(_ device: any MTLDevice, size: Int = 64) throws -> any MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
+        )
+        descriptor.usage = [.renderTarget, .pixelFormatView]
+        descriptor.storageMode = .shared
+        return try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+    }
+
+    func testMetal4SnapshotGraphSharesMaterialBindingsAndGroupOffsets() throws {
+        guard #available(macOS 26.0, *), let device = MTLCreateSystemDefaultDevice(),
+              device.supportsFamily(.metal4) else { throw XCTSkip("Metal 4 unavailable") }
+        let green = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1, rgba: [0, 255, 0, 255]))
+        let normal = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [140, 128, 254, 255]))
+        let quad = makeQuad(color: [1, 0, 0])
+        let blue = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 9), linearColor: [0, 0, 1]))
+        let split = try XCTUnwrap(SceneMesh(vertices: quad.vertices, indices: quad.indices,
+            materials: [quad.materials[0], blue], submeshes: [
+                try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<3, material: quad.materials[0].handle)),
+                try XCTUnwrap(SceneMesh.Submesh(indexRange: 3..<6, material: blue.handle))
+            ]))
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [
+            SceneRenderMesh(identifier: identifier(2), mesh: split),
+            SceneRenderMesh(identifier: identifier(3), mesh: makeTexturedQuad(baseColor: green, normalMap: normal))
+        ])
+        let view = makeView(1, directionalLight: SceneRenderDirectionalLight(
+            directionTowardLight: [0.2, 0.3, 1], linearColor: [1, 1, 1], intensity: 2))
+        let snapshot = makeSnapshot(views: [view], instances: [
+            makeInstance(1, mesh: 3, x: 1.25, mask: 1),
+            makeInstance(2, mesh: 2, x: -1.25, mask: 1),
+            makeInstance(3, mesh: 2, x: -1.25, mask: 1, z: -6)
+        ])
+        let graph = try Metal4SnapshotGraph(renderer: renderer)
+        let clear = MTLClearColorMake(0.04, 0.04, 0.04, 1)
+        for (index, size) in [64, 96, 64].enumerated() {
+            let targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                                                            width: size, height: size)
+            let reference = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                                                              width: size, height: size)
+            let expected = try graphOutput(device, size: size)
+            let output = try graphOutput(device, size: size)
+            let frame = try renderer.beginFrame()
+            let stats = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: view.identifier,
+                renderTargets: reference, pass: reference.makeRenderPassDescriptor(clearColor: clear), frame: frame)
+            try renderer.encodeResolve(renderTargets: reference, to: expected, frame: frame)
+            // Neither a stale copy nor a skipped resolve may reproduce the reference.
+            try frame.withRenderCommandEncoder(descriptor: targets.makeRenderPassDescriptor(
+                clearColor: MTLClearColorMake(1, 0, 1, 1))) { _ in }
+            let sentinel = [UInt8](repeating: 0x55, count: size * size * 4)
+            output.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0,
+                           withBytes: sentinel, bytesPerRow: size * 4)
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed)
+            let submitted = try graph.submit(snapshot: snapshot, viewIdentifier: view.identifier,
+                                              renderTargets: targets, to: output, clearColor: clear)
+            XCTAssertGreaterThan(try submitted.wait(), 0)
+            XCTAssertEqual(submitted.reusedStorage, index > 0)
+            XCTAssertEqual(submitted.statistics, stats)
+            XCTAssertEqual(stats.drawCalls, 3)
+            XCTAssertEqual(stats.submittedInstances, 3)
+            func pixels(_ texture: any MTLTexture) -> [UInt8] {
+                var values = [UInt8](repeating: 0, count: size * size * 4)
+                texture.getBytes(&values, bytesPerRow: size * 4, from: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0)
+                return values
+            }
+            let bytes = pixels(output)
+            XCTAssertTrue(bytes == pixels(expected))
+            XCTAssertGreaterThan(bytes[0], 0)
+            XCTAssertGreaterThan(countDominant(bytes, size: size, channel: 2, leftHalf: true), 100)
+            XCTAssertGreaterThan(countDominant(bytes, size: size, channel: 0, leftHalf: true), 100)
+            XCTAssertGreaterThan(countDominant(bytes, size: size, channel: 1, leftHalf: false), 100)
+        }
+        XCTAssertEqual(graph.status.cachedSlots, 1)
+        graph.stopAdmission()
+        XCTAssertTrue(graph.status.isDrained)
+        XCTAssertEqual(graph.status.cachedSlots, 0)
+    }
+
+    func testMetal4SnapshotGraphRefusesInvalidInputsAndRetiresFailedSubmission() throws {
+        guard #available(macOS 26.0, *), let device = MTLCreateSystemDefaultDevice(),
+              device.supportsFamily(.metal4) else { throw XCTSkip("Metal 4 unavailable") }
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [])
+        let target = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                                                       width: 64, height: 64)
+        let output = try graphOutput(device)
+        let clear = MTLClearColorMake(1, 0, 0, 1)
+        let view = makeView(1, mask: 1)
+        let snapshot = makeSnapshot(views: [view], instances: [])
+        let graph = try Metal4SnapshotGraph(renderer: renderer, rejectFeedback: true)
+        func submit(_ output: any MTLTexture, _ color: MTLClearColor = MTLClearColorMake(0, 1, 0, 1))
+            throws -> Metal4SnapshotGraph.Submission {
+            try graph.submit(snapshot: snapshot, viewIdentifier: view.identifier,
+                             renderTargets: target, to: output, clearColor: color)
+        }
+        let parentView = try XCTUnwrap(output.makeTextureView(pixelFormat: output.pixelFormat))
+        for texture in [parentView, target.colorTexture, try graphOutput(device, size: 32)] {
+            XCTAssertThrowsError(try submit(texture)) { error in
+                XCTAssertEqual(error as? Metal4SnapshotGraph.Failure, .invalid)
+            }
+        }
+        XCTAssertThrowsError(try submit(output, MTLClearColorMake(0, .nan, 1, 1)))
+        XCTAssertEqual(graph.status.cachedSlots, 0)
+        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1025,
+                                                              maximumLogicalBytes: 1_048_576))
+        let hidden = (0..<1025).map { makeInstance(UInt64($0 + 20), mesh: 1, x: 0, mask: 2) }
+        let large = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0, views: [view],
+                                                       instances: hidden, budget: budget))
+        XCTAssertThrowsError(try graph.submit(snapshot: large, viewIdentifier: view.identifier,
+                                              renderTargets: target, to: output, clearColor: clear)) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .tooManyInstances(actual: 1025, limit: 1024))
+        }
+        XCTAssertTrue(graph.status.accepting)
+        XCTAssertEqual(graph.status.inFlight, 0)
+        let sheet = try XCTUnwrap(SceneGlazing(minimum: WorldPosition(meters: [-1, -1, -5])!,
+            maximum: WorldPosition(meters: [1, 1, -5])!, absorption: 0.2, upper: [0, 0, 1], lower: [0, 0, 1]))
+        let transparent = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 42, interpolationAlpha: 1,
+            views: [view], instances: [], budget: budget, localLights: nil, rain: nil, glazing: sheet))
+        XCTAssertThrowsError(try graph.submit(snapshot: transparent, viewIdentifier: view.identifier,
+                                              renderTargets: target, to: output, clearColor: clear)) { error in
+            XCTAssertEqual(error as? Metal4SnapshotGraph.Failure, .unsupported)
+        }
+        let refused = try submit(output)
+        XCTAssertThrowsError(try refused.wait()) { error in
+            XCTAssertEqual(error as? Metal4SnapshotGraph.Failure, .rejected)
+        }
+        XCTAssertTrue(graph.status.failed && graph.status.isDrained)
+        XCTAssertEqual(graph.status.cachedSlots, 0)
+        XCTAssertThrowsError(try submit(output))
+        let fresh = try Metal4SnapshotGraph(renderer: renderer)
+        let freshTarget = try target.resized(width: 32, height: 32)
+        let next = try graphOutput(device, size: 32)
+        let recovered = try fresh.submit(snapshot: snapshot, viewIdentifier: view.identifier,
+                                         renderTargets: freshTarget, to: next, clearColor: clear)
+        XCTAssertGreaterThan(try recovered.wait(), 0)
+        XCTAssertFalse(recovered.reusedStorage)
+        var rgba = SIMD4<UInt8>.zero
+        next.getBytes(&rgba, bytesPerRow: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0)
+        XCTAssertEqual(rgba, [0, 0, 255, 255])
+    }
+
+    func testMetal4SnapshotGraphKeepsGenerationWhileFeedbackIsDelayed() throws {
+        guard #available(macOS 26.0, *), let device = MTLCreateSystemDefaultDevice(),
+              device.supportsFamily(.metal4) else { throw XCTSkip("Metal 4 unavailable") }
+        let arrived = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [])
+        let graph = try Metal4SnapshotGraph(renderer: renderer) {
+            arrived.signal()
+            _ = release.wait(timeout: .now() + .seconds(5))
+            return false // A late rejection cannot replace an observed timeout.
+        }
+        let budget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 8 << 20)
+        let view = makeView(1)
+        let snapshot = makeSnapshot(views: [view], instances: [])
+        let clear = MTLClearColorMake(0.25, 0.5, 1, 1)
+        let output = try graphOutput(device)
+        weak var held: SceneSnapshotRenderTargetSet?
+        let submitted = try autoreleasepool {
+            let target = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                                                           width: 64, height: 64, residencyBudget: budget)
+            held = target
+            let submission = try graph.submit(snapshot: snapshot, viewIdentifier: view.identifier,
+                                               renderTargets: target, to: output, clearColor: clear)
+            XCTAssertEqual(arrived.wait(timeout: .now() + .seconds(3)), .success)
+            let replacement = try target.resized(width: 96, height: 96)
+            XCTAssertGreaterThanOrEqual(budget.reservedByteCount, target.allocatedByteCount + replacement.allocatedByteCount)
+            let bigger = try graphOutput(device, size: 96)
+            XCTAssertThrowsError(try graph.submit(snapshot: snapshot, viewIdentifier: view.identifier,
+                                                  renderTargets: replacement, to: bigger, clearColor: clear)) { error in
+                XCTAssertEqual(error as? Metal4FrameScheduler.Failure, .busy)
+            }
+            return submission
+        }
+        XCTAssertNotNil(held)
+        XCTAssertGreaterThan(budget.reservedByteCount, 0)
+        XCTAssertThrowsError(try submitted.wait(until: .now())) { error in
+            XCTAssertEqual(error as? Metal4SnapshotGraph.Failure, .timeout)
+        }
+        XCTAssertFalse(graph.status.accepting)
+        XCTAssertEqual(graph.status.inFlight, 1)
+        release.signal()
+        let limit = DispatchTime.now() + .seconds(3)
+        while (!graph.status.isDrained || held != nil || budget.reservedByteCount != 0), DispatchTime.now() < limit {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        XCTAssertTrue(graph.status.isDrained)
+        XCTAssertNil(held)
+        XCTAssertEqual(budget.reservedByteCount, 0)
+        XCTAssertEqual(graph.status.cachedSlots, 0)
+        XCTAssertTrue(graph.status.failed)
+        XCTAssertThrowsError(try submitted.wait()) { error in
+            XCTAssertEqual(error as? Metal4SnapshotGraph.Failure, .timeout)
+        }
+    }
+}

@@ -50,18 +50,38 @@ public final class SceneDrawEncoder {
 
     public func drawIndexedPrimitives(type: MTLPrimitiveType, indexCount: Int, indexType: MTLIndexType,
                                       indexBuffer: any MTLBuffer, indexBufferOffset: Int, instanceCount: Int = 1) {
+        drawIndexedPrimitives(type: type, indexCount: indexCount, indexType: indexType,
+                              indexBuffer: indexBuffer, indexBufferOffset: indexBufferOffset,
+                              instanceCount: instanceCount, baseInstance: 0)
+    }
+
+    func drawIndexedPrimitives(type: MTLPrimitiveType, indexCount: Int, indexType: MTLIndexType,
+                               indexBuffer: any MTLBuffer, indexBufferOffset: Int,
+                               instanceCount: Int, baseInstance: Int) {
         if let legacy {
             legacy.drawIndexedPrimitives(type: type, indexCount: indexCount, indexType: indexType,
-                indexBuffer: indexBuffer, indexBufferOffset: indexBufferOffset, instanceCount: instanceCount)
+                indexBuffer: indexBuffer, indexBufferOffset: indexBufferOffset, instanceCount: instanceCount,
+                baseVertex: 0, baseInstance: baseInstance)
         } else if #available(macOS 26.0, *), let depth, depth.drawAllowed(indexCount, start: 0) {
             let size = indexType == .uint16 ? 2 : 4
-            guard indexBufferOffset >= 0, indexBufferOffset.isMultiple(of: size),
-                  indexCount <= (indexBuffer.length - indexBufferOffset) / size,
-                  instanceCount > 0, UInt32(exactly: instanceCount) != nil,
+            guard indexBufferOffset >= 0, indexBufferOffset <= indexBuffer.length,
+                  indexBufferOffset.isMultiple(of: size), indexCount <= (indexBuffer.length - indexBufferOffset) / size,
+                  instanceCount > 0, baseInstance >= 0, instanceCount <= Int(UInt32.max) - baseInstance,
                   depth.add(indexBuffer) else { depth.failed = true; return }
             depth.encoder.drawIndexedPrimitives(primitiveType: type, indexCount: indexCount, indexType: indexType,
                 indexBuffer: indexBuffer.gpuAddress + UInt64(indexBufferOffset),
-                indexBufferLength: indexCount * size, instanceCount: instanceCount)
+                indexBufferLength: indexCount * size, instanceCount: instanceCount, baseVertex: 0,
+                baseInstance: baseInstance)
+        }
+    }
+
+    func setGraphSampler(_ sampler: any MTLSamplerState) {
+        if #available(macOS 26.0, *), let depth {
+            guard let table = depth.fragment, depth.keep(sampler, device: sampler.device) else {
+                depth.failed = true
+                return
+            }
+            table.setSamplerState(sampler.gpuResourceID, index: 0)
         }
     }
 
@@ -214,7 +234,24 @@ public final class SerialMetal4ScenePass {
         }
     }
 
-    private func submit(color: (any MTLTexture)?, depth: any MTLTexture, draws: (SceneDrawEncoder) -> Void) throws {
+    private struct Graph {
+        let renderer: SceneSnapshotRenderer
+        let targets: SceneSnapshotRenderTargetSet
+        let output: any MTLTexture
+        let clear: MTLClearColor
+        let feedback: Metal4SnapshotGraph.Feedback
+    }
+
+    func renderGraph(renderer: SceneSnapshotRenderer, targets: SceneSnapshotRenderTargetSet,
+                     output: any MTLTexture, clear: MTLClearColor, feedback: Metal4SnapshotGraph.Feedback,
+                     draws: (SceneDrawEncoder) -> Void) throws {
+        guard frame != nil, targets.device === queue.device else { throw Failure.invalid }
+        let graph = Graph(renderer: renderer, targets: targets, output: output, clear: clear, feedback: feedback)
+        try submit(color: targets.colorTexture, depth: targets.depthTexture, graph: graph, draws: draws)
+    }
+
+    private func submit(color: (any MTLTexture)?, depth: any MTLTexture, graph: Graph? = nil,
+                        draws: (SceneDrawEncoder) -> Void) throws {
         guard !retired else { throw Failure.retired }
         let device = queue.device
         guard depth.device === device, depth.textureType == .type2D,
@@ -238,22 +275,32 @@ public final class SerialMetal4ScenePass {
               let residency = try? device.makeResidencySet(descriptor: MTLResidencySetDescriptor()),
               let constants = storage, let cmd = device.makeCommandBuffer()
         else { throw Failure.allocation }
+        var execution = graph?.targets.renderGraphSchedule.makeExecution()
+        if let graph {
+            guard let heap = depth.heap, color?.heap === heap, execution?.enter("scene.opaque") == true else {
+                throw Failure.invalid
+            }
+            residency.addAllocation(heap)
+            residency.addAllocation(graph.output)
+            desc.maxSamplerStateBindCount = 1
+        } else {
+            residency.addAllocation(depth)
+            if let color { residency.addAllocation(color) }
+        }
         let pass = MTL4RenderPassDescriptor()
         let fragment: (any MTL4ArgumentTable)?
         if let color {
             desc.maxTextureBindCount = 32
             fragment = try device.makeArgumentTable(descriptor: desc)
-            residency.addAllocation(color)
             pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+            pass.colorAttachments[0].clearColor = graph?.clear ?? MTLClearColorMake(0, 0, 0, 1)
             pass.colorAttachments[0].loadAction = .clear
             pass.colorAttachments[0].storeAction = .store
         } else { fragment = nil }
         pass.depthAttachment.texture = depth
         pass.depthAttachment.loadAction = .clear
-        pass.depthAttachment.storeAction = .store
+        pass.depthAttachment.storeAction = graph == nil ? .store : .dontCare
         pass.depthAttachment.clearDepth = 1
-        residency.addAllocation(depth)
         residency.addAllocation(constants)
         cmd.beginCommandBuffer(allocator: allocator)
         guard let encoder = cmd.makeRenderCommandEncoder(descriptor: pass, options: []) else {
@@ -271,11 +318,31 @@ public final class SerialMetal4ScenePass {
         draws(wrapper)
         wrapper.finish()
         encoder.endEncoding()
+        if let graph {
+            guard !bindings.failed, let color, execution?.enter("scene.resolve") == true,
+                  execution?.isComplete == true else {
+                cmd.endCommandBuffer()
+                throw Failure.invalid
+            }
+            guard let resolve = cmd.makeComputeCommandEncoder() else {
+                cmd.endCommandBuffer()
+                throw Failure.allocation
+            }
+            // Attachment writes must be visible to the same-queue copy.
+            resolve.barrier(afterQueueStages: .fragment, beforeStages: .blit, visibilityOptions: .device)
+            resolve.copy(sourceTexture: color, destinationTexture: graph.output)
+            resolve.endEncoding()
+        }
         residency.commit()
         cmd.useResidencySet(residency)
         cmd.endCommandBuffer()
         guard !bindings.failed else { throw Failure.invalid }
         if let frame {
+            if let graph {
+                try frame.finishGraph(cmd, resources: [allocator, bindings, graph.renderer, graph.targets, graph.output],
+                                      feedback: graph.feedback)
+                return
+            }
             try frame.submit(cmd, resources: [allocator, bindings, depth])
             return
         }

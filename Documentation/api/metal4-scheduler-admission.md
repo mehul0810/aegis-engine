@@ -9,6 +9,8 @@ stop. A failed submission still retires the scheduler, and the status records
 failure separately from an intentional stop. A drained status means admission is
 closed and active slot count is zero, not proof of presentation or visual parity.
 
-The fallback renderer remains unchanged. Physical Metal 4 device execution,
-backend transition integration, image parity, and performance qualification
-remain open.
+The [opaque snapshot pilot](../adr/0291-metal4-snapshot-graph.md) ends
+one scheduled graph with Metal 4 feedback instead of a legacy output command.
+It preserves the existing renderer as the default. The lab checks readback
+parity, timeout retirement and fallback on the tested device. Native display
+pacing, production performance and other hardware remain separate gates.

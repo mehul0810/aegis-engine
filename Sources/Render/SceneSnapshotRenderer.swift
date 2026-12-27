@@ -1296,6 +1296,186 @@ public final class SceneSnapshotRenderer {
         return camera
     }
 
+    private func submissionPlan(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                                layerMask: UInt64, color: any MTLTexture,
+                                maximumProjectedErrorPixels: Float? = nil,
+                                cameraFrustumCullingEnabled: Bool = false,
+                                cameraIndex: SceneSnapshotCameraIndex? = nil,
+                                maximumInstances: Int = .max,
+                                maximumDrawCalls: Int = .max) throws -> SceneSnapshotSubmissionPlan {
+        let tracksLOD = hysteresisView == viewIdentifier
+        let policy = tracksLOD ? maximumProjectedErrorPixels.flatMap {
+            SceneSnapshotLODSelectionPolicy(maximumProjectedErrorPixels: Double($0))
+        } : nil
+        let plan = try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
+            resolvedMeshIdentifiers: meshIdentifiers, submeshCounts: submeshCounts,
+            maximumInstances: min(budget.maximumInstances, maximumInstances),
+            maximumDrawCalls: min(budget.maximumDrawCalls, maximumDrawCalls),
+            blendSources: blendSources, lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+            lodPolicy: policy, previousSelections: previousLOD,
+            meshBoundingRadii: meshBoundingRadii,
+            cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
+            cameraIndex: cameraIndex, rendererIdentity: frameIdentity,
+            viewportWidth: color.width,
+            viewportHeight: color.height
+        )
+        let targetAspect = Float(color.width) / Float(color.height)
+        guard abs(targetAspect - plan.view.projection.aspectRatio) <= max(0.001, targetAspect * 0.001) else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
+        return plan
+    }
+
+    private func prepareGroups(_ plan: SceneSnapshotSubmissionPlan,
+                               sample: SceneSnapshotSkin.Sample? = nil,
+                               partSamples: [SceneRenderIdentifier: SceneSnapshotSkin.Sample] = [:])
+        throws -> [(SceneSnapshotMeshGroup, MeshResources)] {
+        try plan.groups.map { group in
+            if (group.meshIdentifier == skin?.identifier && sample == nil) ||
+                (skinParts[group.meshIdentifier] != nil && partSamples[group.meshIdentifier] == nil) {
+                throw SceneSnapshotRendererError.invalidPose
+            }
+            guard let mesh = meshes[group.meshIdentifier],
+                  mesh.submeshes.allSatisfy({ mesh.materials[$0.material] != nil }) else {
+                throw SceneSnapshotRendererError.unresolvedMesh(group.meshIdentifier.rawValue)
+            }
+            return (group, mesh)
+        }
+    }
+
+    private func bindView(_ plan: SceneSnapshotSubmissionPlan, to encoder: SceneDrawEncoder,
+                          color: any MTLTexture, jitter: SIMD2<Float> = .zero) {
+        plan.environment.bind(to: encoder)
+        var camera = plan.camera.rasterized(jitter: jitter, width: color.width, height: color.height)
+        encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
+        encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
+    }
+
+    private func drawMeshGroup(_ group: SceneSnapshotMeshGroup, _ mesh: MeshResources,
+                               encoder: SceneDrawEncoder, frameBuffer: (any MTLBuffer)?,
+                               deformed: SkinDeformationPass.Output? = nil, shadowed: Bool = false) {
+        encoder.setVertexBuffer(deformed?.vertices ?? mesh.vertices, offset: 0, index: 0)
+        if let frameBuffer { encoder.setVertexBuffer(frameBuffer, offset: 0, index: 1) }
+        if let target = mesh.vertexTarget {
+            encoder.setVertexBuffer(meshes[target]!.vertices, offset: 0, index: 3)
+        } else if let tangents = mesh.tangents {
+            encoder.setVertexBuffer(deformed?.tangents ?? tangents, offset: 0, index: 3)
+        }
+
+        for submesh in mesh.submeshes {
+            let material = mesh.materials[submesh.material]!
+            encoder.setRenderPipelineState(shadowed ? material.receiver ?? material.pipeline : material.pipeline)
+            var tint = material.tint
+            let finish = finishes.isEmpty ? nil : finishes[group.meshIdentifier]
+            if material.portrait || mesh.filteredRibbon {
+                encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 5)
+            }
+            if material.portrait {
+                var values = portraitPlayer?.uniforms(group.meshIdentifier) ?? PortraitPlayer.Uniforms()
+                encoder.setFragmentBytes(&values, length: MemoryLayout<PortraitPlayer.Uniforms>.stride, index: 11)
+                encoder.setFragmentTexture(portraitPlayer?.pigment ?? material.baseColor, index: 4)
+                encoder.setFragmentTexture(portraitPlayer?.detail ?? material.baseColor, index: 5)
+                encoder.setFragmentTexture(portraitPlayer?.creases ?? material.baseColor, index: 6)
+            }
+            if material.eye {
+                let radii = finish?.radii ?? .zero
+                var mask = (finish?.centers ?? .zero, SIMD4<Float>(radii.x, radii.y, 0, 0),
+                            SIMD4<Float>(finish?.gain ?? .one, 1))
+                encoder.setFragmentBytes(&mask, length: 3 * MemoryLayout<SIMD4<Float>>.stride, index: 10)
+            }
+            if let finish, finish.radii == .zero { tint *= SIMD4(finish.gain, 1) }
+            encoder.setVertexBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
+            var emissiveFactor = material.emissiveFactor
+            encoder.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD3<Float>>.stride, index: 7)
+            var clearcoat = material.clearcoat
+            encoder.setFragmentBytes(&clearcoat, length: MemoryLayout<SIMD2<Float>>.stride, index: 8)
+            if let profile = mesh.surface.skinProfile(for: submesh.material) {
+                profile.samples.withUnsafeBytes { bytes in
+                    encoder.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 9)
+                }
+            }
+            if case .glazing(var absorption) = mesh.surface, let glassPipeline {
+                encoder.setDepthStencilState(glassPipeline.depth)
+                encoder.setFragmentBytes(&absorption, length: MemoryLayout<Float>.stride, index: 1)
+            } else if material.mapped, let factors = material.factors {
+                var mappedFactors = SIMD4(factors.metallic, factors.roughness,
+                                          material.hasNormalMap ? 1 : 0, material.normalScale)
+                encoder.setFragmentBytes(&mappedFactors, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                encoder.setFragmentTexture(material.baseColor, index: 0)
+                encoder.setFragmentTexture(material.metallicRoughness, index: 1)
+                encoder.setFragmentTexture(material.normalMap, index: 2)
+            } else if let factors = material.factors {
+                var scalarFactors = SIMD2(factors.metallic, factors.roughness)
+                encoder.setFragmentBytes(&scalarFactors, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                if let texture = material.baseColor { encoder.setFragmentTexture(texture, index: 0) }
+            } else if let texture = material.baseColor {
+                encoder.setFragmentTexture(texture, index: 0)
+            }
+
+            encoder.drawIndexedPrimitives(
+                type: .triangle, indexCount: submesh.indexRange.count, indexType: .uint16,
+                indexBuffer: mesh.indices,
+                indexBufferOffset: submesh.indexRange.lowerBound * MemoryLayout<UInt16>.stride,
+                instanceCount: group.instanceRange.count,
+                baseInstance: group.instanceRange.lowerBound
+            )
+        }
+    }
+
+    @available(macOS 26.0, *)
+    func makeGraphSampler() throws -> (any MTLSamplerState)? {
+        guard colorPixelFormat == .bgra8Unorm_srgb, skin == nil, skinParts.isEmpty,
+              blendSources.isEmpty, lodGroups.isEmpty, meshes.values.allSatisfy({ mesh in
+                  if case .standard = mesh.surface { return !mesh.filteredRibbon }
+                  return false
+              }) else { throw Metal4SnapshotGraph.Failure.unsupported }
+        guard materialTextureSampler != nil else { return nil }
+        let descriptor = SceneSnapshotMaterialTexturePolicyV1.samplerDescriptor()
+        descriptor.supportArgumentBuffers = true
+        guard let sampler = device.makeSamplerState(descriptor: descriptor) else {
+            throw SceneSnapshotRendererError.resourceAllocation
+        }
+        return sampler
+    }
+
+    @available(macOS 26.0, *)
+    func encodeMetal4Graph(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                           sampler: (any MTLSamplerState)?, frame: Metal4Frame,
+                           targets: SceneSnapshotRenderTargetSet, output: any MTLTexture,
+                           clearColor: MTLClearColor, feedback: Metal4SnapshotGraph.Feedback)
+        throws -> SceneSnapshotRenderStatistics {
+        guard snapshot.glazing == nil, snapshot.rasterPanes.isEmpty, snapshot.rain == nil else {
+            throw Metal4SnapshotGraph.Failure.unsupported
+        }
+        let plan = try submissionPlan(snapshot: snapshot, viewIdentifier: viewIdentifier,
+                                      layerMask: .max, color: targets.colorTexture,
+                                      maximumInstances: 1024, maximumDrawCalls: 1024)
+        let groups = try prepareGroups(plan)
+        let pass = try frame.scenePass()
+        try pass.renderGraph(renderer: self, targets: targets, output: output,
+                             clear: clearColor, feedback: feedback) { encoder in
+            encoder.setDepthStencilState(depthState)
+            if let sampler { encoder.setGraphSampler(sampler) }
+            bindView(plan, to: encoder, color: targets.colorTexture)
+            // Slot 1 belongs to this frame's constants until terminal feedback.
+            plan.instances.withUnsafeBytes { bytes in
+                if !bytes.isEmpty { encoder.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: 1) }
+            }
+            for (group, mesh) in groups {
+                drawMeshGroup(group, mesh, encoder: encoder, frameBuffer: nil)
+            }
+        }
+        return SceneSnapshotRenderStatistics(
+            frameIdentifier: snapshot.frameIdentifier, viewIdentifier: viewIdentifier,
+            submittedInstances: plan.instances.count, submittedLocalLights: plan.environment.lightCount,
+            drawCalls: plan.drawCalls, usedCameraIndex: plan.usedCameraIndex,
+            submittedTriangles: plan.groups.reduce(0) {
+                $0 + meshTriangleCounts[$1.meshIdentifier, default: 0] * $1.instanceRange.count
+            }
+        )
+    }
+
     private func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                         layerMask: UInt64, pass: MTLRenderPassDescriptor,
                         frame: SceneSnapshotFrame,
@@ -1327,25 +1507,11 @@ public final class SceneSnapshotRenderer {
         }
 
         let tracksLOD = hysteresisView == viewIdentifier
-        let policy = tracksLOD ? maximumProjectedErrorPixels.flatMap {
-            SceneSnapshotLODSelectionPolicy(maximumProjectedErrorPixels: Double($0))
-        } : nil
-        let plan = try SceneSnapshotSubmissionPlan.compile(
-            snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
-            resolvedMeshIdentifiers: meshIdentifiers, submeshCounts: submeshCounts,
-            maximumInstances: budget.maximumInstances, maximumDrawCalls: budget.maximumDrawCalls,
-            blendSources: blendSources, lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
-            lodPolicy: policy, previousSelections: previousLOD,
-            meshBoundingRadii: meshBoundingRadii,
-            cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
-            cameraIndex: cameraIndex, rendererIdentity: frameIdentity,
-            viewportWidth: color.width,
-            viewportHeight: color.height
-        )
-        let targetAspect = Float(color.width) / Float(color.height)
-        guard abs(targetAspect - plan.view.projection.aspectRatio) <= max(0.001, targetAspect * 0.001) else {
-            throw SceneSnapshotRendererError.invalidRenderTarget
-        }
+        let plan = try submissionPlan(snapshot: snapshot, viewIdentifier: viewIdentifier,
+                                      layerMask: layerMask, color: color,
+                                      maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                                      cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
+                                      cameraIndex: cameraIndex)
 
         var precipitation: SceneRainPipeline.Draw?
         if let rain = snapshot.rain, rain.intensity > 0,
@@ -1383,17 +1549,7 @@ public final class SceneSnapshotRenderer {
                      SIMD4(sheet.upper, 0), SIMD4(sheet.lower, 0)])
             glassCount += sheet.openingFraction > 0 ? 2 : 1
         }
-        let preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
-            if (group.meshIdentifier == skin?.identifier && sample == nil) ||
-                (skinParts[group.meshIdentifier] != nil && partSamples[group.meshIdentifier] == nil) {
-                throw SceneSnapshotRendererError.invalidPose
-            }
-            guard let mesh = meshes[group.meshIdentifier],
-                  mesh.submeshes.allSatisfy({ mesh.materials[$0.material] != nil }) else {
-                throw SceneSnapshotRendererError.unresolvedMesh(group.meshIdentifier.rawValue)
-            }
-            return (group, mesh)
-        }
+        let preparedGroups = try prepareGroups(plan, sample: sample, partSamples: partSamples)
 
         // Preserve opaque order. Transparent layers are only supported when
         // their conservative Z intervals are strictly separated; no triangle
@@ -1520,11 +1676,9 @@ public final class SceneSnapshotRenderer {
         if let materialTextureSampler {
             encoder.setFragmentSamplerState(materialTextureSampler, index: 0)
         }
-        plan.environment.bind(to: encoder)
+        let drawsEncoder = SceneDrawEncoder(encoder)
+        bindView(plan, to: drawsEncoder, color: color, jitter: jitter)
         receiver?.bind(to: encoder)
-        var camera = plan.camera.rasterized(jitter: jitter, width: color.width, height: color.height)
-        encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
-        encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
         func drawSheets(_ layers: ArraySlice<[SIMD4<Float>]>) {
             guard !layers.isEmpty, let glassPipeline else { return }
             encoder.setRenderPipelineState(glassPipeline.pipeline)
@@ -1540,72 +1694,8 @@ public final class SceneSnapshotRenderer {
         }
         func drawGroup(_ group: SceneSnapshotMeshGroup, _ mesh: MeshResources) {
             let deformed = group.meshIdentifier == sample?.identifier ? sample?.output : partSamples[group.meshIdentifier]?.output
-            encoder.setVertexBuffer(deformed?.vertices ?? mesh.vertices, offset: 0, index: 0)
-            encoder.setVertexBuffer(frameBuffer, offset: 0, index: 1)
-            if let target = mesh.vertexTarget {
-                encoder.setVertexBuffer(meshes[target]!.vertices, offset: 0, index: 3)
-            } else if let tangents = mesh.tangents {
-                encoder.setVertexBuffer(deformed?.tangents ?? tangents, offset: 0, index: 3)
-            }
-
-            for submesh in mesh.submeshes {
-                let material = mesh.materials[submesh.material]!
-                encoder.setRenderPipelineState(receiver == nil ? material.pipeline : material.receiver ?? material.pipeline)
-                var tint = material.tint
-                let finish = finishes.isEmpty ? nil : finishes[group.meshIdentifier]
-                if material.portrait || mesh.filteredRibbon {
-                    encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 5)
-                }
-                if material.portrait {
-                    var values = portraitPlayer?.uniforms(group.meshIdentifier) ?? PortraitPlayer.Uniforms()
-                    encoder.setFragmentBytes(&values, length: MemoryLayout<PortraitPlayer.Uniforms>.stride, index: 11)
-                    encoder.setFragmentTexture(portraitPlayer?.pigment ?? material.baseColor, index: 4)
-                    encoder.setFragmentTexture(portraitPlayer?.detail ?? material.baseColor, index: 5)
-                    encoder.setFragmentTexture(portraitPlayer?.creases ?? material.baseColor, index: 6)
-                }
-                if material.eye {
-                    let radii = finish?.radii ?? .zero
-                    var mask = (finish?.centers ?? .zero, SIMD4<Float>(radii.x, radii.y, 0, 0),
-                                SIMD4<Float>(finish?.gain ?? .one, 1))
-                    encoder.setFragmentBytes(&mask, length: 3 * MemoryLayout<SIMD4<Float>>.stride, index: 10)
-                }
-                if let finish, finish.radii == .zero { tint *= SIMD4(finish.gain, 1) }
-                encoder.setVertexBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
-                var emissiveFactor = material.emissiveFactor
-                encoder.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD3<Float>>.stride, index: 7)
-                var clearcoat = material.clearcoat
-                encoder.setFragmentBytes(&clearcoat, length: MemoryLayout<SIMD2<Float>>.stride, index: 8)
-                if let profile = mesh.surface.skinProfile(for: submesh.material) {
-                    profile.samples.withUnsafeBytes { bytes in
-                        encoder.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 9)
-                    }
-                }
-                if case .glazing(var absorption) = mesh.surface, let glassPipeline {
-                    encoder.setDepthStencilState(glassPipeline.depth)
-                    encoder.setFragmentBytes(&absorption, length: MemoryLayout<Float>.stride, index: 1)
-                } else if material.mapped, let factors = material.factors {
-                    var mappedFactors = SIMD4(factors.metallic, factors.roughness,
-                                              material.hasNormalMap ? 1 : 0, material.normalScale)
-                    encoder.setFragmentBytes(&mappedFactors, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
-                    encoder.setFragmentTexture(material.baseColor, index: 0)
-                    encoder.setFragmentTexture(material.metallicRoughness, index: 1)
-                    encoder.setFragmentTexture(material.normalMap, index: 2)
-                } else if let factors = material.factors {
-                    var scalarFactors = SIMD2(factors.metallic, factors.roughness)
-                    encoder.setFragmentBytes(&scalarFactors, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
-                    if let texture = material.baseColor { encoder.setFragmentTexture(texture, index: 0) }
-                } else if let texture = material.baseColor {
-                    encoder.setFragmentTexture(texture, index: 0)
-                }
-
-                encoder.drawIndexedPrimitives(
-                    type: .triangle, indexCount: submesh.indexRange.count, indexType: .uint16,
-                    indexBuffer: mesh.indices,
-                    indexBufferOffset: submesh.indexRange.lowerBound * MemoryLayout<UInt16>.stride,
-                    instanceCount: group.instanceRange.count, baseVertex: 0,
-                    baseInstance: group.instanceRange.lowerBound
-                )
-            }
+            drawMeshGroup(group, mesh, encoder: drawsEncoder, frameBuffer: frameBuffer,
+                          deformed: deformed, shadowed: receiver != nil)
         }
         for (group, mesh) in opaqueGroups { drawGroup(group, mesh) }
         if let ribbonDepth {

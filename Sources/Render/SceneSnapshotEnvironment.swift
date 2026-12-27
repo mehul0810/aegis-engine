@@ -123,7 +123,7 @@ struct SceneSnapshotEnvironment {
         vectors = packed
     }
 
-    func bind(to encoder: any MTLRenderCommandEncoder) {
+    func bind(to encoder: SceneDrawEncoder) {
         vectors.withUnsafeBytes { bytes in
             encoder.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 2)
         }
