@@ -3,7 +3,8 @@
 The existing [static prefab and seeded placement](scene-prefabs.md) APIs are
 unchanged. One `ScenePrefabV1` owns a bounded local node forest and can
 instantiate any nonzero copy ID. `SeededSceneV1` repeats one such prefab.
-The new `ScenePrefabHierarchyV1` composes copies of **different** existing
+[`ScenePrefabHierarchyV1`](../../Sources/Core/ScenePrefabHierarchy.swift)
+composes copies of **different** existing
 prefabs, allowing a whole fixture to be attached to a particular node of
 another copy. It remains a renderer-neutral static authoring option, not
 an ECS replacement or procedural game policy.
@@ -64,11 +65,45 @@ consumer-owned. `makeSnapshot` delegates destination budget validation to
 positions, and returns nil if a view's local frame cannot represent
 the complete scene. Mesh resolution remains the consumer's job.
 
-Regression source exercises different templates, rotated/scaled nested
-anchors at 10^12 metres, stable IDs, parent edit propagation, independent
-reuse, explicit removal/recovery, invalid anchor, cycle, cancellation,
-budgets and destination-local limits. No tests/builds have run for this
-draft. Independent authored scene/asset integration, ECS/renderer
-ownership and teardown evidence, physical memory/time measurement, and
-dynamic transform history remain open. This is static composition, not
-an engine-wide world-size limit or capability promotion.
+## Check the static hierarchy
+
+The [assembly command](scene-document.md#attach-one-prefab-to-another)
+connects this API to the V1 destination validator, mesh catalog and Metal
+preview. Run these checks on a Mac using the same revision for all products.
+
+```sh
+AEGIS_MEASURE_SCENES=1 swift test -j 2 --filter 'ScenePrefab'
+swift build -j 2 -c release --product aegis-scene
+python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene" --measure --with-metal
+```
+
+- The [CPU check](../../Tests/Unit/ScenePrefabHierarchyTests.swift)
+  uses 32 root copies and 32 dependent copies from two
+  templates at 10¹² metres. Each has two nodes sharing one entity. It
+  requires the fixed output digest, 128 distinct instance IDs, 64 distinct
+  entities, and exact recovery after dropping and reversing the placements.
+  Require nearest-rank p95 below 33.34 ms across 20 full generations,
+  including the digest, and at most 128 KiB of logical instances.
+- The CLI checks the [composition arguments](../../Tools/SceneDocumentCLI/CompositionArguments.swift)
+  with the existing 64-copy seeded case and a smaller authored
+  two-template assembly. For each, require the measured invocation to finish
+  within two seconds and the cumulative child RSS high-water mark to remain
+  within 128 MiB before preview. Both the parent edit and a separate child-only edit
+  must change at least
+  16 full-pixel equivalents of normalized RGB error at 336×189. Rebuilding from reordered
+  inputs after invalid assemblies must reproduce all decoded pixels.
+- The [public renderer test](../../Tests/Rendering/ScenePrefabResidencyTests.swift)
+  holds two commands behind a Metal shared event.
+  Reject a broken attachment without changing the first charge. Both mesh
+  generations and target heaps must stay charged until their readers finish.
+  Release the old command first and check the new command remains blocked
+  and charged. Compare each frame to its own serial reference. Include the
+  two 128×72 BGRA readback buffers in staging. Cap the shared estimates
+  at 64 MiB and 24 leases. After completion and
+  releasing the submitted frames, require zero reservations, logical and
+  estimated bytes and leases within 500 ms.
+
+These are engine-owned fixtures. They leave independent authored assets,
+game integration, interactive presentation, dynamic transform history and
+production qualification open. Logical bytes and estimates exclude allocator
+and driver overhead. No world-size limit is inferred.

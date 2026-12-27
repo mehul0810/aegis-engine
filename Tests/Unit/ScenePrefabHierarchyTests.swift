@@ -11,16 +11,21 @@ final class ScenePrefabHierarchyTests: XCTestCase {
                                       orientation: XCTUnwrap(SceneRenderOrientation(xyzw: rotation)), scale: scale))
     }
 
-    private func template(id: UInt64, revision: UInt64 = 1, mesh: UInt64, offset: Int) throws -> Hierarchy.Template {
+    private func template(id: UInt64, revision: UInt64 = 1, mesh: UInt64, offset: Int,
+                          pair: Bool = false) throws -> Hierarchy.Template {
+        let child = pair ? """
+        ,{"identifier":7,"entityIdentifier":6,"meshIdentifier":99,"positionMeters":[0,1,0],
+        "orientationXYZW":[0,0,0,1],"scale":[1,1,1],"visibilityMask":1}
+        """ : ""
         let source = """
         {"schemaVersion":1,"views":[{"identifier":1,"camera":{"positionMeters":[0,0,0],"orientationXYZW":[0,0,0,1]},
         "projection":{"verticalFieldOfViewRadians":1,"aspectRatio":1,"nearPlaneMeters":0.1,"farPlaneMeters":1000},
         "worldOriginMeters":[0,0,0],"maximumAxisOffsetMeters":100,"visibilityMask":1}],
         "instances":[{"identifier":5,"entityIdentifier":6,"meshIdentifier":\(mesh),"positionMeters":[\(offset),0,0],
-        "orientationXYZW":[0,0,0,1],"scale":[1,1,1],"visibilityMask":1}]}
+        "orientationXYZW":[0,0,0,1],"scale":[1,1,1],"visibilityMask":1}\(child)]}
         """
         let prefab = try ScenePrefabV1(document: SceneDocument.decode(Data(source.utf8)),
-                                       parents: [:], meshes: [mesh, 99])
+                                       parents: pair ? [7:5] : [:], meshes: [mesh, 99])
         return .init(id: id, revision: revision, prefab: prefab)
     }
 
@@ -113,6 +118,50 @@ final class ScenePrefabHierarchyTests: XCTestCase {
         XCTAssertThrowsError(try build([bad])) {
             XCTAssertEqual($0 as? Hierarchy.Failure, .invalidOverride(copy: 1, reason: .invalidReference))
         }
+    }
+
+    func testNestedGenerationDigestAndBoundedRebuildAtDistance() throws {
+        let templates = try [template(id: 1, mesh: 7, offset: 1, pair: true),
+                             template(id: 2, mesh: 8, offset: 2, pair: true)]
+        var copies = [Hierarchy.Placement]()
+        for i in UInt32(1)...32 {
+            let anchor = try local([1e12 + Double(i), 0, 0], rotation: [0,1,0,0], scale: [2,2,2])
+            copies.append(try .init(copy: i, templateID: 1, root: anchor))
+            copies.append(try .init(copy: i + 32, templateID: 2, root: local([1,0,0]),
+                attachment: .init(parentCopy: i, parentNode: 7), meshOverrides: i == 1 ? [5:99] : [:]))
+        }
+        let baseline = try build(copies, templates: templates, max: 128, depth: 2)
+        let digest = baseline.sha256.map { String(format: "%02x", $0) }.joined()
+        // Separately encoded integer translations. Each copy shares entity 6 across nodes 5 and 7.
+        XCTAssertEqual(digest, "32ec44225cd3279a3c50f32cabac47324727377e4538f40fcb5801392a2f0fab")
+        XCTAssertEqual(baseline.instances.count, 128)
+        XCTAssertEqual(Set(baseline.instances.map(\.identifier)).count, 128)
+        XCTAssertEqual(Set(baseline.instances.map(\.entityIdentifier)).count, 64)
+        XCTAssertLessThanOrEqual(baseline.logicalInstanceBytes, 128 * 1024)
+        XCTAssertThrowsError(try build(copies, templates: templates, prior: baseline, max: 127)) {
+            XCTAssertEqual($0 as? Hierarchy.Failure, .budget)
+        }
+        XCTAssertThrowsError(try build(copies, templates: templates, prior: baseline, max: 128, depth: 1)) {
+            XCTAssertEqual($0 as? Hierarchy.Failure, .depthExceeded(copy: 33))
+        }
+        let empty = try build([], templates: [], prior: baseline, max: 0)
+        XCTAssertEqual(empty.removedCopies, Array(UInt32(1)...64))
+        XCTAssertEqual(empty.logicalInstanceBytes, 0)
+        let restored = try build(Array(copies.reversed()), templates: Array(templates.reversed()), prior: empty, max: 128)
+        XCTAssertEqual(restored.instances, baseline.instances)
+        XCTAssertEqual(restored.sha256, baseline.sha256)
+        XCTAssertEqual(restored.rebuiltCopies, 64)
+
+        var samples = [UInt64]()
+        for _ in 0..<20 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let fresh = try build(copies, templates: templates, max: 128, depth: 2)
+            samples.append(DispatchTime.now().uptimeNanoseconds - start)
+            XCTAssertEqual(fresh.sha256, baseline.sha256)
+        }
+        let p95 = samples.sorted()[18]
+        print("Nested scene p95 ns=\(p95) logicalBytes=\(baseline.logicalInstanceBytes) sha256=\(digest)")
+        if ProcessInfo.processInfo.environment["AEGIS_MEASURE_SCENES"] == "1" { XCTAssertLessThan(p95, 33_340_000) }
     }
 
     func testDestinationViewBudget() throws {

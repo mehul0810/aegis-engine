@@ -2,6 +2,7 @@
 """Exercise the headless scene authoring command through its public CLI."""
 
 import copy
+from hashlib import sha256
 import json
 import subprocess
 import time
@@ -27,6 +28,7 @@ def run(command: Path, *arguments: object) -> subprocess.CompletedProcess[str]:
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
 
@@ -116,7 +118,151 @@ def check_composition(command, directory, fixture, scene, manifest):
     require(original == (scene.read_bytes(), source.read_bytes(), manifest.read_bytes()), "Input modified")
 
 
-def check_preview(command, directory, fixture, manifest, changed):
+def check_assembly(command, directory, fixture, scene, manifest):
+    # Local coordinates and IDs are independent of the destination.
+    origin = 10**12
+    tower = copy.deepcopy(fixture)
+    for view in tower["views"]:
+        view["camera"]["positionMeters"] = view["worldOriginMeters"] = [0, 0, 0]
+    tower["instances"][0].update(positionMeters=[1, 0, 0], entityIdentifier=8)
+    tower["instances"][1]["positionMeters"] = [0, 0, -4]
+    marker = copy.deepcopy(tower)
+    marker["instances"] = [dict(tower["instances"][0], identifier=5, entityIdentifier=6,
+                                positionMeters=[0.25, 0, 0])]
+    a, b = directory / "tower.json", directory / "marker.json"
+    write_json(a, tower)
+    write_json(b, marker)
+    inputs = (scene, manifest, a, b, directory / "mesh-9.json", directory / "mesh-12.json")
+    before = [p.read_bytes() for p in inputs]
+    print("assembly input SHA-256", [(p.name, sha256(content).hexdigest()) for p, content in zip(inputs, before)])
+    prefix = ["assemble-v1", scene, "--assets", manifest, "--revision", 23]
+    tower_args = ["--template", 31, 7, a, "--parent", 3, 4]
+    marker_args = ["--template", 32, 9, b]
+    templates = [*tower_args, *marker_args]
+    identity = [0, 0, 0, 1, 1]
+    root = ["--copy", 10, 31, origin-1, 1, origin, 0, 0, 1, 0, 2,
+            "--pose", 3, 1, 0.5, 0, *identity]
+    attached = ["--copy", 1, 32, 0.25, 0, 1, *identity, "--attach", 10, 3, "--mesh", 5, 12]
+    lone = ["--copy", 11, 32, origin+2, -1, origin-4, *identity]
+    copies = [*attached, *root, *lone]
+    args = [*prefix, *templates, *copies]
+    start = time.perf_counter()
+    result = run(command, *args)
+    elapsed = time.perf_counter() - start
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    require(result.returncode == 0 and "revision=23 copies=3 instances=4" in result.stderr, result.stderr)
+    print(f"assembly {elapsed*1000:.2f} ms, cumulative child RSS upper bound {peak} bytes on macOS",
+          result.stderr.strip())
+    if "--measure" in sys.argv:
+        require(sys.platform == "darwin" and elapsed <= 2 and 0 < peak <= 128 * 1024**2,
+                "Reference Mac assembly budget exceeded")
+    combined = json.loads(result.stdout)
+    rows = combined["instances"][2:]
+    require(combined["views"] == fixture["views"] and combined["instances"][:2] == fixture["instances"],
+            "Assembly changed the destination")
+    expected = [(10, 4, 8, 12), (10, 3, 8, 9), (11, 5, 6, 9), (1, 5, 6, 12)]
+    require([(r["identifier"], r["entityIdentifier"], r["meshIdentifier"]) for r in rows]
+            == [((i << 32) | n, (i << 32) | e, m) for i, n, e, m in expected], "Bad assembly identity")
+    require([r["positionMeters"] for r in rows] == [[origin-1, 1, origin-8], [origin-3, 0, origin-8],
+                                                    [origin+2.25, -1, origin-4], [origin-4, 0, origin-6]]
+            and rows[-1]["scale"] == [2, 2, 2], "Attachment did not inherit the correct pose")
+    moved_root = [*root[:3], origin+4, *root[4:]]
+    moved = run(command, *prefix, *templates, *attached, *moved_root, *lone)
+    require(moved.returncode == 0, moved.stderr)
+    edited = json.loads(moved.stdout)["instances"][2:]
+    require(edited[2] == rows[2] and edited[-1]["positionMeters"] == [origin+1, 0, origin-6]
+            and edited[-1]["identifier"] == rows[-1]["identifier"], "Edited the wrong subtree")
+
+    # Move only the attached copy. Moving the entire parent could hide a missing child.
+    shifted = run(command, *prefix, *templates, *attached[:3], -0.75, *attached[4:], *root, *lone)
+    require(shifted.returncode == 0, shifted.stderr)
+    child_rows = json.loads(shifted.stdout)["instances"]
+    require(child_rows[:-1] == combined["instances"][:-1]
+            and child_rows[-1]["positionMeters"] == [origin-2, 0, origin-6], "Child edit escaped its branch")
+
+    def reject(*bad, reason=""):
+        failed = run(command, *bad)
+        require(failed.returncode == 2 and not failed.stdout and failed.stderr and reason in failed.stderr,
+                f"Expected no partial assembly ({reason}): {bad[:10]} {failed.stderr[:120]}")
+
+    reject(*prefix[:-1], 0, *templates, *copies)
+    reject(*prefix, *tower_args, *tower_args, *root)
+    reject(*prefix, *sum([["--template", i, 1, b] for i in range(1, 66)], []), *lone, reason="64 distinct")
+    reject(*prefix, *tower_args, "--template", 32, 0, b, *copies)
+    reject(*prefix, *templates, *root)  # unused template
+    reject(*prefix, *marker_args, *root, reason="unknownTemplate")
+    reject(*prefix, *tower_args, "--parent", 4, 3, *root, reason="cycle")
+    reject(*prefix, *templates, *root, *attached, *attached)
+    reject(*prefix, *templates, *root, *lone, "--attach", 999, 4, reason="unknownParent")
+    reject(*prefix, *templates, *root, *lone, "--attach", 10, 88, reason="unknownAnchor")
+    reject(*prefix, *templates, *root[:11], "--attach", 1, 5, *attached, reason="cycle")
+    reject(*prefix, *templates, *root, *attached, "--attach", 10, 4)
+    reject(*prefix, *templates, *root, *lone, "--mesh", 99, 9, reason="invalidOverride")
+    reject(*prefix, *templates, *root, *lone, "--mesh", 5, 404)
+    reject(*prefix, *templates, *root, *lone[:-1], "nan")
+    reject(*prefix, *templates, *root, *lone[:3], origin+200, *lone[4:])
+    reject(*prefix, *templates, *root, *lone, "--pose", 5, 0, 0)
+    chain = ["--copy", 1, 32, origin, 0, origin, *identity]
+    for i in range(2, 66):
+        chain.extend(["--copy", i, 32, 0, 0, 0, *identity, "--attach", i-1, 5])
+    require(run(command, *prefix, *marker_args, *chain[:-14]).returncode == 0, "Depth 64 refused")
+    reject(*prefix, *marker_args, *chain, reason="depthExceeded")
+    unknown = directory / "bad-template.json"
+    malformed = copy.deepcopy(marker)
+    malformed["instances"][0]["meshIdentifier"] = 999
+    write_json(unknown, malformed)
+    reject(*prefix, "--template", 32, 9, unknown, *lone, "--mesh", 5, 9, reason="999")
+    write_json(unknown, dict(marker, schemaVersion=2))
+    reject(*prefix, "--template", 32, 9, unknown, *lone, reason="Template 32")
+    unknown.write_text(r'{"instanc\u0065s":[],' + json.dumps(marker)[1:])
+    reject(*prefix, "--template", 32, 9, unknown, *lone, reason="ambiguous")
+    # Each file fits alone. Together they exceed one shared input limit by one byte.
+    unknown.write_bytes(b.read_bytes().ljust(4*1024**2 - len(a.read_bytes()) + 1))
+    reject(*prefix, *tower_args, "--template", 32, 9, unknown, *copies, reason="remaining")
+    manifest_text = manifest.read_text()
+    duplicate = manifest_text.replace('"path": "mesh-9.json"', r'"path": "mesh-9.json", "p\u0061th": "mesh-12.json"')
+    require(duplicate != manifest_text, "Missing duplicate-key control")
+    unknown.write_text(duplicate)
+    reject(*prefix[:3], unknown, *prefix[4:], *templates, *copies, reason="ambiguous")
+    unknown.write_text('{"assets":[],' + manifest_text[1:])
+    reject(*prefix[:3], unknown, *prefix[4:], *templates, *copies, reason="ambiguous")
+    for encoding in ("utf-16", "utf-32"):
+        unknown.write_bytes(manifest_text.encode(encoding))
+        reject(*prefix[:3], unknown, *prefix[4:], *templates, *copies, reason="UTF-8")
+    unknown.write_bytes(b"\xef\xbb\xbf" + manifest_text.encode())
+    require(run(command, "validate", scene, "--assets", unknown).returncode == 0, "UTF-8 BOM refused")
+    filenames = directory / "nested"
+    filenames.mkdir()
+    name = "\u0301mesh.json"
+    (filenames / name).write_bytes((directory / "mesh-9.json").read_bytes())
+    mapped = json.loads(manifest_text)
+    mapped["assets"][0]["path"] = "nested/" + name
+    unknown.write_text(json.dumps(mapped, ensure_ascii=False), encoding="utf-8")
+    require(run(command, "validate", scene, "--assets", unknown).returncode == 0, "Valid UTF-8 name refused")
+    for bad_path in ("nested\\" + name, "nested/\x00mesh.json"):
+        mapped["assets"][0]["path"] = bad_path
+        write_json(unknown, mapped)
+        validation = run(command, "validate", scene, "--assets", unknown, "--format", "json")
+        require(validation.returncode == 1 and "manifest.invalid_asset_path" in validation.stdout,
+                "Path preflight must validate filesystem separator bytes")
+
+    collision = copy.deepcopy(fixture)
+    collision["instances"][0]["entityIdentifier"] = (1 << 32) | 6
+    write_json(unknown, collision)
+    reject(prefix[0], unknown, *prefix[2:], *templates, *copies, reason="entity collides")
+    replay = run(command, *prefix, *marker_args, *tower_args, *lone, *root, *attached)
+    require(replay.returncode == 0 and replay.stdout == result.stdout and replay.stderr == result.stderr,
+            "Canonical assembly changed after rollback and reordering")
+    require(before == [p.read_bytes() for p in inputs], "Assembly modified a source")
+    paths = []
+    for name, output in (("before", result), ("moved", moved), ("child", shifted), ("recovered", replay)):
+        path = directory / f"nested-{name}.json"
+        path.write_text(output.stdout)
+        paths.append(path)
+    return paths
+
+
+def check_preview(command, directory, fixture, manifest, changed, nested):
     # A non-aligned row width catches stride bugs. Use the shipped PNG decoder
     # to compare pixel data rather than relying on stable compression metadata.
     source = directory / "preview.json"
@@ -175,6 +321,27 @@ def check_preview(command, directory, fixture, manifest, changed):
     require(frame["reference"]["meanLuminance"] == 0 and red > green > blue
             and 167 <= frame["firstChange"]["x"] <= 169 and 35 <= frame["firstChange"]["row"] <= 39,
             f"Unexpected triangle framing or color: {frame}")
+    # Use decoded RGB to establish a lower bound on changed pixels. A pixel
+    # can contribute at most one to the unnormalized sum of mean RGB errors.
+    original, moved, child, recovered = nested
+    mesh_files = [directory / f"mesh-{index}.json" for index in (9, 12)]
+    preview_assets = [sha256(path.read_bytes()).hexdigest() for path in mesh_files]
+    print("assembly preview meshes 9, 12 SHA-256", *preview_assets)
+    for name in ["hierarchy.png", "child.png", "recovery.png"]:
+        save("clear/" + name, original)
+    save("hierarchy.png", moved)
+    save("child.png", child)
+    save("recovery.png", recovered)
+    comparison = subprocess.run(["swift", ROOT / "Scripts/compare-route-png.swift", "--quality",
+                                 "336", "189", clear, directory, "hierarchy.png", "child.png", "recovery.png"],
+                                capture_output=True, check=True, timeout=90)
+    change, isolated, replay = json.loads(comparison.stdout)["frames"]
+    bounds = [int(c["difference"]["rgbMAE"] * 336 * 189) for c in [change, isolated]]
+    require(min(bounds) >= 16 and replay["matched"]
+            and change["referenceRGBA"] == isolated["referenceRGBA"] == replay["candidateRGBA"],
+            "Bad hierarchy preview or recovery")
+    require(preview_assets == [sha256(path.read_bytes()).hexdigest() for path in mesh_files], "Preview changed a mesh")
+    print(f"Parent and child edits changed at least {bounds} pixels and recovered {replay['candidateRGBA']}")
     print("Offscreen preview passed selected camera, edit, rejection, geometry, color and exact pixel recovery.")
 
 
@@ -221,6 +388,7 @@ def main() -> None:
         write_json(manifest_path, manifest)
 
         check_composition(command, directory, fixture, scene_path, manifest_path)
+        nested = check_assembly(command, directory, fixture, scene_path, manifest_path)
         inspected = run(command, "inspect", scene_path)
         require(inspected.returncode == 0, f"Human inspect failed: {inspected.stderr.strip()}")
         require("2 views" in inspected.stdout and "2 instances" in inspected.stdout,
@@ -343,7 +511,7 @@ def main() -> None:
         require(run(command, *edit, *change).stdout == changed.stdout and scene_path.read_bytes() == original
                 and mesh_12.read_bytes() == source_pack, "Nondeterministic recovery or input mutation")
         if "--with-metal" in sys.argv:
-            check_preview(command, directory, fixture, manifest_path, saved)
+            check_preview(command, directory, fixture, manifest_path, saved, nested)
         mesh_12.write_bytes(mesh_contents)
 
         invalid_fixture = copy.deepcopy(fixture)

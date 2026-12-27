@@ -45,7 +45,7 @@ The validation manifest is a separate, game-owned file with schema version 1:
 }
 ```
 
-Each mesh identifier must be unique and nonzero. Paths are non-empty relative paths interpreted from the manifest's directory; dot segments, absolute paths, backslashes, and symlink components are rejected. The command opens the manifest directory once and resolves each asset component relative to that pinned directory descriptor, so changing an ancestor symlink cannot redirect a later asset open outside the selected directory. The scene document remains data-only and never supplies paths. Runtime games can keep their own resolver closure and policy; this manifest format is only the local preflight command's input.
+Use UTF-8 JSON for the V1 asset manifest. An initial UTF-8 BOM is allowed. The reader rejects ambiguous object keys, raw NUL bytes and alternate encodings before resolving assets. Each mesh identifier must be unique and nonzero. Paths are non-empty relative paths interpreted from the manifest's directory; dot segments, absolute paths, backslashes, and symlink components are rejected. The command opens the manifest directory once and resolves each asset component relative to that pinned directory descriptor, so changing an ancestor symlink cannot redirect a later asset open outside the selected directory. The scene document remains data-only and never supplies paths. Runtime games can keep their own resolver closure and policy; this manifest format is only the local preflight command's input.
 
 Human output is the default. Both output formats include stable diagnostic codes and a `sourceField` path such as `instances[1].meshIdentifier`; scene diagnostics identify affected view and instance records when known, and asset diagnostics include the selected manifest field and referenced scene record. JSON output follows a versioned report schema. `inspect` exits 0 for a decoded scene. `validate` exits 0 when the scene and referenced asset packs load, 1 for invalid input, and 2 for command usage errors. Run `python3 Scripts/test-scene-authoring-cli.py .build/release/aegis-scene` for a synthetic two-view, two-mesh caller-path regression, including invalid view/instance fields, missing assets, and unsafe manifest paths.
 
@@ -169,6 +169,46 @@ Retry from the original destination. Run
 `python3 Scripts/test-scene-authoring-cli.py .build/release/aegis-scene --measure`
 on the reference Mac for the two-view, 64-copy case at 10¹² metres.
 The process budget is two seconds and 128 MiB cumulative child peak RSS.
+
+## Attach one prefab to another
+
+Use `assemble-v1` to attach a second local template to a node of the
+first. In this example the destination view is near 10¹² metres. The
+fixture at copy 1 follows node 3 of copy 10, even when the child copy
+is listed first. Node 5 uses the destination's mesh 12.
+
+```sh
+aegis-scene assemble-v1 scene.json --assets assets.json --revision 23 \
+  --template 31 7 tower.json --parent 3 4 \
+  --template 32 9 marker.json \
+  --copy 1 32 0.25 0 1 0 0 0 1 1 --attach 10 3 --mesh 5 12 \
+  --copy 10 31 999999999999 1 1000000000000 0 0 1 0 2 \
+  --pose 3 1 0.5 0 0 0 0 1 1 > assembled.json
+aegis-scene validate assembled.json --assets assets.json
+```
+
+- Place all `--template ID REVISION FILE` groups before the copies.
+  Each template's `--parent` links are local. Supply up to 64 distinct
+  templates, at most 4 MiB in total, and place each at least once. Only
+  CLI arguments supply template paths. Use nonzero UInt64 template IDs,
+  template revisions and source revision.
+- Start a copy with `--copy ID TEMPLATE POSE`. An optional
+  `--attach PARENT_COPY NODE` immediately after the pose makes the pose
+  local to that instantiated node. Otherwise it is a world anchor.
+  Mesh and pose overrides use the same rules as `compose-v1`. There is
+  no jitter. Depth is at most 64 copies including the root. Cycles and
+  unresolved anchors fail. The same argument, copy and combined V1
+  limits apply. Keep redirected output separate from every input.
+- The manifest must have unique JSON object keys, including when escaped.
+  The CLI splits relative paths at filesystem slash bytes before checking
+  path components and opening nested files.
+- Each original template mesh must have a manifest entry, even if
+  overridden. The standard validator loads the assets used by the final
+  scene. It preserves the base views and instances and appends copies in
+  deterministic parent-first order. Successful stderr includes the
+  [hierarchy digest](prefab-hierarchy.md) of generated instances and
+  source revision. Preserve template and mesh hashes separately. The flat
+  output contains no live links, so rebuild from the original files.
 
 ## Inspect an authored view as a PNG
 

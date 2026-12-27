@@ -202,21 +202,21 @@ private final class DirectoryHandle {
     }
 
     func openAssetFile(relativePath: String) throws -> Int32 {
-        guard isSafeManifestPath(relativePath) else { throw AssetPathOpenError.escapesRoot }
-        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
-        guard let last = components.last else { throw AssetPathOpenError.escapesRoot }
+        guard let components = manifestPathComponents(relativePath), let last = components.last else {
+            throw AssetPathOpenError.escapesRoot
+        }
         var currentDirectory = Darwin.dup(descriptor)
         guard currentDirectory >= 0 else { throw AssetPathOpenError.readFailed }
         defer { _ = Darwin.close(currentDirectory) }
 
         for component in components.dropLast() {
-            let next = String(component).withCString { path in
+            let next = component.withCString { path in
                 Darwin.openat(currentDirectory, path,
                               O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
             }
             guard next >= 0 else {
                 let errorCode = errno
-                if errorCode == ELOOP || isSymbolicLink(String(component), in: currentDirectory) {
+                if errorCode == ELOOP || isSymbolicLink(component, in: currentDirectory) {
                     throw AssetPathOpenError.escapesRoot
                 }
                 if errorCode == ENOENT { throw AssetPathOpenError.missing }
@@ -226,13 +226,13 @@ private final class DirectoryHandle {
             currentDirectory = next
         }
 
-        let opened = String(last).withCString { path in
+        let opened = last.withCString { path in
             Darwin.openat(currentDirectory, path,
                           O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         }
         guard opened >= 0 else {
             let errorCode = errno
-            if errorCode == ELOOP || isSymbolicLink(String(last), in: currentDirectory) {
+            if errorCode == ELOOP || isSymbolicLink(last, in: currentDirectory) {
                 throw AssetPathOpenError.escapesRoot
             }
             if errorCode == ENOENT { throw AssetPathOpenError.missing }
@@ -256,7 +256,7 @@ private final class DirectoryHandle {
     }
 }
 
-private enum CLIUsageError: Error, CustomStringConvertible {
+enum CLIUsageError: Error, CustomStringConvertible {
     case invalid(String)
 
     var description: String {
@@ -271,6 +271,9 @@ Usage:
   aegis-scene preview-v1 SCENE --assets MANIFEST --view ID WIDTH HEIGHT  (PNG on stdout)
   aegis-scene compose-v1 TEMPLATE --into SCENE --assets MANIFEST --seed N [--parent CHILD PARENT]...
     (--copy ID JITTER_CM POSE [--mesh NODE MESH | --pose NODE POSE]...)...
+  aegis-scene assemble-v1 SCENE --assets MANIFEST --revision N
+    (--template ID REVISION PATH [--parent CHILD PARENT]...)...
+    (--copy ID TEMPLATE POSE [--attach PARENT_COPY NODE] [--mesh NODE MESH | --pose NODE POSE]...)...
     POSE = X Y Z QX QY QZ QW UNIFORM_SCALE
   aegis-scene color-v1 <mesh.json> R G B
   aegis-scene edit-v1 <scene.json> --assets <manifest.json> [--set INSTANCE ENTITY MESH X Y Z | --undo]...
@@ -457,15 +460,21 @@ private func decoderSourceField(_ error: Error) -> String {
     return result.isEmpty ? "$manifest" : result
 }
 
-private func isSafeManifestPath(_ path: String) -> Bool {
-    guard !path.isEmpty, !path.utf8.contains(0), !path.hasPrefix("/"), !path.contains("\\") else {
-        return false
-    }
-    let components = path.split(separator: "/", omittingEmptySubsequences: false)
-    return components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+/// Split at filesystem separator bytes even when a combining scalar follows
+/// a slash. The components validated here are the ones passed to openat.
+private func manifestPathComponents(_ path: String) -> [String]? {
+    guard !path.isEmpty, !path.utf8.contains(0), !path.utf8.contains(0x5c) else { return nil }
+    let parts = path.utf8.split(separator: 0x2f, omittingEmptySubsequences: false)
+    guard parts.allSatisfy({ !$0.isEmpty && !$0.elementsEqual(".".utf8) && !$0.elementsEqual("..".utf8) })
+    else { return nil }
+    return parts.map { String(decoding: $0, as: UTF8.self) }
 }
 
 private func manifestDiagnostic(_ error: Error, scene: URL) -> SceneDiagnostic {
+    if let issue = error as? CLIUsageError {
+        return SceneDiagnostic(code: "manifest.malformed", message: issue.description,
+                               scene: scene.path, sourceField: "$manifest")
+    }
     if let readError = error as? BoundedFileReadError {
         return fileReadDiagnostic(readError, label: "manifest", scene: scene,
                                   sourceField: "$manifest", maximumBytes: 64 * 1_024)
@@ -492,7 +501,7 @@ private func manifestMappings(_ manifest: AssetManifest, directory: DirectoryHan
                                          scene: scene.path, sourceField: field,
                                          assetIdentifier: entry.meshIdentifier))
         }
-        guard isSafeManifestPath(entry.path) else {
+        guard manifestPathComponents(entry.path) != nil else {
             return ([:], SceneDiagnostic(code: "manifest.invalid_asset_path",
                                          message: "Asset paths must be non-empty relative paths without dot segments or backslashes.",
                                          scene: scene.path, sourceField: "assets[\(index)].path",
@@ -643,7 +652,7 @@ private func report(for invocation: Invocation, validated: ValidatedScene? = nil
     return report(for: invocation, sceneData: sceneData, validated: validated)
 }
 
-private func report(for invocation: Invocation, sceneData: Data,
+private func report(for invocation: Invocation, sceneData: Data, templateMeshes: Set<UInt64> = [],
                     validated: ValidatedScene? = nil) -> SceneCommandReport {
     let scene = invocation.sceneURL
     let document: SceneDocument
@@ -696,7 +705,13 @@ private func report(for invocation: Invocation, sceneData: Data,
 
     let manifest: AssetManifest
     do {
+        // The key-count scan reads UTF-8 bytes. Match the V1 scene encoding
+        // before Foundation can auto-detect multibyte structural characters.
+        guard !manifestData.contains(0), String(data: manifestData, encoding: .utf8) != nil else {
+            throw CLIUsageError.invalid("Asset manifest must use UTF-8 JSON without raw NUL bytes.")
+        }
         manifest = try JSONDecoder().decode(AssetManifest.self, from: manifestData)
+        _ = try uniqueObject(manifestData, role: "Asset manifest")
     } catch {
         return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
                                   views: views, instances: instances,
@@ -708,6 +723,14 @@ private func report(for invocation: Invocation, sceneData: Data,
                                   views: views, instances: instances, diagnostics: [diagnostic])
     }
     let mappings = resolved.mappings
+    // A complete set of overrides cannot hide a missing template reference.
+    if let id = templateMeshes.filter({ mappings[$0] == nil }).min() {
+        let issue = assetDiagnostic(code: "asset.missing_reference",
+            message: "Template mesh \(id) has no entry in the selected asset manifest.",
+            identifier: id, mapping: nil, document: document, scene: scene)
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances, diagnostics: [issue])
+    }
     let missing = missingAssetDiagnostics(document: document, mappings: mappings, scene: scene)
     guard missing.isEmpty else {
         return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
@@ -878,65 +901,6 @@ private func editScene(_ args: [String]) throws -> Data {
     throw CLIUsageError.invalid("At most eight edits are supported.")
 }
 
-private struct Composition {
-    var parents = [UInt64: UInt64]()
-    var placements = [SeededSceneV1.Placement]()
-    var meshes = Set<UInt64>()
-
-    init(_ arguments: ArraySlice<String>) throws {
-        var tokens = arguments
-        let invalid = CLIUsageError.invalid("Invalid or repeated composition argument.\n" + usage)
-        func number<T: LosslessStringConvertible>() throws -> T {
-            guard let token = tokens.popFirst(), token.utf8.count <= 64, let value = T(token) else { throw invalid }
-            return value
-        }
-        func pose() throws -> SceneRenderPose {
-            let xyz = try SIMD3<Double>(number(), number(), number())
-            let xyzw = try SIMD4<Float>(number(), number(), number(), number())
-            let scale: Float = try number()
-            guard let position = WorldPosition(meters: xyz),
-                  let orientation = SceneRenderOrientation(xyzw: xyzw),
-                  let value = SceneRenderPose(position: position, orientation: orientation,
-                                              scale: SIMD3(repeating: scale)) else { throw invalid }
-            return value
-        }
-        while tokens.first == "--parent" {
-            tokens.removeFirst()
-            let child: UInt64 = try number()
-            guard parents.count < 64, parents[child] == nil else { throw invalid }
-            parents[child] = try number()
-        }
-        var copies = Set<UInt32>()
-        while let flag = tokens.popFirst() {
-            guard flag == "--copy", placements.count < 256 else { throw invalid }
-            let copy: UInt32 = try number()
-            guard copy != 0, copies.insert(copy).inserted else {
-                throw CLIUsageError.invalid("Copy IDs must be unique and nonzero.")
-            }
-            let jitter: UInt16 = try number()
-            let root = try pose()
-            var replacements = [UInt64: UInt64]()
-            var poses = [UInt64: SceneRenderPose]()
-            while let option = tokens.first, option != "--copy" {
-                tokens.removeFirst()
-                let node: UInt64 = try number()
-                switch option {
-                case "--mesh" where replacements[node] == nil && replacements.count < 64:
-                    let mesh: UInt64 = try number()
-                    replacements[node] = mesh
-                    meshes.insert(mesh)
-                case "--pose" where poses[node] == nil && poses.count < 64:
-                    poses[node] = try pose()
-                default: throw invalid
-                }
-            }
-            placements.append(try .init(copy: copy, root: root, jitterCentimeters: jitter,
-                                        meshOverrides: replacements, poseOverrides: poses))
-        }
-        guard !placements.isEmpty else { throw invalid }
-    }
-}
-
 private func sceneRow(_ instance: SceneRenderInstance) -> [String: Any] {
     let pose = instance.currentPose
     let p = pose.position.meters
@@ -961,14 +925,18 @@ private func memberCount(_ data: Data) -> Int {
     return count
 }
 
+private func uniqueObject(_ data: Data, role: String) throws -> [String: Any] {
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          memberCount(data) == (try memberCount(JSONSerialization.data(withJSONObject: root))) else {
+        throw CLIUsageError.invalid("\(role) contains ambiguous JSON object keys.")
+    }
+    return root
+}
+
 private func compositionInput(_ data: Data, role: String) throws -> (SceneDocument, [String: Any]) {
     switch SceneDocument.decodeWithDiagnostics(data) {
     case let .success(document):
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              memberCount(data) == (try memberCount(JSONSerialization.data(withJSONObject: root))) else {
-            throw CLIUsageError.invalid("\(role) contains ambiguous JSON object keys.")
-        }
-        return (document, root)
+        return (document, try uniqueObject(data, role: role))
     case let .failure(issue):
         throw CLIUsageError.invalid("\(role) \(issue.code) at \(issue.sourceField): \(issue.message)")
     }
@@ -988,22 +956,67 @@ private func composeScene(_ args: [String]) throws -> Data {
     // One-shot expansion has no previous result or persisted recipe digest.
     let result = try SeededSceneV1(prefab: prefab, sourceRevision: 1, seed: seed, placements: recipe.placements,
                                    maximumInstances: SceneDocument.maximumInstanceCount - base.instances.count)
+    return try publish(result.instances, into: base, destination: destination, invocation: invocation)
+}
+
+private func assembleScene(_ args: [String]) throws -> Data {
+    guard (7...4096).contains(args.count), args[2] == "--assets", args[4] == "--revision",
+          args[5].utf8.count <= 64, let revision = UInt64(args[5]), revision > 0 else {
+        throw CLIUsageError.invalid(usage)
+    }
+    let recipe = try HierarchyComposition(args.dropFirst(6))
+    let invocation = try parseInvocation(["validate", args[1], "--assets", args[3]])
+    let data = try readBoundedFile(at: invocation.sceneURL, maximumBytes: SceneDocument.maximumEncodedBytes)
+    let (base, destination) = try compositionInput(data, role: "Destination")
+    var remaining = SceneDocument.maximumEncodedBytes
+    var templates = [ScenePrefabHierarchyV1.Template]()
+    var required = Set<UInt64>()
+    for source in recipe.sources {
+        let bytes: Data
+        do {
+            bytes = try readBoundedFile(at: URL(fileURLWithPath: source.path), maximumBytes: remaining)
+        } catch {
+            throw CLIUsageError.invalid("Template \(source.id) must be readable and fit the remaining \(remaining) bytes.")
+        }
+        remaining -= bytes.count
+        let (document, _) = try compositionInput(bytes, role: "Template \(source.id)")
+        let original = Set(document.instances.map { $0.meshIdentifier.rawValue })
+        let prefab = try ScenePrefabV1(document: document, parents: source.parents,
+            meshes: original.union(recipe.meshOverrides[source.id] ?? []))
+        required.formUnion(original)
+        templates.append(.init(id: source.id, revision: source.revision, prefab: prefab))
+    }
+    let result = try ScenePrefabHierarchyV1(schemaVersion: 1, sourceRevision: revision, templates: templates,
+        placements: recipe.placements, maximumInstances: SceneDocument.maximumInstanceCount - base.instances.count,
+        maximumDepth: 64)
+    let output = try publish(result.instances, into: base, destination: destination,
+                             invocation: invocation, templateMeshes: required)
+    let digest = result.sha256.map { String(format: "%02x", $0) }.joined()
+    let summary = "Hierarchy V1 revision=\(revision) copies=\(result.rebuiltCopies) "
+        + "instances=\(result.instances.count) logicalBytes=\(result.logicalInstanceBytes) sha256=\(digest)\n"
+    try FileHandle.standardError.write(contentsOf: Data(summary.utf8))
+    return output
+}
+
+/// Both authoring commands validate the complete candidate before writing stdout.
+private func publish(_ generated: [SceneRenderInstance], into base: SceneDocument, destination: [String: Any],
+                     invocation: Invocation, templateMeshes: Set<UInt64> = []) throws -> Data {
     let existing = Set(base.instances.map { $0.entityIdentifier })
-    guard result.instances.allSatisfy({ !existing.contains($0.entityIdentifier) }) else {
+    guard generated.allSatisfy({ !existing.contains($0.entityIdentifier) }) else {
         throw CLIUsageError.invalid("Generated entity collides with the destination. Choose other copy IDs.")
     }
     var root = destination
     guard var rows = root["instances"] as? [[String: Any]] else { throw CLIUsageError.invalid("Invalid destination.") }
-    rows.append(contentsOf: result.instances.map(sceneRow))
+    rows.append(contentsOf: generated.map(sceneRow))
     root["instances"] = rows
     let output = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
-    let checked = report(for: invocation, sceneData: output)
+    let checked = report(for: invocation, sceneData: output, templateMeshes: templateMeshes)
     guard checked.status == "valid" else { throw CLIUsageError.invalid(humanOutput(checked)) }
     let combined = try SceneDocument.decode(output)
     let appended = combined.instances.dropFirst(base.instances.count)
     guard combined.views == base.views, combined.instances.starts(with: base.instances),
-          appended.count == result.instances.count,
-          zip(appended, result.instances).allSatisfy({ actual, expected in
+          appended.count == generated.count,
+          zip(appended, generated).allSatisfy({ actual, expected in
               actual.identifier == expected.identifier && actual.entityIdentifier == expected.entityIdentifier
                   && actual.meshIdentifier == expected.meshIdentifier && actual.visibilityMask == expected.visibilityMask
                   && actual.currentPose.position == expected.currentPose.position
@@ -1041,6 +1054,10 @@ if arguments == ["--help"] || arguments == ["help"] {
 do {
     if arguments.first == "preview-v1" {
         try FileHandle.standardOutput.write(contentsOf: previewScene(arguments))
+        exit(EXIT_SUCCESS)
+    }
+    if arguments.first == "assemble-v1" {
+        try FileHandle.standardOutput.write(contentsOf: assembleScene(arguments))
         exit(EXIT_SUCCESS)
     }
     if arguments.first == "compose-v1" {
