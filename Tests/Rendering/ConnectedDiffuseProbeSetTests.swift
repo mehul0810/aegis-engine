@@ -23,11 +23,16 @@ final class ConnectedDiffuseProbeSetTests: XCTestCase {
         let connection = try XCTUnwrap(ConnectedDiffuseProbeSet.Connection(first,second))
         let fallback = try XCTUnwrap(try probe([0.2,0.2,0.2]).sceneDiffuseIrradiance)
         let camera = SceneCameraPose(position: position, orientation: .identity)
+        let glossy = try XCTUnwrap(SceneSpecularResponse(normal: [0, 0, 1], tangent: [1, 0, 0],
+            baseColor: [1, 1, 1], roughness: 0.35, center: .zero, halfExtent: [1, 1],
+            radiance: .init(repeating: [1, 1, 1], count: 25)))
         let view = try XCTUnwrap(SceneRenderView(identifier: first, previousCameraPose: camera,
             currentCameraPose: camera, projection: ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi/3,
                 aspectRatio: 1, nearPlaneMeters: 0.1, farPlaneMeters: 100)!,
             worldOrigin: origin, maximumAxisOffsetMeters: 100,
-            diffuseIrradianceProbe: try probe([4,4,4]).sceneDiffuseIrradiance))
+            diffuseIrradianceProbe: try probe([4,4,4]).sceneDiffuseIrradiance)).withSpecularResponse(glossy)
+        let direct = try XCTUnwrap(view.withDiffuseIrradianceProbe(from: regions[0].volume, at: position))
+        XCTAssertEqual(direct.specularResponse, glossy)
         let set = try XCTUnwrap(ConnectedDiffuseProbeSet(generation: 1, regions: regions, connections: [connection],
             coefficientBudgetBytes: 2448, fallback: fallback))
         XCTAssertEqual(set.logicalCoefficientBytes, 2448)
@@ -36,6 +41,7 @@ final class ConnectedDiffuseProbeSetTests: XCTestCase {
         let transition: ConnectedDiffuseProbeSet.Selection = .transition(from: first, to: second, weight: 0.25)
         let result = try XCTUnwrap(set.resolve(view: view, receiver: position, generation: 1, selection: transition))
         XCTAssertEqual(result.source, .blended)
+        XCTAssertEqual(result.view.specularResponse, glossy)
         let rgb = try XCTUnwrap(result.view.diffuseIrradianceProbe?.diffuseRadiance(normal: [0,1,0]))
         XCTAssertEqual(rgb.x, 0.75, accuracy: 1e-5)
         XCTAssertEqual(rgb.z, 0.25, accuracy: 1e-5)

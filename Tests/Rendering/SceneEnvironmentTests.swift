@@ -1,5 +1,5 @@
 import AegisCore
-import AegisMetal
+@testable import AegisMetal
 import Foundation
 import Metal
 import XCTest
@@ -16,10 +16,10 @@ final class SceneEnvironmentTests: XCTestCase {
         let rowBytes = 256
 
         init(device: any MTLDevice, normal: SIMD3<Float> = [0, 0, 1], pbr: Bool = false,
-             metallic: Float = 0,
+             metallic: Float = 0, roughness: Float = 0.9,
              mask: UInt8? = nil, coat: Float = 0, baseColor: SceneMesh.BaseColor? = nil,
              mappedNormal: Bool = false,
-             budget: SceneSnapshotRendererBudget = .standard) throws {
+             budget: SceneSnapshotRendererBudget = .standard, library: Bundle? = nil) throws {
             let tangent = mappedNormal ? SIMD4<Float>(1, 0, 0, 1) : nil
             let vertices = [
                 SceneMesh.Vertex(position: [-2, -2, 0], normal: normal, tangent: tangent),
@@ -34,11 +34,17 @@ final class SceneEnvironmentTests: XCTestCase {
                 : nil
             let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2],
                                                linearColor: [0.5, 0.5, 0.5], baseColor: baseColor,
-                                               metallicRoughness: pbr ? .init(metallic: metallic, roughness: 0.9) : nil,
+                                               metallicRoughness: pbr ? .init(metallic: metallic, roughness: roughness) : nil,
                                                metallicRoughnessMap: map, normalMap: normalMap, clearcoatFactor: coat,
                                                clearcoatRoughnessFactor: coat * 0.1))
-            renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
-                meshes: [.init(identifier: SceneRenderIdentifier(rawValue: 4)!, mesh: mesh)], budget: budget)
+            let meshes = [SceneRenderMesh(identifier: SceneRenderIdentifier(rawValue: 4)!, mesh: mesh)]
+            if let library {
+                renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: meshes,
+                    budget: budget, requiredShaderLibraryBundle: library)
+            } else {
+                renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float, meshes: meshes,
+                    budget: budget)
+            }
             targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .rgba16Float,
                                                         width: 17, height: 17, allocationBudgetBytes: 1_048_576)
             readback = try XCTUnwrap(device.makeBuffer(length: 256 * 17, options: .storageModeShared))
@@ -82,6 +88,104 @@ final class SceneEnvironmentTests: XCTestCase {
             currentCameraPose: camera, projection: projection, worldOrigin: origin,
             maximumAxisOffsetMeters: 100, visibilityMask: mask, directionalLight: key,
             diffuseIrradianceProbe: probe))
+    }
+
+    func testPreintegratedMetalInterpolationAndSkyFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let fixture = try Harness(device: device, pbr: true, metallic: 1)
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        // A different ramp on each axis and their product distinguish row
+        // and column order and require all four taps for off-center cells.
+        let values: [SIMD3<Float>] = (0..<25).map { i in
+            let x = Float(i % 5), y = Float(i / 5)
+            return [x, y, x * y]
+        }
+        func patch(_ offset: SIMD2<Float>, normal: SIMD3<Float> = [0, 0, 1],
+                   roughness: Float = 0.9, base: Float = 0.5) throws -> SceneSpecularResponse {
+            try XCTUnwrap(SceneSpecularResponse(normal: normal, tangent: [1, 0, 0],
+                baseColor: .init(repeating: base), roughness: roughness, center: -offset,
+                halfExtent: [1, 1], radiance: values))
+        }
+        func pixel(_ response: SceneSpecularResponse?, at position: WorldPosition? = nil,
+                   withSky: Bool = false) throws -> SIMD3<Float> {
+            let p = position ?? origin
+            let probe = try XCTUnwrap(SceneDiffuseIrradianceProbe(coefficients:
+                Array(repeating: .zero, count: 9)))
+            let camera = try view(1, origin: p, probe: withSky ? probe : nil).withSpecularResponse(response)
+            let sky = try XCTUnwrap(SceneAtmosphere.Skylight(zenith: [1, 1, 1], ground: [1, 1, 1]))
+            let atmosphere = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero,
+                extinctionPerMeter: 0, wetness: 0, reflectsWetSurfaces: false, usesHazeBackground: false,
+                usesWetnessMask: false, skylight: sky))
+            let blocker = try XCTUnwrap(SceneSunBlocker(minimum: XCTUnwrap(p.offset(by: [50, 50, 50])),
+                                                        maximum: XCTUnwrap(p.offset(by: [51, 51, 51]))))
+            let scene = try snapshot(origin: p, views: [camera],
+                atmospheres: withSky ? [id(1): atmosphere] : [:], blockers: withSky ? [blocker] : [])
+            return try fixture.render(scene, view: id(1)).0
+        }
+        let mirror = try Harness(device: device, pbr: true, metallic: 1, roughness: 0)
+        let noGrid = try view(1, origin: origin)
+        let mismatched = try noGrid.withSpecularResponse(patch(.zero, roughness: 0.05))
+        let before = try mirror.render(snapshot(origin: origin, views: [noGrid]), view: id(1)).0
+        XCTAssertEqual(try mirror.render(snapshot(origin: origin, views: [mismatched]), view: id(1)).0, before)
+        let baseline = try pixel(nil)
+        let sky = try pixel(nil, withSky: true)
+        XCTAssertNotEqual(sky, baseline)
+        let center = try patch(.zero)
+        XCTAssertEqual(try pixel(center), [2, 2, 4])
+        let offset = try patch([0.25, -0.125])
+        for p in [origin, try XCTUnwrap(WorldPosition(meters: [1e12, -1e12, 1e12]))] {
+            XCTAssertEqual(try pixel(offset, at: p, withSky: true), [2.5, 1.75, 4.375])
+        }
+        XCTAssertEqual(try pixel(patch([1, 0])), baseline)
+        XCTAssertEqual(try pixel(patch([-1.5, 0]), withSky: true), sky)
+        XCTAssertEqual(try pixel(patch(.zero, normal: [0, 1, 0])), baseline)
+        XCTAssertEqual(try pixel(patch(.zero, roughness: 0.89)), baseline)
+        XCTAssertEqual(try pixel(patch(.zero, base: 0.49)), baseline)
+        let edge = try pixel(patch([0.875, 0]))
+        XCTAssertEqual(edge.x, (3.75 + baseline.x) * 0.5, accuracy: 0.002)
+        XCTAssertEqual(try pixel(center), [2, 2, 4])
+    }
+
+    func testSpecularResponseFollowsAllOptionalEnvironmentRows() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let data = Array(repeating: SIMD3<Float>(3, 4, 2), count: 25)
+        let response = try XCTUnwrap(SceneSpecularResponse(normal: [0, 0, 1], tangent: [1, 0, 0],
+            baseColor: .init(repeating: 0.5), roughness: 0.9, center: .zero,
+            halfExtent: [1, 1], radiance: data))
+        let probe = try XCTUnwrap(SceneDiffuseIrradianceProbe(coefficients: Array(repeating: .zero, count: 9)))
+        let camera = try view(1, origin: origin, probe: probe).withSpecularResponse(response)
+        let sky = try XCTUnwrap(SceneAtmosphere.Skylight(zenith: [1, 1, 1], ground: [1, 1, 1]))
+        let atmosphere = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero,
+            extinctionPerMeter: 0, wetness: 0, reflectsWetSurfaces: false, usesHazeBackground: false,
+            usesWetnessMask: false, skylight: sky))
+        // Place all proxies out of reach. Culling is disabled for this binding.
+        let low = try XCTUnwrap(origin.offset(by: [50, 50, 50]))
+        let high = try XCTUnwrap(origin.offset(by: [51, 51, 51]))
+        let lights = try (0..<SceneLocalLightSet.maximumLightsPerView).map { value in
+            try XCTUnwrap(SceneLocalLight(identifier: id(UInt64(100 + value)), position: low,
+                linearColor: [1, 1, 1], intensity: 2, rangeMeters: 1))
+        }
+        let panel = try XCTUnwrap(SceneBouncePanel(center: low, halfSizeMeters: [1, 1], albedo: .zero))
+        let blocker = try XCTUnwrap(SceneSunBlocker(minimum: low, maximum: high, occludesLocalLights: true))
+        let scene = try snapshot(origin: origin, views: [camera], lights: lights,
+            atmospheres: [id(1): atmosphere], bouncePanels: .init(repeating: panel, count: SceneBouncePanel.maximumCount),
+            blockers: .init(repeating: blocker, count: SceneSunBlocker.maximumCount))
+        let payload = try SceneSnapshotEnvironment(snapshot: scene, view: camera, layerMask: .max, frustum: nil)
+        XCTAssertEqual(payload.lightCount, 32)
+        XCTAssertEqual(payload.byteCount, 3632)
+        let fixture = try Harness(device: device, pbr: true, metallic: 1)
+        XCTAssertEqual(try fixture.render(scene, view: id(1)).0, [3, 4, 2])
+        // Reusing the same binding for an unlit view must not inherit the prior flags.
+        let next = try snapshot(origin: origin, views: [view(1, origin: origin)])
+        XCTAssertEqual(try fixture.render(next, view: id(1)).0, .zero)
+        XCTAssertEqual(fixture.renderer.shaderLibrarySelection, .source)
+        if let path = ProcessInfo.processInfo.environment["AEGIS_TEST_SNAPSHOT_BUNDLE"] {
+            let binary = try Harness(device: device, pbr: true, metallic: 1, library: XCTUnwrap(Bundle(path: path)))
+            XCTAssertEqual(binary.renderer.shaderLibrarySelection, .bundled)
+            XCTAssertEqual(try binary.render(scene, view: id(1)).0, [3, 4, 2])
+            XCTAssertEqual(try binary.render(next, view: id(1)).0, .zero)
+        }
     }
 
     func testGenericPBRUsesPerViewDiffuseProbeAndKeepsNoProbeFallback() throws {

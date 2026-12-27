@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path("Shaders/Geometry/Street.metal")
-SOURCE_SHA256 = "e8ffa54e95d6ff1a62bcdfd004b0f04728233a6b37ac1a1d73b4c9d5269d8233"
+SOURCE_SHA256 = "6bd4f0f636c49005005938fa1337415a08473f7a81f224a05923c9c82a6f1e7f"
 LIBRARY = "SceneSnapshot.metallib"
 MANIFEST = "SceneSnapshot.json"
 TARGET = "air64-apple-macos14.0"
@@ -44,7 +44,7 @@ def library_manifest(directory):
         raise ValueError(f"invalid Metal library signature: {LIBRARY}")
     contract = {
         "schemaVersion": 1,
-        "shaderABI": 21,
+        "shaderABI": 22,
         "metalTarget": TARGET,
         "language": LANGUAGE,
         "sourceSHA256": SOURCE_SHA256,

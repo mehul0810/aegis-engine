@@ -169,7 +169,8 @@ func verifyWeatherMetal() throws {
 }
 
 @MainActor
-func writeWeatherCaptures(_ captures: [(String, Data)], width: Int, height: Int) throws {
+func writeWeatherCaptures(_ captures: [(String, Data)], width: Int, height: Int,
+                          onWrite: (String, Data) -> Void = { _, _ in }) throws {
     let stride = width * 4
     if let directory = ProcessInfo.processInfo.environment["AEGIS_WEATHER_EVIDENCE_DIR"] {
         for (name, pixels) in captures {
@@ -183,6 +184,7 @@ func writeWeatherCaptures(_ captures: [(String, Data)], width: Int, height: Int)
             else { throw SnapshotLabSceneError.invalidFixture }
             try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"),
                           options: .withoutOverwriting)
+            onWrite(name, png)
         }
     }
 }

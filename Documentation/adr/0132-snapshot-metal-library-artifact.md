@@ -388,3 +388,13 @@ unchanged. The skin initializer still compiles from source. The shared
 library inventory includes the new functions. Rebuild the optional
 macOS 14 library and sidecar together. Required-library mode rejects
 older pairs. The opt-in fallback mode can use the bundled source.
+
+### ABI 22 planar specular response
+
+[ADR 0288](0288-planar-specular-response.md) adds a view-wide table
+after any diffuse rows in fragment buffer 2. Bit 14 in the flags lane
+announces 30 extra float4 rows. The largest payload including all optional
+rows is 3,632 bytes. The 21 function names, Metal 3.1 language version and
+macOS 14 floor remain unchanged. Rebuild the optional library and sidecar
+together. A required library with the older layout fails admission.
+Source compilation remains the default and the opt-in fallback.

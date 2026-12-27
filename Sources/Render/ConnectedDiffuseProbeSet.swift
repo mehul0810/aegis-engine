@@ -98,7 +98,7 @@ public struct ConnectedDiffuseProbeSet: Sendable {
                 projection: view.projection, worldOrigin: view.worldOrigin,
                 maximumAxisOffsetMeters: view.maximumAxisOffsetMeters, visibilityMask: view.visibilityMask,
                 directionalLight: view.directionalLight, diffuseIrradianceProbe: probe) else { return nil }
-            return Resolution(view: copied, source: source)
+            return Resolution(view: copied.withSpecularResponse(view.specularResponse), source: source)
         }
         func base(_ id: SceneRenderIdentifier) -> Resolution? {
             guard let probe = sample(id) else { return output(fallback, source: .fallback) }

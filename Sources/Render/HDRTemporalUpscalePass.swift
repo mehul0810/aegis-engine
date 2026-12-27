@@ -35,6 +35,7 @@ public final class HDRTemporalUpscalePass {
             let explicitAtmosphere: Bool
             let directionalLight: Bool
             let diffuseProbe: Bool
+            let specularResponse: SceneSpecularResponse?
         }
 
         struct Placement {

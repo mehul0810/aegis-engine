@@ -125,6 +125,6 @@ public extension SceneRenderView {
         SceneRenderView(identifier: identifier, previousCameraPose: previousCameraPose,
             currentCameraPose: currentCameraPose, projection: projection, worldOrigin: worldOrigin,
             maximumAxisOffsetMeters: maximumAxisOffsetMeters, visibilityMask: visibilityMask,
-            directionalLight: directionalLight, diffuseIrradianceProbe: probe)
+            directionalLight: directionalLight, diffuseIrradianceProbe: probe)?.withSpecularResponse(specularResponse)
     }
 }

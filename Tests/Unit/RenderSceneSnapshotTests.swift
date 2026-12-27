@@ -3,6 +3,55 @@ import simd
 @testable import AegisCore
 
 final class RenderSceneSnapshotTests: XCTestCase {
+    func testSpecularResponseAdmissionAndSnapshotPayload() throws {
+        let values = Array(repeating: SIMD3<Float>(0.4, 0.2, 0.1), count: 25)
+        func make(_ rgb: [SIMD3<Float>], n: SIMD3<Float> = [0, 0, 1],
+                  t: SIMD3<Float> = [1, 0, 0], color: SIMD3<Float> = [0.8, 0.5, 0.2],
+                  roughness: Float = 0.35, center: SIMD2<Float> = .zero,
+                  span: SIMD2<Float> = [0.3, 0.12]) -> SceneSpecularResponse? {
+            SceneSpecularResponse(normal: n, tangent: t, baseColor: color, roughness: roughness,
+                                  center: center, halfExtent: span, radiance: rgb)
+        }
+        XCTAssertNil(make(Array(values.dropLast())))
+        XCTAssertNil(make(values + [.zero]))
+        for value: Float in [-0.01, .nan, .infinity, -.infinity, 32.1] {
+            var invalid = values
+            invalid[24].z = value
+            XCTAssertNil(make(invalid))
+            XCTAssertNil(make(values, color: [1, value, 0]))
+            XCTAssertNil(make(values, roughness: value))
+            XCTAssertNil(make(values, span: [value, 0.5]))
+        }
+        XCTAssertNil(make(values, n: .zero))
+        XCTAssertNil(make(values, t: [0, 0, 1]))
+        XCTAssertNil(make(values, n: [.nan, 0, 1]))
+        XCTAssertNil(make(values, t: [1, .infinity, 0]))
+        XCTAssertNil(make(values, center: [.nan, 0]))
+        XCTAssertNil(make(values, center: [0, -3.9]))
+        XCTAssertNil(make(values, span: [0, 1]))
+        XCTAssertNil(make(values, roughness: 0.049))
+        let response = try XCTUnwrap(make(values))
+        XCTAssertEqual(response.vectors.count, 30)
+        XCTAssertEqual(SceneSpecularResponse.logicalCoefficientBytes, 480)
+        let original = try view(1, origin: world())
+        let selected = original.withSpecularResponse(response)
+        XCTAssertNil(original.specularResponse)
+        XCTAssertEqual(selected.withSpecularResponse(nil), original)
+        func scene(_ v: SceneRenderView, limit: Int = 65536) -> RenderSceneSnapshot? {
+            guard let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1,
+                                                         maximumLogicalBytes: limit) else { return nil }
+            return RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
+                                       views: [v], instances: [], budget: budget)
+        }
+        let before = try XCTUnwrap(scene(original))
+        // A pre-response one-view snapshot was admitted at exactly 224 bytes.
+        XCTAssertEqual(before.logicalElementByteCount, 224)
+        XCTAssertNotNil(scene(original, limit: 224))
+        let expected = before.logicalElementByteCount + 480
+        XCTAssertNil(scene(selected, limit: expected - 1))
+        XCTAssertEqual(scene(selected, limit: expected)?.logicalElementByteCount, expected)
+    }
+
     func testSunBlockersAreOptInAndBudgeted() throws {
         let low = try world(), high = try world(2,3,4)
         let box = try XCTUnwrap(SceneSunBlocker(minimum: low, maximum: high))

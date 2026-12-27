@@ -330,7 +330,7 @@ Miss counts aggregate all eight deterministic sequence shifts (384 candidate res
 | NDF-GGX MIS | 1,024 | 15 | 0.00430 | 0.04837 | 15.81% |
 | Visible-normal GGX MIS | 1,024 | 9 | 0.00389 | 0.03843 | 8.19% |
 
-Both methods still miss the numerical gate at 1,024 samples per proposal, so no runtime method is selected. The per-channel error threshold is stricter than the older 96-case reference. On this host the oracle ran in 25.14 seconds; aggregate candidate evaluation over 48 cases and eight shifts took 153.01 ms for NDF and 176.19 ms for visible-normal MIS at 1,024 samples per proposal. Those are CPU benchmark totals, not frame timings.
+Both original methods missed the numerical gate at 1,024 samples per proposal. The later [filtered product sampler](Documentation/adr/0287-bilinear-specular-sampling.md) passed the regression matrices on M1 Max. See [the fixed-camera storefront](Documentation/adr/0288-planar-specular-response.md) for the opt-in runtime grid and paired image measurements. The per-channel error threshold is stricter than the older 96-case reference. On this host the oracle ran in 25.14 seconds; aggregate candidate evaluation over 48 cases and eight shifts took 153.01 ms for NDF and 176.19 ms for visible-normal MIS at 1,024 samples per proposal. Those are CPU benchmark totals, not frame timings.
 
 The optional physical Metal probe ran on an Apple M1 Max using 320×180 outputs, one warmup and seven timed dispatches. Each output evaluates two proposals over 64 or 512 precomputed samples per proposal. Times below are median GPU milliseconds with the measured min–max range:
 

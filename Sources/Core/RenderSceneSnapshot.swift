@@ -227,6 +227,9 @@ public struct SceneRenderDirectionalLight: Equatable, Sendable {
 /// One camera view. The game chooses a nearby world origin and local-axis conversion budget.
 public struct SceneRenderView: Equatable, Sendable {
     public let identifier: SceneRenderIdentifier
+    // Reuse the gap before the aligned pose so nil preserves existing byte budgets.
+    /// Optional preintegrated planar metal response for the current lighting region.
+    public private(set) var specularResponse: SceneSpecularResponse?
     public let previousCameraPose: SceneCameraPose
     public let currentCameraPose: SceneCameraPose
     public let projection: ScenePerspectiveProjection
@@ -237,6 +240,13 @@ public struct SceneRenderView: Equatable, Sendable {
     /// Optional view-wide diffuse image-probe response. The game selects one
     /// probe per view and connected lighting region; it has no baked visibility.
     public let diffuseIrradianceProbe: SceneDiffuseIrradianceProbe?
+
+    /// Attaches the caller's current response. Pass nil to restore the sky path.
+    public func withSpecularResponse(_ response: SceneSpecularResponse?) -> Self {
+        var copy = self
+        copy.specularResponse = response
+        return copy
+    }
 
     public init?(identifier: SceneRenderIdentifier,
                  previousCameraPose: SceneCameraPose, currentCameraPose: SceneCameraPose,
@@ -541,6 +551,7 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
         var payload = totalBytes + atmospheres.count * (keyBytes + MemoryLayout<SceneAtmosphere>.stride)
         payload += views.reduce(0) { total, view in
             total + (view.diffuseIrradianceProbe == nil ? 0 : SceneDiffuseIrradianceProbe.logicalCoefficientBytes)
+                + (view.specularResponse == nil ? 0 : SceneSpecularResponse.logicalCoefficientBytes)
         }
         payload += sunBlockers.count * MemoryLayout<SceneSunBlocker>.stride
         payload += bouncePanels.count * MemoryLayout<SceneBouncePanel>.stride

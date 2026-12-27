@@ -138,12 +138,12 @@ def fixture_matrix(mode):
     }
 
 
-def verify_tent_profile(profile, report, poses):
+def verify_tent_profile(profile, report, poses, roughnesses):
     timings = profile.get("tent")
     if not isinstance(timings, dict):
         fail("missing tent cost evidence")
     count = profile["samplesPerProposal"]
-    queries = len(poses) * len(ROUGHNESSES)
+    queries = len(poses) * len(roughnesses)
 
     def samples(key, expected):
         values = timings.get(key)
@@ -161,7 +161,9 @@ def verify_tent_profile(profile, report, poses):
     submissions = samples("submissionMS", 7) + samples("sparseSubmissionMS", shifts)
     # Nearest rank p95 within every set of seven or eight requires the maximum.
     if max(submissions) >= 5 or max(gpu + sparse) >= 33.34:
-        fail("tent GPU or submission budget")
+        fail(f"tent GPU or submission budget for {profile['fixture']} at {count}/proposal. "
+             f"Dense GPU max {max(gpu):.6f} ms, sparse GPU max {max(sparse, default=0):.6f} ms "
+             f"(each must be < 33.34 ms), submit max {max(submissions):.6f} ms (must be < 5 ms)")
     stages = [timings.get("pipelineSetupMS"), timings.get("fixtureUploadMS"),
               report["proposalTablePreparationMilliseconds"], report.get("tentControlMilliseconds"),
               report.get("fixtureGenerationMilliseconds")]
@@ -196,8 +198,8 @@ def verify_tent_profile(profile, report, poses):
             fail("duplicate sparse GPU shift across all queries")
         seen_frames.add(frame)
         for index, rgb in enumerate(values):
-            view, material = divmod(index, len(ROUGHNESSES))
-            case = rows[(list(poses)[view], ROUGHNESSES[material])]
+            view, material = divmod(index, len(roughnesses))
+            case = rows[(list(poses)[view], roughnesses[material])]
             cpu = case["candidates"]["visible-normal-mis"][-1]["sequenceOutcomes"][shift]["radiance"]
             for v, truth, estimate in zip(rgb, case["reference"], cpu):
                 delta = abs(v - estimate)
@@ -253,11 +255,14 @@ def main() -> int:
 
 
 def verify_report(report, experiment):
+    return verify_matrix(report, experiment, *fixture_matrix(experiment), ROUGHNESSES)
+
+
+def verify_matrix(report, experiment, expected_hashes, poses, roughnesses):
     proposals = {"visible-normal-mis"} if experiment is not None else PROPOSALS
     tent = experiment in TENT_FLAGS
-    expected_hashes, poses = fixture_matrix(experiment)
     fixtures = list(expected_hashes)
-    case_count = len(fixtures) * len(poses) * len(ROUGHNESSES)
+    case_count = len(fixtures) * len(poses) * len(roughnesses)
     if report.get("schemaVersion") != 1 or report.get("caseCount") != case_count:
         fail("expected schema 1 and the frozen matrix")
     if report.get("fixtures") != fixtures or report.get("fixtureDimensions") != [64, 32]:
@@ -348,7 +353,7 @@ def verify_report(report, experiment):
                 fail(f"frozen {key} changed for {measurement.get('view')}")
         if not math.isclose(measurement.get("nDotV", math.nan), nv, rel_tol=0, abs_tol=1e-8):
             fail("frozen N dot V grid changed")
-        if measurement.get("metallic") != 1.0 or measurement.get("roughness") not in ROUGHNESSES:
+        if measurement.get("metallic") != 1.0 or measurement.get("roughness") not in roughnesses:
             fail("frozen metallic/roughness grid changed")
         identity = (measurement.get("fixture", ""), measurement.get("view", ""), measurement.get("roughness"))
         if identity in seen_cases:
@@ -375,7 +380,7 @@ def verify_report(report, experiment):
                 verified_first_outcomes[key].append(sequence_outcomes[0])
     if seen_cases != {
         (fixture, name, roughness)
-        for fixture in fixtures for name in poses for roughness in ROUGHNESSES
+        for fixture in fixtures for name in poses for roughness in roughnesses
     }:
         fail("held-out map/view/material Cartesian matrix is incomplete")
 
@@ -463,7 +468,7 @@ def verify_report(report, experiment):
             if not 0 <= profile.get("maximumRelativeOutputError", math.inf) <= 0.03:
                 fail("Metal relative output diverged from the CPU candidate")
             if tent:
-                verify_tent_profile(profile, report, poses)
+                verify_tent_profile(profile, report, poses, roughnesses)
         for profile in profiles:
             print(f"{metal['deviceName']} {profile['fixture']} {profile['proposal']} "
                   f"{profile['samplesPerProposal']}/proposal median GPU "

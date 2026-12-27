@@ -17,6 +17,25 @@ enum WeatherStorefront {
 
     static let panes = SceneRenderIdentifier(rawValue: 42)!
 
+    // The raster fixture and its opt-in sunlight blockers must agree at the
+    // rear wall and at the step from the ceiling to the lower canopy.
+    private struct Slab {
+        let center, size: SIMD3<Float>
+        var blocker: SceneSunBlocker? {
+            let half = size * 0.5
+            guard let low = WorldPosition(meters: SIMD3<Double>(center - half)),
+                  let high = WorldPosition(meters: SIMD3<Double>(center + half)) else { return nil }
+            return SceneSunBlocker(minimum: low, maximum: high)
+        }
+    }
+
+    private static let ceiling = Slab(center: [0, 3.05, -3.5], size: [16, 0.14, 3])
+    private static let canopy = Slab(center: [0, 2.93, -1.32], size: [16, 0.12, 1.9])
+    static let roofBlockers: [SceneSunBlocker]? = {
+        guard let back = ceiling.blocker, let front = canopy.blocker else { return nil }
+        return [back, front]
+    }()
+
     static func meshes(complete: Bool = false, detailed: Bool = false) throws -> [SceneRenderMesh] {
         guard !detailed || complete, let cube = SnapshotLabScene.makeBox(),
               let facade = facade(cube, complete: complete, detailed: detailed),
@@ -48,7 +67,7 @@ enum WeatherStorefront {
             block(.walnut, [x,1.55,-3.55], [0.15,3,2.85])
         }
         block(.stone, [0,0.045,-3.5], [16,0.09,3])
-        block(.walnut, [0,3.05,-3.5], [16,0.14,3])
+        block(.walnut, ceiling.center, ceiling.size)
         block(.enamel, [0,3.65,-2.1], [16,1.45,0.28])
         // Inset bays and raised molding on the fascia above the canopy.
         for bay in -3...3 {
@@ -58,7 +77,7 @@ enum WeatherStorefront {
             block(.brass, [axis,3.22,-1.894], [1.32,0.015,0.014])
         }
         block(.brass, [0,3.08,-1.95], [16,0.025,0.04])
-        block(.frame, [0,2.93,-1.32], [16,0.12,1.9])
+        block(.frame, canopy.center, canopy.size)
         block(.enamel, [0,2.82,-0.4], [16,0.22,0.12])
         block(.brass, [0,2.72,-0.33], [16,0.025,0.02])
         // Folded fascia, standing seams and separate soffit ribs catch grazing light.

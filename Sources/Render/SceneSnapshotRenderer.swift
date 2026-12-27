@@ -1209,7 +1209,8 @@ public final class SceneSnapshotRenderer {
         let scene = History.SceneSignature(clearColor: clearColor, visibilityMask: view.visibilityMask,
             lightIdentifiers: (snapshot.lightsByView[viewIdentifier] ?? []).map { $0.light.identifier },
             explicitAtmosphere: snapshot.atmospheres[viewIdentifier] != nil,
-            directionalLight: view.directionalLight != nil, diffuseProbe: view.diffuseIrradianceProbe != nil)
+            directionalLight: view.directionalLight != nil, diffuseProbe: view.diffuseIrradianceProbe != nil,
+            specularResponse: view.specularResponse)
         var compatible = !reset && previous?.owner === frameIdentity && previous?.scene == scene &&
             snapshot.frameIdentifier > 0 && previous?.frame == snapshot.frameIdentifier - 1 &&
             TemporalHistoryContract.frameDecision(previous: previous?.key, current: key) == .framesCompatible

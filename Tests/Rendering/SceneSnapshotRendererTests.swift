@@ -4068,9 +4068,10 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                             depth: try target(.depth32Float, scaler.requiredDepthUsage))
         pass.depthAttachment.storeAction = .store
         let item = makeInstance(1, mesh: 1, x: 0, mask: 1)
-        func check(_ frameID: UInt64, mask: UInt64 = 1, red: Double = 0, reset: Bool) throws {
+        func check(_ frameID: UInt64, mask: UInt64 = 1, red: Double = 0,
+                   response: SceneSpecularResponse? = nil, reset: Bool) throws {
             pass.colorAttachments[0].clearColor = MTLClearColorMake(red, 0, 0, 1)
-            let view = makeView(1, mask: mask, aspectRatio: Float(640)/360)
+            let view = makeView(1, mask: mask, aspectRatio: Float(640)/360).withSpecularResponse(response)
             let snapshot = makeSnapshot(frameIdentifier: frameID, views: [view], instances: [item])
             let frame = try renderer.beginFrame()
             _ = try renderer.encodeTemporal(snapshot: snapshot, viewIdentifier: view.identifier, pass: pass,
@@ -4089,6 +4090,16 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         try check(6, mask: 3, red: 0.5, reset: false)
         XCTAssertThrowsError(try check(7, mask: 3, red: .nan, reset: true))
         try check(7, mask: 3, red: 0.5, reset: true)
+        func response(_ energy: Float) throws -> SceneSpecularResponse {
+            try XCTUnwrap(SceneSpecularResponse(normal: [0, 0, 1], tangent: [1, 0, 0],
+                baseColor: [1, 0, 0], roughness: 0.1, center: .zero, halfExtent: [1, 1],
+                radiance: .init(repeating: [energy, 0, 0], count: 25)))
+        }
+        try check(8, mask: 3, red: 0.5, response: response(1), reset: true)
+        try check(9, mask: 3, red: 0.5, response: response(1), reset: false)
+        try check(10, mask: 3, red: 0.5, response: response(2), reset: true)
+        try check(11, mask: 3, red: 0.5, reset: true)
+        try check(12, mask: 3, red: 0.5, reset: false)
     }
 
     private func makeTexturedQuad(baseColor: SceneMesh.BaseColor,

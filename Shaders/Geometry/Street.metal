@@ -1609,6 +1609,30 @@ static float3 diffuse_probe_radiance(float3 n, constant float4 *coefficients) {
     return max(result, float3(0.0f));
 }
 
+// A response is already integrated with the metal's Fresnel term. Replace
+// just the original substrate sky, before blockers, wet cover and direct lights.
+// The host validates the complete 5x5 payload before setting the flag.
+static bool apply_specular_response(constant float4 *grid, float3 base, float roughness,
+                                    float3 n, float3 v, thread float3 &lit) {
+    float nv = dot(n, v);
+    if (!(nv > 0.1f) || roughness < 0.05f || abs(roughness - grid[0].w) > 1e-5f ||
+        any(abs(base - grid[3].xyz) > 1e-5f) || any(abs(n - grid[0].xyz) > 1e-5f))
+        return false;
+    float2 slope = float2(dot(v, grid[1].xyz), dot(v, grid[2].xyz)) / nv;
+    float2 uv = (slope - grid[4].xy) * float2(grid[1].w, grid[2].w);
+    float edge = max(abs(uv.x), abs(uv.y));
+    if (!(edge < 1.f)) return false;
+
+    float2 cell = clamp(2.f * uv + 2.f, 0.f, 4.f);
+    uint2 i = min(uint2(cell), uint2(3));
+    float2 t = cell - float2(i);
+    constant float4 *a = grid + 5 + 5 * i.y + i.x;
+    float3 response = mix(mix(a[0].xyz, a[1].xyz, t.x),
+                          mix(a[5].xyz, a[6].xyz, t.x), t.y);
+    lit = mix(response, lit, smoothstep(0.75f, 1.f, edge));
+    return true;
+}
+
 static float4 shade_material_normal(Varying in, constant Camera &camera, float2 factors,
                                     float3 sampledColor, float3 n, float sunVisibility,
                                     float3 upper, float3 lower, bool hasEnvironment,
@@ -1651,6 +1675,8 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     uint panels = min((flags >> 2) & 15u, 12u);
     bool skylight = (flags & 2048u) != 0;
     bool diffuseProbe = (flags & 8192u) != 0u;
+    // Check orientation before the optional two-sided skylight flip.
+    bool frontResponse = (flags & 16384u) != 0u && dot(n, v) > 0.f;
     uint probeOffset = environment
         ? 2u + 4u * min(uint(environment[0].x), 32u) + 2u * (panels + boxes) + (skylight ? 2u : 0u)
         : 2u;
@@ -1679,6 +1705,13 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         } else {
             lit = diffuse;
         }
+    }
+    bool usesResponse = false;
+    if (environment && frontResponse && metallic == 1.f && diffusion == nullptr) {
+        constant float4 *grid = environment + probeOffset + (diffuseProbe ? 9u : 0u);
+        // The direct-light regularization floor must not turn a mirror into
+        // a matching receiver for a nonzero preintegrated roughness.
+        usesResponse = apply_specular_response(grid, base, factors.y, n, v, lit);
     }
     float3 ray = reflect(-v, n);
     float3 reflectedScene = float3(0);
@@ -1711,7 +1744,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         lit += base * (1.f - metallic) * bounce;
         // Bounded slab intersections in view-local metres. Use a parallel-axis
         // test instead of dividing by zero for an axis-aligned sun.
-        bool indirectEnvironment = skylight || diffuseProbe;
+        bool indirectEnvironment = skylight || diffuseProbe || usesResponse;
         if (boxes > 0 && (indirectEnvironment || dot(n, sun) > 0 || sceneSunVisibility)) {
             float obscurance = 0.f;
             float reflectionOcclusion = 0.f;

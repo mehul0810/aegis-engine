@@ -2,20 +2,21 @@ import AegisCore
 import Metal
 import simd
 
-/// Fragment slot 2, snapshot ABI 19. Two header vectors, four per emitter and two per panel,
-/// two per sun blocker, two optional sky endpoints and nine diffuse SH coefficients,
-/// at most 3,152 bytes copied once per view. No references survive encoding.
+/// Fragment slot 2, snapshot ABI 22. Two header vectors, four per emitter and two per panel,
+/// two per sun blocker, two optional sky endpoints, nine diffuse SH coefficients
+/// and 30 optional specular vectors. Up to 3,632 bytes copied per binding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]
     private let vectors: [SIMD4<Float>]
     var lightCount: Int { Int(vectors[0].x) }
+    var byteCount: Int { vectors.count * MemoryLayout<SIMD4<Float>>.stride }
 
     init(snapshot: RenderSceneSnapshot, view: SceneRenderView, layerMask: UInt64,
          frustum: SceneSnapshotCameraFrustum?) throws {
         let atmosphere = snapshot.atmospheres[view.identifier]
         let lights = snapshot.lightsByView[view.identifier] ?? []
         if lights.isEmpty && atmosphere == nil && snapshot.bouncePanels.isEmpty && snapshot.sunBlockers.isEmpty &&
-            view.diffuseIrradianceProbe == nil {
+            view.diffuseIrradianceProbe == nil && view.specularResponse == nil {
             vectors = Self.empty
             return
         }
@@ -25,8 +26,15 @@ struct SceneSnapshotEnvironment {
         let visible = layerMask & view.visibilityMask
         let haze = atmosphere ?? .neutral
         var packed: [SIMD4<Float>] = []
-        packed.reserveCapacity(2 + lights.count * 4 + snapshot.bouncePanels.count * 2 +
-                               snapshot.sunBlockers.count * 2 + (view.diffuseIrradianceProbe == nil ? 0 : 9))
+        let skyRows = haze.skylight == nil ? 0 : 2
+        let diffuseRows = view.diffuseIrradianceProbe == nil ? 0 : 9
+        let glossyRows = view.specularResponse?.vectors.count ?? 0
+        let count = 2 + lights.count * 4 + snapshot.bouncePanels.count * 2 + snapshot.sunBlockers.count * 2
+        let capacity = count + skyRows + diffuseRows + glossyRows
+        guard capacity * MemoryLayout<SIMD4<Float>>.stride < 4096 else {
+            throw SceneSnapshotRendererError.invalidBudget
+        }
+        packed.reserveCapacity(capacity)
         // Header y carries the atmosphere mode without growing the per-view payload.
         let mode: Float = atmosphere == nil ? 0 : (haze.usesWetnessMask ? 2 : 1)
         packed.append([0, mode, haze.wetness, haze.reflectsWetSurfaces ? 1 : 0])
@@ -107,6 +115,10 @@ struct SceneSnapshotEnvironment {
         if let probe = view.diffuseIrradianceProbe {
             packed[0].y += 8192 // Bit 13: one view-wide diffuse E/pi probe follows optional sky rows.
             packed.append(contentsOf: probe.coefficients)
+        }
+        if let response = view.specularResponse {
+            packed[0].y += 16384 // Bit 14. Optional metal response follows the diffuse rows.
+            packed.append(contentsOf: response.vectors)
         }
         vectors = packed
     }

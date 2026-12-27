@@ -1,3 +1,4 @@
+import AegisMetal
 import Foundation
 import CryptoKit
 import Darwin
@@ -934,6 +935,8 @@ private struct HDRHeldOutManifest: Encodable {
     var tentControlMilliseconds: Double?
     var fixtureGenerationMilliseconds: Double?
     var peakRSSBeforeEncodingBytes: Int64?
+    var interleaved: [StorefrontSpecularCheckPoint]?
+    var diffuseCoefficients: [SIMD4<Float>]?
 }
 
 private struct HDRGPUCase {
@@ -1355,15 +1358,52 @@ private func profileHeldOutCandidateOnMetal(
 }
 
 func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throws {
+    try printSpecularReport(heldOutReport(mode: mode))
+}
+
+func runStorefrontSpecularReport() throws {
+    var results = [String: HDRHeldOutManifest]()
+    for camera in StorefrontSpecularView.allCases {
+        results[camera.rawValue] = try autoreleasepool {
+            try heldOutReport(mode: .tent, storefront: camera)
+        }
+    }
+    try printSpecularReport(results)
+}
+
+private func heldOutReport(mode: HDRHeldOutProposalMode,
+                           storefront: StorefrontSpecularView? = nil) throws -> HDRHeldOutManifest {
     let fixtureStart = ProcessInfo.processInfo.systemUptime
     let probes: [SyntheticHDRProbe]
     let views: [HeldView]
-    switch mode {
-    case .movingTent: probes = try [makeCityDuskProbe(), makeGalleryProbe()]; views = hdrMovingViews()
-    case .seamTent: probes = try makeSeamHDRProbes(); views = seamHDRViews()
-    default: probes = try makeHeldOutHDRProbes(); views = heldOutHDRViews()
+    if let storefront {
+        switch storefront {
+        case .street: probes = try [makeCityDuskProbe()]
+        case .inside: probes = try [makeGalleryProbe()]
+        case .threshold:
+            let city = try makeCityDuskProbe(), gallery = try makeGalleryProbe()
+            let pixels = zip(city.pixels, gallery.pixels).map { ($0 + $1) * 0.5 }
+            probes = try [SyntheticHDRProbe(name: "threshold", width: 64, height: 32, pixels: pixels)]
+        }
+        views = storefront.views(interleaved: false)
+    } else {
+        switch mode {
+        case .movingTent: probes = try [makeCityDuskProbe(), makeGalleryProbe()]; views = hdrMovingViews()
+        case .seamTent: probes = try makeSeamHDRProbes(); views = seamHDRViews()
+        default: probes = try makeHeldOutHDRProbes(); views = heldOutHDRViews()
+        }
     }
-    let materials = heldOutHDRRoughnesses.enumerated().map { index, roughness in
+    var diffuse: [SIMD4<Float>]?
+    if storefront != nil {
+        let source = probes[0]
+        guard let sh = StreetDiffuseEnvironmentProbe(width: source.width, height: source.height,
+            linearRGB: source.pixels.map({ SIMD3<Float>($0) }))?.sceneDiffuseIrradiance else {
+            throw HDRImportanceError.failed("storefront diffuse projection")
+        }
+        diffuse = sh.coefficients
+    }
+    let roughnesses = storefront == nil ? heldOutHDRRoughnesses : [0.35]
+    let materials = roughnesses.enumerated().map { index, roughness in
         ProbeMaterial(label: "heldout-smooth-metal-\(index)", metallic: 1, roughness: roughness)
     }
     let preparationStart = ProcessInfo.processInfo.systemUptime
@@ -1436,11 +1476,8 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
 
     let controlMS = (ProcessInfo.processInfo.systemUptime - controlStart) * 1_000
     let oracleStart = ProcessInfo.processInfo.systemUptime
-    var oracleResults = [String: (coarse: SIMD3<Double>, fine: SIMD3<Double>, refined: SIMD3<Double>)]()
-    for (probe, view, material) in probes.flatMap({ probe in
-        views.flatMap { view in materials.map { (probe, view, $0) } }
-    }) {
-        let key = "\(probe.name)/\(view.name)/\(material.label)"
+    func reference(_ probe: SyntheticHDRProbe, _ material: ProbeMaterial, _ view: HeldView)
+        -> (coarse: SIMD3<Double>, fine: SIMD3<Double>, refined: SIMD3<Double>) {
         let coarse = arbitraryHDRSpecularOracle(
             probe: probe, material: material, view: view, polarCount: 512, azimuthCount: 1_024
         )
@@ -1450,7 +1487,19 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
         let refined = arbitraryHDRSpecularOracle(
             probe: probe, material: material, view: view, polarCount: 2_048, azimuthCount: 4_096
         )
-        oracleResults[key] = (coarse, fine, refined)
+        return (coarse, fine, refined)
+    }
+    let interleaved = storefront?.views(interleaved: true).map { view in
+        let tiers = reference(probes[0], materials[0], view)
+        return StorefrontSpecularCheckPoint(viewDirection: view.worldVector,
+            coarseOracle: tiers.coarse, fineOracle: tiers.fine, reference: tiers.refined)
+    }
+    var oracleResults = [String: (coarse: SIMD3<Double>, fine: SIMD3<Double>, refined: SIMD3<Double>)]()
+    for (probe, view, material) in probes.flatMap({ probe in
+        views.flatMap { view in materials.map { (probe, view, $0) } }
+    }) {
+        let key = "\(probe.name)/\(view.name)/\(material.label)"
+        oracleResults[key] = reference(probe, material, view)
     }
     let oracleMilliseconds = (ProcessInfo.processInfo.systemUptime - oracleStart) * 1_000
 
@@ -1580,7 +1629,7 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
     if mode.usesTent && getrusage(RUSAGE_SELF, &usage) != 0 {
         throw HDRImportanceError.failed("missing memory measurement")
     }
-    let manifest = HDRHeldOutManifest(
+    return HDRHeldOutManifest(
         schemaVersion: 1,
         scope: "frozen synthetic held-out gate; CPU oracle and candidate comparison, plus an optional compute-only Metal profile; not a runtime IBL result",
         oracle: "double-precision outgoing-hemisphere GGX Cook-Torrance midpoint quadrature; separable Smith visibility; bilinear lat-long radiance; 512x1024, 1024x2048, 2048x4096 polar/azimuth tiers",
@@ -1600,8 +1649,12 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
         tentTableBytes: mode.usesTent ? tableBytes : nil, tentIntegralError: mode.usesTent ? integralError : nil,
         tentControlMilliseconds: mode.usesTent ? controlMS : nil,
         fixtureGenerationMilliseconds: mode.usesTent ? fixtureMS : nil,
-        peakRSSBeforeEncodingBytes: mode.usesTent ? Int64(usage.ru_maxrss) : nil
+        peakRSSBeforeEncodingBytes: mode.usesTent ? Int64(usage.ru_maxrss) : nil,
+        interleaved: interleaved, diffuseCoefficients: diffuse
     )
+}
+
+private func printSpecularReport(_ manifest: some Encodable) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let data = try encoder.encode(manifest)

@@ -102,3 +102,7 @@ high-water mark across the three runs was 28,295,168 bytes measured with
 `/usr/bin/time -l`, below 512 MiB. The report samples RSS before encoding.
 Keep those counters separate. No timings here include scene integration,
 full-screen unique queries, native presentation or display refresh.
+
+[ADR 0288](0288-planar-specular-response.md) uses the same sampler to
+precompute a small view-dependent response. It measures scene costs
+separately and compares paired images at three fixed cameras.
