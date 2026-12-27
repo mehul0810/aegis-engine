@@ -937,6 +937,95 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(plan.instances.map(\.scale.w), [-1, 1])
     }
 
+    func testSnapshotUploadStagingIsAtomicAndReleasedBeforeDrawing() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let image = try XCTUnwrap(SceneMesh.BaseColor(width: 7, height: 5, rgba: .init(repeating: 200, count: 140)))
+        let normal = try XCTUnwrap(SceneMesh.LinearTexture(width: 3, height: 1, rgba: .init(repeating: 128, count: 12)))
+        let first = makeTexturedQuad(baseColor: image)
+        let second = makeTexturedQuad(baseColor: image, normalMap: normal)
+        let meshes = [SceneRenderMesh(identifier: identifier(1), mesh: first),
+                      SceneRenderMesh(identifier: identifier(2), mesh: second)]
+        let residentOnly = try XCTUnwrap(SceneSnapshotRendererBudget(
+            maximumMeshes: 2, maximumInstances: 1, maximumResourceBytes: 1 << 20))
+        let tracked = residentOnly.chargingUploadStaging()
+        let resident = try SceneSnapshotRenderer.admittedLogicalResourceBytes(meshes, budget: tracked)
+        // The second mesh's packed points and tangents plus 7x5 -> 3x2 -> 1x1
+        // and two lookup tables. The maps and both meshes upload serially.
+        let staging = 4 * (48 + 16) + (3 * 2 + 1) * 4 + 256 * (8 + 8)
+
+        func budget(_ temporary: Int, total: Int, leases: Int = 2, generations: Int = 1) throws
+            -> ResourceResidencyBudget {
+            let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(
+                maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: temporary,
+                maximumResidentEstimatedBytes: resident * generations, maximumInFlightRetirementEstimatedBytes: 0,
+                maximumTotalEstimatedBytes: total, maximumTotalLogicalBytes: resident * generations,
+                maximumLiveLeaseCount: leases))
+            return ResourceResidencyBudget(limits: limits)
+        }
+
+        func load(_ ledger: ResourceResidencyBudget?, _ plan: SceneSnapshotRendererBudget) throws
+            -> SceneSnapshotRenderer {
+            try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes,
+                                      budget: plan, sharedBudget: ledger)
+        }
+        XCTAssertThrowsError(try load(nil, tracked)) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .invalidBudget)
+        }
+        let combined = resident + staging
+        let phaseShort = try budget(staging - 1, total: combined)
+        let totalShort = try budget(staging, total: combined - 1)
+        let slotShort = try budget(staging, total: combined, leases: 1)
+        for (ledger, expected) in [
+            (phaseShort, ResourceResidencyBudgetError.phaseBudgetExceeded(
+                phase: .staging, requiredEstimatedByteCount: staging, limit: staging - 1)),
+            (totalShort, .totalEstimatedBudgetExceeded(requiredEstimatedByteCount: combined, limit: combined - 1)),
+            (slotShort, .leaseCountBudgetExceeded(limit: 1))
+        ] {
+            let before = ledger.snapshot
+            XCTAssertThrowsError(try load(ledger, tracked)) { error in
+                XCTAssertEqual(error as? ResourceResidencyBudgetError, expected)
+            }
+            XCTAssertEqual(ledger.snapshot, before)
+        }
+        let ledger = try budget(staging, total: combined)
+        var renderer: SceneSnapshotRenderer? = try load(ledger, tracked)
+        XCTAssertEqual(renderer?.logicalResourceByteCount, resident)
+        let ready = ledger.snapshot
+        XCTAssertEqual(ready.staging.peakEstimatedByteCount, staging)
+        XCTAssertEqual(ready.staging.estimatedByteCount, 0)
+        XCTAssertEqual(ready.peakEstimatedByteCount, combined)
+        XCTAssertEqual(ready.currentLogicalByteCount, resident)
+        XCTAssertEqual(ready.resident.estimatedByteCount, resident)
+        XCTAssertEqual(ready.peakLiveLeaseCount, 2)
+        XCTAssertEqual(ready.liveLeaseCount, 1)
+        let pending = try XCTUnwrap(renderer).beginFrame()
+        renderer = nil
+        XCTAssertEqual(ledger.snapshot, ready)
+        pending.abandon()
+        XCTAssertEqual(ledger.snapshot.currentEstimatedByteCount, 0)
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 0)
+
+        // Keep the old generation live, then reject a replacement by one
+        // aggregate byte. The old renderer must still admit a frame.
+        let both = 2 * resident + staging
+        let overlap = try budget(staging, total: both - 1, leases: 3, generations: 2)
+        let old = try load(overlap, tracked)
+        let prior = overlap.snapshot
+        XCTAssertThrowsError(try load(overlap, tracked)) { error in
+            XCTAssertEqual(error as? ResourceResidencyBudgetError,
+                           .totalEstimatedBudgetExceeded(requiredEstimatedByteCount: both, limit: both - 1))
+        }
+        XCTAssertEqual(overlap.snapshot, prior)
+        let stillUsable = try old.beginFrame()
+        stillUsable.abandon()
+
+        let compatible = try budget(0, total: resident, leases: 1)
+        let legacy = try load(compatible, residentOnly)
+        XCTAssertEqual(legacy.logicalResourceByteCount, resident)
+        XCTAssertEqual(compatible.snapshot.staging.peakEstimatedByteCount, 0)
+        XCTAssertEqual(compatible.snapshot.peakEstimatedByteCount, resident)
+    }
+
     func testLogicalResourceAccountingChargesTheVersionedMipChainForEachMaterialVariant() throws {
         let dimension = 128
         let colorBytes = [UInt8](repeating: 128, count: dimension * dimension * 4)
@@ -1580,6 +1669,20 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         let budget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 * 1_024 * 1_024)
         var original: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
             device: device, colorPixelFormat: .bgra8Unorm_srgb, width: 64, height: 64, residencyBudget: budget)
+        let nativeAlignment: Int = try {
+            let current = try XCTUnwrap(original)
+            let reported = [current.colorTexture, current.depthTexture].map { texture in
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: texture.pixelFormat,
+                    width: texture.width, height: texture.height, mipmapped: false)
+                descriptor.usage = texture.usage
+                descriptor.storageMode = texture.storageMode
+                descriptor.hazardTrackingMode = texture.hazardTrackingMode
+                return device.heapTextureSizeAndAlign(descriptor: descriptor).align
+            }
+            return try XCTUnwrap(reported.max())
+        }()
+        XCTAssertEqual(original?.maximumTextureAlignment, nativeAlignment)
+        XCTAssertEqual(original?.heapSnapshot(alignment: nativeAlignment)?.requestedAlignment, nativeAlignment)
         let first = try XCTUnwrap(original?.heapSnapshot(alignment: 256))
         XCTAssertEqual(first.requestedAlignment, 256)
         XCTAssertEqual(first.plannedHeapBytes, original?.plannedHeapByteCount)

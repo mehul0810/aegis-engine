@@ -2546,6 +2546,55 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(result.stdout.count("32 offscreen ticks, 2 crossings"), 2)
         self.assertEqual(result.stdout.count("outstanding 0"), 2)
         self.assertNotIn("Sector pressure scripted", result.stdout)
+        rows = []
+        for line in result.stdout.splitlines():
+            if line.startswith("Route residency v1 "):
+                self.assertLess(len(line), 1024)
+                prefix, fields = line.split(" {", 1)
+                rows.append((prefix.split()[-1], json.loads("{" + fields)))
+        self.assertEqual(len(rows), 2 * (33 + 1 + 6 + 1))
+        for start in (0, 41):
+            session = rows[start:start + 41]
+            observed = [row for phase, row in session if phase == "pressure"]
+            self.assertEqual([row["tick"] for row in observed], list(range(33)))
+            previous = (0, 0, 0)
+            for row in observed:
+                counts = tuple(row[key] for key in ("normal", "warning", "critical"))
+                self.assertTrue(all(a >= b for a, b in zip(counts, previous)))
+                if not any(counts):
+                    self.assertTrue("latest" not in row and "sampled" not in row)
+                    self.assertEqual(row["prefetched"], 0)
+                else:
+                    self.assertIn(row["latest"], range(3))
+                    self.assertIn(row["sampled"], range(3))
+                previous = counts
+            phases = [(phase, row) for phase, row in session if phase != "pressure"]
+            self.assertEqual([phase for phase, _ in phases],
+                             ["replace"] + ["preserved", "overlap", "resumed"] * 2 + ["drained"])
+            for _, row in phases[:-1]:
+                self.assertGreater(row["alignment"], 0)
+                self.assertEqual(row["alignment"] & (row["alignment"] - 1), 0)
+                self.assertLessEqual(max(row["available"], row["used"]), row["heap"])
+                self.assertLessEqual(row["heap"], row["reserved"])
+                self.assertGreater(row["metal"], 0)
+                self.assertGreater(row["footprint"], 0)
+            for index, width in ((1, 512), (4, 640)):
+                old, both, live = [row for _, row in phases[index:index+3]]
+                self.assertEqual(both["width"], width)
+                self.assertEqual(live["width"], width)
+                self.assertNotEqual(old["width"], width)
+                self.assertEqual(both["allTargets"], old["allTargets"] + both["reserved"])
+                self.assertGreater(both["retiring"], 0)
+                self.assertEqual(live["allTargets"], both["allTargets"] - old["reserved"])
+            drained = phases[-1][1]
+            for field in ("estimate", "logical", "leases"):
+                self.assertEqual(drained[field], 0)
+            for field in ("decodePeak", "stagingPeak", "residentPeak", "retiringPeak"):
+                self.assertGreater(drained[field], 0)
+            self.assertLessEqual(drained["estimatePeak"], 64 << 20)
+            self.assertLessEqual(drained["leasePeak"], 24)
+            for field, peak in (("footprint", "sampledFootprintPeak"), ("metal", "sampledMetalPeak")):
+                self.assertGreaterEqual(drained[peak], max(row[field] for _, row in phases[:-1]))
 
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--rig-clip-check", "--locomotion", "--diffusion"],

@@ -39,6 +39,14 @@ diagnostic samples. Crash containment and long-duration stability remain open.
 
 ## Shared residency (#4)
 
+Use `SceneSnapshotRendererBudget.standard.chargingUploadStaging()` with the
+renderer’s `sharedBudget` argument for this route. Budget two slots for
+the outer snapshot upload, plus any nested skin or overlapping generation
+leases. See [ADR 0283](../adr/0283-snapshot-upload-staging.md) for how to
+size staging. Rejection keeps the existing generation and releases temporary
+charges. A caller can trim optional demand and retry with the same limits.
+The default renderer budget retains its earlier resident accounting.
+
 The required bundled lane, optional prefetch, generic renderer, overlapping
 target generations and readback staging/retirement share a 64 MiB estimate
 limit. The sample keeps one optional pack for the opposite sector. It uses
@@ -55,6 +63,33 @@ not induce pressure. Each session reports 33 sample observations including
 startup. Unknown means no system event has arrived. Elevated counts samples
 with an active system signal, including repeated readings of a sticky level.
 These counts cannot establish how many events occurred.
+
+In the two offscreen modes, `Route residency v1` records report bytes unless
+otherwise indicated. Read them in session order.
+
+- With `--system-pressure`, each `pressure` row reports the policy input
+  (`sampled`) and last delivered level (`latest`). Both use 0 for normal, 1
+  for warning and 2 for critical. Both are omitted before the first callback.
+  `normal`, `warning` and `critical` count Dispatch deliveries since session
+  startup. An event mask counts once at its strongest level. Dispatch can
+  coalesce events. Repeated sampling does not increment these counters.
+  `trims` counts actual evictions, while `prefetched` is 1 for a live optional
+  asset and 0 otherwise. Follow the full sequence through low-water recovery.
+- `replace`, `preserved`, `overlap` and `resumed` describe the private target
+  heap on replacement, refusal, overlap with an unfinished command and return
+  to the new extent. `alignment` is the maximum alignment Metal requested for
+  this generation. `available` is the largest reported allocation at that
+  alignment. Rounding and layout can affect this value. It cannot establish
+  fragmentation alone. `reserved` covers that heap and `allTargets` includes
+  older retained generations. Only this diagnostic waits up to 500 ms after
+  resize for the replaced heap's reservation to disappear. Other retained
+  generations must remain charged. The check never forces a release.
+- `drained` reports the ledger high-water marks and remaining ownership.
+  The deliberate denied resize fills the 64 MiB estimate. Process footprint and
+  Metal readings are point samples, may overlap and can miss peaks. Compare
+  them separately. The check in `Scripts/test-demo-arguments.py` verifies both
+  sessions and accepts a quiet OS as unknown. This does not certify recovery
+  from actual OS pressure.
 
 The native window samples `NativeResourcePressureMonitor` with the shared
 ledger and macOS pressure events. A quiet system can leave pressure unknown
@@ -86,6 +121,57 @@ and estimated bytes. A timeout returns `nil` and task cancellation throws.
 Neither frees a retained texture or forgives a charge. A caller sharing the
 ledger with other live sessions must coordinate their shutdown first.
 The snapshot cannot prevent later admission or certify physical GPU release.
+
+### M1 Max offscreen residency observations
+
+Measured on macOS 27.0.1, M1 Max with 32 GiB, arm64 Swift 6.4 release.
+The test source is d5eda022 plus the #4 code and tests in this change.
+The binary diff of `Sources Samples Tests Scripts` against that parent has
+SHA-256 `36e7ff1e9354c70923e18be6c3d9afa593683ae4845956b3c42a5d57b20429eb`.
+Run `aegis-demo --snapshot-route-check --offscreen` with and without
+`--system-pressure`. Two sessions per mode matched the parent’s eight SDR
+checkpoints, recovered from both denied resizes per session and reached
+zero estimated and logical bytes and zero leases.
+
+| Width transition | Target bytes before | With overlap | After retirement | Replaced heap |
+| --- | ---: | ---: | ---: | ---: |
+| 640 to 512 | 3,997,696 | 5,324,800 | 3,325,952 | 1,998,848 |
+| 512 to 640 | 3,325,952 | 5,324,800 | 3,997,696 | 1,327,104 |
+
+The host still owned its startup heap. During resize each private heap reported
+zero bytes available at 128-byte alignment. Its used size equaled its size.
+The intentionally full ledger peaked at 67,108,864 estimated bytes and
+8 leases (limits 64 MiB and 24). Decode, staging and retiring estimates
+peaked at 4,194,304, 924,160 and 1,923,584 bytes respectively. Sampled
+process footprint peaked at 103,859,280 bytes. Metal allocation peaked at
+76,627,968 bytes. Each stayed below the 512 MiB check. These measurements
+overlap and do not establish the physical memory of a game.
+
+With `AEGIS_TEST_MEASURED_PRESSURE=180 swift test -j 2 --filter MeasuredPressureReplayTests`
+the separate debug [shared grant check](../adr/0152-measured-memory-grants.md)
+completed 855 cycles in 180.02 seconds. Measured Metal bytes rose from
+393,216 to 17,170,432 with the 16 MiB test buffer and returned to 393,216
+with no leases. Both passive route sessions saw 33 unknown readings and
+zero pressure callbacks each. An actual elevated macOS notification,
+subsequent normal delivery, recovery and coverage of other owners remain open.
+
+Run `python3 Scripts/test-route-soak.py "$(swift build -c release --show-bin-path)/aegis-demo"`
+for two separate offscreen runs. Each 390-draw pair must finish within 15 seconds and
+keep CPU and GPU p95 below 33.34 ms. Across 300.23 and 300.90 seconds,
+the runs submitted 91,260 and 67,080 timed draws respectively. Worst pair
+p95 in milliseconds was 0.467 / 0.546 on CPU and 0.871 / 1.242 on GPU.
+The final five compared with the first five warmed pairs showed median
+process footprint changes of -1,916,928 and -35,291,136 bytes. The corresponding
+Metal allocation and file descriptor medians were unchanged.
+
+The separate direct SDR `aegis-benchmark 640 360 240` initially flagged a
+p95 increase across three earlier and three later runs. Median GPU p95
+rose from 0.43 to 2.60 ms. Submission plus wait rose from 0.86 to 2.83 ms.
+A follow-up using 12 matched pairs, reversing the order each pair, found
+median paired differences of 0.00 and +0.04 ms, within the original 0.27 and
+0.37 ms bands. One submission pair exceeded its band. The benchmark uses
+`StreetRenderer`. These observations do not isolate the cause of the initial
+variation or establish a speedup, physical presentation or frame pacing.
 
 ## Bounded jobs
 
@@ -367,7 +453,9 @@ remain open. Offscreen readback cannot satisfy them.
 At tick 21 use the current Metal allocation as the baseline for a controlled
 test. Warning begins 8 MiB above it, critical at 24 MiB and recovery requires
 two fresh samples below baseline plus 4 MiB. At tick 22 hold a temporary
-16 MiB Metal buffer during sampling. The pressure policy requests a smaller
+16 MiB private Metal buffer during sampling. Reserve it on the same resident
+ledger before allocation and release the lease after sampling. The pressure
+policy requests a smaller
 view through the sample's choice of 512×288 under pressure and 640×360 at
 normal priority. Require the reduced size through tick 27 and full resolution
 at tick 28. Both changes must still pass the denied resize and retirement

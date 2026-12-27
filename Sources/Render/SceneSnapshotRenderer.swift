@@ -310,8 +310,9 @@ public final class SceneSnapshotRenderer {
 
     /// A serial session can reuse its queue across fully drained renderer instances.
     package convenience init(queue: any MTLCommandQueue, color: MTLPixelFormat,
-                             meshes: [SceneRenderMesh], sharedBudget: ResourceResidencyBudget) throws {
-        try self.init(device: queue.device, color: color, meshes: meshes,
+                             meshes: [SceneRenderMesh], budget: SceneSnapshotRendererBudget = .standard,
+                             sharedBudget: ResourceResidencyBudget) throws {
+        try self.init(device: queue.device, color: color, meshes: meshes, budget: budget,
                       sharedBudget: sharedBudget, requireArtifact: false, sessionQueue: queue)
     }
 
@@ -332,7 +333,8 @@ public final class SceneSnapshotRenderer {
                 sessionQueue: (any MTLCommandQueue)? = nil,
                 skinLimits: SceneSnapshotSkinLimits = .lab) throws {
         guard let device else { throw SceneSnapshotRendererError.unavailable }
-        guard [.bgra8Unorm_srgb, .rgba8Unorm_srgb, .rgba16Float].contains(color),
+        guard !budget.chargesUploadStaging || sharedBudget != nil,
+              [.bgra8Unorm_srgb, .rgba8Unorm_srgb, .rgba16Float].contains(color),
               MemoryLayout<SnapshotVertex>.stride == 48,
               MemoryLayout<SceneSnapshotInstanceUniform>.stride == 48 else {
             throw SceneSnapshotRendererError.invalidBudget
@@ -403,9 +405,10 @@ public final class SceneSnapshotRenderer {
         guard textures <= budget.maximumTextures else {
             throw SceneSnapshotRendererError.tooManyTextures(actual: textures, limit: budget.maximumTextures)
         }
-        let plannedBytes = try Self.admittedLogicalResourceBytes(meshInputs, budget: budget)
-            + shadowTextures * SceneSnapshotSkinShadow.logicalTextureBytes
-            + (fit?.atlas?.mipByteCount ?? 0) + (fit?.creases?.mipByteCount ?? 0)
+        let upload = try Self.admittedUpload(meshInputs, budget: budget)
+        let portraitBytes = (fit?.atlas?.mipByteCount ?? 0) + (fit?.creases?.mipByteCount ?? 0)
+        let plannedBytes = upload.resident + shadowTextures * SceneSnapshotSkinShadow.logicalTextureBytes
+            + portraitBytes
         guard plannedBytes <= budget.maximumResourceBytes else {
             throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
                                                                     limit: budget.maximumResourceBytes)
@@ -444,13 +447,31 @@ public final class SceneSnapshotRenderer {
             }
         }
         let lease: ResourceResidencyLease?
+        let staging: ResourceResidencyLease?
         if let sharedBudget, plannedBytes > 0 {
-            lease = try sharedBudget.admit(
-                ResourceResidencyEstimate(logicalByteCount: plannedBytes, estimatedByteCount: plannedBytes)!,
-                to: .resident)
+            let resident = ResourceResidencyEstimate(logicalByteCount: plannedBytes, estimatedByteCount: plannedBytes)!
+            // Portrait uploads run before mesh packing. Count their full chains,
+            // including copied level zero (associated pigment or packed relief).
+            let portraitScratch = portraitBytes == 0 ? 0 : portraitBytes + MaterialMipChain.reductionTableBytes
+            let scratch = max(upload.staging, portraitScratch)
+            if budget.chargesUploadStaging, scratch > 0 {
+                let estimate = ResourceResidencyEstimate(logicalByteCount: 0, estimatedByteCount: scratch)!
+                let reservations = try sharedBudget.admitBatch([
+                    .init(resident, to: .resident), .init(estimate, to: .staging)
+                ])
+                lease = reservations[0]
+                staging = reservations[1]
+            } else {
+                lease = try sharedBudget.admit(resident, to: .resident)
+                staging = nil
+            }
         } else {
             lease = nil
+            staging = nil
         }
+        // The synchronous uploads below must finish, including all failure
+        // paths, before the temporary charge can retire.
+        defer { withExtendedLifetime(staging) {} }
         guard let queue = sessionQueue ?? device.makeCommandQueue() else { throw SceneSnapshotRendererError.unavailable }
         self.device = device
         self.queue = queue
@@ -1905,22 +1926,27 @@ public final class SceneSnapshotRenderer {
 
     static func admittedLogicalResourceBytes(_ meshes: [SceneRenderMesh],
                                              budget: SceneSnapshotRendererBudget) throws -> Int {
+        try admittedUpload(meshes, budget: budget).resident
+    }
+
+    private static func admittedUpload(_ meshes: [SceneRenderMesh],
+                                       budget: SceneSnapshotRendererBudget) throws -> (resident: Int, staging: Int) {
         guard meshes.count <= budget.maximumMeshes else {
             throw SceneSnapshotRendererError.tooManyMeshes(actual: meshes.count, limit: budget.maximumMeshes)
         }
-        guard let plannedBytes = logicalResourceBytes(meshes, budget: budget) else {
+        guard let upload = uploadBytes(meshes, budget: budget) else {
             throw SceneSnapshotRendererError.resourceBudgetExceeded(required: Int.max,
                                                                     limit: budget.maximumResourceBytes)
         }
-        guard plannedBytes <= budget.maximumResourceBytes else {
-            throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
+        guard upload.resident <= budget.maximumResourceBytes else {
+            throw SceneSnapshotRendererError.resourceBudgetExceeded(required: upload.resident,
                                                                     limit: budget.maximumResourceBytes)
         }
-        return plannedBytes
+        return upload
     }
 
-    private static func logicalResourceBytes(_ meshes: [SceneRenderMesh],
-                                              budget: SceneSnapshotRendererBudget) -> Int? {
+    private static func uploadBytes(_ meshes: [SceneRenderMesh],
+                                    budget: SceneSnapshotRendererBudget) -> (resident: Int, staging: Int)? {
         func multiply(_ count: Int, _ stride: Int) -> Int? {
             let result = count.multipliedReportingOverflow(by: stride)
             return result.overflow ? nil : result.partialValue
@@ -1939,6 +1965,7 @@ public final class SceneSnapshotRenderer {
             frameBytes = totalFrameBytes
         }
         var total = frameBytes
+        var staging = 0
         var fallbackBase = false
         var fallbackMetallicRoughness = false
         var fallbackNormal = false
@@ -1950,6 +1977,7 @@ public final class SceneSnapshotRenderer {
                   let nextVertices = add(total, vertexBytes),
                   let nextIndices = add(nextVertices, indexBytes) else { return nil }
             total = nextIndices
+            var packed = vertexBytes
             // Include the retained, immutable response tables in the
             // same logical residency budget as other material resources.
             for profile in meshInput.surface.skinProfiles {
@@ -1959,39 +1987,46 @@ public final class SceneSnapshotRenderer {
             }
             if mesh.hasNormalMap {
                 guard let tangentBytes = multiply(mesh.vertices.count, MemoryLayout<SIMD4<Float>>.stride),
-                      let next = add(total, tangentBytes) else { return nil }
+                      let next = add(total, tangentBytes),
+                      let both = add(packed, tangentBytes) else { return nil }
                 total = next
+                packed = both
             }
 
+            // Conversion arrays can overlap vertex packing. Each texture is
+            // uploaded before reducing the next and level zero is caller-owned.
+            var reduction = 0
+            func includeTexture(_ width: Int, _ height: Int, _ base: Int) -> Bool {
+                guard let bytes = SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
+                    width: width, height: height), let next = add(total, bytes), bytes >= base else { return false }
+                total = next
+                if budget.chargesUploadStaging && bytes > base {
+                    guard let work = add(bytes - base, MaterialMipChain.reductionTableBytes) else { return false }
+                    reduction = max(reduction, work)
+                }
+                return true
+            }
             for material in mesh.materials {
                 let mapped = material.metallicRoughnessMap != nil || material.normalMap != nil
                 if let image = material.baseColor {
-                    guard let bytes = SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
-                        width: image.width, height: image.height
-                    ),
-                          let next = add(total, bytes) else { return nil }
-                    total = next
+                    guard includeTexture(image.width, image.height, image.rgba.count) else { return nil }
                 } else if mapped {
                     fallbackBase = true
                 }
                 if let image = material.metallicRoughnessMap {
-                    guard let bytes = SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
-                        width: image.width, height: image.height
-                    ),
-                          let next = add(total, bytes) else { return nil }
-                    total = next
+                    guard includeTexture(image.width, image.height, image.rgba.count) else { return nil }
                 } else if mapped {
                     fallbackMetallicRoughness = true
                 }
                 if let image = material.normalMap {
-                    guard let bytes = SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
-                        width: image.width, height: image.height
-                    ),
-                          let next = add(total, bytes) else { return nil }
-                    total = next
+                    guard includeTexture(image.width, image.height, image.rgba.count) else { return nil }
                 } else if mapped {
                     fallbackNormal = true
                 }
+            }
+            if budget.chargesUploadStaging {
+                guard let work = add(packed, reduction) else { return nil }
+                staging = max(staging, work)
             }
         }
 
@@ -1999,7 +2034,7 @@ public final class SceneSnapshotRenderer {
             guard let next = add(total, 4) else { return nil }
             total = next
         }
-        return total
+        return (total, staging)
     }
 
     private static func textureObjectCount(_ meshes: [SceneRenderMesh]) -> Int? {

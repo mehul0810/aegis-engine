@@ -76,10 +76,12 @@ final class ContinuityRoute {
         meshes += ground.meshes + rig.meshes
         if let sessionQueue {
             renderer = try SceneSnapshotRenderer(queue: sessionQueue, color: .bgra8Unorm_srgb,
-                                                 meshes: meshes, sharedBudget: assets.ledger)
+                                                 meshes: meshes, budget: .standard.chargingUploadStaging(),
+                                                 sharedBudget: assets.ledger)
         } else {
             renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
-                                                 meshes: meshes, sharedBudget: assets.ledger)
+                                                 meshes: meshes, budget: .standard.chargingUploadStaging(),
+                                                 sharedBudget: assets.ledger)
         }
         let pool = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: RouteResidency.limit,
                                                                 sharedBudget: assets.ledger)
@@ -283,6 +285,7 @@ final class ContinuityRoute {
                 let replacement = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
                     width: width, height: height, residencyBudget: targets.residencyBudget)
                 guard assets.ledger.snapshot.currentEstimatedByteCount > prior else { throw RouteResidency.Failure.leak }
+                try assets.capture("replace", replacement)
                 targets = replacement
             }
             let point = try await entity.advance(tick, origin: frameOrigin, runtime: runtime).position
@@ -354,7 +357,11 @@ final class ContinuityRoute {
                       width == ((22...27).contains(tick) ? 512 : 640) else {
                     throw RenderError.badCommand("Unexpected quality transition")
                 }
-                if targets.width != width { try await resize(snapshot, width: width, height: width * 9 / 16) }
+                if targets.width != width {
+                    let retainedBytes = targets.residencyBudget.reservedByteCount - targets.allocatedByteCount
+                    try await resize(snapshot, width: width, height: width * 9 / 16)
+                    try await assets.captureResumed(targets, retainedBytes: retainedBytes)
+                }
             }
             let reference = try await draw(scene(tick, position: point, origin: Self.base, cut: cut), display: false)
             try fourK?.check(snapshot, renderer: renderer, cycle: cycle)
@@ -486,6 +493,7 @@ extension ContinuityRoute {
                          observeSystemPressure: Bool = false) async throws {
         let visual = checkpoint == nil && room == nil ? try RouteVisualCheck(export: export) : nil
         var mismatches = Set<String>()
+        let trace = !visible && checkpoint == nil && room == nil && soak == nil && fourK == nil
         let owner = RuntimeSession<ContinuityRoute>()
         for cycle in 0..<(checkpoint == nil && room == nil ? 2 : 1) {
             let started = CACurrentMediaTime()
@@ -528,7 +536,7 @@ extension ContinuityRoute {
             var pending: SceneSnapshotFrame?
             var retained: EngineResourceHandle<SceneSnapshotRenderTargetSet>?
             do {
-                let residency = RouteResidency()
+                let residency = RouteResidency(trace: trace)
                 try await residency.load(runtime: runtime, observeSystem: visible || observeSystemPressure)
                 let route = try owner.start {
                     guard let collision = lane.withLock({ $0 }), let assets = meshes.withLock({ $0 })
@@ -594,6 +602,7 @@ extension ContinuityRoute {
                 print("Drain timed out, outstanding leases", ledger.snapshot.liveLeaseCount)
                 throw RouteResidency.Failure.leak
             }
+            if trace { try RouteResidency.reportDrain(end) }
             print("Peak estimated bytes", end.peakEstimatedByteCount, "outstanding", end.liveLeaseCount)
             guard end.inFlightRetirement.peakEstimatedByteCount >= 640 * 360 * 4
             else { throw RouteResidency.Failure.leak }
@@ -651,7 +660,8 @@ extension ContinuityRoute {
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: asset.mesh)
         meshes += try RouteInterior.meshes(alternate: index == 1)
         let replacement = try SceneSnapshotRenderer(device: renderer.device, color: .bgra8Unorm_srgb,
-            meshes: meshes + ground.meshes + rig.meshes, sharedBudget: assets.ledger)
+            meshes: meshes + ground.meshes + rig.meshes, budget: .standard.chargingUploadStaging(),
+            sharedBudget: assets.ledger)
         guard old.status != .completed else { throw RenderError.resources }
         active = next
         frameOrigin = origin
@@ -688,6 +698,7 @@ extension ContinuityRoute {
               try await draw(scene, display: window != nil, scheduled: true) == prior
         else { throw RenderError.badCommand("Denied resize changed the old view") }
         defer { withExtendedLifetime(retained) {} }
+        try assets.capture("preserved", targets)
         print("Recovered denied resize", width, height, "retained bytes", reserved)
         guard let event = renderer.device.makeSharedEvent() else { throw RenderError.resources }
         let frame = try renderer.beginFrame()
@@ -714,6 +725,7 @@ extension ContinuityRoute {
         let replacement = try targets.resized(width: width, height: height)
         guard frame.status != .completed, replacement.residencyBudget.reservedByteCount > before
         else { throw RenderError.badCommand("No resize overlap") }
+        try assets.capture("overlap", replacement)
         targets = replacement
         event.signaledValue = 1
         try frame.waitUntilCompleted()

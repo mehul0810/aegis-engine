@@ -146,6 +146,41 @@ final class NativeResourcePressureMonitorTests: XCTestCase, @unchecked Sendable 
         XCTAssertNil(owner())
     }
 
+    func testDeliveredPressureIsDistinctFromRepeatedSamplesAndCoalescedPeaks() throws {
+        let monitor = try replay(ledger())
+        monitor.record([])
+        let initial = try XCTUnwrap(monitor.observe(at: 0))
+        XCTAssertNil(initial.sampledSystemPressure)
+        XCTAssertNil(initial.latestSystemPressure)
+        XCTAssertEqual(initial.deliveries.normal, 0)
+        XCTAssertEqual(initial.deliveries.warning, 0)
+        XCTAssertEqual(initial.deliveries.critical, 0)
+
+        monitor.record([.warning, .critical])
+        monitor.record(.warning)
+        monitor.record(.normal)
+        let peak = try XCTUnwrap(monitor.observe(at: 1))
+        XCTAssertEqual(peak.sampledSystemPressure, .critical)
+        XCTAssertEqual(peak.latestSystemPressure, .normal)
+        XCTAssertEqual(peak.deliveries.normal, 1)
+        XCTAssertEqual(peak.deliveries.warning, 1)
+        XCTAssertEqual(peak.deliveries.critical, 1)
+        for time in 2...33 {
+            let repeated = try XCTUnwrap(monitor.observe(at: UInt64(time)))
+            XCTAssertEqual(repeated.deliveries, peak.deliveries)
+            XCTAssertEqual(repeated.sampledSystemPressure, .normal)
+            XCTAssertEqual(repeated.latestSystemPressure, .normal)
+        }
+        monitor.record(.warning)
+        let warning = try XCTUnwrap(monitor.observe(at: 34))
+        XCTAssertEqual(warning.deliveries.warning, 2)
+        XCTAssertEqual(warning.sampledSystemPressure, .warning)
+        XCTAssertEqual(warning.deliveries.critical, 1)
+        monitor.stop()
+        monitor.record(.critical)
+        XCTAssertNil(monitor.observe())
+    }
+
     func testUnknownStartPeakBetweenSamplesAndStickyWarning() throws {
         let monitor = try replay(ledger())
         monitor.record([])

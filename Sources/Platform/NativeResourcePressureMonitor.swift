@@ -13,6 +13,28 @@ public final class NativeResourcePressureMonitor: @unchecked Sendable {
         public let residency: ResourceResidencyBudgetSnapshot
         public let decision: ResourcePressurePolicy.Decision
         public let monotonicTimeNanoseconds: UInt64
+        /// Strongest delivered level since the previous sample, or the sticky
+        /// level. Nil until a signal arrives. Use the counts to identify repeats.
+        public let sampledSystemPressure: ResourcePressurePolicy.SystemPressure?
+        /// Most recent delivered level, which can differ from a transient peak.
+        public let latestSystemPressure: ResourcePressurePolicy.SystemPressure?
+        public let deliveries: Deliveries
+    }
+
+    /// Counts accepted callbacks, not underlying operating system events.
+    /// A coalesced mask counts once at its strongest level.
+    public struct Deliveries: Equatable, Sendable {
+        public private(set) var normal: UInt64 = 0
+        public private(set) var warning: UInt64 = 0
+        public private(set) var critical: UInt64 = 0
+
+        fileprivate mutating func record(_ level: ResourcePressurePolicy.SystemPressure) {
+            switch level {
+            case .normal: if normal < .max { normal += 1 }
+            case .warning: if warning < .max { warning += 1 }
+            case .critical: if critical < .max { critical += 1 }
+            }
+        }
     }
 
     typealias Reader = @Sendable () -> (process: UInt64?, metal: UInt64?)
@@ -24,6 +46,7 @@ public final class NativeResourcePressureMonitor: @unchecked Sendable {
     // immutable after initialization and its callback never owns the monitor.
     private let lock = NSLock()
     private var policy: ResourcePressurePolicy
+    private var deliveries = Deliveries()
     private var latest: Level?
     private var peak: Level?
     private var stopped = false
@@ -85,6 +108,7 @@ public final class NativeResourcePressureMonitor: @unchecked Sendable {
         else { return }
         lock.withLock {
             guard !stopped else { return }
+            deliveries.record(level)
             latest = level
             if level.rawValue > (peak?.rawValue ?? -1) { peak = level }
         }
@@ -119,7 +143,8 @@ public final class NativeResourcePressureMonitor: @unchecked Sendable {
             peak = nil
             let decision = policy.evaluate(.init(residency: residency, systemPressure: level,
                                                  monotonicTimeNanoseconds: now))
-            return Observation(residency: residency, decision: decision, monotonicTimeNanoseconds: now)
+            return Observation(residency: residency, decision: decision, monotonicTimeNanoseconds: now,
+                               sampledSystemPressure: level, latestSystemPressure: latest, deliveries: deliveries)
         }
     }
 }

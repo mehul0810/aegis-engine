@@ -25,9 +25,12 @@ struct RouteQuality {
     }
 
     mutating func extent(device: any MTLDevice, ledger: ResourceResidencyBudget, load: Bool) throws -> Int {
-        let allocation = load ? device.makeBuffer(length: 16 << 20, options: .storageModePrivate) : nil
-        guard !load || allocation != nil else { throw RenderError.resources }
-        defer { withExtendedLifetime(allocation) {} }
+        let bytes = 16 << 20
+        let estimate = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)!
+        let lease = load ? try ledger.admit(estimate, to: .resident) : nil
+        let allocation = load ? device.makeBuffer(length: bytes, options: .storageModePrivate) : nil
+        guard !load || allocation?.storageMode == .private else { throw RenderError.resources }
+        defer { withExtendedLifetime((lease, allocation)) {} }
         let measured = UInt64(device.currentAllocatedSize)
         ledger.record(.init(source: .metalDeviceAllocation, byteCount: measured))
         let decision = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,

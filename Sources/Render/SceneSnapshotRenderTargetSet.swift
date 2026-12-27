@@ -46,6 +46,9 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
     /// The largest device-reported size for the target heap, including device-specific rounding.
     public let allocatedByteCount: Int
     public let plannedHeapByteCount: Int
+    /// Largest byte alignment returned by the device for this generation's
+    /// texture descriptors during heap planning.
+    public var maximumTextureAlignment: Int { allocation.maximumTextureAlignment }
     public let colorTexture: any MTLTexture
     public let depthTexture: any MTLTexture
 

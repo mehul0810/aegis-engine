@@ -2,6 +2,8 @@ import AegisAssets
 import AegisCore
 import AegisPlatform
 import Foundation
+import AegisMetal
+import Metal
 import os
 
 /// One ledger per session. Only the prefetch is optional.
@@ -13,6 +15,11 @@ final class RouteResidency {
         maximumTotalEstimatedBytes: limit, maximumTotalLogicalBytes: limit, maximumLiveLeaseCount: 24)!)
 
     typealias Asset = StaticMeshPack.ResidentMesh
+    private let trace: Bool
+
+    init(trace: Bool = false) {
+        self.trace = trace
+    }
 
     private(set) var required: Asset?
     private var trims = 0
@@ -98,6 +105,7 @@ final class RouteResidency {
         try Task.checkCancellation()
         let decision: ResourcePressurePolicy.Decision
         let scripted = replay != nil
+        var observation: NativeResourcePressureMonitor.Observation?
         if scripted {
             let pressure: ResourcePressurePolicy.SystemPressure? = switch tick {
             case 4: .warning
@@ -109,8 +117,9 @@ final class RouteResidency {
                 monotonicTimeNanoseconds: UInt64(tick) * 1_000_000_000 / 60)) else { throw Failure.missing }
             decision = sample
         } else {
-            guard let sample = monitor?.sample() else { throw Failure.missing }
-            decision = sample
+            guard let sample = monitor?.observe() else { throw Failure.missing }
+            observation = sample
+            decision = sample.decision
         }
         samples += 1
         if decision.missingSignals.contains(.systemPressure) { missingSystemSamples += 1 }
@@ -148,6 +157,17 @@ final class RouteResidency {
                 retryTick = tick + 2
             }
         }
+        if trace, let observation {
+            let observed = observation.deliveries
+            var row: [String: Int] = [
+                "tick": tick, "normal": Int(clamping: observed.normal), "warning": Int(clamping: observed.warning),
+                "critical": Int(clamping: observed.critical), "trims": trims, "prefetched": prefetch == nil ? 0 : 1
+            ]
+            // Unknown is omitted. A repeated reading is not a new notification.
+            row["sampled"] = observation.sampledSystemPressure?.rawValue
+            row["latest"] = observation.latestSystemPressure?.rawValue
+            try Self.report("pressure", row)
+        }
         if scripted {
             let deferred = (4...6).contains(tick) || (9...10).contains(tick) || (23...26).contains(tick)
             guard deferred ? prefetch == nil : prefetch?.index == next else { throw Failure.leak }
@@ -173,6 +193,73 @@ final class RouteResidency {
     func commit(_ asset: Asset) {
         required = asset
         prefetch = nil
+    }
+
+    /// A completed command may release its textures after the waiting thread
+    /// resumes. Wait only in the trace and preserve other retained generations.
+    @MainActor
+    func captureResumed(_ targets: SceneSnapshotRenderTargetSet, retainedBytes: Int) async throws {
+        guard trace else { return }
+        guard retainedBytes >= 0 else { throw Failure.leak }
+        let expected = retainedBytes + targets.allocatedByteCount
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        while true {
+            try Task.checkCancellation()
+            let bytes = targets.residencyBudget.reservedByteCount
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero, bytes >= expected else { throw Failure.leak }
+            if bytes == expected { break }
+            try await Task.sleep(for: min(.milliseconds(5), remaining))
+        }
+        try capture("resumed", targets)
+    }
+
+    /// Read the actual generation on the control path. A held old texture
+    /// can still own its reservation after this set has been replaced.
+    func capture(_ phase: String, _ targets: SceneSnapshotRenderTargetSet) throws {
+        guard trace else { return }
+        let device = targets.device
+        let measured = MetalMemorySample(device: device)
+        let snapshot = ledger.snapshot(processBytes: measured.processPhysicalFootprintBytes,
+                                      metalBytes: UInt64(exactly: measured.metalAllocatedBytes))
+        guard let heap = targets.heapSnapshot(alignment: targets.maximumTextureAlignment),
+              targets.colorTexture.storageMode == .private, targets.depthTexture.storageMode == .private,
+              heap.usedSizeBytes > 0, heap.usedSizeBytes <= heap.heapSizeBytes,
+              (0...heap.heapSizeBytes).contains(heap.largestAvailableAllocationBytes)
+        else { throw Failure.missing }
+        var row = [
+            "width": targets.width, "height": targets.height, "alignment": heap.requestedAlignment,
+            "heap": heap.heapSizeBytes, "used": heap.usedSizeBytes,
+            "currentAllocated": heap.currentAllocatedSizeBytes, "available": heap.largestAvailableAllocationBytes,
+            "planned": heap.plannedHeapBytes, "reserved": heap.reservedHeapBytes,
+            "allTargets": targets.residencyBudget.reservedByteCount,
+            "estimate": snapshot.currentEstimatedByteCount, "logical": snapshot.currentLogicalByteCount,
+            "retiring": snapshot.inFlightRetirement.estimatedByteCount, "metal": measured.metalAllocatedBytes
+        ]
+        row["footprint"] = measured.processPhysicalFootprintBytes.flatMap { Int(exactly: $0) }
+        try Self.report(phase, row)
+    }
+
+    static func reportDrain(_ end: ResourceResidencyBudgetSnapshot) throws {
+        var row = [
+            "decodePeak": end.decodePeak.peakEstimatedByteCount,
+            "stagingPeak": end.staging.peakEstimatedByteCount,
+            "residentPeak": end.resident.peakEstimatedByteCount,
+            "retiringPeak": end.inFlightRetirement.peakEstimatedByteCount,
+            "logicalPeak": end.peakLogicalByteCount, "estimatePeak": end.peakEstimatedByteCount,
+            "leasePeak": end.peakLiveLeaseCount, "leases": end.liveLeaseCount,
+            "estimate": end.currentEstimatedByteCount, "logical": end.currentLogicalByteCount
+        ]
+        row["sampledFootprintPeak"] = end.peakProcessPhysicalFootprintBytes.flatMap { Int(exactly: $0) }
+        row["sampledMetalPeak"] = end.peakMetalDeviceAllocationBytes.flatMap { Int(exactly: $0) }
+        try report("drained", row)
+    }
+
+    private static func report(_ phase: String, _ fields: [String: Int]) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(fields)
+        print("Route residency v1", phase, String(decoding: bytes, as: UTF8.self))
     }
 
     func verifyPressure() throws {

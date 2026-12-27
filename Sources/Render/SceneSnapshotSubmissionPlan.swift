@@ -65,6 +65,18 @@ public struct SceneSnapshotRendererBudget: Equatable, Sendable {
     /// Driver metadata and pipeline-state allocations are excluded.
     public let maximumResourceBytes: Int
 
+    /// Select this to charge temporary mesh packing and texture reduction.
+    /// The deformation pass accounts for its own staging separately.
+    public private(set) var chargesUploadStaging = false
+
+    /// Requires a shared ledger. Its staging and aggregate limits gate
+    /// mesh packing and texture reduction before device allocation.
+    public func chargingUploadStaging() -> Self {
+        var result = self
+        result.chargesUploadStaging = true
+        return result
+    }
+
     public static let standard = SceneSnapshotRendererBudget(
         maximumMeshes: 128,
         maximumInstances: 65_536,

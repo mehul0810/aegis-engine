@@ -4,6 +4,11 @@ import Foundation
 // Area weights retain all texels for odd dimensions; color is averaged in linear light.
 enum MaterialMipChain {
     enum Encoding { case linear, sRGB }
+
+    /// Conservative payload bound for the sRGB decode table and the
+    /// cutout coverage histogram, both indexed by one byte.
+    static let reductionTableBytes = 256 * (MemoryLayout<Double>.stride + MemoryLayout<Int>.stride)
+
     struct Level {
         let width: Int
         let height: Int

@@ -505,6 +505,65 @@ final class PortraitRigTests: XCTestCase {
         XCTAssertNoThrow(try renderer.applyPortrait(.neutral))
     }
 
+    func testPortraitStagingCoversAtlasAndNestedSkinUpload() throws {
+        let part = try part()
+        let detail = try atlas(alpha: 160)
+        let rig = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face], atlas: detail))
+        try checkPortraitStaging(part, rig: rig, textures: 3, expectedMapBytes: 24)
+
+        let relief = try XCTUnwrap(PortraitRig.FaceAtlas(edge: 2, pigment: detail.pigment,
+            normalRoughness: detail.normalRoughness, thicknessTenthsMM: [10]))
+        let drive = PoseCorrectives.Driver.expression(channel: .smile, peak: 1, radius: 1)
+        let pressure = try correction(part, [.init(id: 9, drivers: [drive], geometryStrength: 0, wrinkleStrength: 1)])
+        let layered = try XCTUnwrap(PortraitRig(anatomy: anatomy, regions: [id:.face], atlas: relief,
+            correctives: [id:pressure], creases: try crease([9])))
+        // Thickness shares the packed normal texture. The 2x2 crease adds 16 + 4 bytes.
+        XCTAssertThrowsError(try make(part, layered, textures: 3)) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .tooManyTextures(actual: 4, limit: 3))
+        }
+        try checkPortraitStaging(part, rig: layered, textures: 4, expectedMapBytes: 44)
+    }
+
+    private func checkPortraitStaging(_ part: SkinBinding, rig: PortraitRig, textures: Int,
+                                      expectedMapBytes: Int) throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let expected = try make(part, rig, textures: textures)
+        let resident = expected.logicalResourceByteCount
+        // All authored maps and two tables are reserved across the skin's immutable upload.
+        let outer = expectedMapBytes + 256 * (8 + 8)
+        let totalScratch = outer + 4 * (48 + 16 + 8 + 16)
+        let budget = try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 1, maximumInstances: 1,
+            maximumResourceBytes: resident, maximumTextures: textures, maximumDrawCalls: 1))
+        func makeLedger(_ limit: Int) throws -> ResourceResidencyBudget {
+            ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+                maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: limit,
+                maximumResidentEstimatedBytes: resident, maximumInFlightRetirementEstimatedBytes: 0,
+                maximumTotalEstimatedBytes: resident + totalScratch,
+                maximumTotalLogicalBytes: resident + totalScratch, maximumLiveLeaseCount: 4)))
+        }
+        func load(_ ledger: ResourceResidencyBudget) throws -> SceneSnapshotRenderer {
+            try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, staticMeshes: [],
+                parts: [(id, part)], portrait: [id: .complexion(profile)], rig: rig,
+                budget: budget.chargingUploadStaging(), sharedBudget: ledger)
+        }
+        for limit in [outer - 1, totalScratch - 1] {
+            let denied = try makeLedger(limit)
+            XCTAssertThrowsError(try load(denied)) { error in
+                XCTAssertEqual(error as? ResourceResidencyBudgetError, .phaseBudgetExceeded(
+                    phase: .staging, requiredEstimatedByteCount: limit + 1, limit: limit))
+            }
+            XCTAssertEqual(denied.snapshot.liveLeaseCount, 0)
+            XCTAssertEqual(denied.snapshot.currentEstimatedByteCount, 0)
+            XCTAssertEqual(denied.snapshot.staging.peakEstimatedByteCount, limit < outer ? 0 : outer)
+        }
+        let exact = try makeLedger(totalScratch)
+        let renderer = try load(exact)
+        XCTAssertEqual(exact.snapshot.staging.peakEstimatedByteCount, totalScratch)
+        XCTAssertEqual(exact.snapshot.staging.estimatedByteCount, 0)
+        XCTAssertEqual(exact.snapshot.currentEstimatedByteCount, resident)
+        XCTAssertEqual(try draw(renderer), try draw(expected))
+    }
+
     func testAtlasReservationsBusyFallbackAbandonAndRecovery() throws {
         let skin = try part()
         let detail = try atlas()

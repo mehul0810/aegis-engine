@@ -93,6 +93,7 @@ struct RenderGraphTextureAllocation {
     let textures: [String: any MTLTexture]
     let plannedHeapBytes: Int
     let actualHeapBytes: Int
+    let maximumTextureAlignment: Int
 
     func texture(identifier: String) -> (any MTLTexture)? { textures[identifier] }
 }
@@ -170,7 +171,8 @@ extension RenderGraphPlan {
         }
         try reconcileHeapBytes(actualHeapBytes)
         return RenderGraphTextureAllocation(heap: heap, textures: textures,
-                                            plannedHeapBytes: plannedHeapBytes, actualHeapBytes: actualHeapBytes)
+                                            plannedHeapBytes: plannedHeapBytes, actualHeapBytes: actualHeapBytes,
+                                            maximumTextureAlignment: entries.reduce(0) { max($0, $1.alignment) })
     }
 
 }
