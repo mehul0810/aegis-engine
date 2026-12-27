@@ -98,6 +98,8 @@ static_assert(collision_steps == 1 && rigidStepScratchBound() <= AEGIS_PHYSICS_T
 uint32_t aegis_physics_rigid_step_scratch_bound(void) { return uint32_t(rigidStepScratchBound()); }
 
 static constexpr uint32_t character_hits = AEGIS_PHYSICS_MAX_CHARACTER_HITS;
+static constexpr size_t active_contact_capacity = character_hits + 1; // Extra floor or sweep contact.
+static_assert(active_contact_capacity * sizeof(CharacterContact) * AEGIS_PHYSICS_MAX_CHARACTERS <= 512 * 1024);
 static constexpr float predictive_distance = 0.1f;
 static constexpr uint32_t character_constraint_iterations = 12;
 
@@ -105,7 +107,7 @@ static constexpr uint32_t character_constraint_iterations = 12;
 // retain its list while UpdateSupportingContact solves a copy. WalkStairs
 // can keep steep normals live across both. Movement iterations are serial.
 static constexpr size_t characterMoveScratchBound() {
-    constexpr size_t contacts = character_hits + 1; // the extra floor/sweep contact
+    constexpr size_t contacts = active_contact_capacity;
     constexpr size_t constraints = 2 * contacts; // steep slopes add a second plane
     // Constraint is private. Round each field separately to overestimate
     // padding without depending on access to its internal representation.
@@ -166,7 +168,7 @@ class WorldScratch final : public TempAllocator {
     static constexpr size_t capacity = AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES;
     uint8_t *arena;
     bool funded = false;
-    size_t used = 0, spilled = 0;
+    size_t used = 0, spilled = 0, operationPeak = 0;
     size_t primaryLimit = capacity;
 
     static size_t aligned(uint bytes) {
@@ -175,6 +177,14 @@ class WorldScratch final : public TempAllocator {
 public:
     size_t peak = 0, reservePeak = 0;
     bool idle() const { return used == 0; }
+    // Lifetime peaks also include prior operations and the working watermark
+    // can deliberately spill. Audit only this call after all jobs have joined.
+    bool beginOperation() {
+        if (!idle()) return false;
+        operationPeak = 0;
+        return true;
+    }
+    bool completedWithin(size_t bound) const { return idle() && operationPeak <= bound; }
     WorldScratch() {
         // Reserve adjacent addresses before any jobs run. Only admitted slots
         // may be written. A later extension never moves the primary stack.
@@ -208,6 +218,7 @@ public:
         if (length > (funded ? 2 * capacity : capacity) - used) return nullptr;
         void *block = arena + used;
         used += length;
+        operationPeak = std::max(operationPeak, used);
         // Keep whole-block spill telemetry even when a block spans the seam.
         if (funded && (spilled || used > primaryLimit)) {
             spilled += length;
@@ -1089,10 +1100,11 @@ uint32_t aegis_physics_step(AegisPhysicsWorld *world, float seconds) {
     return aegis_physics_step_adaptive(world, seconds, 0, 1, &used);
 }
 static uint32_t stepRigid(AegisPhysicsWorld *world, float seconds, uint32_t worker_limit,
-                          uint32_t threshold, uint32_t *workers_used, bool measured) {
+                          uint32_t threshold, uint32_t *workers_used, bool measured,
+                          size_t auditBound = rigidStepScratchBound()) {
     if (!workers_used || !threshold || !world || !std::isfinite(seconds) || seconds <= 0 || seconds > .05f) return UINT32_MAX;
     std::lock_guard guard(world->mutex);
-    if (world->failed || !world->temporary.idle()) return UINT32_MAX;
+    if (world->failed || !world->temporary.beginOperation()) return UINT32_MAX;
     JobSystem *jobs = &world->jobs;
     *workers_used = 0;
     const bool busy = world->system.GetNumActiveBodies(EBodyType::RigidBody) >= threshold;
@@ -1110,6 +1122,9 @@ static uint32_t stepRigid(AegisPhysicsWorld *world, float seconds, uint32_t work
         aegis::JoltUpdateReserve reserve;
         result = uint32_t(world->system.Update(seconds, collision_steps, &world->temporary, jobs));
     }
+    // The solver may already have changed bodies. Never publish a tick that
+    // exceeded the audited grant, even when the funded arena let it drain.
+    if (!world->temporary.completedWithin(auditBound)) result = UINT32_MAX;
     if (world->contacts) {
         auto &buffer = *world->contacts;
         for (const auto &entry : world->bodies) {
@@ -1179,6 +1194,12 @@ uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhys
         Ref<CharacterVirtual> character = new CharacterVirtual(&settings,
             RVec3(feet.x, feet.y, feet.z), Quat::sIdentity(), token, &world->system);
         if (!character) return 0;
+        // Pinned Jolt exposes only a const view of this non-const member.
+        // We own the unpublished object exclusively here. MoveShape assigns
+        // contacts after applying impulses, too late for allocation refusal.
+        auto &contacts = const_cast<CharacterVirtual::ContactList &>(character->GetActiveContacts());
+        contacts.reserve(active_contact_capacity);
+        if (!contacts.data() || contacts.capacity() < active_contact_capacity) return 0;
         character->SetCharacterVsCharacterCollision(&world->characterCollisions);
         // Both lists have capacity from world creation. Publish the non-owning
         // collision pointer only after the world's strong reference is installed.
@@ -1207,7 +1228,8 @@ int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
 }
 static int move_character_locked(AegisPhysicsWorld *world, uint64_t value,
                                  AegisPhysicsVector horizontal_velocity, float heading_radians,
-                                 float jump_speed, float seconds, bool check_only) {
+                                 float jump_speed, float seconds, bool check_only,
+                                 size_t auditBound = characterMoveScratchBound()) {
     if (!world || !valid_vector(horizontal_velocity, 100.0f)
         || std::abs(horizontal_velocity.y) > 1.0e-4f || !std::isfinite(heading_radians)
         || std::abs(heading_radians) > 100000.0f || !std::isfinite(jump_speed)
@@ -1215,7 +1237,7 @@ static int move_character_locked(AegisPhysicsWorld *world, uint64_t value,
         || seconds <= 0.0f || seconds > 0.05f) return 0;
     auto it = world->findCharacter(value);
     if (world->failed) return AEGIS_CHARACTER_MOVE_WORLD_FAILED;
-    if (!world->temporary.idle() || it == world->characters.end()) return AEGIS_CHARACTER_MOVE_INVALID;
+    if (it == world->characters.end() || !world->temporary.beginOperation()) return AEGIS_CHARACTER_MOVE_INVALID;
     CharacterVirtual &character = *it->second.native;
     auto broadPhase = world->system.GetDefaultBroadPhaseLayerFilter(1);
     auto objectLayer = world->system.GetDefaultLayerFilter(1);
@@ -1261,8 +1283,10 @@ static int move_character_locked(AegisPhysicsWorld *world, uint64_t value,
     update.mWalkStairsStepDownExtra = Vec3(0, -it->second.stepHeight, 0);
     character.ExtendedUpdate(seconds, Vec3(world->gravity.x, world->gravity.y, world->gravity.z),
                              update, broadPhase, objectLayer, bodyFilter, shapeFilter, world->temporary);
-    if (world->characterCollisions.earlierOverflow || character.GetMaxHitsExceeded()) {
+    if (!world->temporary.completedWithin(auditBound)
+        || world->characterCollisions.earlierOverflow || character.GetMaxHitsExceeded()) {
         // Later probes can already have applied impulses. Never retry in place.
+        if (world->contacts) world->contacts->count = 0;
         world->failed = true;
         return AEGIS_CHARACTER_MOVE_WORLD_FAILED;
     }

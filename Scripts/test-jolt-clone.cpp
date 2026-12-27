@@ -12,7 +12,7 @@ static thread_local unsigned denyRequest, backedRequests;
 // Only count the synchronous configure/release pair on its owner thread.
 static thread_local bool trackingPool, testingAdmission;
 static thread_local int poolBalance;
-static bool denied();
+static bool denied(size_t bytes);
 static bool denyUpdate(size_t n);
 static bool refuseAligned(size_t bytes, size_t alignment);
 namespace JPH {
@@ -24,7 +24,7 @@ static void *recordBlock(void *block) {
     return block;
 }
 static void *testAllocate(size_t n) {
-    return denyUpdate(n) || denied() ? nullptr : recordBlock(baseAllocate(n));
+    return denyUpdate(n) || denied(n) ? nullptr : recordBlock(baseAllocate(n));
 }
 static void installTestDefaults() {
     RegisterDefaultAllocator();
@@ -44,7 +44,7 @@ static void installTestDefaults() {
     Allocate = testAllocate;
     AlignedAllocate = [](size_t n, size_t a) { return refuseAligned(n, a) ? nullptr : recordBlock(baseAligned(n, a)); };
     Reallocate = [](void *p, size_t old, size_t n) {
-        return denied() ? nullptr : baseReallocate(p, old, n);
+        return denied(n) ? nullptr : baseReallocate(p, old, n);
     };
 }
 }
@@ -134,8 +134,13 @@ static bool contactAdmission() {
 // can still refuse the other allocations before publishing the world.
 static thread_local unsigned rebuildFallbacks;
 static thread_local uint64_t cloneRefusalToken;
-static bool denied() {
+static thread_local size_t refuseContactBytes;
+static bool denied(size_t bytes) {
     ++backedRequests;
+    if (refuseContactBytes && bytes == refuseContactBytes && aegis::JoltAdmissionScope::checking()) {
+        refuseContactBytes = 0;
+        return true;
+    }
     if ((trackingPool || testingAdmission) && !aegis::JoltAdmissionScope::checking()) return false;
     if (aegis::JoltPrepaidStorage::serving() && !aegis::JoltAdmissionScope::checking()) {
         ++rebuildFallbacks;
@@ -160,7 +165,7 @@ static bool refuseJobPage(size_t bytes, size_t alignment) {
 static std::atomic<unsigned> treeRequests{0};
 static bool refuseAligned(size_t bytes, size_t alignment) {
     if (bytes == treePageBytes && alignment == JPH_CACHE_LINE_SIZE) ++treeRequests;
-    return refuseJobPage(bytes, alignment) || denied();
+    return refuseJobPage(bytes, alignment) || denied(bytes);
 }
 
 // Uneven spacing forces a second node page during incremental preparation,
@@ -705,6 +710,68 @@ static bool scratchBoundary() {
     return active_worlds.load() == 0;
 }
 
+static bool persistentContactAdmission() {
+    AegisPhysicsWorldOwner world(aegis_physics_create(1, {}, nullptr));
+    if (!world) return false;
+    auto spawn = [&](uint32_t slot) {
+        return aegis_physics_add_capsule_character(world.get(), {float(3 * slot), 0, 0}, 0.35f, 0.55f, 45, 0.3f);
+    };
+    const auto first = spawn(0);
+    if (!first) return false;
+    refuseContactBytes = (character_hits + 1) * sizeof(CharacterContact);
+    if (spawn(1) || refuseContactBytes || aegis::JoltAdmissionScope::checking()
+        || world->characters.size() != 1 || world->characterCollisions.mCharacters.size() != 1
+        || !aegis_physics_move_character(world.get(), first, {1, 0, 0}, 0, 0, 1.0f / 60)) return false;
+    for (uint32_t i = 1; i < AEGIS_PHYSICS_MAX_CHARACTERS; ++i) if (!spawn(i)) return false;
+    return !spawn(AEGIS_PHYSICS_MAX_CHARACTERS) && !aegis_physics_step(world.get(), 1.0f / 60);
+}
+
+// Lower only the private postflight comparison. Never deny a live solver
+// storage, and check that neither a discarded step nor a retry can publish.
+static bool scratchAudit(unsigned workers) {
+    auto simulate = [&](size_t bound, bool fail) {
+        AegisPhysicsWorldOwner world(aegis_physics_create(2, {}, nullptr));
+        auto *w = world.get();
+        if (!w || aegis_physics_configure_workers(w, workers) != workers
+            || !aegis_physics_add_sphere(w, {}, 1, 3, 1, 0, 0)
+            || !aegis_physics_add_sphere(w, {0.5f, 0, 0}, 0.25f, 1, 1, 0, 0)
+            || !aegis_physics_start_contacts(w, 4)) return false;
+        uint32_t used = UINT32_MAX;
+        const auto result = stepRigid(w, 1.0f / 60, workers, 1, &used, true, bound);
+        if (used != workers || !w->temporary.idle() || w->failed != fail
+            || w->contacts->step != 1 || w->contacts->count != (fail ? 0 : 1)) return false;
+        AegisContact event{};
+        uint32_t discarded = 0;
+        const auto count = aegis_physics_drain_contacts(w, &event, 1, &discarded);
+        if (!fail) return result == 0 && count == 1 && !discarded && event.step == 1 && event.sensor;
+        return result == UINT32_MAX && !count && aegis_physics_step(w, 1.0f / 60) == UINT32_MAX
+            && w->contacts->step == 1;
+    };
+    return simulate(1, true) && !reserved_workers.load() && !active_worlds.load()
+        && simulate(rigidStepScratchBound(), false);
+}
+
+static bool characterAudit() {
+    AegisPhysicsWorldOwner world(aegis_physics_create(2, {0, -9.81f, 0}, nullptr));
+    auto *w = world.get();
+    if (!w || !aegis_physics_add_sphere(w, {1.5f, 2, 0}, 0.25f, 1, 1, 0, 0)
+        || !aegis_physics_add_box_with_surface(w, {0, -0.5f, 0}, {2, 0.5f, 2},
+                                                  {0, 0, 0, 1}, 0, 1, 0.2f, 0)) return false;
+    const auto id = aegis_physics_add_capsule_character(w, {}, 0.35f, 0.55f, 45, 0.3f);
+    // A preceding rigid peak must not trip the smaller capsule budget.
+    if (!id || aegis_physics_step(w, 1.0f / 60) || w->temporary.peak <= characterMoveScratchBound()
+        || !aegis_physics_move_character(w, id, {1, 0, 0}, 0, 0, 1.0f / 60)) return false;
+    {
+        std::lock_guard guard(w->mutex);
+        if (move_character_locked(w, id, {1, 0, 0}, 0, 0, 1.0f / 60, false, 1)
+            != AEGIS_CHARACTER_MOVE_WORLD_FAILED) return false;
+    }
+    AegisPhysicsCharacterState state{};
+    return w->failed && w->temporary.idle() && !aegis_physics_character_state(w, id, &state)
+        && aegis_physics_try_move_character(w, id, {}, 0, 0, 1.0f / 60) == AEGIS_CHARACTER_MOVE_WORLD_FAILED
+        && aegis_physics_step(w, 1.0f / 60) == UINT32_MAX;
+}
+
 static bool characterScratch() {
     AegisPhysicsWorldOwner world(aegis_physics_create(character_hits + 1, {0, -9.81f, 0}, nullptr));
     if (!world) return false;
@@ -732,11 +799,16 @@ static bool characterScratch() {
     }
     if (actor.GetRotation() != Quat::sIdentity() || !actor.GetActiveContacts().empty()
         || !aegis_physics_remove(world.get(), extra)) return false;
+    const auto *initial = actor.GetActiveContacts().data();
+    const auto before = backedRequests;
     if (!move() || !stack.idle() || actor.GetMaxHitsExceeded()
         || actor.GetActiveContacts().size() != character_hits
         || stack.peak > characterMoveScratchBound()) return false;
-    std::printf("Capsule contacts=%u peak=%zu bound=%zu\n", character_hits, stack.peak, characterMoveScratchBound());
-    return true;
+    std::printf("Capsule contacts=%u peak=%zu bound=%zu persistent=%zu move heap requests=%u\n",
+                character_hits, stack.peak, characterMoveScratchBound(),
+                actor.GetActiveContacts().capacity() * sizeof(CharacterContact), backedRequests - before);
+    return initial && initial == actor.GetActiveContacts().data()
+        && actor.GetActiveContacts().capacity() == character_hits + 1 && backedRequests == before;
 }
 
 static bool intermediateOverflow() {
@@ -937,6 +1009,11 @@ int main() {
     std::puts("Six tick-60 pool refusals recovered at tick 120, all 726 serial positions matched");
     if (!isolatedReservation() || !rebuildAdmission()) return 19;
     std::puts("Ten rebuild and six clone refusals recovered, 256 bodies stepped, heap fallback 0 vs 4");
+    if (!persistentContactAdmission() || active_worlds.load()) return 45;
+    std::puts("Persistent contact denial preserved the first capsule and recovered the full roster");
+    if (!scratchAudit(0) || !scratchAudit(2) || reserved_workers.load() || active_worlds.load()) return 46;
+    if (!characterAudit() || active_worlds.load()) return 47;
+    std::puts("Serial, two-worker and capsule audit breaches sealed each world, fresh worlds recovered");
     if (!characterScratch()) return 14;
     if (!intermediateOverflow()) return 15;
     if (!clonedContactLimit()) return 16;
