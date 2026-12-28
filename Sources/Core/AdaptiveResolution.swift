@@ -65,8 +65,10 @@ public struct AdaptiveResolution: Sendable {
         guard uptime.isFinite, uptime >= 0 else { return }
         switch profile {
         case .reconstructed4K:
-            guard let entered, uptime >= entered else { return }
-            self.entered = uptime
+            guard let entered else { return }
+            let retryStart = max(entered, uptime, lastAdaptiveUptime ?? uptime)
+            self.entered = retryStart
+            lastAdaptiveUptime = retryStart
         case .automatic, .adaptiveOutput:
             // Keep the last admitted extent; avoid reallocation every
             // few over-budget frames when a replacement cannot fit.
@@ -189,6 +191,8 @@ public struct AdaptiveResolution: Sendable {
             reset()
             output = size
         }
+        let current = now.isFinite && now >= 0 && (lastAdaptiveUptime.map { now >= $0 } ?? true)
+        if current { lastAdaptiveUptime = now }
         guard size == SIMD2(3840, 2160), available, !rejected, now.isFinite, now >= 0 else {
             // Losing the scaler invalidates timing, not the last admitted tier.
             if entered != nil && !rejected { suspendedLevel = level }
@@ -196,6 +200,14 @@ public struct AdaptiveResolution: Sendable {
             slow = 0
             fast = 0
             return nil
+        }
+        // Several retired frames may share an observation time. Older observations
+        // cannot complete a timing streak or resume a suspended scaler.
+        guard current else {
+            slow = 0
+            fast = 0
+            guard entered != nil else { return nil }
+            return level == 0 ? Tier.quality.size : Tier.balanced.size
         }
         if let start = entered {
             let old = level

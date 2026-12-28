@@ -43,3 +43,9 @@ Independent pinned consumer, native displayed transition measurements,
 CPU-vs-GPU bottleneck isolation, temporal reconstruction correctness,
 visual floor, pressure recovery across supported hardware and production
 qualification remain open under #130 and #5/#93; no maturity promotion.
+
+The reconstructed 4K profile accepts equal clock readings for a batch of
+completed frames. A backwards reading clears both timing streaks and cannot
+change the active tier or resume a suspended scaler. A failed replacement
+starts its dwell no earlier than the last accepted time. Resetting the
+output generation clears this clock history.

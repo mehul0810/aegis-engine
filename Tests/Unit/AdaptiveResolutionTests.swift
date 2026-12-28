@@ -68,6 +68,31 @@ final class AdaptiveResolutionTests: XCTestCase {
 }
 
 extension AdaptiveResolutionTests {
+    func testReconstructedClockRegressionBreaksBothStreaks() throws {
+        var policy = try XCTUnwrap(AdaptiveResolution(budgetMilliseconds: 16,
+            profile: .reconstructed4K(initial: .quality)))
+        func sample(_ time: Double, _ ms: Double, enabled: Bool = true) -> SIMD2<Int>? {
+            policy.input(width: 3840, height: 2160, spatialAvailable: enabled,
+                         previousGPUTimeMS: ms, uptime: time)
+        }
+        let high = AdaptiveResolution.Tier.quality.size, low = AdaptiveResolution.Tier.balanced.size
+        XCTAssertEqual(sample(0, 20), high)
+        for _ in 0..<3 { XCTAssertEqual(sample(10, 20), high) }
+        XCTAssertEqual(sample(9, 20), high)
+        for _ in 0..<3 { XCTAssertEqual(sample(10, 20), high) }
+        XCTAssertEqual(sample(10, 20), low)
+        for _ in 0..<29 { XCTAssertEqual(sample(20, 1), low) }
+        XCTAssertEqual(sample(19, 1), low)
+        policy.deferReplacement(uptime: 19)
+        for _ in 0..<30 { XCTAssertEqual(sample(24, 1), low) }
+        XCTAssertEqual(sample(25, 1), high)
+        XCTAssertNil(sample(26, 20, enabled: false))
+        XCTAssertNil(sample(25, 20))
+        XCTAssertEqual(sample(26, 20), high)
+        policy.reset()
+        XCTAssertEqual(sample(0, 20), high)
+    }
+
     func testReconstructedDwellPressureAndCut() throws {
         var policy = try XCTUnwrap(AdaptiveResolution(budgetMilliseconds: 20,
             profile: .reconstructed4K(initial: .quality)))
