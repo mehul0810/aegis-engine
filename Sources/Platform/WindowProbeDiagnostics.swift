@@ -17,6 +17,29 @@ struct WindowProbeDiagnostics {
         let pendingCompletions: Int
     }
 
+    struct Surface: Equatable, Encodable {
+        let displayID: UInt32
+        let modeWidth, modeHeight, width, height: Int
+        let hz, scale: Double
+
+        var valid: Bool {
+            displayID > 0 && width > 0 && height > 0 && width <= modeWidth && height <= modeHeight
+                && hz.isFinite && hz > 0 && scale.isFinite && scale >= 1
+        }
+    }
+
+    private(set) var surface: Surface?
+    private(set) var bindingLost = false
+
+    mutating func observeSurface(_ current: Surface?) -> Bool {
+        guard !bindingLost, let current, current.valid, surface == nil || current == surface else {
+            if surface != nil { bindingLost = true }
+            return false
+        }
+        surface = current
+        return true
+    }
+
     struct JoinedPose: Encodable {
         let step: UInt64
         let gpuStart, gpuEnd, presented: Double
@@ -29,6 +52,8 @@ struct WindowProbeDiagnostics {
         let registered: Double
         private var gpu: (Double, Double)?
         private var presented: Double?
+        private var completedOnce = false
+        private var presentedOnce = false
 
         init(step: UInt64, registered: Double) {
             self.step = step
@@ -36,17 +61,21 @@ struct WindowProbeDiagnostics {
         }
 
         func complete(start: Double, end: Double) {
+            guard !completedOnce else { return }
+            completedOnce = true
             guard start.isFinite, end.isFinite, start >= registered, end > start else { return }
             gpu = (start, end)
         }
 
         func present(at timestamp: Double) {
+            guard !presentedOnce else { return }
+            presentedOnce = true
             guard timestamp.isFinite, timestamp >= registered else { return }
             presented = timestamp
         }
 
         var joined: JoinedPose? {
-            guard registered.isFinite, registered > 0, let gpu, let presented else { return nil }
+            guard step > 0, registered.isFinite, registered > 0, let gpu, let presented, gpu.1 <= presented else { return nil }
             return JoinedPose(step: step, gpuStart: gpu.0, gpuEnd: gpu.1, presented: presented)
         }
     }
@@ -142,14 +171,16 @@ struct WindowProbeDiagnostics {
     }
 
     @MainActor mutating func recordJoin(_ submission: PoseSubmission) {
-        guard let sample = submission.joined else { return }
+        guard !bindingLost, let sample = submission.joined,
+              joinedPoses.allSatisfy({ ($0.step < sample.step) == ($0.presented < sample.presented) })
+        else { return }
         let previous = presentedReplaySteps.count
         accept(step: sample.step, at: sample.presented)
         if presentedReplaySteps.count != previous { joinedPoses.append(sample) }
     }
 
     var acceptedPresentations: Int { requiresReplayIdentity ? presentedReplaySteps.count : presented }
-    var enoughPresentations: Bool { acceptedPresentations >= Self.requiredPresentations }
+    var enoughPresentations: Bool { !bindingLost && acceptedPresentations >= Self.requiredPresentations }
     var pendingPresentationCallbacks: Int { max(0, submitted - callbacks) }
     var pendingGPUCompletions: Int {
         // Saturating subtraction avoids overflow even for malformed event sequences.

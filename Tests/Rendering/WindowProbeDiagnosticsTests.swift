@@ -108,6 +108,54 @@ final class WindowProbeDiagnosticsTests: XCTestCase {
         XCTAssertTrue(diagnostics.enoughPresentations)
     }
 
+    func testDroppedDrawableWhileHiddenBreaksReplayBinding() async {
+        await MainActor.run {
+            let probe = WindowProbe(replayCount: 32, bindDisplay: true)
+            let mode = WindowProbeDiagnostics.Surface(displayID: 5, modeWidth: 3840, modeHeight: 2160,
+                                                      width: 2400, height: 1520, hz: 60, scale: 2)
+            probe.surface = { mode }
+            XCTAssertTrue(probe.checkDisplay())
+            probe.surface = { nil }
+            probe.record(.submitted)
+            XCTAssertFalse(probe.recordDrawable(0, tagged: true))
+            XCTAssertEqual(probe.diagnostics.zeroTimestamp, 1)
+            probe.surface = { mode }
+            probe.record(.submitted)
+            XCTAssertFalse(probe.recordDrawable(1, tagged: true))
+            XCTAssertTrue(probe.diagnostics.bindingLost)
+        }
+    }
+
+    func testBindingLossRequiresANewProbe() {
+        let mode = WindowProbeDiagnostics.Surface(displayID: 5, modeWidth: 3840, modeHeight: 2160,
+                                                  width: 2400, height: 1520, hz: 60, scale: 2)
+        let other = WindowProbeDiagnostics.Surface(displayID: 6, modeWidth: 3840, modeHeight: 2160,
+                                                   width: 2400, height: 1520, hz: 60, scale: 2)
+        for bad in [nil, other] {
+            var probe = WindowProbeDiagnostics(requiresReplayIdentity: true)
+            XCTAssertFalse(probe.observeSurface(nil))
+            XCTAssertTrue(probe.observeSurface(mode))
+            XCTAssertTrue(probe.observeSurface(mode))
+            XCTAssertFalse(probe.observeSurface(bad))
+            XCTAssertFalse(probe.observeSurface(mode))
+            XCTAssertTrue(probe.bindingLost)
+        }
+    }
+
+    func testRigidReplayCannotCreditAnUnfinishedOrMisorderedCommand() async {
+        await MainActor.run {
+            typealias Sample = WindowProbeDiagnostics.PoseSubmission
+            var probe = WindowProbeDiagnostics(requiresReplayIdentity: true)
+            for (id, end, display) in [(0, 2.0, 3.0), (1, 4.0, 3.0)] {
+                let sample = Sample(step: UInt64(id), registered: 1)
+                sample.present(at: display)
+                sample.complete(start: 1.1, end: end)
+                probe.recordJoin(sample)
+            }
+            XCTAssertEqual(probe.acceptedPresentations, 0)
+        }
+    }
+
     func testPoseJoinRequiresBothCallbacksOnOneSubmissionAndValidTimes() async {
         await MainActor.run {
             typealias Pose = WindowProbeDiagnostics.PoseSubmission

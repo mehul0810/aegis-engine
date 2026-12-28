@@ -162,6 +162,7 @@ public struct NativeStreetScene: Sendable {
     fileprivate var diagnosticReplay: [NativeStreetSceneInput]?
     fileprivate var acceptsReplayInput: (@MainActor @Sendable (NativeStreetSceneInput) -> Bool)?
 
+    var replayInputCount: Int? { diagnosticReplay?.count }
     var requiresReplayIdentity: Bool { diagnosticReplay != nil }
 
     /// Fixed input for the opt-in window probe. Ordinary scenes still consume live input.

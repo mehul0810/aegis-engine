@@ -257,8 +257,15 @@ evidence.
 The engine-owned [`SectorRoute`](../../Samples/NativeWindow/SectorRoute.swift)
 uses a short, fixed-time input sequence in `aegis-demo --streamed-sector-route
 --window-smoke`. Its replay step accompanies the explicit snapshot to the
-`.scene` submission and into the existing drawable probe. The probe needs
-positive presentation timestamps for three distinct submitted steps. Rejected
+`.scene` submission and into the existing drawable probe. The probe requires three distinct steps with ordered, positive drawable
+presentation times. Each step needs a completed GPU interval from the same
+command ending by presentation. Either callback may arrive first. The
+streamed probe checks the actual drawable extent, visible window, display ID,
+mode, refresh and backing scale at submission and checks the window binding
+when handling the callbacks. Losing that binding invalidates the run.
+The accessory window remains behind other apps. AppKit visibility allows
+partial occlusion. These samples establish neither changed pixels nor sustained
+cadence. A hidden preflight cannot satisfy this check. Rejected
 and exhausted inputs carry no identity. Headless tests exercise the snapshot
 handoff and the probe's identity rules with synthetic callbacks.
 

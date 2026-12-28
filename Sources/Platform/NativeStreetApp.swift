@@ -793,7 +793,20 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     probe?.observe(drawable, command: command, routeFrameID: routeFrameID)
                 }
             }
-            if probe != nil {
+            if let probe {
+                probe.surface = { [weak scene] in
+                    guard let scene, let window = scene.window, window.isVisible,
+                          window.occlusionState.contains(.visible), let screen = window.screen,
+                          let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                          CGDisplayIsActive(number.uint32Value) != 0,
+                          let mode = CGDisplayCopyDisplayMode(number.uint32Value), mode.isUsableForDesktopGUI(),
+                          scene.drawableSize == scene.convertToBacking(scene.bounds).size,
+                          screen.frame.contains(window.convertToScreen(scene.convert(scene.bounds, to: nil))),
+                          let width = Int(exactly: scene.drawableSize.width),
+                          let height = Int(exactly: scene.drawableSize.height) else { return nil }
+                    return .init(displayID: number.uint32Value, modeWidth: mode.pixelWidth, modeHeight: mode.pixelHeight,
+                                 width: width, height: height, hz: mode.refreshRate, scale: window.backingScaleFactor)
+                }
                 w.orderBack(nil)
             } else {
                 w.makeKeyAndOrderFront(nil)
@@ -1302,11 +1315,18 @@ final class WindowProbe {
     private(set) var result: Result<Int, any Error>?
     private(set) var diagnostics: WindowProbeDiagnostics
 
-    private let joinPoseGPU: Bool
+    private let replayCount: Int?
+    private let bindDisplay: Bool
+    var surface: (() -> WindowProbeDiagnostics.Surface?)?
 
-    init(requiresReplayIdentity: Bool = false, joinPoseGPU: Bool = false) {
-        self.joinPoseGPU = joinPoseGPU
-        diagnostics = WindowProbeDiagnostics(requiresReplayIdentity: requiresReplayIdentity || joinPoseGPU)
+    init(replayCount: Int?, bindDisplay: Bool) {
+        self.replayCount = replayCount
+        self.bindDisplay = bindDisplay
+        diagnostics = WindowProbeDiagnostics(requiresReplayIdentity: replayCount != nil)
+    }
+
+    func checkDisplay() -> Bool {
+        !bindDisplay || diagnostics.observeSurface(surface?())
     }
 
     func record(_ event: WindowProbeDiagnostics.Event) {
@@ -1315,15 +1335,23 @@ final class WindowProbe {
     }
 
     func observe(_ drawable: CAMetalDrawable, command: any MTLCommandBuffer, routeFrameID: UInt64?) {
-        let pose = joinPoseGPU ? routeFrameID.map {
-            WindowProbeDiagnostics.PoseSubmission(step: $0, registered: CACurrentMediaTime())
-        } : nil
+        let pose = routeFrameID.flatMap { step -> WindowProbeDiagnostics.PoseSubmission? in
+            guard let replayCount, step > 0, step <= UInt64(replayCount), checkDisplay() else { return nil }
+            if let binding = diagnostics.surface {
+                guard binding.width == drawable.texture.width, binding.height == drawable.texture.height else {
+                    _ = diagnostics.observeSurface(nil)
+                    return nil
+                }
+            }
+            return .init(step: step, registered: CACurrentMediaTime())
+        }
         if let pose {
             command.addCompletedHandler { [weak self] buffer in
                 guard buffer.status == .completed else { return }
                 let start = buffer.gpuStartTime, end = buffer.gpuEndTime
                 Task { @MainActor [weak self] in
                     guard let self, self.result == nil else { return }
+                    guard self.checkDisplay(), end <= CACurrentMediaTime() else { return }
                     pose.complete(start: start, end: end)
                     self.check(pose)
                 }
@@ -1333,12 +1361,18 @@ final class WindowProbe {
             let timestamp = presentedDrawable.presentedTime
             Task { @MainActor [weak self] in
                 guard let self, self.result == nil else { return }
-                let id = self.joinPoseGPU ? nil : routeFrameID
-                guard self.diagnostics.recordPresentation(timestamp, routeFrameID: id) else { return }
+                guard self.recordDrawable(timestamp, tagged: pose != nil) else { return }
                 pose?.present(at: timestamp)
                 self.check(pose)
             }
         }
+    }
+
+    func recordDrawable(_ timestamp: Double, tagged: Bool) -> Bool {
+        let valid = diagnostics.recordPresentation(timestamp)
+        guard tagged else { return valid }
+        // Even a dropped drawable can witness loss of the bound display.
+        return checkDisplay() && valid && timestamp <= CACurrentMediaTime()
     }
 
     private func check(_ pose: WindowProbeDiagnostics.PoseSubmission?) {
@@ -1471,7 +1505,7 @@ extension NativeStreetApp {
         }
         let app = NSApplication.shared
         let replay = explicitScene?.requiresReplayIdentity == true
-        let probe = WindowProbe(requiresReplayIdentity: replay, joinPoseGPU: replay && explicitScene?.skin != nil)
+        let probe = WindowProbe(replayCount: explicitScene?.replayInputCount, bindDisplay: replay && explicitScene?.skin == nil)
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
                                    pointLight: pointLight, probe: probe, intervalsURL: intervalsURL,
                                    frameRate: frameRate, cameraOccluders: cameraOccluders,
@@ -1497,7 +1531,12 @@ extension NativeStreetApp {
         if probe.result == nil { withExtendedLifetime(delegate) { app.run() } }
         let result = probe.result ?? .failure(NativeStreetWindowProbeError.presentationTimedOut)
         if !probe.diagnostics.joinedPoses.isEmpty, let event = try? JSONEncoder().encode(probe.diagnostics.joinedPoses) {
-            print("Joined pose samples \(String(decoding: event, as: UTF8.self))")
+            if let surface = probe.diagnostics.surface, let encoded = try? JSONEncoder().encode(surface) {
+                print("Replay surface \(String(decoding: encoded, as: UTF8.self)), binding lost \(probe.diagnostics.bindingLost)")
+                print("Joined replay samples \(String(decoding: event, as: UTF8.self))")
+            } else {
+                print("Joined pose samples \(String(decoding: event, as: UTF8.self))")
+            }
         }
         if case .failure = result {
             print(probe.diagnostics.report)
