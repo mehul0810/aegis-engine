@@ -819,6 +819,17 @@ corrected reconstruction verdicts pass. Jitter, spatial filtering near
 edges and history reuse can all affect this ratio. It cannot attribute
 an error to a specific internal MetalFX operation.
 
+The masked and locally corrected paths each have their own newly lit
+verdict. Pair them with the corresponding output of a separate unshadowed
+candidate renderer (32 MiB budget, 17 MiB scaler texture limit). Require
+identical packed motion, depth and color inputs to the ordinary unshadowed
+history and check both outputs repeat after the cut. The CLI test compares
+`walk-*-unshadowed-masked.png` and `walk-*-unshadowed-corrected.png` with
+the separate shadow-disabled run at ticks 72, 80 and 88. Read
+`maskedResidual`, `maskedRatio`, `maskedVerdict` and the corresponding
+`corrected` fields on the same observations and 20% limit. A successful
+capture can still report a rejected reconstruction.
+
 For a control, reset one additional ordinary scaler (9 MiB texture
 limit) before every draw, alternating the two direct renderers. Use
 the same jitter and require identical depth and HDR input bytes to

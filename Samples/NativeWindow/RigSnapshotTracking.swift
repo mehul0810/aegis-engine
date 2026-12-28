@@ -171,6 +171,11 @@ extension RigLab {
         let clearHistory = shadow ? try renderer(false) : nil
         let clearScaler = shadow ? try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
             outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20) : nil
+        // Match both stages of the candidate against their own unshadowed history.
+        let clearCandidate = shadow ? try renderer(false) : nil
+        let clearCandidateScaler = shadow ? try HDRTemporalUpscalePass(device: device, inputWidth: 640,
+            inputHeight: 360, outputWidth: 1280, outputHeight: 720, revealMode: .localCorrection2x,
+            maximumTextureBytes: 17 << 20) : nil
         // Only the direct renderers can be reused without disturbing a history.
         // Both controls explicitly discard the shared scaler's preceding frame.
         let resetScaler = shadow ? try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
@@ -228,10 +233,17 @@ extension RigLab {
                 scaler: candidate, jitter: jitter, epoch: epoch, reset: reset)
             guard let masked = result.masked, plain.inputDigest == result.inputDigest else { throw failure }
             var clearOutput: RigTrackingCapture.Reconstruction?
-            if let clearHistory, let clearScaler {
+            var clearMasked: [RigTrackingReference.Pixel]?
+            var clearCorrected: [RigTrackingReference.Pixel]?
+            if let clearHistory, let clearScaler, let clearCandidate, let clearCandidateScaler {
                 let other = try capture.temporal(snapshot, renderer: clearHistory, pose: sample.pose,
                     scaler: clearScaler, jitter: jitter, epoch: epoch, reset: reset)
                 guard other.depth == plain.depth, other.vectors == plain.vectors else { throw failure }
+                let paired = try capture.temporal(snapshot, renderer: clearCandidate, pose: sample.pose,
+                    scaler: clearCandidateScaler, jitter: jitter, epoch: epoch, reset: reset)
+                guard paired.inputDigest == other.inputDigest, let raw = paired.masked else { throw failure }
+                clearMasked = raw
+                clearCorrected = paired.image
                 clearOutput = other
             }
             if n < 2 || n >= 17 {
@@ -240,6 +252,7 @@ extension RigLab {
                 }
                 var hashes = [digest(plain.image), digest(masked), digest(result.image), result.inputDigest]
                 if let clearOutput { hashes += [digest(clearOutput.image), clearOutput.inputDigest] }
+                if let clearMasked, let clearCorrected { hashes += [digest(clearMasked), digest(clearCorrected)] }
                 if n < 2 { firstPair.append(hashes) }
                 else if hashes != firstPair[n-17] { throw failure }
             }
@@ -271,14 +284,17 @@ extension RigLab {
             let prefix = "walk-\(motion.tick)-"
             if let unshadowed {
                 let pair = try capture.direct(snapshot, renderer: unshadowed, pose: sample.pose)
-                guard let original = pair.color, let clearOutput, let currentPair else { throw failure }
+                guard let original = pair.color, let clearOutput, let clearMasked, let clearCorrected, let currentPair else { throw failure }
                 try shadowReport?.measure(reference: current, view: snapshot.views[0], motion: motion,
                     skin: lab.skin.binding, volume: lab.skin.deformation == .rigidDualQuaternion,
                     turn: turn, offset: offset, control: original, controlDepth: pair.depth, gpu: pair.gpu,
                     native: image, baseline: plain.image, masked: masked, corrected: result.image,
-                    unshadowed: clearOutput.image, resetPair: currentPair)
+                    unshadowed: clearOutput.image, clearMasked: clearMasked,
+                    clearCorrected: clearCorrected, resetPair: currentPair)
                 if captureTick {
-                    try writeWeatherCaptures([(prefix + "unshadowed", displayHDRPixels(original)),
+                    try writeWeatherCaptures([(prefix + "unshadowed-masked", displayHDRPixels(clearMasked)),
+                                              (prefix + "unshadowed-corrected", displayHDRPixels(clearCorrected)),
+                                              (prefix + "unshadowed", displayHDRPixels(original)),
                                               (prefix + "unshadowed-baseline", displayHDRPixels(clearOutput.image)),
                                               (prefix + "reset", displayHDRPixels(currentPair.shadowed)),
                                               (prefix + "unshadowed-reset", displayHDRPixels(currentPair.clear))],

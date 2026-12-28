@@ -2476,7 +2476,7 @@ class DemoArgumentsTest(unittest.TestCase):
                          for kind in ("native", "baseline", "masked", "corrected")}
                 if shadow:
                     names.update(f"walk-{tick}-unshadowed{suffix}.png" for tick in (72, 80, 88)
-                                 for suffix in ("", "-baseline"))
+                                 for suffix in ("", "-baseline", "-masked", "-corrected"))
                     names.update(f"walk-{tick}-{prefix}reset.png" for tick in (72, 80, 88)
                                  for prefix in ("", "unshadowed-"))
                 self.assertEqual(set(os.listdir(directory)), names)
@@ -2488,7 +2488,13 @@ class DemoArgumentsTest(unittest.TestCase):
                                       for i in (72, 80, 88)}), 3)
                 native = [(Path(directory) / f"walk-{i}-native.png").read_bytes() for i in (72, 80, 88)]
                 temporal = [(Path(directory) / f"walk-{i}-baseline.png").read_bytes() for i in (72, 80, 88)]
+                candidates = [(Path(directory) / f"walk-{tick}-{mode}.png").read_bytes()
+                              for mode in ("masked", "corrected") for tick in (72, 80, 88)]
                 if shadow:
+                    paired = [(Path(directory) / f"walk-{tick}-unshadowed-{mode}.png").read_bytes()
+                              for mode in ("masked", "corrected") for tick in (72, 80, 88)]
+                    self.assertEqual(paired, controls[volume][3])
+                    self.assertTrue(all(a != b for a, b in zip(paired, candidates)))
                     original = [(Path(directory) / f"walk-{i}-unshadowed.png").read_bytes() for i in (72, 80, 88)]
                     self.assertEqual(original, controls[volume][0])
                     self.assertTrue(all(a != b for a, b in zip(original, native)))
@@ -2508,6 +2514,8 @@ class DemoArgumentsTest(unittest.TestCase):
                     total = sum(newly_lit["counts"])
                     self.assertTrue(0.01999 * total <= newly_lit["signal"] <= total)
                     for residual, ratio, verdict in (("residual", "ratio", "verdict"),
+                                                      ("maskedResidual", "maskedRatio", "maskedVerdict"),
+                                                      ("correctedResidual", "correctedRatio", "correctedVerdict"),
                                                       ("resetResidual", "resetRatio", "resetVerdict")):
                         self.assertTrue(0 <= newly_lit[residual] <= total)
                         if newly_lit["signal"] > 0:
@@ -2527,7 +2535,7 @@ class DemoArgumentsTest(unittest.TestCase):
                         self.assertTrue(0 <= report["shadowError"][kind] <= 1)
                 else:
                     self.assertNotIn("shadow", result)
-                    controls[volume] = native, result["rendererBytes"], temporal
+                    controls[volume] = native, result["rendererBytes"], temporal, candidates
             self.assertTrue(0 < result["rendererBytes"] <= 32 << 20)
             self.assertAlmostEqual(result["cameraMeters"], 0.18, delta=0.0001)
             motion = result["movingPixels"]
