@@ -1,4 +1,5 @@
 import Metal
+import simd
 
 /// Serial, opt-in output correction for a 2x temporal scaler. Does not write
 /// into the scaler's history. Consume the result on the same retaining command.
@@ -49,6 +50,14 @@ public final class HDRTemporalRevealPass {
     public func encode(source: any MTLTexture, reconstructed: any MTLTexture, motion: any MTLTexture,
                        reactive: any MTLTexture, depth: any MTLTexture, jitter: SIMD2<Float>, reset: Bool,
                        command: any MTLCommandBuffer) -> (any MTLTexture)? {
+        encode(source: source, reconstructed: reconstructed, motion: motion, reactive: reactive, depth: depth,
+               jitter: jitter, reset: reset, command: command, receiver: nil, viewProjection: matrix_identity_float4x4)
+    }
+
+    func encode(source: any MTLTexture, reconstructed: any MTLTexture, motion: any MTLTexture,
+                       reactive: any MTLTexture, depth: any MTLTexture, jitter: SIMD2<Float>, reset: Bool,
+                       command: any MTLCommandBuffer, receiver: SceneSnapshotSkinShadowPass.Receiver?,
+                       viewProjection: simd_float4x4) -> (any MTLTexture)? {
         let prior = previousJitter
         previousJitter = nil
         let width = history.width, height = history.height
@@ -76,6 +85,12 @@ public final class HDRTemporalRevealPass {
         encoder.setTextures([source, reconstructed, motion, reactive, history, output, depth], range: 0..<7)
         encoder.setBytes(&shifts, length: 16, index: 0)
         encoder.setBytes(&mode, length: 4, index: 1)
+        // Bind a valid depth texture even for the no-shadow variant.
+        var transform = receiver.map { $0.projection * viewProjection.inverse } ?? matrix_identity_float4x4
+        var parameters = receiver?.parameters ?? .zero
+        encoder.setTexture(receiver?.texture ?? depth, index: 7)
+        encoder.setBytes(&transform, length: MemoryLayout<simd_float4x4>.stride, index: 2)
+        encoder.setBytes(&parameters, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
         encoder.dispatchThreadgroups(MTLSize(width: (output.width+7)/8, height: (output.height+7)/8, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
         encoder.endEncoding()
@@ -220,9 +235,24 @@ public final class HDRTemporalRevealPass {
         if (p.x >= mask.get_width() || p.y >= mask.get_height()) return;
         history.write(uint4(supported(mask,p) ? depthBin(depth.read(p)) : 0u),p);
     }
+    // Bilinear shadow comparison is an edge guide only. Shading, including
+    // blocker filtering, remains in the opaque pass.
+    float visibilityAt(float2 pixel, float z, float2 size, float4x4 transform,
+                       float bias, depth2d<float> map) {
+        float2 ndc = (pixel/size-0.5f)*float2(2.f,-2.f);
+        float4 h = transform * float4(ndc,z,1.f);
+        if (!all(isfinite(h)) || h.w <= 0.f) return 1.f;
+        float3 p = h.xyz/h.w;
+        float2 uv = p.xy*float2(0.5f,-0.5f)+0.5f;
+        if (any(uv < 0.f) || any(uv > 1.f) || p.z < 0.f || p.z > 1.f) return 1.f;
+        constexpr sampler cmp(coord::normalized,address::clamp_to_edge,filter::linear,compare_func::less_equal);
+        return map.sample_compare(cmp,uv,p.z-bias);
+    }
     kernel void resolveReveal(texture2d<float,access::sample> input [[texture(0)]],
         texture2d<half,access::read> raw [[texture(1)]], texture2d<half,access::read> motion [[texture(2)]],
         texture2d<half,access::read> mask [[texture(3)]], texture2d<uint,access::read> prior [[texture(4)]],
+        depth2d<float> shadow [[texture(7)]], constant float4x4& transform [[buffer(2)]],
+        constant float4& parameters [[buffer(3)]],
         texture2d<half,access::write> output [[texture(5)]], constant float4& shifts [[buffer(0)]],
         depth2d<float,access::read> depth [[texture(6)]], constant uint& mode [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
         if (p.x >= output.get_width() || p.y >= output.get_height()) return;
@@ -265,6 +295,29 @@ public final class HDRTemporalRevealPass {
                 float2 f = fract(uv-0.5f);
                 float2 sampleAt = uv + (smoothstep(0.f,1.f,f)-f);
                 float3 live = input.sample(linearPixel,sampleAt).rgb;
+                if (parameters.y > 0.f) {
+                    float2 delta = uv-(float2(q)+0.5f);
+                    float2 slope = (taps.yz-z)*float2(side);
+                    float target = visibilityAt(center,z+dot(delta,slope),size,transform,parameters.x,shadow);
+                    float2 origin = float2(q)+0.5f-shifts.xy;
+                    float3 sum = 0.f;
+                    float weight = 0.f;
+                    float low = 1.f, high = 0.f;
+                    float2 t = smoothstep(0.f,1.f,abs(delta));
+                    for (int i = 0; i < 4; ++i) {
+                        int2 offset = int2(i&1,i>>1)*side;
+                        float v = visibilityAt(origin+float2(offset),taps[i],size,transform,parameters.x,shadow);
+                        low = min(low,v);
+                        high = max(high,v);
+                        float agreement = 1.f-abs(target-v);
+                        float w = ((i&1) ? t.x : 1.f-t.x)*((i&2) ? t.y : 1.f-t.y)*agreement*agreement;
+                        sum += input.read(uint2(int2(q)+offset)).rgb*w;
+                        weight += w;
+                    }
+                    // Uniform visibility carries no edge information. Keep
+                    // the original hardware-filtered value bit for bit.
+                    if (high > low && weight > 0.001f) live = sum/weight;
+                }
                 float3 tolerance = max(abs(live)*0.0025f,0.0001f);
                 float3 bounded = clamp(float3(temporal.rgb),live-tolerance,live+tolerance);
                 output.write(half4(half3(bounded),temporal.a),p);

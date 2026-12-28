@@ -1253,14 +1253,15 @@ public final class SceneSnapshotRenderer {
         }
         compatible = compatible && previous?.placements.count == placements.count
         if !placements.isEmpty && motion == nil { throw SceneSnapshotRendererError.resourceAllocation }
+        var receiver: SceneSnapshotSkinShadowPass.Receiver?
         let camera = try encodeTemporalInput(snapshot: snapshot, viewIdentifier: viewIdentifier, pass: pass,
-                                             frame: frame, jitter: jitter, sample: sample)
+                                             frame: frame, jitter: jitter, sample: sample) { receiver = $0 }
         let history = History(owner: frameIdentity, frame: snapshot.frameIdentifier, camera: camera, key: key,
                               scene: scene, placements: placements, skinGeneration: sample?.generation)
         let command = try frame.beginEncoding(for: self)
         defer { frame.endEncoding() }
         let output = scaler.encodeSnapshot(history, source: color, depth: depth,
-            reset: !compatible, jitter: jitter, command: command) { target in
+            reset: !compatible, jitter: jitter, command: command, receiver: receiver) { target in
             guard !draws.isEmpty else { return true }
             guard let previous, let motion else { return false }
             return motion.encode(draws, current: camera, previous: previous.camera, jitter: jitter,
@@ -1281,7 +1282,8 @@ public final class SceneSnapshotRenderer {
 
     private func encodeTemporalInput(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                                      pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
-                                     jitter: SIMD2<Float>, sample: SceneSnapshotSkin.Sample?) throws -> SceneSnapshotCameraUniform {
+                                     jitter: SIMD2<Float>, sample: SceneSnapshotSkin.Sample?,
+                                     captureReceiver: (SceneSnapshotSkinShadowPass.Receiver) -> Void = { _ in }) throws -> SceneSnapshotCameraUniform {
         _ = try frame.commandBuffer(for: self)
         guard !frame.usesScheduledGraphTextures(in: pass),
               colorPixelFormat == .rgba16Float, pass.depthAttachment.storeAction == .store,
@@ -1292,7 +1294,7 @@ public final class SceneSnapshotRenderer {
         else { throw SceneSnapshotRendererError.invalidRenderTarget }
         _ = try encode(snapshot: snapshot,viewIdentifier: viewIdentifier,layerMask: .max,pass: pass,
                        frame: frame,maximumProjectedErrorPixels: nil,cameraFrustumCullingEnabled: false,
-                       graphTargets: nil, jitter: jitter, sample: sample)
+                       graphTargets: nil, jitter: jitter, sample: sample, captureReceiver: captureReceiver)
         return camera
     }
 
@@ -1484,7 +1486,8 @@ public final class SceneSnapshotRenderer {
                         cameraIndex: SceneSnapshotCameraIndex? = nil,
                         graphTargets: SceneSnapshotRenderTargetSet?, jitter: SIMD2<Float> = .zero,
                         sample: SceneSnapshotSkin.Sample? = nil,
-                        partSamples: [SceneRenderIdentifier: SceneSnapshotSkin.Sample] = [:]) throws -> SceneSnapshotRenderStatistics {
+                        partSamples: [SceneRenderIdentifier: SceneSnapshotSkin.Sample] = [:],
+                        captureReceiver: (SceneSnapshotSkinShadowPass.Receiver) -> Void = { _ in }) throws -> SceneSnapshotRenderStatistics {
         let command = try frame.beginEncoding(for: self)
         defer { frame.endEncoding() }
         guard snapshot.instances.count <= budget.maximumInstances else {
@@ -1678,7 +1681,10 @@ public final class SceneSnapshotRenderer {
         }
         let drawsEncoder = SceneDrawEncoder(encoder)
         bindView(plan, to: drawsEncoder, color: color, jitter: jitter)
-        receiver?.bind(to: encoder)
+        if let receiver {
+            receiver.bind(to: encoder)
+            captureReceiver(receiver)
+        }
         func drawSheets(_ layers: ArraySlice<[SIMD4<Float>]>) {
             guard !layers.isEmpty, let glassPipeline else { return }
             encoder.setRenderPipelineState(glassPipeline.pipeline)

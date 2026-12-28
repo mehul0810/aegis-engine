@@ -70,10 +70,11 @@ public final class HDRTemporalUpscalePass {
 
     func encodeSnapshot(_ history: SnapshotHistory, source: any MTLTexture, depth: any MTLTexture,
                         reset: Bool, jitter: SIMD2<Float>, command: any MTLCommandBuffer,
+                        receiver: SceneSnapshotSkinShadowPass.Receiver? = nil,
                         overlay: (any MTLTexture) -> Bool) -> (any MTLTexture)? {
         discontinuity = reset
         guard let result = reconstruct(source: source, depth: depth, viewProjection: history.camera.viewProjection,
-            reset: reset, jitter: jitter, rigidDraws: [], reactiveMask: nil, command: command, overlay: overlay)
+            reset: reset, jitter: jitter, rigidDraws: [], reactiveMask: nil, command: command, receiver: receiver, overlay: overlay)
         else { return nil }
         snapshotHistory = history
         return result
@@ -282,6 +283,7 @@ public final class HDRTemporalUpscalePass {
     private func reconstruct(source: any MTLTexture, depth: any MTLTexture, viewProjection: simd_float4x4,
                              reset: Bool, jitter: SIMD2<Float>, rigidDraws: [RigidDraw],
                              reactiveMask: (any MTLTexture)?, command: any MTLCommandBuffer,
+                             receiver: SceneSnapshotSkinShadowPass.Receiver? = nil,
                              overlay: (any MTLTexture) -> Bool) -> (any MTLTexture)? {
         let clear = reset || discontinuity || snapshotHistory != nil || previous?.command.status != .completed
         invalidateHistory()
@@ -397,7 +399,8 @@ public final class HDRTemporalUpscalePass {
         if let correction {
             guard let mask = depthHistory?.mask,
                   let corrected = correction.encode(source: source, reconstructed: output, motion: motion,
-                      reactive: mask, depth: depth, jitter: jitter, reset: clear, command: command) else { return nil }
+                      reactive: mask, depth: depth, jitter: jitter, reset: clear, command: command,
+                      receiver: receiver, viewProjection: viewProjection) else { return nil }
             result = corrected
         } else {
             result = output

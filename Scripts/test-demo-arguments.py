@@ -2472,7 +2472,8 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertEqual(os.listdir(directory), [])
                     self.skipTest("Reactive temporal comparison unavailable")
                 self.assertEqual(result["temporal"], "measured")
-                self.assertEqual(result["correctionMethod"], "planar-lighting-2x-v1")
+                self.assertEqual(result["correctionMethod"],
+                                 "shadow-guided-planar-2x-v2" if shadow else "planar-lighting-2x-v1")
                 names = {f"walk-{tick}-{kind}.png" for tick in (72, 80, 88)
                          for kind in ("native", "baseline", "masked", "corrected")}
                 if shadow:

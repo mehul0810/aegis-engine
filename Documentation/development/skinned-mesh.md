@@ -1653,7 +1653,7 @@ support area can still increase the number of ticks outside it.
 
 ### Planar shadow history control (#10)
 
-The storefront diagnostic reports `correctionMethod` as
+The unshadowed storefront diagnostic reports `correctionMethod` as
 `planar-lighting-2x-v1`. Both candidate histories opt into this package-only
 mode. The public local correction default, raw and masked controls do not.
 On an affine depth footprint, constrain reconstructed RGB to the current
@@ -1675,3 +1675,20 @@ Actor and reveal errors decreased slightly. Candidate command medians
 were 10.04 and 5.71 ms versus 5.34 and 8.92 ms previously. These short
 offscreen observations do not establish a cost advantage, sustained
 cadence, stability on unseen views or performance on another device.
+
+
+With `--skin-shadow`, `shadow-guided-planar-2x-v2` also uses the posed
+shadow map on the same command. On a planar footprint, compare projected
+visibility at the output center and four current input taps. Weight taps
+by squared visibility agreement. Keep the original estimate on uniform
+coverage or insufficient support. This costs up to five additional depth
+comparisons and four color reads per eligible pixel, without another map
+or history allocation. The ordinary and masked controls do not use it.
+
+On the same M1 Max fixture, require both corrected ratios below 10% for
+this comparison, alongside the original 20% verdict and image checks.
+Across 2,531 matched observations per mode the ratios fell to 8.02% and
+8.08%. Native coverage, baseline, masked and reset residuals matched
+7d8f0629. Mean error on currently shaded pixels also decreased from
+0.00906 and 0.00905 to 0.00877 in both cases. This offscreen test does
+not qualify other receivers, camera paths, devices or frame rates.

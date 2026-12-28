@@ -128,8 +128,8 @@ private struct RigTrackingCapture {
 
 extension RigLab {
     struct TrackingReport: Encodable {
-        let correctionMethod = "planar-lighting-2x-v1"
         let temporal: String
+        let correctionMethod: String
         let masked: String
         let corrected: String
         let rendererBytes: Int
@@ -324,7 +324,9 @@ extension RigLab {
             previous = current
         }
         guard distance >= 0.15, comparison.actorCounts.count == 16 else { throw failure }
-        return TrackingReport(temporal: "measured", masked: comparison.verdict(corrected: false),
+        return TrackingReport(temporal: "measured",
+            correctionMethod: shadow ? "shadow-guided-planar-2x-v2" : "planar-lighting-2x-v1",
+            masked: comparison.verdict(corrected: false),
             corrected: comparison.verdict(corrected: true), rendererBytes: reference.logicalResourceByteCount,
             cameraMeters: distance, comparison: comparison, shadow: shadowReport, movingPixels: moving,
             nativeGPUms: nativeTimes, baselineGPUms: controlTimes, correctedGPUms: correctedTimes)
