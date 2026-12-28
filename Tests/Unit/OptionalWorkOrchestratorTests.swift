@@ -128,6 +128,42 @@ final class OptionalWorkOrchestratorTests: XCTestCase {
         XCTAssertNil(coordinator.finishRenderTransition(delayed, succeeded: true, at: 102))
     }
 
+    func testInvalidOrUnfundedReevaluationRevokesRenderOffers() throws {
+        for rank in [1, 2] {
+            var (coordinator, memory, limits) = try makePolicies()
+            let ledger = ResourceResidencyBudget(limits: limits)
+            func sample(_ time: UInt64, _ bytes: UInt64, minimum: Int = 0)
+                -> OptionalWorkOrchestrator.Coordinator.Decision? {
+                let pressure = memory.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                     monotonicTimeNanoseconds: time))
+                return coordinator.evaluateDetailed(pressure: pressure, cpuRatio: 0.2,
+                    gpuRatio: rank == 2 ? 1 : 0.2, storageRatio: 0.2, thermalLimited: false,
+                    sampledAt: time, now: time, maximumAge: 20, activePhysics: 1,
+                    physicsBytes: 10, streamingBytes: 10, currentRank: rank, minimumRank: minimum,
+                    preferredRank: 2, overlapBytes: bytes, transitionCooldown: 2)
+            }
+            let stale = try XCTUnwrap(sample(1, 64)?.renderOffer)
+            XCTAssertNil(sample(2, 0))
+            XCTAssertFalse(coordinator.beginRenderTransition(stale, reservedOverlapBytes: 64, at: 2))
+            let first = try XCTUnwrap(sample(3, 64)?.renderOffer)
+            XCTAssertTrue(coordinator.beginRenderTransition(first, reservedOverlapBytes: 80, at: 3))
+            XCTAssertNil(sample(4, 80)?.renderOffer)
+            XCTAssertTrue(coordinator.isRenderTransitionValid(first))
+            XCTAssertNil(sample(5, 81)?.renderOffer)
+            XCTAssertFalse(coordinator.isRenderTransitionValid(first))
+            XCTAssertNil(sample(6, 64)?.renderOffer)
+            XCTAssertNil(coordinator.finishRenderTransition(first, succeeded: true, at: 6))
+            XCTAssertNil(sample(7, 64)?.renderOffer)
+            let second = try XCTUnwrap(sample(8, 64)?.renderOffer)
+            XCTAssertTrue(coordinator.beginRenderTransition(second, reservedOverlapBytes: 64, at: 8))
+            XCTAssertNil(sample(9, 64, minimum: 3))
+            XCTAssertNil(coordinator.finishRenderTransition(second, succeeded: true, at: 9))
+            let retry = try XCTUnwrap(sample(11, 64)?.renderOffer)
+            XCTAssertTrue(coordinator.beginRenderTransition(retry, reservedOverlapBytes: 64, at: 11))
+            XCTAssertEqual(coordinator.finishRenderTransition(retry, succeeded: true, at: 11), retry.toRank)
+        }
+    }
+
     func testRaisedMinimumCancelsPendingDowngradeUntilAnotherOffer() throws {
         var (coordinator, memory, limits) = try makePolicies()
         let ledger = ResourceResidencyBudget(limits: limits)

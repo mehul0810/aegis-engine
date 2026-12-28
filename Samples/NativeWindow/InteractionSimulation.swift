@@ -345,13 +345,13 @@ extension InteractionSimulation {
         let cpuDeferredRequest = Stream.Request(id: 3, origin: origin, residentBytes: 10)
         var coordinator = OptionalWorkOrchestrator.Coordinator(policy: orchestrator)
         func tick(_ pressure: ResourcePressurePolicy.Decision, _ time: UInt64, active: Int,
-                  cpu: Double = 0.5, gpu: Double = 0.5)
+                  cpu: Double = 0.5, gpu: Double = 0.5, overlap: UInt64 = 32_768)
             -> OptionalWorkOrchestrator.Coordinator.Decision? {
             coordinator.evaluateDetailed(pressure: pressure, cpuRatio: cpu, gpuRatio: gpu,
                 storageRatio: 0.5, thermalLimited: false, sampledAt: time, now: time,
                 maximumAge: 0, activePhysics: active, physicsBytes: 10, streamingBytes: 10,
                 currentRank: 1, minimumRank: 0, preferredRank: 1,
-                overlapBytes: 32_768, transitionCooldown: 2)
+                overlapBytes: overlap, transitionCooldown: 2)
         }
         guard let normal = tick(pressure, 1, active: 0)?.plan,
               normal.streamingAdmissionBytes == 10,
@@ -429,22 +429,47 @@ extension InteractionSimulation {
         try await stream.update([])
 
         // The renderer owns its separate heap budget, including old/new overlap.
-        guard let device = MTLCreateSystemDefaultDevice() else { return }
-        let heaps = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 << 20)
-        let current = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
-            width: 96, height: 96, residencyBudget: heaps)
-        let gpuPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
-                                                monotonicTimeNanoseconds: 5))
-        guard let decision = tick(gpuPressure, 5, active: 0, gpu: 1.1),
-              decision.bottleneck == .gpu, let offer = decision.renderOffer,
-              decision.plan.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
-        let candidate = try current.resized(width: 64, height: 64)
-        guard heaps.reservedByteCount >= current.allocatedByteCount + candidate.allocatedByteCount,
-              coordinator.beginRenderTransition(offer, reservedOverlapBytes: UInt64(candidate.allocatedByteCount),
-                                                at: 5),
-              coordinator.finishRenderTransition(offer, succeeded: true, at: 5) == 0,
-              candidate.width == 64, try world.transform(of: mandatory).position.y == -2 else {
-            throw Failure.verificationFailed
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            print("Render overlap skipped. Metal is unavailable.")
+            return
         }
+        let heaps = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 << 20)
+        func exerciseOverlap() throws {
+            let current = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                width: 96, height: 96, residencyBudget: heaps)
+            let gpuPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                    monotonicTimeNanoseconds: 5))
+            guard let decision = tick(gpuPressure, 5, active: 0, gpu: 1.1),
+                  decision.bottleneck == .gpu, let offer = decision.renderOffer,
+                  decision.plan.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
+            let candidate = try current.resized(width: 64, height: 64)
+            guard heaps.reservedByteCount >= current.allocatedByteCount + candidate.allocatedByteCount,
+                  coordinator.beginRenderTransition(offer, reservedOverlapBytes: UInt64(candidate.allocatedByteCount),
+                                                    at: 5),
+                  candidate.width == 64 else { throw Failure.verificationFailed }
+
+            // A revised estimate no longer fits the actual reservation. Keep the
+            // current generation live and require a fresh offer after cooldown.
+            func reevaluate(_ time: UInt64, overlap: UInt64) -> OptionalWorkOrchestrator.Coordinator.Decision? {
+                let pressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                     monotonicTimeNanoseconds: time))
+                return tick(pressure, time, active: 0, gpu: 1.1, overlap: overlap)
+            }
+            let reservation = UInt64(candidate.allocatedByteCount)
+            guard reevaluate(6, overlap: reservation + 1) != nil,
+                  !coordinator.isRenderTransitionValid(offer),
+                  coordinator.finishRenderTransition(offer, succeeded: true, at: 6) == nil,
+                  current.width == 96, let held = reevaluate(7, overlap: reservation), held.renderOffer == nil,
+                  let retry = reevaluate(8, overlap: reservation)?.renderOffer,
+                  coordinator.beginRenderTransition(retry, reservedOverlapBytes: reservation, at: 8),
+                  coordinator.finishRenderTransition(retry, succeeded: true, at: 8) == 0,
+                  try world.transform(of: mandatory).position.y == -2 else {
+                throw Failure.verificationFailed
+            }
+            withExtendedLifetime((current, candidate)) {}
+        }
+        try exerciseOverlap()
+        guard heaps.reservedByteCount == 0 else { throw Failure.verificationFailed }
+        print("Render overlap passed. Shortfall rejected, retry admitted, reserved bytes 0.")
     }
 }

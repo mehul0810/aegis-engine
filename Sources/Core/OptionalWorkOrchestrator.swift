@@ -244,6 +244,7 @@ extension OptionalWorkOrchestrator {
         private var latestRenderOffer: RenderOffer?
         private var pendingRenderOffer: RenderOffer?
         private var pendingRenderStartedAt: UInt64?
+        private var reservedRenderOverlap: UInt64 = 0
         private var pendingRenderInvalidated = false
         private var lastRenderTransitionAt: UInt64?
 
@@ -335,6 +336,7 @@ extension OptionalWorkOrchestrator {
         /// The renderer owns its authored profile mapping and memory reservation. Each rank
         /// must correspond to a supported profile, and the provided overlap is a conservative
         /// estimate of extra bytes needed while both generations coexist.
+        /// During preparation keep reporting the current overlap requirement for the pending generation.
         public mutating func evaluateDetailed(pressure: ResourcePressurePolicy.Decision,
             cpuRatio: Double?, gpuRatio: Double?, storageRatio: Double?, thermalLimited: Bool?,
             sampledAt: UInt64, now: UInt64, maximumAge: UInt64, activePhysics: Int,
@@ -342,9 +344,13 @@ extension OptionalWorkOrchestrator {
             minimumRank: Int, preferredRank: Int, overlapBytes: UInt64,
             transitionCooldown: UInt64) -> Decision? {
             guard (0...64).contains(minimumRank), (minimumRank...64).contains(currentRank),
-                  (minimumRank...64).contains(preferredRank), overlapBytes > 0 else { return nil }
+                  (minimumRank...64).contains(preferredRank), overlapBytes > 0 else {
+                latestRenderOffer = nil
+                if pendingRenderOffer != nil { pendingRenderInvalidated = true }
+                return nil
+            }
             if let pending = pendingRenderOffer,
-               currentRank != pending.fromRank || pending.toRank < minimumRank ||
+               overlapBytes > reservedRenderOverlap || currentRank != pending.fromRank || pending.toRank < minimumRank ||
                 (pending.toRank > pending.fromRank && preferredRank < pending.toRank) {
                 pendingRenderInvalidated = true
             }
@@ -419,6 +425,7 @@ extension OptionalWorkOrchestrator {
                   now - offer.sampledAt <= offer.maximumAge else { return false }
             pendingRenderOffer = offer
             pendingRenderStartedAt = now
+            reservedRenderOverlap = reservedOverlapBytes
             pendingRenderInvalidated = false
             latestRenderOffer = nil
             return true
@@ -437,6 +444,7 @@ extension OptionalWorkOrchestrator {
                   let startedAt = pendingRenderStartedAt, now >= startedAt else { return nil }
             pendingRenderOffer = nil
             pendingRenderStartedAt = nil
+            reservedRenderOverlap = 0
             lastRenderTransitionAt = now
             // Never publish a delayed upgrade using expired cost or memory evidence.
             let fresh = now - pending.sampledAt <= pending.maximumAge
