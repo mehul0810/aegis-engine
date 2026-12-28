@@ -462,7 +462,7 @@ struct RigMotion {
             neighbor = other
         }
         if var control = secondary {
-            try control.step(tick: priorTick, travel: travel, height: elevation,
+            try control.step(travel: travel, height: elevation,
                              speed: (travel-before)/Float(dt), yawRate: (heading-priorHeading)/Float(dt),
                              seconds: Float(dt))
             secondary = control

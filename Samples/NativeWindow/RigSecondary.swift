@@ -11,6 +11,8 @@ struct RigSecondary {
     }
     private var hair = DampedResponse3()
     private var cloth = DampedResponse3()
+    private var carrier = DampedResponse3()
+    private var previousHeight: Float?
     private var hairGoal = SIMD3<Float>.zero
     private var clothGoal = SIMD3<Float>.zero
     private var cadence: SecondaryMotionCadence
@@ -26,7 +28,7 @@ struct RigSecondary {
         self.fixed = fixed
     }
 
-    mutating func step(tick: Int, travel: Float, height: Float, speed: Float,
+    mutating func step(travel: Float, height: Float, speed: Float,
                        yawRate: Float, seconds: Float) throws {
         // Fixed camera crosses the threshold. The two tracking cameras
         // always remain within the near band.
@@ -35,13 +37,24 @@ struct RigSecondary {
         let wasReduced = reduced
         guard let refresh = cadence.advance(distanceMetres: distance) else { throw RenderError.resources }
         if wasReduced != reduced { changes += 1 }
+        // Track body velocity at the simulation rate even when the distant
+        // surface skips a forcing update. A stop leaves a signed inertial tail.
+        guard seconds > 0 else { throw RenderError.resources }
+        let lift = (height - (previousHeight ?? height)) / seconds
+        previousHeight = height
+        let velocity = simd_clamp(SIMD3<Float>(yawRate/2.2, lift/0.75, speed/0.675),
+                                  SIMD3(repeating: -1), SIMD3(repeating: 1))
+        guard carrier.advance(toward: velocity, angularFrequency: 16, seconds: seconds)
+        else { throw RenderError.resources }
         if refresh {
-            let movement = min(1, abs(speed)/0.675)
-            let turn = min(1, abs(yawRate)/2.2)
-            let amplitude = max(movement,turn)
-            let sway = sin(Float(tick)*(.pi/16))
-            hairGoal = [-0.004*turn, 0.001*amplitude*sway, 0.004*amplitude]
-            clothGoal = [0, 0.002*movement*sway, amplitude*(0.009+0.003*sway)]
+            let lag = simd_clamp(velocity - carrier.value, SIMD3(repeating: -1), SIMD3(repeating: 1))
+            // Quadratic air load opens the panels outwards. Limit recoil
+            // towards the body and keep the two authored root rows pinned.
+            let pressure = min(1, velocity.z * velocity.z + 0.5 * velocity.x * velocity.x)
+            hairGoal = [-0.003 * velocity.x - 0.0015 * lag.x, -0.002 * lag.y,
+                        max(0, 0.0035 * pressure + 0.0015 * lag.z)]
+            clothGoal = [-0.002 * velocity.x - 0.001 * lag.x, -0.003 * lag.y,
+                         max(0, 0.009 * pressure + 0.003 * lag.z)]
             updates += 1
         }
         guard hair.advance(toward: hairGoal, angularFrequency: 28, seconds: seconds),

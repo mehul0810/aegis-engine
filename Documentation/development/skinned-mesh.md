@@ -611,7 +611,13 @@ remain unverified.
 On an extended course, `--study --performance --secondary` uses the remaining
 two joint slots. Nine opaque hair cards and a folded pocket flap pin their
 upper rows to the head and chest. A pair of damped offsets drives the other
-rows. The input comes from accepted forward speed and turn rate. The fixed
+rows. At 60 Hz a damped velocity reference follows signed turn rate, climb
+and forward speed. Changes relative to that reference deflect the free
+edges, with a bounded quadratic load from forward motion and turning.
+The fringe responds faster than the flap. `fringeDrop` and `flapDrop`
+report maximum downward offset in metres relative to the attached row's
+rest pose. This two-control approximation has no strand or fabric contacts.
+The fixed
 camera reduces target updates to every other tick beyond 3.45 m, returning
 to full cadence at or below 3.35 m. The spring integration and body clocks continue
 on every tick. Interpolated render samples use discarded copies.

@@ -29,6 +29,7 @@ struct RigMeasurements: Encodable {
     var neighborPixels = 0
     var bodySHA256 = "", expressionSHA256 = ""
     var secondaryUpdates = 0, reducedTicks = 0, secondaryChanges = 0
+    var fringeDrop: Float = 0, flapDrop: Float = 0
     var fringePeak: Float = 0, flapPeak: Float = 0, secondaryStep: Float = 0
     var fringeClearance: Float?, flapClearance: Float?
     var faceKeys = 0, blinks = 0
@@ -192,8 +193,13 @@ struct RigMeasurements: Encodable {
             for part in RigSecondary.Joint.allCases {
                 let offset = motion.pose.locals[part.rawValue].translation
                 let value = simd_length(offset)
-                if part == .fringe { fringePeak = max(fringePeak,value) }
-                else { flapPeak = max(flapPeak,value) }
+                if part == .fringe {
+                    fringePeak = max(fringePeak,value)
+                    fringeDrop = max(fringeDrop, -offset.y)
+                } else {
+                    flapPeak = max(flapPeak,value)
+                    flapDrop = max(flapDrop, -offset.y)
+                }
                 secondaryStep = max(secondaryStep,simd_distance(offset,previous.pose.locals[part.rawValue].translation))
                 if motion.tick == motion.end && value > 0.001 {
                     throw RenderError.badCommand("Secondary movement did not settle")

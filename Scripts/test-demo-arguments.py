@@ -2387,6 +2387,14 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreaterEqual(far["flapClearance"], 0.001)
         self.assertGreater(near["flapPeak"], 0.001)
         self.assertGreater(near["fringePeak"], 0.001)
+        # Only the rising carrier should pull the free edges down.
+        level = command.copy()
+        level[level.index("stairs")] = "level"
+        flat = json.loads(subprocess.check_output([*level, "--secondary"], text=True, timeout=90))
+        for key in ("fringeDrop", "flapDrop"):
+            self.assertEqual(flat[key], 0)
+            self.assertGreater(near[key], 0.0001)
+            self.assertEqual(far[key], slowed[key])
         self.assertEqual(far["joints"], 24)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
