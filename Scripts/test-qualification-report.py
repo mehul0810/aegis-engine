@@ -31,6 +31,22 @@ def fixture(records, status="incomplete", revision=engine):
                        catalogSHA256=digest(encode(lab["CATALOG"])), status=status, scenarios=records))
 
 
+def recovery_record():
+    workload = lab["CATALOG"]["recovery"]
+    result = [
+        dict(complete=False, distanceMeters=1.0, residentSectors=2, sector=0),
+        dict(complete=False, distanceMeters=16.0, residentSectors=2, sector=1),
+        dict(complete=True, distanceMeters=18.0, residentSectors=2, sector=2),
+        dict(complete=True, distanceMeters=8.01, residentSectors=2, sector=1),
+        dict(complete=False, distanceMeters=1.0, residentSectors=2, sector=0),
+    ]
+    record = dict(id="recovery", status="passed", workloadSHA256=digest(encode(workload)),
+                  command=workload["command"], seed=None, input=workload["input"],
+                  binarySHA256=binary, repeatExact=True, result=result,
+                  resultSHA256=digest(encode(result)), elapsedMS=1.0)
+    return record
+
+
 class BridgeTests(unittest.TestCase):
     def test_weather_rechecks_control_even_with_recomputed_digest(self):
         images = dict(clear="1"*64, control="2"*64, storm="3"*64)
@@ -57,18 +73,7 @@ class BridgeTests(unittest.TestCase):
         script = Path(__file__).with_name("qualification-report.py")
         revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True,
                                   capture_output=True, text=True).stdout.strip()
-        workload = lab["CATALOG"]["recovery"]
-        result = [
-            dict(complete=False, distanceMeters=1.0, residentSectors=2, sector=0),
-            dict(complete=False, distanceMeters=16.0, residentSectors=2, sector=1),
-            dict(complete=True, distanceMeters=18.0, residentSectors=2, sector=2),
-            dict(complete=True, distanceMeters=8.01, residentSectors=2, sector=1),
-            dict(complete=False, distanceMeters=1.0, residentSectors=2, sector=0),
-        ]
-        record = dict(id="recovery", status="passed", workloadSHA256=digest(encode(workload)),
-                      command=workload["command"], seed=None, input=workload["input"],
-                      binarySHA256=binary, repeatExact=True, result=result,
-                      resultSHA256=digest(encode(result)), elapsedMS=1.0)
+        record = recovery_record()
         with tempfile.TemporaryDirectory(prefix="aegis-qualification-report-") as directory:
             receipt = Path(directory) / "lab.json"
             receipt.write_bytes(fixture([record], status="passed", revision=revision))
@@ -332,7 +337,12 @@ class BridgeTests(unittest.TestCase):
         entry = dict(id=cap, maturityLevel=3, qualification=q)
         data = encode(entry)
         args = [data, capture, engine, "2"*40, q["acceptanceBudgets"]["sha256"], digest(data)]
-        self.assertEqual(bridge["consumer"](*args)["consumer"], "pass")
+        game = bridge["consumer"](*args)
+        self.assertEqual(game["consumer"], "pass")
+        combined = bridge["report"](fixture([recovery_record()], "passed"), engine, binary, game)
+        static = next(r for r in combined["rows"] if r["id"] == game["id"])
+        self.assertEqual(static["consumerResultSHA256"], t["resultSha256"])
+        self.assertNotIn("labResultSHA256", static)
         for index in range(1, 6):
             bad = args.copy()
             bad[index] = capture + b" " if index == 1 else "3" * len(args[index])
@@ -374,6 +384,21 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((result["lab"], result["consumer"]), ("fail", "pass"))
         self.assertEqual(result["workloadId"], q["workload"]["id"])
         self.assertEqual(result["entrySHA256"], digest(entry))
+        self.assertEqual(result["consumerResultSHA256"], t["resultSha256"])
+        self.assertNotIn("labResultSHA256", result)
+        passed = recovery_record()
+        self.assertNotEqual(passed["resultSHA256"], t["resultSha256"])
+        for pin in (binary, None):
+            combined = bridge["report"](fixture([passed], "passed"), engine, pin, mapped_games=[candidate])
+            joined = next(r for r in combined["rows"] if r["id"] == name)
+            self.assertEqual(joined["consumerResultSHA256"], t["resultSha256"])
+            if pin:
+                self.assertEqual(joined["labResultSHA256"], passed["resultSHA256"])
+                self.assertEqual(joined["resultSHA256"], passed["resultSHA256"])
+            else:
+                self.assertEqual(joined["lab"], "unsupported")
+                self.assertNotIn("labResultSHA256", joined)
+                self.assertEqual(joined["resultSHA256"], t["resultSha256"])
         self.assertFalse(report["promotion"])
         self.assertEqual(report["performance"], "unsupported")
         self.assertTrue(all(item["consumer"] == "missing" for item in report["rows"]

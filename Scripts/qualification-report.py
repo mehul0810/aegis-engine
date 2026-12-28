@@ -229,6 +229,7 @@ def report(data, engine, binary, game=None, benchmark=None, *, mapped_games=(), 
                         "captureSHA256", "hardwareSHA256", "resultSHA256", "workloadId",
                         "workloadVersion", "reviewedAtUTC"):
                 row[key] = candidate[key]
+            row["consumerResultSHA256"] = candidate["resultSHA256"]
         record = item["diagnostic"]
         if record and record["status"] == "timed_out":
             row["reason"] = "timeout"
@@ -246,13 +247,17 @@ def report(data, engine, binary, game=None, benchmark=None, *, mapped_games=(), 
             require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0, "elapsed")
             if row["id"] in ("temporal", "recovery"):
                 LAB["check"](row["id"], LAB["encode"](record["result"]))
+            # Keep v1 precedence for legacy readers. Named digests never change owners.
             row.update(binarySHA256=expected_binary, resultSHA256=record["resultSHA256"],
+                       labResultSHA256=record["resultSHA256"],
                        workloadSHA256=record["workloadSHA256"], elapsedMS=elapsed)
         rows.append(row)
     expected = "passed" if all(r["status"] == "passed" for r in receipt["scenarios"]) else "incomplete"
     require(receipt["status"] == expected, "lab status")
-    rows.append(game or dict(id=WORKLOAD["id"], capability=CAPABILITY, issue=6,
-                             consumer="missing", lab="missing"))
+    if game is not None:
+        rows.append(dict(game, consumerResultSHA256=game["resultSHA256"]))
+    else:
+        rows.append(dict(id=WORKLOAD["id"], capability=CAPABILITY, issue=6, consumer="missing", lab="missing"))
     for row in rows:
         row["owner"] = "https://github.com/mehul0810/aegis-engine/issues/" + str(row["issue"])
     return dict(schemaVersion=1, mappingVersion=1, engineRevision=engine, rows=rows,

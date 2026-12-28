@@ -98,6 +98,14 @@ tools retain their separate capability evidence and leave this runtime gate miss
 
 ## Functional report bridge v1 (#184)
 
+Read `labResultSHA256` for the checked diagnostic output and
+`consumerResultSHA256` for the validated consumer tier result. Either can be
+absent. A successful diagnostic cannot replace the consumer digest. For
+compatibility, `resultSHA256` still carries the lab digest when available,
+otherwise the consumer digest. Use the named fields when comparing results.
+A missing product pin leaves the lab unsupported even if consumer evidence
+passes.
+
 The lab and report resolve a single commit in the engine root's own
 `.git` directory or worktree file. Checkout lookup discards inherited
 `GIT_*` variables. On macOS it uses the Command Line Tools Git directly
