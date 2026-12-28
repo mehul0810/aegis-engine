@@ -174,7 +174,8 @@ final class CharacterLabSession {
     }
 
     func draw(tick: Int, yaw: Float, light: CharacterLabLight, portrait: Bool,
-              hand: Bool = false, detail: CharacterLab.Detail? = nil, pass: MTLRenderPassDescriptor,
+              hand: Bool = false, detail: CharacterLab.Detail? = nil, smoothMotion: Bool = false,
+              pass: MTLRenderPassDescriptor,
               finish: (SceneSnapshotFrame) throws -> Void) throws {
         guard (0..<(exchange ? 720 : 96)).contains(tick), let target = pass.colorAttachments[0].texture else { throw Failure.invalidCapture }
         try updateFocus(cue: cueTick)
@@ -212,7 +213,8 @@ final class CharacterLabSession {
             destination.depthAttachment.loadAction = index == 0 ? .clear : .load
             destination.depthAttachment.storeAction = index == count-1 ? .dontCare : .store
             try lab.draw(tick: tick, portrait: portrait, yaw: yaw, hand: hand, detail: detail,
-                         pose: pose, shot: shot, pass: pass, sharedPass: high, last: index == count-1) { frame in
+                         pose: pose, shot: shot, filter: smoothMotion && count == 1 ? .gaussian : .box, allowSingleSample: true,
+                         pass: pass, sharedPass: high, last: index == count-1) { frame in
                 if index == count - 1 { try finish(frame) }
             }
             if let ms = lab.gpuMS { gpu += ms } else { available = false }

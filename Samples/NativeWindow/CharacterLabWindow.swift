@@ -9,6 +9,7 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
     private let inspector: CharacterLabInspector
     private let guides = CharacterLabInspectorGuide()
     private var redraw = true
+    private var viewportSamples = 1
     private let creator: CharacterCreator
     private var drag: (start: CGPoint, yaw: Float, design: CharacterDesign, point: CharacterDesign.Point?)?
 
@@ -109,7 +110,8 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
     }
 
     private func refreshTitle() {
-        window?.title = "AEGIS Character Lab · \(state.hero.model.name) · \(state.scenario.label)"
+        let suffix = state.smoothMotion ? (viewportSamples == 4 ? " · Gaussian" : " · Single sample") : ""
+        window?.title = "AEGIS Character Lab · \(state.hero.model.name) · \(state.scenario.label)" + suffix
     }
 
     private func handle(_ action: CharacterLabInspectorState.Action) {
@@ -130,6 +132,8 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
             switch action {
             case .edit, .undo, .redo, .compare, .cancelEdit:
                 message = "That combination could not be fitted. Reduce the adjustment and try again."
+            case .key("b"):
+                message = "Smoothing requires a detailed solo model and portrait resolve support."
             case .key, .camera:
                 message = "View unavailable. Eye, hairline and fingertip views require a detailed solo model."
             default:
@@ -152,7 +156,7 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
             else { window?.performClose(nil) }
         default:
             let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            if key == "d" && state.scenario == .conversation {
+            if key == "b" || (key == "d" && state.scenario == .conversation) {
                 if !event.isARepeat { handle(.key(key)) }
             } else if ["p", "h", "e", "g", "f", "l", ".", "r"].contains(key) { handle(.key(key)) }
             else { super.keyDown(with: event) }
@@ -222,7 +226,12 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
         do {
             try state.session.draw(tick: state.tick, yaw: state.yaw, light: state.light,
                                    portrait: state.camera == 1, hand: state.camera == 2,
-                                   detail: state.detail, pass: pass) { try $0.present(drawable) }
+                                   detail: state.detail, smoothMotion: state.smoothMotion, pass: pass) { try $0.present(drawable) }
+            // A still export can replace the shared scratch target between draws.
+            if redraw || viewportSamples != state.hero.samples {
+                viewportSamples = state.hero.samples
+                refreshTitle()
+            }
             redraw = false
             guides.update(state)
             inspector.updateFrame()

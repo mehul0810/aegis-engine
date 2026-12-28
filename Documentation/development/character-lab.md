@@ -24,6 +24,7 @@ swift build -c release -j 2
 | D | In Conversation, place a distraction at the current frame. Press R to clear it. |
 | H | Follow the hand or return to the previous framing |
 | E, G or F | Inspect the eye, hairline or fingertips on a detailed model. Press the same key to return |
+| B | Toggle Gaussian smoothing for a detailed solo model. The title shows Gaussian or Single sample when the larger target is unavailable. Press B again to restore the default. |
 | L | Switch between the studio key and a light from the side |
 | Space | Pause or play |
 | Period | Pause and advance by one frame |

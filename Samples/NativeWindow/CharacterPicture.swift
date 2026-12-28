@@ -23,7 +23,7 @@ extension CharacterLabInspectorState {
         let size = width * height * 4
         guard let buffer = device.makeBuffer(length: size, options: .storageModeShared) else { throw Failure.invalidCapture }
         try session.draw(tick: tick, yaw: yaw, light: light, portrait: camera == 1, hand: camera == 2,
-                         detail: detail, pass: pass) { frame in
+                         detail: detail, smoothMotion: smoothMotion, pass: pass) { frame in
             try frame.withBlitCommandEncoder {
                 $0.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
                         sourceSize: MTLSize(width: width, height: height, depth: 1), to: buffer,

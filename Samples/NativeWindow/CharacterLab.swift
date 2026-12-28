@@ -255,7 +255,7 @@ final class CharacterLab {
     func draw(
         tick: Int, portrait: Bool, yaw: Float, hand: Bool = false, grazing: Bool = false,
         detail: Detail? = nil, pose supplied: Skeleton.Pose? = nil, shot: CharacterLabShot = .init(),
-        filter: SceneSnapshotRenderer.PortraitResolveFilter = .box,
+        filter: SceneSnapshotRenderer.PortraitResolveFilter = .box, allowSingleSample: Bool = false,
         pass: MTLRenderPassDescriptor, sharedPass: MTLRenderPassDescriptor? = nil, last: Bool = true,
         finish: (SceneSnapshotFrame) throws -> Void
     ) throws {
@@ -360,7 +360,7 @@ final class CharacterLab {
         defer { frame.abandon() }
         let high = shot.ensemble ? sharedPass : samplingPass(texture)
         // A requested filter is an explicit lab check. Never report success on a direct fallback.
-        guard high != nil || filter == .box else { throw SceneSnapshotRendererError.unavailable }
+        guard high != nil || filter == .box || allowSingleSample else { throw SceneSnapshotRendererError.unavailable }
         samples = high == nil ? 1 : 4
         let stats = try renderer.encode(
             snapshot: snapshot, viewIdentifier: viewID, pass: high ?? pass, frame: frame,
@@ -369,7 +369,8 @@ final class CharacterLab {
         submittedDraws = stats.drawCalls
         if last, let high {
             guard let source = high.colorAttachments[0].texture else { throw Failure.invalidCapture }
-            try renderer.encodePortraitResolve(source: source, destination: texture, filter: filter, frame: frame)
+            try renderer.encodePortraitResolve(source: source, destination: texture,
+                                               filter: filter, frame: frame)
             submittedDraws += 1
         }
         try finish(frame)

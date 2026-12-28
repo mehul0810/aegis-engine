@@ -18,6 +18,7 @@ final class CharacterLabInspectorState {
     static let cameras = ["Full body", "Face", "Hand", "Eye", "Hairline", "Fingertips"]
     private let directory: URL
     let codes: [String]
+    private(set) var smoothMotion = false
     private(set) var session: CharacterLabSession
     private(set) var alternate: Bool
     private(set) var paused: Bool
@@ -104,6 +105,9 @@ final class CharacterLabInspectorState {
             session.hero.releaseSamplingTargets()
         }
         session = candidate
+        if candidate.count != 1 || !candidate.hero.model.detailed || !candidate.hero.renderer.canResolvePortrait {
+            smoothMotion = false
+        }
         alternate = next
         last = nil
     }
@@ -189,6 +193,11 @@ final class CharacterLabInspectorState {
             yaw = min(1.25, max(-1.25, value))
         case .key(let key):
             switch key {
+            case "b":
+                guard session.count == 1, hero.model.detailed, hero.renderer.canResolvePortrait else {
+                    throw Failure.invalidCapture
+                }
+                smoothMotion.toggle()
             case "d": try session.cueDistraction(at: tick)
             case "p": try apply(.camera(camera == 1 ? 0 : 1))
             case "h": try apply(.camera(camera == 2 ? previousFraming : 2))
@@ -249,6 +258,17 @@ extension CharacterLabWindow {
         }
         try checkPanel()
         guard state.paused, state.scenario == .portrait else { throw failure }
+        if state.hero.model.detailed && state.hero.renderer.canResolvePortrait {
+            for camera in [3, 4, 0, 1] {
+                try state.apply(.camera(camera))
+                let original = try state.picture()
+                try state.apply(.key("b"))
+                let filtered = try state.picture()
+                guard state.smoothMotion, state.hero.samples == 4, filtered != original else { throw failure }
+                try state.apply(.key("b"))
+                guard try state.picture() == original, state.tick == 0, state.paused else { throw failure }
+            }
+        }
         try state.apply(.seek(95))
         try state.apply(.key("."))
         guard state.tick == 0, state.paused else { throw failure }
