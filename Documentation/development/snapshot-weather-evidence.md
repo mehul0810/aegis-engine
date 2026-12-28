@@ -330,3 +330,36 @@ limb pixels and fresh uncovered background. Opacity tests cover crossing
 layers, shared edges, a submicrometre gap, zero coverage and overflow.
 They do not establish a general refractive material model, per-texel alpha,
 animated human quality, a full city environment or physical display timing.
+
+## Subpixel movement on leaves, rails and wet pavement
+
+Run `.build/release/aegis-demo --snapshot-weather-check --fine-edges` after
+a release build. Set `AEGIS_WEATHER_EVIDENCE_DIR` to a new empty directory
+to save both endpoints. This separate diagnostic does not run or replace
+the ordinary weather acceptance check.
+
+For source-built static sRGB scenes, initialize `SceneSnapshotRenderer`
+with `spatialResolveMeshes:` and a renderer budget. Check
+`canResolvePortrait` before allocating enlarged targets. The same
+`encodePortraitResolve` method accepts the completed scene without a
+character. Keep the direct initializer and ordinary target if the source
+pipeline or enlarged targets are unavailable. The diagnostic requires
+both filters and fails if either is unavailable.
+
+The lab renders 12 views spaced 3 mm apart with fixed light and weather,
+plus an exact return to the first frame. Each view pairs the full scene
+with four controls. Remove the leaves or thin railing, replace wet film
+with legacy wet roughness, or switch panel reflections to point responses
+while retaining the same lights and film. Compare the same 1280 × 720 source sampling
+grid resolved to 640 × 360 in linear light using box or Gaussian weights.
+For each feature subtract the control from the full image in signed RGB
+code values. Contrast is the sum of absolute differences. Variation sums
+the absolute second temporal differences of that signal. Require at least
+75% of box contrast, lower variation and lower variation per unit contrast.
+These measures include real motion. They do not isolate shimmer completely.
+
+The 122 serial frames use a 16 MiB renderer budget, one extra draw per
+frame and 8,294,400 logical bytes for color, depth and the resolved image,
+plus a 921,600-byte readback buffer. The visibility test covers opaque
+leaves and narrow slats. No wind, alpha-tested vegetation, curved mirrors,
+display presentation or sustained frame-time claim is made.

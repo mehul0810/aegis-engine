@@ -3301,6 +3301,19 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
             staticMeshes: [], parts: [(identifier(1),part)], portrait: [identifier(1): .fiber], budget: .standard)
     }
 
+    func testStaticSpatialResolveRequiresExplicitSelectionAndKeepsDirectFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let mesh = SceneRenderMesh(identifier: identifier(1), mesh: makeQuad(color: [1,1,1]))
+        let direct = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [mesh])
+        XCTAssertFalse(direct.canResolvePortrait)
+        let limited = try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 1, maximumInstances: 1,
+            maximumResourceBytes: 1, maximumDrawCalls: 1))
+        XCTAssertThrowsError(try SceneSnapshotRenderer(device: device, spatialResolveMeshes: [mesh], budget: limited))
+        let filtered = try SceneSnapshotRenderer(device: device, spatialResolveMeshes: [mesh], budget: .standard)
+        XCTAssertTrue(filtered.canResolvePortrait)
+        XCTAssertFalse(direct.canResolvePortrait)
+    }
+
     func testPortraitResolveAveragesFourLinearSamplesWithoutFlippingRows() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let renderer = try portraitResolveRenderer(device)

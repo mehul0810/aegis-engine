@@ -139,6 +139,15 @@ public final class SceneSnapshotRenderer {
                       sharedBudget: sharedBudget, requireArtifact: false)
     }
 
+    /// Source-only sRGB scene with the optional 2x linear-light reduction
+    /// used by portraits. Check canResolvePortrait before allocating the
+    /// larger targets. Use the ordinary initializer for a direct fallback.
+    public convenience init(device: any MTLDevice, spatialResolveMeshes meshes: [SceneRenderMesh],
+                            budget: SceneSnapshotRendererBudget, sharedBudget: ResourceResidencyBudget? = nil) throws {
+        try self.init(device: device, color: .bgra8Unorm_srgb, meshes: meshes, budget: budget,
+                      sharedBudget: sharedBudget, requireArtifact: false, spatialResolve: true)
+    }
+
     /// Opt into a single animated mesh alongside static geometry. The binding supplies
     /// the mesh and its topology. Use a pose-bearing encode for the selected view.
     /// This path compiles shader source and admits at most 4096 vertices and 256 joints.
@@ -331,6 +340,7 @@ public final class SceneSnapshotRenderer {
                 fit: PortraitRig? = nil,
                 filteredRibbons: Set<SceneRenderIdentifier> = [],
                 sessionQueue: (any MTLCommandQueue)? = nil,
+                spatialResolve: Bool = false,
                 skinLimits: SceneSnapshotSkinLimits = .lab) throws {
         guard let device else { throw SceneSnapshotRendererError.unavailable }
         guard !budget.chargesUploadStaging || sharedBudget != nil,
@@ -559,7 +569,7 @@ public final class SceneSnapshotRenderer {
         if meshInputs.isEmpty && budget.maximumRainStreaks == 0 && !budget.allowsGlazing {
             library = nil
             shaderLibrarySelection = nil
-        } else if !portrait.isEmpty || !filteredRibbons.isEmpty {
+        } else if spatialResolve || !portrait.isEmpty || !filteredRibbons.isEmpty {
             // These extra fragments are private to the lab. Keep the precompiled
             // snapshot ABI and all other source selections unchanged.
             guard !requireArtifact, shaderLibraryMode == .source else {
@@ -589,7 +599,7 @@ public final class SceneSnapshotRenderer {
 
         // A missing optional motion pipeline must leave direct rendering usable.
         motion = meshInputs.isEmpty ? nil : SceneSnapshotMotion(device: device, library: library, color: color)
-        if !portrait.isEmpty, color == .bgra8Unorm_srgb, let library,
+        if spatialResolve || !portrait.isEmpty, color == .bgra8Unorm_srgb, let library,
            let vertex = library.makeFunction(name: "portrait_resolve_vertex"),
            let fragment = library.makeFunction(name: "portrait_resolve_fragment") {
             let descriptor = MTLRenderPipelineDescriptor()

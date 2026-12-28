@@ -710,7 +710,7 @@ extension WeatherStorefront {
 
     // Four triangles per blade. The bent tips and raised midribs catch
     // different parts of the canopy light without cutout textures.
-    private static func plants() -> SceneMesh? {
+    static func plants() -> SceneMesh? {
         typealias V = SIMD3<Float>
         var vertices = [SceneMesh.Vertex]()
         var indices = [UInt16]()
