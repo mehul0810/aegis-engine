@@ -91,10 +91,14 @@ public struct AdaptiveRenderingPolicy: Sendable {
             && width <= 4096 && height <= 4096 && width * height <= 8_388_608
             && width.isMultiple(of: 2) && height.isMultiple(of: 2)
         let atFloor = !scalable || last?.internalSize == SIMD2(width / 2, height / 2)
+        let measuredTier = detail.tier
         detail.observe(gpuMS: usable, budgetMS: budgetMilliseconds, atResolutionFloor: atFloor,
                        underPressure: pressure, allowRecovery: mayRecover)
+        // The last measured frame belongs to the outgoing detail tier.
+        // Start a fresh resolution streak without resetting the dwell clock.
+        let resolutionTiming = measuredTier == detail.tier ? usable : nil
         let input = resolution.input(width: width, height: height, spatialAvailable: scalable,
-                                     previousGPUTimeMS: usable,
+                                     previousGPUTimeMS: resolutionTiming,
                                      allowIncrease: mayRecover && detail.tier == .full,
                                      uptime: now)
         let route: GraphicsRoute = input == nil ? .native : reconstructionRoute

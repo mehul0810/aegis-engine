@@ -67,7 +67,12 @@ final class AdaptiveRenderingPolicyTests: XCTestCase {
         try step(nil, 6, pressure: true); XCTAssertEqual(d.detail, .constrained)
         for i in 1...60 { try step(2, 6 + Double(i) / 10) }
         XCTAssertEqual(d.detail, .full)
-        for i in 1...30 { try step(2, 12 + Double(i) / 10) }
+        let fullGeneration = d.generation
+        for i in 1...29 { try step(2, 12 + Double(i) / 10) }
+        XCTAssertEqual(d.internalSize, SIMD2(1920,1080))
+        XCTAssertEqual(d.generation, fullGeneration)
+        try step(2, 15)
+        XCTAssertNotEqual(d.generation, fullGeneration)
         XCTAssertEqual(d.internalSize, SIMD2(2560,1440))
         for i in 1...60 { try step(2, 15 + Double(i) / 10) }
         XCTAssertEqual(d.route, .native)
