@@ -2,6 +2,7 @@ import AegisCore
 import AegisMetal
 import Metal
 import Foundation
+import simd
 
 // A narrow foreground railing, separate from the existing leaves and wet pavement.
 private func railing() -> SceneMesh? {
@@ -41,14 +42,17 @@ private struct EdgeSignal {
 func verifyStorefrontEdges() throws {
     let failure = SnapshotLabSceneError.invalidFixture
     let view = SnapshotLabScene.viewID
+    let leaf = WeatherStorefront.leaves
     let width = 640, height = 360
-    guard let device = MTLCreateSystemDefaultDevice(), let leaf = SceneRenderIdentifier(rawValue: 43),
+    guard let device = MTLCreateSystemDefaultDevice(),
           let fence = SceneRenderIdentifier(rawValue: 44), let plants = WeatherStorefront.plants(),
-          let bars = railing(), let budget = SceneSnapshotRendererBudget(maximumMeshes: 5,
+          let targetID = SceneRenderIdentifier(rawValue: 45), let bent = WeatherStorefront.plants(windTarget: true),
+          let bars = railing(), let budget = SceneSnapshotRendererBudget(maximumMeshes: 6,
               maximumInstances: 5, maximumResourceBytes: 16 << 20, maximumTextures: 32, maximumDrawCalls: 18),
           let orientation = SceneRenderOrientation(xyzw: [Float(sin(-0.065)),0,0,Float(cos(-0.065))])
     else { throw failure }
-    let meshes = try WeatherStorefront.meshes() + [SceneRenderMesh(identifier: leaf, mesh: plants),
+    let meshes = try WeatherStorefront.meshes(planters: true) + [SceneRenderMesh(identifier: leaf, mesh: plants, vertexTarget: targetID),
+                                                   SceneRenderMesh(identifier: targetID, mesh: bent),
                                                    SceneRenderMesh(identifier: fence, mesh: bars)]
     let renderer = try SceneSnapshotRenderer(device: device, spatialResolveMeshes: meshes, budget: budget)
     guard renderer.canResolvePortrait else { throw SceneSnapshotRendererError.unavailable }
@@ -66,16 +70,16 @@ func verifyStorefrontEdges() throws {
     let readback = try WeatherReadback(device: device, width: width, height: height)
     enum Feature: String, CaseIterable { case leaves, railing, wetFilm, panelReflections }
     typealias Filter = SceneSnapshotRenderer.PortraitResolveFilter
-    func render(_ tick: Int, _ filter: Filter, omitting: Feature? = nil) throws -> Data {
+    func render(_ tick: Int, _ filter: Filter, omitting: Feature? = nil, bend: Float = 0) throws -> Data {
         let ids = meshes.map(\.identifier).filter {
-            !(omitting == .leaves && $0 == leaf || omitting == .railing && $0 == fence)
+            $0 != targetID && !(omitting == .leaves && $0 == leaf || omitting == .railing && $0 == fence)
         }
         guard let eye = WorldPosition(meters: [Double(tick)*0.003,1.6,4.3]),
               let sky = SnapshotLabScene.weatherAtmosphere(8, waterFilm: omitting != .wetFilm),
               let scene = WeatherStorefront.snapshot(viewID: view, aspect: Float(width)/Float(height),
                 frame: readback.nextFrameID(), sky: sky, masked: true, night: false, approach: 0,
                 rain: nil, panels: omitting != .panelReflections, glazed: false, bounce: true, meshIDs: ids,
-                trackingCamera: SceneCameraPose(position: eye, orientation: orientation)) else { throw failure }
+                foliageBlend: bend, trackingCamera: SceneCameraPose(position: eye, orientation: orientation)) else { throw failure }
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         let pass = MTLRenderPassDescriptor()
@@ -118,4 +122,48 @@ func verifyStorefrontEdges() throws {
             else { throw failure }
         }
     }
+
+    // Isolate wind from the camera sweep. Use one coherent gust for
+    // the storefront, varying the compliance of its individual blades.
+    let patch = try FoliagePatch(seed: 81, firstCell: .zero, width: 1, height: 1,
+        mask: [.init(species: 1, densityPermille: 1000)], species: [1], maximumInstances: 1)
+    guard let cluster = try patch.instances(retainingPermille: 1000).first,
+          plants.vertices.count == 48 * 12, plants.vertices.count == bent.vertices.count else { throw failure }
+    for base in stride(from: 0, to: plants.vertices.count, by: 12) {
+        let rest = plants.vertices[base].position
+        let tip = plants.vertices[base+3].position
+        let moved = bent.vertices[base+3].position
+        guard rest == bent.vertices[base].position, moved.x > tip.x,
+              simd_distance(tip, moved) <= 0.06,
+              abs(simd_distance(rest, tip) - simd_distance(rest, moved)) < 0.00001 else { throw failure }
+    }
+    func gust(_ ms: UInt64, calm: Bool = false) throws -> Data {
+        guard let weather = EnvironmentWeather(windXCentimetersPerSecond: calm ? 0 : 1000,
+                windZCentimetersPerSecond: 0, rainPermille: 0, wetnessPermille: 0),
+              let delta = cluster.bend(weather: weather, elapsedMilliseconds: ms, maximumMeters: 1)
+        else { throw failure }
+        return try render(0, .gaussian, bend: delta.x)
+    }
+    let still = try render(0, .gaussian)
+    let start = try gust(0)
+    var minimumChanges = Int.max
+    var prior = start
+    for second in 1...8 {
+        let next = try gust(UInt64(second) * 1000)
+        var changed = 0
+        for i in stride(from: 0, to: next.count, by: 4) {
+            for channel in i..<(i+3) where abs(Int(next[channel]) - Int(prior[channel])) >= 3 {
+                changed += 1
+                break
+            }
+        }
+        minimumChanges = min(minimumChanges, changed)
+        guard next != still, changed >= 16 else { throw failure }
+        if second == 2 {
+            try writeWeatherCaptures([("leaves-calm", still), ("leaves-wind", next)], width: width, height: height)
+        }
+        prior = next
+    }
+    guard start != still, prior == start, try gust(8000, calm: true) == still else { throw failure }
+    print("wind: 48 pinned blades, 8 distinct adjacent transitions, loop and calm recovery exact, minimum changed pixels", minimumChanges)
 }

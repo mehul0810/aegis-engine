@@ -15,6 +15,7 @@ enum WeatherStorefront {
     private static let fittings = SceneRenderIdentifier(rawValue: 22)!
     private static let ground = SceneRenderIdentifier(rawValue: 21)!
 
+    static let leaves = SceneRenderIdentifier(rawValue: 43)!
     static let panes = SceneRenderIdentifier(rawValue: 42)!
 
     // The raster fixture and its opt-in sunlight blockers must agree at the
@@ -36,20 +37,19 @@ enum WeatherStorefront {
         return [back, front]
     }()
 
-    static func meshes(complete: Bool = false, detailed: Bool = false) throws -> [SceneRenderMesh] {
+    static func meshes(complete: Bool = false, detailed: Bool = false, planters: Bool = false) throws -> [SceneRenderMesh] {
         guard !detailed || complete, let cube = SnapshotLabScene.makeBox(),
-              let facade = facade(cube, complete: complete, detailed: detailed),
+              let facade = facade(cube, complete: complete, detailed: detailed, planters: planters),
               let pavement = pavement(detailed: detailed) else { throw SnapshotLabSceneError.invalidFixture }
         var meshes = facade + [SceneRenderMesh(identifier: ground, mesh: pavement)]
         if detailed {
-            guard let windows = windowGlass(), let foliage = plants(),
-                  let leaves = SceneRenderIdentifier(rawValue: 43) else { throw SnapshotLabSceneError.invalidFixture }
+            guard let windows = windowGlass(), let foliage = plants() else { throw SnapshotLabSceneError.invalidFixture }
             meshes += [.init(identifier: panes, mesh: windows), .init(identifier: leaves, mesh: foliage)]
         }
         return meshes
     }
 
-    private static func facade(_ cube: SceneMesh, complete: Bool, detailed: Bool) -> [SceneRenderMesh]? {
+    private static func facade(_ cube: SceneMesh, complete: Bool, detailed: Bool, planters: Bool) -> [SceneRenderMesh]? {
         typealias V = SIMD3<Float>
         enum Finish: Int, CaseIterable {
             case plaster, enamel, frame, oak, walnut, brass, pearl, lamp, stone, clay, shelf, backing
@@ -201,6 +201,8 @@ enum WeatherStorefront {
                     block(.lamp, [x,2.48,7.845], [width,1.18,0.05])
                 }
             }
+        }
+        if detailed || planters {
             for x in planterAxes {
                 block(.stone, [x,0.17,-1.57], [0.78,0.34,0.45])
                 block(.frame, [x,0.35,-1.57], [0.82,0.04,0.49])
@@ -650,7 +652,7 @@ enum WeatherStorefront {
                          rain: SceneRainVolume?, panels: Bool, glazed: Bool, bounce: Bool,
                          meshIDs: [SceneRenderIdentifier]? = nil,
                          poses: [SceneRenderIdentifier: SceneRenderPose] = [:],
-                         trackingCamera: SceneCameraPose? = nil, actor: SceneRenderInstance? = nil) -> RenderSceneSnapshot? {
+                         foliageBlend: Float = 0, trackingCamera: SceneCameraPose? = nil, actor: SceneRenderInstance? = nil) -> RenderSceneSnapshot? {
         guard (0...1).contains(approach) else { return nil }
         let z = Double(streetEye.z) + Double(insideEye.z - streetEye.z) * approach
         let camera = trackingCamera ?? SceneCameraPose(position: WorldPosition(meters: [0,Double(streetEye.y),z])!,
@@ -672,6 +674,11 @@ enum WeatherStorefront {
         var instances = (meshIDs ?? [building, fittings, ground]).map {
             SceneRenderInstance(identifier: $0, entityIdentifier: $0, meshIdentifier: $0,
                                 previousPose: poses[$0] ?? pose, currentPose: poses[$0] ?? pose)
+        }
+        if foliageBlend != 0 {
+            guard let index = instances.firstIndex(where: { $0.meshIdentifier == leaves }),
+                  let bent = instances[index].blendingVertices(by: foliageBlend) else { return nil }
+            instances[index] = bent
         }
         if let actor { instances.append(actor) }
         guard let sheet = SceneGlazing(minimum: WorldPosition(meters: [-5.80,1.07,-2.04])!,
@@ -710,7 +717,7 @@ extension WeatherStorefront {
 
     // Four triangles per blade. The bent tips and raised midribs catch
     // different parts of the canopy light without cutout textures.
-    static func plants() -> SceneMesh? {
+    static func plants(windTarget: Bool = false) -> SceneMesh? {
         typealias V = SIMD3<Float>
         var vertices = [SceneMesh.Vertex]()
         var indices = [UInt16]()
@@ -725,11 +732,17 @@ extension WeatherStorefront {
                 let bend = root + radial*(0.045 + reach*0.072) + V(0,height*0.62,0)
                 let spine = bend - radial*0.014
                 let tip = root + radial*(0.084 + reach*0.185) + V(0,height,0)
+                // A taller blade is more compliant. Rotate about the planted
+                // base so the endpoint preserves lengths and the crease.
+                let tilt = simd_quatf(angle: -0.12 + reach * 0.04, axis: [0,0,1])
+                func posed(_ point: V) -> V {
+                    windTarget ? root + tilt.act(point - root) : point
+                }
                 for side: Float in [-1,1] {
                     let rim = bend + width*side
                     for point in [root,tip] {
-                        let normal = simd_normalize(simd_cross(spine-point, rim-point))
-                        for v in [point,spine,rim] {
+                        let normal = simd_normalize(simd_cross(posed(spine)-posed(point), posed(rim)-posed(point)))
+                        for v in [posed(point),posed(spine),posed(rim)] {
                             indices.append(UInt16(vertices.count))
                             vertices.append(.init(position: v, normal: normal))
                         }

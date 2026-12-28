@@ -358,8 +358,20 @@ the absolute second temporal differences of that signal. Require at least
 75% of box contrast, lower variation and lower variation per unit contrast.
 These measures include real motion. They do not isolate shimmer completely.
 
-The 122 serial frames use a 16 MiB renderer budget, one extra draw per
+The 122 camera-sweep frames and 11 wind frames use a 16 MiB renderer budget, one extra draw per
 frame and 8,294,400 logical bytes for color, depth and the resolved image,
 plus a 921,600-byte readback buffer. The visibility test covers opaque
-leaves and narrow slats. No wind, alpha-tested vegetation, curved mirrors,
-display presentation or sustained frame-time claim is made.
+leaves and narrow slats.
+
+The separate fixed-camera wind pass samples one FoliagePatch gust at
+one-second intervals through its eight-second cycle. A 10 m/s +X wind
+drives one vertex blend for the two planters. The preloaded target rotates
+48 blades about their roots with height-dependent compliance. Check fixed
+roots, tip travel at most 60 mm and root-to-tip length within 0.01 mm at
+the endpoint. Intermediate blends interpolate along chords. Each adjacent
+pair must change at least 16 pixels by three or more code values in at
+least one RGB channel. The loop must reproduce its first frame exactly and
+zero wind must restore the still frame. Compare leaves-calm and leaves-wind
+in the capture directory. This checks coarse gust motion only. It does not
+establish frame-rate stability, independent tree dynamics, alpha-tested
+vegetation, curved mirrors, display presentation or sustained frame time.
