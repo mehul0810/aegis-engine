@@ -318,29 +318,33 @@ struct SceneSnapshotCameraFrustum {
         let distance: Double
         let normalLength: Double
 
-        init(_ coefficients: SIMD4<Double>) {
+        let projectionScale: SIMD4<Double>
+
+        init(_ first: SIMD4<Double>, _ second: SIMD4<Double> = .zero) {
+            let coefficients = first + second
+            projectionScale = simd_abs(first) + simd_abs(second)
             normal = SIMD3(coefficients.x, coefficients.y, coefficients.z)
             distance = coefficients.w
             normalLength = simd_length(normal)
         }
 
-        private func intersects(center: SIMD3<Double>, supportRadius: Double) -> Bool {
+        private func intersects(center: SIMD3<Double>, supportRadius: Double, extent: SIMD3<Double>) -> Bool {
             let signedDistance = simd_dot(normal, center) + distance
             guard signedDistance.isFinite, supportRadius.isFinite else { return true }
             if signedDistance + supportRadius >= 0 { return true }
-            // The GPU projects in Float. Cancellation in the dot product can
-            // hide the scale of the rounding error near a clip boundary.
-            let magnitude = max(1, simd_dot(simd_abs(normal), simd_abs(center)) + abs(distance) + supportRadius)
-            let tolerance = magnitude * Double(Float.ulpOfOne) * 8
+            // Float clip coordinates round separately before comparison.
+            // In particular, subtracting Z from W can hide both row scales.
+            let bounds = SIMD4(simd_abs(center) + extent, 1)
+            let tolerance = max(1, simd_dot(projectionScale, bounds)) * Double(Float.ulpOfOne) * 16
             return signedDistance + supportRadius >= -tolerance
         }
 
         func intersectsSphere(center: SIMD3<Double>, radius: Double) -> Bool {
-            intersects(center: center, supportRadius: normalLength * radius)
+            intersects(center: center, supportRadius: normalLength * radius, extent: .init(repeating: radius))
         }
 
         func intersectsAABB(center: SIMD3<Double>, halfExtent: SIMD3<Double>) -> Bool {
-            intersects(center: center, supportRadius: simd_dot(simd_abs(normal), halfExtent))
+            intersects(center: center, supportRadius: simd_dot(simd_abs(normal), halfExtent), extent: halfExtent)
         }
     }
 
@@ -361,12 +365,12 @@ struct SceneSnapshotCameraFrustum {
                                  Double(columns.2.z), Double(columns.3.z))
         let row3 = SIMD4<Double>(Double(columns.0.w), Double(columns.1.w),
                                  Double(columns.2.w), Double(columns.3.w))
-        left = Plane(row3 + row0)
-        right = Plane(row3 - row0)
-        bottom = Plane(row3 + row1)
-        top = Plane(row3 - row1)
+        left = Plane(row3, row0)
+        right = Plane(row3, -row0)
+        bottom = Plane(row3, row1)
+        top = Plane(row3, -row1)
         near = Plane(row2)
-        far = Plane(row3 - row2)
+        far = Plane(row3, -row2)
     }
 
     func intersectsSphere(center: SIMD3<Float>, radiusMeters: Double) -> Bool {

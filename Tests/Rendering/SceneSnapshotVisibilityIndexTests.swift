@@ -69,6 +69,28 @@ final class SceneSnapshotVisibilityIndexTests: XCTestCase {
         }
     }
 
+    func testFarPlaneCancellationKeepsVisibleSphereAndHierarchyNode() throws {
+        let s: Float = 0.70710677
+        let q: Float = 1000 / (0.01 - 1000)
+        let matrix = simd_float4x4(columns: (
+            [16*s, 0, q*s, -s], [0, 16, 0, 0], [-16*s, 0, q*s, -s], [0, 0, q*0.01, 0]))
+        let cpu = SceneSnapshotCameraFrustum(viewProjection: matrix)
+        let gpu = GPUCullPlan.FrustumPlanes(viewProjection: matrix)
+        let center: SIMD3<Float> = [-726.25, 0, -685.25]
+        let clip = matrix * SIMD4(center, 1)
+        XCTAssertLessThan(abs(clip.x), clip.w)
+        XCTAssertLessThan(clip.z, clip.w)
+        XCTAssertGreaterThan(clip.z, 0)
+        for (point, visible) in [(center, true), (center * 4, false), (center * 0.9, true)] {
+            XCTAssertEqual(gpu.intersectsSphere(center: point, radius: 0.7), visible)
+            XCTAssertEqual(cpu.intersectsSphere(center: point, radiusMeters: 0.7), visible)
+            XCTAssertEqual(cpu.intersectsAABB(center: SIMD3<Double>(point), halfExtent: .init(repeating: 0.7)), visible)
+            let item = SceneSnapshotVisibilityItem(sourceIndex: 0, center: point, radiusMeters: 0.7)
+            let index = try XCTUnwrap(SceneSnapshotVisibilityIndex(items: [item]))
+            XCTAssertEqual(index.query(cpu).sourceIndices, visible ? [0] : [])
+        }
+    }
+
     func testSeamsOccludersAndSeparateViewsKeepTheScanVisibleSet() throws {
         var rotated = simd_float4x4()
         let cosine = cos(Float.pi / 4)
