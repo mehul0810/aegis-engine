@@ -11,7 +11,13 @@ public final class HDRTemporalRevealPass {
     private var previous: (any MTLCommandBuffer)?
     private var previousJitter: SIMD2<Float>?
 
-    public init(device: any MTLDevice, inputWidth: Int, inputHeight: Int, maximumTextureBytes: Int) throws {
+    public convenience init(device: any MTLDevice, inputWidth: Int, inputHeight: Int, maximumTextureBytes: Int) throws {
+        try self.init(device: device, inputWidth: inputWidth, inputHeight: inputHeight,
+                      maximumTextureBytes: maximumTextureBytes, planarLighting: false)
+    }
+
+    package init(device: any MTLDevice, inputWidth: Int, inputHeight: Int, maximumTextureBytes: Int,
+                 planarLighting: Bool) throws {
         guard (1...2048).contains(inputWidth), (1...2048).contains(inputHeight) else { throw Failure.invalidExtent }
         logicalTextureBytes = inputWidth * inputHeight * 33
         guard logicalTextureBytes <= maximumTextureBytes else { throw Failure.budget }
@@ -27,6 +33,7 @@ public final class HDRTemporalRevealPass {
         history = try make(.r8Uint, 1, [.shaderRead, .shaderWrite])
         let options = MTLCompileOptions()
         options.fastMathEnabled = false
+        if planarLighting { options.preprocessorMacros = ["PLANAR_LIGHTING": NSNumber(value: 1)] }
         let library = try device.makeLibrary(source: Self.kernel, options: options)
         guard let function = library.makeFunction(name: "resolveReveal") else { throw Failure.allocation }
         pipeline = try device.makeComputePipelineState(function: function)
@@ -236,6 +243,35 @@ public final class HDRTemporalRevealPass {
                 recovering = now != 0 && abs(int(now)-int(last)) <= 1;
             }
         }
+    #ifdef PLANAR_LIGHTING
+        // A moving shadow can change irradiance without a depth rejection.
+        // Device depth is affine across a projected plane. Avoid silhouettes
+        // and sky, and retain small differences from temporal antialiasing.
+        if (all(q > 0u) && all(q+1u < uint2(size))) {
+            float z = depth.read(q);
+            // Validate the diagonal as well as both axial pairs. A depth
+            // ramp can end at the clear value and still have zero curvature.
+            int2 side = select(int2(-1),int2(1),fract(uv) >= 0.5f);
+            int2 dx = int2(side.x,0), dy = int2(0,side.y);
+            float4 taps = float4(z, depth.read(uint2(int2(q)+dx)), depth.read(uint2(int2(q)+dy)),
+                                 depth.read(uint2(int2(q)+side)));
+            float2 opposite = float2(depth.read(uint2(int2(q)-dx)),depth.read(uint2(int2(q)-dy)));
+            float2 curvature = taps.yz + opposite - 2.f*z;
+            float diagonal = taps.w + z - taps.y - taps.z;
+            if (all(taps >= 0.f) && all(taps < 1.f) && all(opposite >= 0.f) && all(opposite < 1.f)
+                && all(abs(curvature) <= 0.000001f) && abs(diagonal) <= 0.000001f) {
+                // Hermite weights sharpen the bilinear footprint while keeping
+                // the estimate within its four current samples.
+                float2 f = fract(uv-0.5f);
+                float2 sampleAt = uv + (smoothstep(0.f,1.f,f)-f);
+                float3 live = input.sample(linearPixel,sampleAt).rgb;
+                float3 tolerance = max(abs(live)*0.0025f,0.0001f);
+                float3 bounded = clamp(float3(temporal.rgb),live-tolerance,live+tolerance);
+                output.write(half4(half3(bounded),temporal.a),p);
+                return;
+            }
+        }
+    #endif
         if (!exposed && !recovering) { output.write(temporal,p); return; }
 
         float3 current = input.sample(linearPixel,uv).rgb;

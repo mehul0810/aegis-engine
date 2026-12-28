@@ -28,7 +28,7 @@ final class HDRTemporalRevealPassTests: XCTestCase {
     func testMotionJitterResetAndFailedAdmission() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let pass = try HDRTemporalRevealPass(device: device, inputWidth: 8, inputHeight: 4, maximumTextureBytes: 1056)
+        var pass = try HDRTemporalRevealPass(device: device, inputWidth: 8, inputHeight: 4, maximumTextureBytes: 1056)
         XCTAssertEqual(pass.logicalTextureBytes, 1056)
         func texture(_ format: MTLPixelFormat, scale: Int = 1) throws -> any MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 8*scale,
@@ -58,7 +58,7 @@ final class HDRTemporalRevealPassTests: XCTestCase {
         func draw(_ column: Int?, shift: Float = 0, shiftY: Float = 0, velocity: Float = 0,
                   cut: Bool = false, z: Double = 0.25, thin: Bool = false,
                   splitDepth: Bool = false, rightDepth: Float = 0.875, rightMotion: Float? = nil,
-                  lowerDepth: Float? = nil) throws -> [SIMD4<Float16>] {
+                  lowerDepth: Float? = nil, row: Int = 0, skyRamp: Bool = false) throws -> [SIMD4<Float16>] {
             var flags = [UInt8](repeating: 0, count: 32)
             if let column {
                 for i in flags.indices where i % 8 == column || (!thin && i % 8 == column - 1) {
@@ -82,7 +82,9 @@ final class HDRTemporalRevealPassTests: XCTestCase {
                 for y in 0..<4 {
                     for x in 0..<8 {
                         let rowDepth: Float = x < 3 ? 0.25 : rightDepth
-                        values[y * 64 + x] = y == 0 ? rowDepth : (lowerDepth ?? rowDepth)
+                        // At (2,1) the positive diagonal alone reaches sky.
+                        values[y * 64 + x] = skyRamp ? min(1, 0.375 + Float(x+y)*0.125)
+                            : (y == 0 ? rowDepth : (lowerDepth ?? rowDepth))
                     }
                 }
                 let upload = try XCTUnwrap(command.makeBlitCommandEncoder())
@@ -95,7 +97,7 @@ final class HDRTemporalRevealPassTests: XCTestCase {
                 reactive: mask, depth: depth, jitter: [shift, shiftY], reset: cut, command: command))
             lastOutput = result
             let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
-            blit.copy(from: result, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+            blit.copy(from: result, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: row, z: 0),
                       sourceSize: MTLSize(width: 16, height: 1, depth: 1), to: buffer,
                       destinationOffset: 0, destinationBytesPerRow: 256, destinationBytesPerImage: 256)
             blit.endEncoding()
@@ -215,5 +217,27 @@ final class HDRTemporalRevealPassTests: XCTestCase {
         let repeated = try draw(3, shift: 0.25, shiftY: 0.25, velocity: -0.5)
         XCTAssertEqual(repeated[5], [2.5, 2, 1, 0.5])
         XCTAssertEqual(repeated[6].x, 1.875)
+
+        // An unmasked plane with stale dark history needs a lighting-only
+        // correction. The default pass must continue to preserve that history.
+        fill(raw, Array(repeating: rawColor, count: 128))
+        let bright = SIMD4<Float16>(20, 24, 28, 1)
+        fill(input, Array(repeating: bright, count: 32))
+        XCTAssertEqual(try draw(nil, cut: true, row: 3), unchanged)
+        XCTAssertEqual(try draw(nil, row: 3), unchanged)
+        pass = try HDRTemporalRevealPass(device: device, inputWidth: 8, inputHeight: 4,
+                                        maximumTextureBytes: 1056, planarLighting: true)
+        XCTAssertEqual(pass.logicalTextureBytes, 1056)
+        XCTAssertEqual(try draw(nil, row: 3), unchanged)
+        let lit = try draw(nil, row: 3)
+        XCTAssertEqual(lit[5].x, bright.x, accuracy: 0.0625)
+        XCTAssertEqual(lit[5].w, rawColor.w)
+        XCTAssertEqual(lit[0], rawColor)
+        XCTAssertEqual(try draw(nil, splitDepth: true, row: 3)[5], rawColor)
+        XCTAssertEqual(try draw(nil, splitDepth: true, row: 3, skyRamp: true)[5], rawColor)
+        XCTAssertEqual(try draw(nil, z: 1, row: 3), unchanged)
+        XCTAssertEqual(try draw(nil, cut: true, row: 3), unchanged)
+        fill(input, Array(repeating: rawColor, count: 32))
+        XCTAssertEqual(try draw(nil, row: 3), unchanged)
     }
 }

@@ -128,6 +128,7 @@ private struct RigTrackingCapture {
 
 extension RigLab {
     struct TrackingReport: Encodable {
+        let correctionMethod = "planar-lighting-2x-v1"
         let temporal: String
         let masked: String
         let corrected: String
@@ -145,10 +146,14 @@ extension RigLab {
         guard #available(macOS 14.4, *), MTLFXTemporalScalerDescriptor.supportsDevice(device) else { return nil }
         let baseline = try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
             outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20)
+        func lightingScaler() throws -> HDRTemporalUpscalePass {
+            try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
+                outputWidth: 1280, outputHeight: 720, reactive: false, depthReactivity: true,
+                localCorrection: true, planarLighting: true, maximumTextureBytes: 17 << 20)
+        }
         let candidate: HDRTemporalUpscalePass
         do {
-            candidate = try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,
-                outputWidth: 1280, outputHeight: 720, revealMode: .localCorrection2x, maximumTextureBytes: 17 << 20)
+            candidate = try lightingScaler()
         } catch HDRTemporalUpscalePass.Failure.unsupported { return nil }
         let capture = try RigTrackingCapture(device: device, baseline: baseline, candidate: candidate)
         let storefront = try WeatherStorefront.meshes()
@@ -173,9 +178,7 @@ extension RigLab {
             outputWidth: 1280, outputHeight: 720, maximumTextureBytes: 9 << 20) : nil
         // Match both stages of the candidate against their own unshadowed history.
         let clearCandidate = shadow ? try renderer(false) : nil
-        let clearCandidateScaler = shadow ? try HDRTemporalUpscalePass(device: device, inputWidth: 640,
-            inputHeight: 360, outputWidth: 1280, outputHeight: 720, revealMode: .localCorrection2x,
-            maximumTextureBytes: 17 << 20) : nil
+        let clearCandidateScaler = shadow ? try lightingScaler() : nil
         // Only the direct renderers can be reused without disturbing a history.
         // Both controls explicitly discard the shared scaler's preceding frame.
         let resetScaler = shadow ? try HDRTemporalUpscalePass(device: device, inputWidth: 640, inputHeight: 360,

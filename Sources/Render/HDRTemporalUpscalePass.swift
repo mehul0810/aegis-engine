@@ -179,11 +179,12 @@ public final class HDRTemporalUpscalePass {
     /// A reactive pass requires an input-sized R8 mask from the caller on every frame.
     package init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
                 outputWidth: Int, outputHeight: Int, reactive: Bool, depthReactivity: Bool = false,
-                localCorrection: Bool = false, maximumTextureBytes: Int) throws {
+                localCorrection: Bool = false, planarLighting: Bool = false, maximumTextureBytes: Int) throws {
         guard (1...4096).contains(outputWidth), (1...4096).contains(outputHeight),
               inputWidth > 0, inputHeight > 0, inputWidth < outputWidth, inputHeight < outputHeight,
               inputWidth * 2 >= outputWidth, inputWidth * outputHeight == inputHeight * outputWidth
         else { throw Failure.invalidExtent }
+        guard !planarLighting || localCorrection else { throw Failure.invalidExtent }
         guard !localCorrection || (depthReactivity && outputWidth == inputWidth * 2) else { throw Failure.invalidExtent }
         let baseBytes = outputWidth * outputHeight * 8 + inputWidth * inputHeight * (depthReactivity ? 9 : 4)
         guard baseBytes + (localCorrection ? inputWidth * inputHeight * 33 : 0) <= maximumTextureBytes
@@ -217,7 +218,7 @@ public final class HDRTemporalUpscalePass {
             return result
         }
         correction = localCorrection ? try HDRTemporalRevealPass(device: device, inputWidth: inputWidth,
-            inputHeight: inputHeight, maximumTextureBytes: maximumTextureBytes - baseBytes) : nil
+            inputHeight: inputHeight, maximumTextureBytes: maximumTextureBytes - baseBytes, planarLighting: planarLighting) : nil
         var motionUsage: MTLTextureUsage = [.shaderWrite, .renderTarget, effect.motionTextureUsage]
         if depthReactivity { motionUsage.insert(.shaderRead) }
         motion = try texture(inputWidth, inputHeight, .rg16Float, motionUsage)

@@ -1650,3 +1650,28 @@ requires at least 23% lower mean and 6% lower peak extrapolated excursion
 than unassisted playback, with at most 205 outside ticks out of 576.
 These are fixture regression limits. Reducing the distance outside the
 support area can still increase the number of ticks outside it.
+
+### Planar shadow history control (#10)
+
+The storefront diagnostic reports `correctionMethod` as
+`planar-lighting-2x-v1`. Both candidate histories opt into this package-only
+mode. The public local correction default, raw and masked controls do not.
+On an affine depth footprint, constrain reconstructed RGB to the current
+Hermite-filtered color within 0.25% or 0.0001 per channel, whichever is
+larger. Keep alpha. Reject sky and discontinuities from this extra path.
+Cuts still bypass correction. The pass allocates no extra textures and
+does not change MetalFX history. It can reduce temporal detail on steady
+textured planes too. It is unsuitable as a general motion classifier.
+
+Run the release demo with
+`--rig-clip-check --locomotion --course level --study --storefront --snapshot-skin --skin-shadow`,
+then repeat with `--volume`. Check the JSON verdicts separately from exit
+status. On M1 Max the ordinary and masked histories still failed. With
+unchanged signal and sample counts, corrected residuals fell from 43.91%
+and 44.37% at 0c406831 to 19.36% and 19.49% against the existing 20%
+limit. A wider bilinear clamp failed at 23.10% and 23.23%. Whole-frame
+mean error rose from about 0.00524 to 0.00536, within the existing limit.
+Actor and reveal errors decreased slightly. Candidate command medians
+were 10.04 and 5.71 ms versus 5.34 and 8.92 ms previously. These short
+offscreen observations do not establish a cost advantage, sustained
+cadence, stability on unseen views or performance on another device.
