@@ -180,11 +180,11 @@ public enum GLTFStaticMeshCompiler {
               let nodes = root["nodes"] as? [Any], nodes.count == 1 else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
-        let scene = try object(scenes[0], allowed: ["nodes"], required: ["nodes"])
+        let scene = try namedObject(scenes[0], allowed: ["nodes"], required: ["nodes"])
         guard let roots = scene["nodes"] as? [Any], roots.count == 1, try integer(roots[0]) == 0 else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
-        let node = try object(nodes[0], allowed: ["mesh"], required: ["mesh"])
+        let node = try namedObject(nodes[0], allowed: ["mesh"], required: ["mesh"])
         guard try integer(node["mesh"]) == 0 else { throw GLTFStaticMeshCompilerError.unsupported }
 
         let buffer = try readBuffer(root["buffers"], binaryChunk: binaryChunk,
@@ -217,7 +217,7 @@ public enum GLTFStaticMeshCompiler {
         guard let sourceMeshes = root["meshes"] as? [Any], sourceMeshes.count == 1 else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
-        let mesh = try object(sourceMeshes[0], allowed: ["primitives"], required: ["primitives"])
+        let mesh = try namedObject(sourceMeshes[0], allowed: ["primitives"], required: ["primitives"])
         guard let primitives = mesh["primitives"] as? [Any], (1...16).contains(primitives.count) else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
@@ -684,7 +684,7 @@ public enum GLTFStaticMeshCompiler {
             } else if base.alpha != .opaque {
                 throw StaticMaterialAlphaError.maskPackUnavailable
             }
-            let material = try object(fields, allowed: ["pbrMetallicRoughness", "normalTexture", "emissiveFactor",
+            let material = try namedObject(fields, allowed: ["pbrMetallicRoughness", "normalTexture", "emissiveFactor",
                                                         "extensions", "alphaMode", "alphaCutoff"],
                                       required: ["pbrMetallicRoughness"])
             let extensions = try material["extensions"].map {
@@ -1234,6 +1234,18 @@ public enum GLTFStaticMeshCompiler {
         let index = try integer(value)
         guard (0..<count).contains(index) else { throw GLTFStaticMeshCompilerError.invalidGeometry }
         return index
+    }
+
+    // Exporter labels are never identities, paths, diagnostics or pack data.
+    private static func namedObject(_ value: Any?, allowed: Set<String>, required: Set<String>) throws -> [String: Any] {
+        var fields = try object(value, allowed: allowed.union(["name"]), required: required)
+        if let label = fields.removeValue(forKey: "name") {
+            guard let text = label as? String, text.utf8.count <= 255,
+                  !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                throw GLTFStaticMeshCompilerError.malformed
+            }
+        }
+        return fields
     }
 
     private static func object(_ value: Any?, allowed: Set<String>, required: Set<String>) throws -> [String: Any] {

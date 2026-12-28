@@ -31,3 +31,16 @@ after a release build. Require seven malformed cases to fail without an
 output and both bounded formats to reproduce the original pack byte for
 byte. This adds a linear scan only for annotated positions, with constant
 extra space per accessor. Existing ingestion and mesh budgets still apply.
+
+## Exporter labels (#6)
+
+A scene, node, mesh or material may include a `name` string of at most
+255 UTF-8 bytes without control characters. Discard it at the object
+boundary. Names may repeat and never identify resources or enter the
+pack, diagnostics or filesystem. Other object allowlists are unchanged.
+
+Compare the direct `--compile-static-glb-binary` result for the engine
+storefront against the corresponding normalized `--compile-static-gltf-binary`
+result. Require identical output from each export. This covers the
+single-mesh Blender fixture with the supported material fields. It does
+not add arbitrary Blender scene import or change existing export pins.

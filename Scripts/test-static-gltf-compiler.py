@@ -292,6 +292,31 @@ def check_planar_lod(executable, root):
     print("Planar LOD reproduced both material ranges and packs after refusal.")
 
 
+def check_exporter_names(executable, root, expected):
+    output = root / "named.mesh.json"
+    for field, name in (("scenes", None), ("nodes", 12), ("materials", "x\n"),
+                        ("meshes", "é" * 128), ("accessors", "unsupported")):
+        document = fixture()
+        document[field][0]["name"] = name
+        source = root / "invalid-name.glb"
+        source.write_bytes(make_glb(document))
+        result = invoke(executable, source, output)
+        if result.returncode <= 0 or output.exists():
+            raise SystemExit(f"invalid {field} label accepted or left a partial pack")
+
+    for suffix in ("gltf", "glb"):
+        document = fixture()
+        for field in ("scenes", "nodes", "meshes", "materials"):
+            for item in document[field]:
+                item["name"] = "Synthetic Label " + "é" * 119 + "!"
+        source = root / f"named.{suffix}"
+        source.write_bytes(make_glb(document) if suffix == "glb" else json.dumps(document).encode())
+        output = root / f"named-{suffix}.mesh.json"
+        result = invoke(executable, source, output)
+        if result.returncode or output.read_bytes() != expected or "Synthetic Label" in result.stdout + result.stderr:
+            raise SystemExit(f"{suffix} exporter labels changed the pack or leaked to diagnostics")
+
+
 def check_position_bounds(executable, root, expected):
     minimum, maximum = [0.1, 0.5, 9], [1, 4.2, 9]
     invalid = [
@@ -365,6 +390,7 @@ def main():
             raise SystemExit("GLB and JSON glTF did not compile to identical legacy V6 bytes")
 
         check_position_bounds(executable, root, glb_output.read_bytes())
+        check_exporter_names(executable, root, glb_output.read_bytes())
         converted = root / "converted.agmesh"
         result = subprocess.run([executable, "--convert-static-mesh-json", glb_output, converted],
                                 capture_output=True, text=True, timeout=20, check=True)
