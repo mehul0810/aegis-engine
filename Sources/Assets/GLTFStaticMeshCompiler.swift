@@ -45,6 +45,7 @@ public enum GLTFStaticMeshCompiler {
         let count: Int
         let type: String
         let normalized: Bool
+        let positionBounds: (minimum: [Float], maximum: [Float])?
     }
 
     private struct Material: Equatable {
@@ -260,6 +261,11 @@ public enum GLTFStaticMeshCompiler {
                   (tangentIndex == nil || requiresTangents) else {
                 throw GLTFStaticMeshCompilerError.unsupported
             }
+            guard normalAccessor.positionBounds == nil, indexAccessor.positionBounds == nil,
+                  uvIndex.map({ accessors[$0].positionBounds == nil }) ?? true,
+                  tangentIndex.map({ accessors[$0].positionBounds == nil }) ?? true else {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
             guard (3...SceneMesh.vertexLimit).contains(positionAccessor.count),
                   normalAccessor.count == positionAccessor.count,
                   uvIndex.map({ accessors[$0].count == positionAccessor.count }) ?? true,
@@ -280,6 +286,20 @@ public enum GLTFStaticMeshCompiler {
             usedAccessors.insert(normalIndex)
             let positions = try readVectors(positionAccessor, expectedType: "VEC3", componentType: 5126,
                                             valueRange: -1024...1024, unitNormal: false, views: views, buffer: buffer)
+            if let bounds = positionAccessor.positionBounds {
+                // Compare in the accessor's Float32 domain, before any coordinate conversion.
+                for axis in 0..<3 {
+                    var low = positions[0][axis]
+                    var high = low
+                    for position in positions.dropFirst() {
+                        low = min(low, position[axis])
+                        high = max(high, position[axis])
+                    }
+                    guard low == bounds.minimum[axis], high == bounds.maximum[axis] else {
+                        throw GLTFStaticMeshCompilerError.invalidGeometry
+                    }
+                }
+            }
             let normals = try readVectors(normalAccessor, expectedType: "VEC3", componentType: 5126,
                                           valueRange: -1...1, unitNormal: true, views: views, buffer: buffer)
             let uvs: [[Float]]
@@ -616,7 +636,7 @@ public enum GLTFStaticMeshCompiler {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
         return try raw.map { item in
-            let accessor = try object(item, allowed: ["bufferView", "byteOffset", "componentType", "normalized", "count", "type"],
+            let accessor = try object(item, allowed: ["bufferView", "byteOffset", "componentType", "normalized", "count", "type", "min", "max"],
                                       required: ["bufferView", "componentType", "count", "type"])
             let view = try integer(accessor["bufferView"])
             let offset = try optionalInteger(accessor["byteOffset"]) ?? 0
@@ -627,8 +647,18 @@ public enum GLTFStaticMeshCompiler {
             }
             let normalized = try optionalBoolean(accessor["normalized"]) ?? false
             let type = try stringValue(accessor["type"])
+            let bounds: ([Float], [Float])?
+            switch (accessor["min"], accessor["max"]) {
+            case (nil, nil):
+                bounds = nil
+            case let (minimum?, maximum?):
+                bounds = (try numberVector(minimum, count: 3).map(Float.init),
+                          try numberVector(maximum, count: 3).map(Float.init))
+            default:
+                throw GLTFStaticMeshCompilerError.invalidGeometry
+            }
             return Accessor(view: view, offset: offset, componentType: componentType, count: count,
-                            type: type, normalized: normalized)
+                            type: type, normalized: normalized, positionBounds: bounds)
         }
     }
 

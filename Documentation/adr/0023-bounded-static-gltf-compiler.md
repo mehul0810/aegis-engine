@@ -15,3 +15,19 @@ Add an offline compiler for a documented static glTF 2.0 subset. It emits the al
 ## Consequences
 
 The synthetic two-material fixture can be compiled, decoded, and rendered through the Metal lab. This proves the bounded static data path and its material partitioning, not arbitrary glTF conformance, production art quality, material maps, world placement, or a complete production asset pipeline. Broader import support requires explicit renderer consumers and separate acceptance tests.
+
+## Optional POSITION bounds (#6)
+
+The static glTF and GLB compiler accepts a pair of three-component
+`min` and `max` arrays on a FLOAT VEC3 POSITION accessor. Both may
+still be omitted for legacy inputs. Each component must equal the
+corresponding extremum of all decoded positions after Float32 rounding,
+including a constant axis. Validate in source space before conversion.
+Do not use metadata for allocation, culling or pack bounds. Partial pairs,
+inaccurate extrema and bounds on other semantics remain unsupported.
+
+Run `python3 Scripts/test-static-gltf-compiler.py .build/release/aegis-benchmark`
+after a release build. Require seven malformed cases to fail without an
+output and both bounded formats to reproduce the original pack byte for
+byte. This adds a linear scan only for annotated positions, with constant
+extra space per accessor. Existing ingestion and mesh budgets still apply.

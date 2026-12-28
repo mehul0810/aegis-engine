@@ -292,6 +292,38 @@ def check_planar_lod(executable, root):
     print("Planar LOD reproduced both material ranges and packs after refusal.")
 
 
+def check_position_bounds(executable, root, expected):
+    minimum, maximum = [0.1, 0.5, 9], [1, 4.2, 9]
+    invalid = [
+        (0, {"min": minimum}), (0, {"max": maximum}),
+        (0, {"min": [0, 0.5, 9], "max": maximum}),
+        (0, {"min": minimum, "max": [1, 4.1, 9]}),
+        (0, {"min": minimum, "max": [True, 4.2, 9]}),
+        (0, {"min": minimum, "max": [1, 4.2]}),
+        (1, {"min": [0, 0, 1], "max": [0, 0, 1]}),
+    ]
+    output = root / "bounded.mesh.json"
+    for index, fields in invalid:
+        document = fixture()
+        document["accessors"][index].update(fields)
+        source = root / "invalid-bounds.gltf"
+        source.write_text(json.dumps(document), encoding="utf-8")
+        result = invoke(executable, source, output)
+        if result.returncode <= 0 or output.exists():
+            raise SystemExit(f"invalid accessor bounds failed rejection: {index} {fields}")
+
+    for suffix in ("gltf", "glb"):
+        document = fixture()
+        document["accessors"][0].update(min=minimum, max=maximum)
+        document["accessors"][4].update(min=[1, 0.5, 9], max=[1.9, 4.2, 9])
+        source = root / f"bounded.{suffix}"
+        source.write_bytes(make_glb(document) if suffix == "glb" else json.dumps(document).encode())
+        result = invoke(executable, source, output)
+        if result.returncode or output.read_bytes() != expected:
+            raise SystemExit(f"{suffix} position bounds changed the pack: {result.stderr}")
+        output = root / "bounded-glb.mesh.json"
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test-static-gltf-compiler.py /path/to/aegis-benchmark")
@@ -332,6 +364,7 @@ def main():
         if glb_output.read_bytes() != outputs[0].read_bytes():
             raise SystemExit("GLB and JSON glTF did not compile to identical legacy V6 bytes")
 
+        check_position_bounds(executable, root, glb_output.read_bytes())
         converted = root / "converted.agmesh"
         result = subprocess.run([executable, "--convert-static-mesh-json", glb_output, converted],
                                 capture_output=True, text=True, timeout=20, check=True)
