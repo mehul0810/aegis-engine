@@ -120,28 +120,19 @@ public final class OptionalPhysicsLOD<ID: Hashable> {
         for id in ordered where changes < grant.maxChanges && active < grant.maxActive &&
                 promoted < (grant.maxAdmissions ?? capacity) && selected.contains(id) {
             guard var entry = entries[id], entry.body == nil else { continue }
-            var staged: PhysicsBody?
             do {
-                let body = try world.createBox(position: entry.position, halfExtent: entry.halfExtent,
-                                               motion: .dynamic, mass: entry.mass,
-                                               rotation: entry.rotation, surface: entry.surface)
-                staged = body
-                let impulse = entry.velocity * entry.mass
-                if impulse != .zero { try world.applyImpulse(impulse, to: body) }
-                entry.body = body
+                // Valid accumulated momentum can exceed the single-impulse limit.
+                let pose = PhysicsTransform(position: entry.position, rotation: entry.rotation)
+                let state = try PhysicsWorld.BodyMotion(transform: pose, linear: entry.velocity, angular: .zero)
+                entry.body = try world.createDynamicBox(restoring: state, halfExtent: entry.halfExtent,
+                                                        mass: entry.mass, surface: entry.surface)
                 entries[id] = entry
                 active += 1
                 promoted += 1
                 changes += 1
             } catch PhysicsError.capacityReached {
-                if let staged { try world.remove(staged) }
                 admissionFailed = true
                 break
-            } catch {
-                if let staged {
-                    do { try world.remove(staged) } catch { throw Failure.inconsistentWorld }
-                }
-                throw error
             }
         }
         return Result(active: active, promoted: promoted, demoted: demoted, admissionFailed: admissionFailed)

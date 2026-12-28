@@ -45,6 +45,34 @@ final class OptionalPhysicsLODTests: XCTestCase {
         XCTAssertThrowsError(try lod.activeBody(for: 1))
     }
 
+    func testReentryAfterCapacityDenialPreservesAccumulatedMomentum() throws {
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+        let size = SIMD3<Float>(repeating: 0.5)
+        let mandatory = try world.createBox(position: [-5, 0, 0], halfExtent: size, motion: .stationary)
+        let lod = try LOD(world: world, maximumEntries: 1)
+        try lod.register(1, position: .zero, halfExtent: size, mass: 1000)
+        let grant = LOD.Grant(maxActive: 1, maxChanges: 1)
+        _ = try lod.update(observer: .zero, grant: grant)
+        let old = try XCTUnwrap(lod.activeBody(for: 1))
+        XCTAssertThrowsError(try world.applyImpulse([120_000, 0, 0], to: old))
+        for _ in 0..<2 { try world.applyImpulse([60_000, 0, 0], to: old) }
+        try world.step(seconds: 0.01)
+        let saved = try world.bodyMotion(of: old)
+        XCTAssertGreaterThan(saved.linearVelocity.x, 100)
+        _ = try lod.update(observer: .zero, grant: .init(maxActive: 0, maxChanges: 1))
+        let blocker = try world.createBox(position: [5, 0, 0], halfExtent: size, motion: .stationary)
+        XCTAssertTrue(try lod.update(observer: .zero, grant: grant).admissionFailed)
+        XCTAssertNil(try lod.activeBody(for: 1))
+        try world.remove(blocker)
+        XCTAssertFalse(try lod.update(observer: .zero, grant: grant).admissionFailed)
+        let restored = try XCTUnwrap(lod.activeBody(for: 1))
+        XCTAssertNotEqual(restored, old)
+        XCTAssertEqual(try world.bodyMotion(of: restored), saved)
+        _ = try lod.update(observer: .zero, grant: grant)
+        XCTAssertEqual(try world.bodyMotion(of: restored), saved)
+        XCTAssertEqual(try world.transform(of: mandatory).position, [-5, 0, 0])
+    }
+
     func testAdmissionFailureDoesNotDisturbMandatoryBody() throws {
         let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
         let mandatory = try world.createBox(position: .zero, halfExtent: [1, 1, 1], motion: .stationary)
