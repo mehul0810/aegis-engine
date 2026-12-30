@@ -451,7 +451,10 @@ struct RigStudy {
         // Overlapping tapered locks break up the part and the front edge.
         for i in 0..<9 {
             let x = Float(i-4)*0.014
-            try patch(.hair, .head, 3, 3, panel: .fringe, weight: { _,v in 1-v }) { u,v in
+            try patch(.hair, .head, 3, 3, panel: .fringe, weight: { _,v in
+                // Outer locks flex less. Keep each upper edge pinned.
+                (1-v) * (1 - 0.22 * abs(x/0.056))
+            }) { u,v in
                 let arc = sin(.pi*v)
                 let direction: Float = i < 2 ? -0.25 : 0.68
                 let strand = (u-0.5)*(0.011+0.024*arc+0.005*v)

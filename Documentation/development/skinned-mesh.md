@@ -616,7 +616,15 @@ and forward speed. Changes relative to that reference deflect the free
 edges, with a bounded quadratic load from forward motion and turning.
 The fringe responds faster than the flap. `fringeDrop` and `flapDrop`
 report maximum downward offset in metres relative to the attached row's
-rest pose. This two-control approximation has no strand or fabric contacts.
+rest pose. The nine cards use a shared guide with less travel at the sides.
+From ticks 336 to 464 a reversible world-X gust acts through the carrier
+heading. Its signed quadratic pressure presses the fringe against a
+head-local displacement plane 1 mm behind rest, then lifts it away.
+`DampedResponse3.resolveFrontContact(minimumZ:)` projects the free guide
+and cancels inward normal velocity while preserving sliding. This is a
+discrete local proxy, without strand collisions. `hairContacts` counts
+contact ticks and `fringeRelease` measures subsequent outward travel.
+The sampled GPU brow clearance remains a separate check.
 The fixed
 camera reduces target updates to every other tick beyond 3.45 m, returning
 to full cadence at or below 3.35 m. The spring integration and body clocks continue

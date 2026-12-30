@@ -7,6 +7,17 @@ public struct DampedResponse3: Sendable {
 
     public init() {}
 
+    /// Resolve one-sided contact in a guide's local frame after integration.
+    /// The plane faces +Z. Preserve sliding motion and outward velocity.
+    /// Returns nil for an invalid plane without changing state.
+    public mutating func resolveFrontContact(minimumZ: Float) -> Bool? {
+        guard minimumZ.isFinite else { return nil }
+        guard value.z <= minimumZ else { return false }
+        value.z = minimumZ
+        velocity.z = max(0, velocity.z)
+        return true
+    }
+
     /// Advances the response using the exact constant-target solution.
     /// Invalid inputs or an unrepresentable result leave both state vectors unchanged.
     @discardableResult

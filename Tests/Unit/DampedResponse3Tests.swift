@@ -2,6 +2,24 @@ import AegisCore
 import XCTest
 
 final class DampedResponse3Tests: XCTestCase {
+    func testFrontContactSlidesAndReleasesWithoutStoredInwardSpeed() {
+        var guide = DampedResponse3()
+        XCTAssertTrue(guide.advance(toward: [1,2,-1], angularFrequency: 28, seconds: 1/60))
+        let point = guide.value, speed = guide.velocity
+        XCTAssertNil(guide.resolveFrontContact(minimumZ: .nan))
+        XCTAssertEqual(guide.value, point)
+        XCTAssertEqual(guide.velocity, speed)
+        XCTAssertEqual(guide.resolveFrontContact(minimumZ: -0.001), true)
+        XCTAssertEqual(guide.value, [point.x,point.y,-0.001])
+        XCTAssertEqual(guide.velocity, [speed.x,speed.y,0])
+        XCTAssertTrue(guide.advance(toward: .zero, angularFrequency: 28, seconds: 1/60))
+        XCTAssertEqual(guide.resolveFrontContact(minimumZ: -0.001), false)
+        let outward = guide.velocity.z
+        XCTAssertGreaterThan(outward, 0)
+        XCTAssertEqual(guide.resolveFrontContact(minimumZ: 0), true)
+        XCTAssertEqual(guide.velocity.z, outward)
+    }
+
     func testConstantTargetAgreesAcrossSplitSteps() {
         var oneStep = DampedResponse3()
         var split = DampedResponse3()

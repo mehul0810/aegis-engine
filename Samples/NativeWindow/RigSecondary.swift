@@ -13,6 +13,7 @@ struct RigSecondary {
     private var cloth = DampedResponse3()
     private var carrier = DampedResponse3()
     private var previousHeight: Float?
+    private(set) var hairContacts = 0
     private var hairGoal = SIMD3<Float>.zero
     private var clothGoal = SIMD3<Float>.zero
     private var cadence: SecondaryMotionCadence
@@ -28,7 +29,7 @@ struct RigSecondary {
         self.fixed = fixed
     }
 
-    mutating func step(travel: Float, height: Float, speed: Float,
+    mutating func step(sampleTime: Float, heading: Float, travel: Float, height: Float, speed: Float,
                        yawRate: Float, seconds: Float) throws {
         // Fixed camera crosses the threshold. The two tracking cameras
         // always remain within the near band.
@@ -55,12 +56,20 @@ struct RigSecondary {
                         max(0, 0.0035 * pressure + 0.0015 * lag.z)]
             clothGoal = [-0.002 * velocity.x - 0.001 * lag.x, -0.003 * lag.y,
                          max(0, 0.009 * pressure + 0.003 * lag.z)]
+            // A smooth world-X gust after the quarter turn reverses at tick
+            // 400. Rotate into the carrier frame before evaluating pressure.
+            let phase = min(1, max(0, (sampleTime - 336) / 128))
+            let wind = -sin(2 * Float.pi * phase)
+            let load = wind * abs(wind)
+            hairGoal += SIMD3<Float>(cos(heading), 0, sin(heading)) * (0.005 * load)
             updates += 1
         }
         guard hair.advance(toward: hairGoal, angularFrequency: 28, seconds: seconds),
               cloth.advance(toward: clothGoal, angularFrequency: 19, seconds: seconds),
+              let brow = hair.resolveFrontContact(minimumZ: -0.001),
               simd_length(hair.value) <= 0.008, simd_length(cloth.value) <= 0.015
         else { throw RenderError.badCommand("Secondary displacement outside authored envelope") }
+        if brow { hairContacts += 1 }
     }
 
     func apply(to locals: inout [Skeleton.Transform]) throws {

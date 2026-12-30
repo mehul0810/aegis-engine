@@ -2387,6 +2387,10 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreaterEqual(far["flapClearance"], 0.001)
         self.assertGreater(near["flapPeak"], 0.001)
         self.assertGreater(near["fringePeak"], 0.001)
+        for run in (near, far, slowed):
+            self.assertIn(run["hairContacts"], range(1, 65))
+            self.assertGreater(run["fringeRelease"], 0.002)
+        self.assertEqual(far["hairContacts"], slowed["hairContacts"])
         # Only the rising carrier should pull the free edges down.
         level = command.copy()
         level[level.index("stairs")] = "level"

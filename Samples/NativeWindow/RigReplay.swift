@@ -29,6 +29,8 @@ struct RigMeasurements: Encodable {
     var neighborPixels = 0
     var bodySHA256 = "", expressionSHA256 = ""
     var secondaryUpdates = 0, reducedTicks = 0, secondaryChanges = 0
+    var hairContacts = 0
+    var fringeRelease: Float = 0
     var fringeDrop: Float = 0, flapDrop: Float = 0
     var fringePeak: Float = 0, flapPeak: Float = 0, secondaryStep: Float = 0
     var fringeClearance: Float?, flapClearance: Float?
@@ -187,6 +189,7 @@ struct RigMeasurements: Encodable {
             }
         }
         if let secondary = motion.secondary {
+            hairContacts = secondary.hairContacts
             secondaryUpdates = secondary.updates
             secondaryChanges = secondary.changes
             if secondary.reduced && motion.sampleTime == Float(motion.tick) { reducedTicks += 1 }
@@ -194,6 +197,7 @@ struct RigMeasurements: Encodable {
                 let offset = motion.pose.locals[part.rawValue].translation
                 let value = simd_length(offset)
                 if part == .fringe {
+                    if hairContacts > 0 { fringeRelease = max(fringeRelease, offset.z) }
                     fringePeak = max(fringePeak,value)
                     fringeDrop = max(fringeDrop, -offset.y)
                 } else {
@@ -962,6 +966,7 @@ extension RigLab {
         }
         if previous.secondary != nil {
             guard (0.001...0.008).contains(result.fringePeak), (0.001...0.015).contains(result.flapPeak),
+                  result.hairContacts > 0, result.fringeRelease > 0.002,
                   result.secondaryStep <= 0.003,
                   (result.fringeClearance ?? 0) >= 0.001, (result.flapClearance ?? 0) >= 0.001,
                   lab.fixed ? (result.reducedTicks > 0 && result.reducedTicks < previous.end
