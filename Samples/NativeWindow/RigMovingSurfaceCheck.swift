@@ -6,6 +6,7 @@ import simd
 /// separate from the response of the particles and their rendered vertices.
 struct RigMovingSurfaceCheck: Encodable {
     typealias Layout = RigMovingSurfaces
+    var tailored: RigTailoringCheck?
     var guideCount = Layout.strands, ribbonCount = Layout.ribbons
     var ribbonTipTravel = [Float](repeating: 0, count: Layout.ribbons)
     var browOverlap = 0.0, jacketOverlap = 0.0, limbOverlap = 0.0
@@ -26,6 +27,7 @@ struct RigMovingSurfaceCheck: Encodable {
     mutating func measure(_ current: RigMotion, previous: RigMotion) throws {
         guard let detail = current.surfaces, let prior = previous.surfaces,
               detail.pose.locals.prefix(Layout.bodyCount).elementsEqual(current.pose.locals) else { throw RenderError.resources }
+        try tailored?.measure(detail, prior, ending: current.tick == current.end)
         if let report = detail.report {
             guard report.outcome == .simulated else {
                 throw RenderError.badCommand("Unexpected surface fallback at \(current.sampleTime): \(report)")
@@ -213,14 +215,16 @@ struct RigMovingSurfaceCheck: Encodable {
 
 extension RigMovingSurfaces {
     /// Reconstruct matched render controls without touching live playback.
-    enum Control { case strands, panels, shading }
+    enum Control { case strands, panels, shading, locks, jacket }
 
     func control(_ kind: Control) throws -> Skeleton.Pose {
         var locals = pose.locals
         for i in Self.bodyCount..<locals.count {
             let joint = skin.skeleton.joints[i]
             let hair = joint.parentIndex == RigMotion.Bone.head.rawValue
-            if kind == .shading && !hair {
+            if i >= Self.renderCount {
+                if (kind == .locks && hair) || (kind == .jacket && !hair) { locals[i] = joint.restLocal }
+            } else if kind == .shading && !hair {
                 // The panel's bind vertex is exactly at its pivot, so removing
                 // rotation preserves position while freezing the surface basis.
                 guard let flat = Skeleton.Transform(translation: locals[i].translation) else { throw RenderError.resources }

@@ -779,6 +779,77 @@ on drain. These charges exclude renderer tables and driver allocations.
 This offscreen study leaves different garment cuts, interaction between
 actors, crowd throughput and user-driven outfit selection open.
 
+### Tailored groom and jacket
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --long-legs --reaction --study --performance --phonemes --volume --secondary --surfaces --tailored --fixed
+    .build/release/aegis-demo --rig-clip-check --surfaces --wardrobe --tailored
+
+For the first command, use `--portrait` in place of `--fixed` for
+a tracking close-up or add `--slow` for the slower take. The locomotion
+options also work with `--rig-lab` for manual playback. Omitting
+`--tailored` keeps the 120-joint study. The standalone tabletop
+check does not accept this flag.
+
+The [tailored variant](../adr/0295-tailored-rig-study.md) closes the
+crown and adds eight paired temple guides. That makes 18 moving guides,
+36 strips and 108 filtered profiles. Companions share their guide.
+The upper crown blends a small amount of the front guides into the
+head attachment. Keep the hairline and whorl pinned. Check for more
+than 0.1 mm of crown travel against the frozen guides on the GPU.
+To stay under the existing mesh ceilings this variant uses 14 sides
+on the trousers and 12 on the boots. Its 207 transforms take 13,248
+bytes per palette within the same 2 MiB skin ring limit.
+
+A second SecondarySurface includes the extra locks, three moving waist
+bands, a back band pinned at the center front and four moving bands
+on each sleeve. Circumferential interpolation preserves the primary
+and parent blend across the elbow. The neckline, shoulders, elbow
+crease, cuff seam and waist attachment row follow the underlying pose.
+Turn each cuff inward and attach its inner rim to the palm. Check both
+sleeve junctions and the palm overlap at construction.
+The cage responds to changes in arm bend, wind and carrier motion.
+Its four bind-space capsules constrain free guide points against the
+head, waist and arms. Require those points to start outside their hulls.
+Keep the two-layer pocket and its swept limb contacts on the original
+solver. Solver exhaustion must restore the affected transforms to the
+attached rig, then recover on a valid tick.
+
+Inspect `movingSurfaces.tailored` for solver and GPU travel in the
+order locks, waist, upper back, left sleeve, right sleeve. Require
+each to exceed 0.25 mm from the same pose without cage offsets.
+Require the same minimum for each new guide tip. Check seam and
+pin errors up to 0.01 mm, edge error up to 0.7 mm, penetration up
+to 0.1 mm, per-sample steps up to 3 mm and end residual up to 1 mm.
+At the gust, require at least ten changed pixels against each
+frozen control. Set `AEGIS_WEATHER_EVIDENCE_DIR` to a fresh directory
+to inspect `locks.png`, `jacket.png` and their `-rest` controls.
+The jacket comparison omits scene boxes so the handle cannot obscure
+the waist.
+
+The wardrobe variant compares a short field jacket with the same
+fabric plus a flared band of 17 vertices and 32 triangles. Ease over
+the thighs adds depth without widening the side seams. The lower edge
+shares motion between the simulated waist and each advancing thigh.
+Weight on the thigh fades at the front and back center. All original
+vertices, indices, materials and weights must match. Require more than
+20 changed pixels from the cut alone. Check the two hem bands for
+transverse triangle crossings with both upper trouser meshes at rest
+and on 144 sampled lead poses, including the approach to the swap.
+The additional `fabric.png` records the short control. All previous
+denial, pending-frame, peer isolation and drain gates still apply.
+
+The cost rows report p95 and p99 in milliseconds for 96 lead steps
+alone, then with a second walker 24 ticks ahead. Simulation covers
+the session step, including the pose and scene update. Palette upload
+measures only the synchronous CPU copy into each shared Metal buffer.
+For two actors sum the two copies per tick before computing percentiles.
+Exclude GPU execution, driver allocations and the one-time mesh upload.
+
+This offscreen diagnostic covers two compatible cuts of one original
+jacket. It cannot establish arbitrary interchange, continuous
+triangle contact, independent motion per visible fiber, production
+art quality, display cadence or a consumer hardware tier.
+
 ### Relight the same study
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --curb --study --performance --secondary --volume

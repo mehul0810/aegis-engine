@@ -1018,6 +1018,9 @@ public final class StreetRenderer {
         return true
     }
 
+    package func measureSkinUpload() { skinnedMesh?.pass.measurePaletteCopy = true }
+    package var skinPaletteCopyMS: Double? { skinnedMesh?.pass.paletteCopyMS }
+
     /// Encodes deformation followed by the explicit scene. Commit the supplied command
     /// after this method returns. Present a drawable only for `.sceneEncoded`.
     /// A throw means no deformation slot was acquired by this call.

@@ -73,7 +73,7 @@ final class RigPlayback {
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, weightShift: Bool, doubleSupport: Bool,
          reaction: Bool, study: Bool, portrait: Bool,
-         performance: Bool, phonemes: Bool, secondary: Bool, surfaces: Bool = false,
+         performance: Bool, phonemes: Bool, secondary: Bool, surfaces: Bool = false, tailored: Bool = false,
          lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, cup: Bool = false, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
         self.fixed = fixed
@@ -93,9 +93,9 @@ final class RigPlayback {
             binding = try transferLegacy ? RigFigure.binding(motion.rig) : imported.binding
         } else {
             let base = try RigFigure.binding(motion.rig, study: study, grip: grip,
-                                             wetness: lighting?.wetness ?? 0, layered: surfaces)
+                                             wetness: lighting?.wetness ?? 0, layered: surfaces, tailored: tailored)
             if surfaces {
-                let detail = try RigMovingSurfaces(figure: base, initial: motion.pose)
+                let detail = try RigMovingSurfaces(figure: base, initial: motion.pose, tailored: tailored)
                 motion.surfaces = detail
                 binding = detail.skin
             } else { binding = base }

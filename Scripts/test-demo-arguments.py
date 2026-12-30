@@ -2449,6 +2449,66 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLessEqual(detail["residual"], 0.001)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_tailored_groom_and_coat(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
+                   "--long-legs", "--reaction", "--study", "--performance", "--phonemes",
+                   "--volume", "--secondary", "--surfaces"]
+
+        def play(*flags):
+            return json.loads(subprocess.check_output([*command, *flags], text=True, timeout=90))
+
+        baseline = play("--fixed")
+        self.assertNotIn("tailored", baseline["movingSurfaces"])
+        fixed = play("--tailored", "--fixed")
+        slow = play("--tailored", "--fixed", "--slow")
+        near = play("--tailored", "--portrait")
+        self.assertEqual(fixed["poseSHA256"], slow["poseSHA256"])
+        for take in (fixed, slow, near):
+            for key in ("bodySHA256", "rootSHA256", "expressionSHA256", "eventTicks",
+                        "eventIDs", "movingSupport", "recoveredContacts", "recoveryTicks"):
+                self.assertEqual(take[key], baseline[key], key)
+            self.assertEqual((take["joints"], take["paletteBytes"]), (207, 13248))
+            self.assertLessEqual(take["logicalSkinBytes"], 2 * 1024 * 1024)
+            self.assertLessEqual(take["vertices"], 4096)
+            self.assertLessEqual(take["indices"], 12288)
+            detail = take["movingSurfaces"]["tailored"]
+            self.assertTrue(detail["recovered"])
+            self.assertEqual(len(detail["peakTravel"]), 5)
+            self.assertEqual(len(detail["gpuTravel"]), 5)
+            self.assertGreater(min(detail["gpuTravel"]), 0.00025)
+            self.assertLessEqual(detail["seamError"], 0.00001)
+            self.assertGreater(detail["crownTravel"], 0.0001)
+            self.assertEqual(len(detail["tipTravel"]), 8)
+            self.assertGreater(min(detail["peakTravel"] + detail["tipTravel"]), 0.00025)
+            self.assertGreaterEqual(min(detail["lockPixels"], detail["jacketPixels"]), 10)
+            for key, limit in (("pinError", 0.00001), ("edgeError", 0.0007), ("penetration", 0.0001),
+                               ("peakStep", 0.003), ("residual", 0.001)):
+                self.assertLessEqual(detail[key], limit)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_jacket_cut_changes_in_flight(self):
+        route = [str(DEMO), "--rig-clip-check", "--surfaces", "--wardrobe", "--tailored"]
+        run = json.loads(subprocess.check_output(route, text=True, timeout=90))
+        self.assertEqual(run["ticks"], [144, 168])
+        self.assertTrue(run["rejected"] and run["swappedWhilePending"])
+        self.assertEqual((run["peerChanges"], run["oldFrameChanges"], run["drainedBytes"]), (0, 0, 0))
+        self.assertGreater(run["shapePixels"], 20)
+        self.assertEqual(run["hemChecks"], 145)
+        self.assertEqual((run["extraVertices"], run["extraIndices"]), (17, 96))
+        self.assertGreater(run["changedPixels"], 500)
+        self.assertGreater(min(run["movingPixels"]), 500)
+        self.assertLessEqual(run["peakSkinBytes"], 4 * 1024 * 1024)
+        self.assertEqual([x["actors"] for x in run["cost"]], [1, 2])
+        for entry in run["cost"]:
+            self.assertEqual(entry["samples"], 96)
+            for key in ("simulationMS", "paletteCopyMS"):
+                p95, p99 = entry[key]
+                self.assertTrue(0 < p95 <= p99)
+            self.assertLessEqual(entry["simulationMS"][0], entry["actors"] * 3)
+            self.assertLessEqual(entry["simulationMS"][1], entry["actors"] * 8)
+        self.assertEqual(run["cost"][0]["residentBytes"] * 2, run["cost"][1]["residentBytes"])
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_secondary_panels_release_and_adapt(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
                    "--long-legs", "--reaction", "--study", "--performance", "--phonemes", "--volume"]
@@ -2823,6 +2883,10 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--lighting", "interior", "--study", "--warm"],
                  ["--rig-clip-check", "--locomotion", "--secondary"],
                  ["--rig-clip-check", "--locomotion", "--course", "stairs", "--study", "--performance", "--surfaces"],
+                 ["--rig-clip-check", "--locomotion", "--course", "stairs", "--study", "--performance",
+                  "--secondary", "--tailored"],
+                 ["--rig-clip-check", "--surfaces", "--tailored"],
+                 ["--rig-clip-check", "--surfaces", "--wardrobe", "--tailored", "--tailored"],
                  ["--rig-lab", "--locomotion", "--surfaces"],
                  ["--rig-clip-check", "--locomotion", "--performance"],
                  ["--rig-clip-check", "--locomotion", "--study", "--phonemes"],

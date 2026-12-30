@@ -323,9 +323,35 @@ struct RigStudy {
         groups.append(group)
     }
 
+    // Pairs share a root chain. Flare over the temples, then comb back
+    // toward the part. The second layer peels away near the tip.
+    mutating func sweptLocks() throws {
+        for strip in 0..<RigTailoring.locks*2 {
+            let guide = strip % RigTailoring.locks
+            let side: Float = guide.isMultiple(of: 2) ? -1 : 1
+            let lane = Float(guide/2)
+            let angle = 0.67 + lane*0.335
+            let offset = Self.grain(guide,21)
+            let companion = strip >= RigTailoring.locks
+            try patch(.wisps, .head, 1, 3, join: strip != 0) { u,v in
+                let wave = sin(.pi*v)
+                let root = 1.743 + 0.008*offset
+                let tip = 1.655 - 0.009*lane + 0.009*offset
+                let y = tip + (root-tip)*v + (companion ? 0.007*(1-v) : 0)
+                let arc = angle - 0.36*v + (0.18*offset-0.09)*wave
+                let splay: Float = companion ? 0.062*(1-v) : 0
+                let a = side*(arc+splay) + (u-0.5)*(0.085+0.072*wave)
+                let r = sqrt(max(0.03,1-pow(max(0,y-1.657)/0.105,2)))
+                let tuft = (0.005 + offset*0.005)*wave + (companion ? 0.0015 : 0)
+                let width = (0.087+tuft)*r
+                return [width*sin(a)+0.004*v,y,(0.115+tuft)*r*cos(a)-0.004]
+            }
+        }
+    }
+
     // Guide ribbons first, then their finer companions in the same order.
     // Keep them in one draw. Every pair has a distinct sweep, taper and part.
-    mutating func movingSurfaces() throws {
+    mutating func movingSurfaces(joinLocks: Bool) throws {
         typealias Layout = RigMovingSurfaces
         for ribbon in 0..<Layout.ribbons {
             let strand = ribbon % Layout.strands
@@ -336,7 +362,7 @@ struct RigStudy {
             let tip = 1.661 + 0.012*texture + 0.003*cos(part*1.4)
             let curl = (Self.grain(ribbon,11)-0.5)*0.007
             let sweep: Float = part < -2 ? -0.003 : 0.009
-            try patch(.wisps, .head, 1, Layout.nodes-1, join: ribbon > 0) { u,v in
+            try patch(.wisps, .head, 1, Layout.nodes-1, join: joinLocks || ribbon > 0) { u,v in
                 let arch = sin(.pi*v)
                 let track = 0.011*part*(1 - 0.45*v) + (sweep + 0.004*texture)*arch
                 let wisp: Float = follower ? side*(0.0038*(1-v) + 0.002*arch) : 0
@@ -474,7 +500,7 @@ struct RigStudy {
 
     // The palm press exposes the inside of the study hand. Close the tips
     // and bury each root inside the palm, including the offset thumb.
-    private mutating func contactHand(_ hand: Bone, side: Float) throws {
+    private mutating func contactHand(_ hand: Bone, side: Float, cuff: Range<Int>?) throws {
         let x = side * 0.259
         let first = indices.count
         try patch(.skin, hand, 10, 3, closed: true, tip: V(x,0.738,0.052)) { u,v in
@@ -484,6 +510,7 @@ struct RigStudy {
                     0.052 - 0.017*v + width*cos(a)]
         }
         let palm = first..<indices.count
+        if let cuff { try Self.checkRim(cuff, inside: palm, vertices: vertices, indices: indices) }
         for i in 0..<5 {
             let thumb = i == 4
             let endY: Float = [0.704,0.686,0.679,0.685,0.752][i]
@@ -504,11 +531,15 @@ struct RigStudy {
         }
     }
 
-    mutating func hands(_ grip: RigGrip?, layered: Bool) throws {
+    mutating func hands(_ grip: RigGrip?, layered: Bool, cuffRims: [Range<Int>]) throws {
+        guard cuffRims.isEmpty || cuffRims.count == 2 else { throw RenderError.resources }
         for side: Float in [-1,1] {
             if side > 0, let grip { try grippingHand(grip); continue }
             let hand: Bone = side < 0 ? .leftHand : .rightHand
-            if layered { try contactHand(hand, side: side); continue }
+            if layered {
+                try contactHand(hand, side: side, cuff: side < 0 ? cuffRims.first : cuffRims.last)
+                continue
+            }
             let x = side * 0.259
             try patch(.skin, hand, 10, 3, closed: true) { u, v in
                 let a = 2 * Float.pi * u
@@ -530,7 +561,7 @@ struct RigStudy {
         }
     }
 
-    mutating func head(layered: Bool) throws {
+    mutating func head(layered: Bool, tailored: Bool) throws {
         // Chin, lower lip, nasal bridge, orbital rim and cranial vault.
         let profile: [(Float, Float, Float, Float)] = [
             (1.507,0.030,0.053,0.036), (1.519,0.045,0.070,0.035),
@@ -598,6 +629,7 @@ struct RigStudy {
                 return [side*(projection + 0.006*h - 0.002*cos(2*a)),1.603+0.032*h,z]
             }
         }
+        let crownStart = vertices.count
         try patch(.hair, .head, 22, 5, closed: true) { u,v in
             let a = 2*Float.pi*u
             let front = max(0,cos(a))
@@ -607,9 +639,35 @@ struct RigStudy {
             let r = sqrt(max(0.003,1-pow(max(0,y-1.657)/0.105,2)))
             let crown = sin(.pi*v)
             let sweep = 0.003*crown
-            let width = 0.083 + 0.008*crown
             let wave = sin(7*a+v)*0.002 + 0.0025*sin(3*a-2*v)
+            let width = 0.083 + 0.008*crown
+            if tailored {
+                let body = RigMotion.ease(v*2)
+                let comb = 0.003*sin(5*a + 3*v) + 0.001*sin(9*a - 4*v)
+                let rise = body*(0.007 + 0.002*cos(a-0.5) + comb*crown) - 0.72*wave*crown
+                let roll = (0.005+comb)*crown
+                return [(width+roll)*r*sin(a)+0.006*body, y + rise + wave*crown,
+                        (0.112 + 0.008*crown + roll)*r*cos(a)-0.004]
+            }
             return [width*r*sin(a)+sweep,y+wave*crown,(0.112+0.008*crown)*r*cos(a)-0.004]
+        }
+        if tailored {
+            // Close the final latitude with an upward fan. The duplicate
+            // seam has the same position and weights as its first vertex.
+            let ring = crownStart + 5*23
+            guard vertices.count < SceneMesh.vertexLimit, indices.count <= SceneMesh.indexLimit-66,
+                  let cap = groups.popLast() else { throw RenderError.resources }
+            let peak = UInt16(vertices.count)
+            vertices.append(.init(position: [0.006,1.772+lift,-0.004], normal: [0,1,0],
+                                  uv: [0.5,1], tangent: [1,0,0,1]))
+            influences.append(influences[ring])
+            for i in 0..<22 {
+                let a = UInt16(ring+i)
+                indices += [peak,a,a+1]
+            }
+            guard let closed = SceneMesh.Submesh(indexRange: cap.indexRange.lowerBound..<indices.count,
+                                                material: cap.material) else { throw RenderError.resources }
+            groups.append(closed)
         }
         // Overlapping tapered locks break up the part and the front edge.
         for i in 0..<9 {

@@ -56,6 +56,10 @@ package final class SkinDeformationPass {
     private let weights: any MTLBuffer
     private var slots: [Slot]
     package let logicalBufferBytes: Int
+    // Debug measurement of the synchronous shared-memory copy only.
+    // Read on the same serial owner immediately after a successful encode.
+    var measurePaletteCopy = false
+    private(set) var paletteCopyMS: Double?
 
     package init(skin: SkinBinding, queue: any MTLCommandQueue, framesInFlight: Int, budgetBytes: Int,
                  deformation: StreetMeshSkin.Deformation = .linear,
@@ -205,6 +209,7 @@ package final class SkinDeformationPass {
 
     private func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer,
                         owner: Submission, accepts: ([simd_float4x4]) -> Bool) throws -> Output {
+        paletteCopyMS = nil
         guard grid.accepts(command) else { throw Rejection.wrongCommand }
         guard slots.indices.contains(slot) else { throw Rejection.invalidSlot }
         guard slots[slot].submission?.busy != true else { throw Rejection.slotBusy }
@@ -231,7 +236,11 @@ package final class SkinDeformationPass {
             group: MTLSize(width: width, height: 1, depth: 1), buffers: bindings, prepare: {
                 palette.withUnsafeBytes { bytes in
                     if let base = bytes.baseAddress {
+                        let start = self.measurePaletteCopy ? DispatchTime.now().uptimeNanoseconds : nil
                         buffers.palette.contents().copyMemory(from: base, byteCount: bytes.count)
+                        if let start {
+                            self.paletteCopyMS = Double(DispatchTime.now().uptimeNanoseconds - start)/1_000_000
+                        }
                     }
                 }
             }) != nil else { throw RenderError.resources }

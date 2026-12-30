@@ -88,6 +88,59 @@ enum RigFigure {
         return binding
     }
 
+    // Add depth at both thighs without widening the side seams.
+    // z = radius * sin(a) * (1 + ease * cos²(a)).
+    private static let hipEase: Float = 0.36
+
+    /// Extend the waist with a separate flared storm skirt. Retain the
+    /// join's exact positions and weights, including the duplicate UV seam.
+    static func longCut(_ source: SkinBinding) throws -> SkinBinding {
+        let mesh = source.mesh
+        guard source.skeleton.joints.count == RigMovingSurfaces.renderCount + RigTailoring.jointCount,
+              mesh.vertices.count >= 17, mesh.vertices.count <= SceneMesh.vertexLimit-17,
+              mesh.indices.count <= SceneMesh.indexLimit-96, mesh.submeshes.count < SceneMesh.submeshLimit,
+              let belt = mesh.submeshes.first, belt.material.rawValue == 0,
+              belt.indexRange == 0..<(16*7*6),
+              let band = SceneMesh.Submesh(indexRange: mesh.indices.count..<(mesh.indices.count+96),
+                                           material: belt.material)
+        else { throw RenderError.resources }
+        var vertices = mesh.vertices, indices = mesh.indices, skin = source.influences
+        let base = UInt16(vertices.count)
+        for j in 0...16 {
+            let join = vertices[j]
+            let angle = Float(j%16)*Float.pi/8
+            let x = cos(angle), z = sin(angle)
+            let drop = 0.065 + 0.015*z*z - 0.009*z
+            let tip = V(0.211*x,join.position.y-drop,0.159*z*(1 + hipEase*x*x))
+            let around = simd_normalize(V(-0.211*z,(0.009-0.030*z)*x,0.159*x*(1 + hipEase*(x*x-2*z*z))))
+            let normal = simd_normalize(simd_cross(join.position-tip,around))
+            vertices.append(.init(position: tip, normal: normal, uv: [join.uv.x,0], tangent: SIMD4(around,-1)))
+            // Pick up the advancing thigh at the side, fading to the
+            // simulated waist along the center pleats. Keep both UV ends
+            // identical. The joint row has two live cage weights here.
+            let seam = source.influences[j]
+            let thigh = x > 0 ? Bone.rightHip : .leftHip
+            let follow = 0.42*RigMotion.ease(abs(x)*2.5)
+            var weights = seam.weights*(1-follow)
+            var joints = seam.jointIndices
+            guard seam.weights.z == 0 && seam.weights.w == 0 else { throw RenderError.resources }
+            joints.z = UInt16(thigh.rawValue)
+            weights.z = follow
+            guard let row = SkinBinding.Influences(jointIndices: joints, weights: weights)
+            else { throw RenderError.resources }
+            skin.append(row)
+            if j < 16 {
+                let top = UInt16(j), bottom = base+top
+                indices += [bottom,top,bottom+1,bottom+1,top,top+1]
+            }
+        }
+        guard let cut = SceneMesh(vertices: vertices, indices: indices, materials: mesh.materials,
+                                  submeshes: mesh.submeshes + [band]),
+              let binding = SkinBinding(skeleton: source.skeleton, mesh: cut, influences: skin)
+        else { throw RenderError.badCommand("Invalid field jacket hem") }
+        return binding
+    }
+
     // The collar, cuffs and trousers share the same dark woven fabric.
     private static func ribbing() throws -> SceneMesh.LinearTexture {
         var threads = [UInt8]()
@@ -103,7 +156,7 @@ enum RigFigure {
         return map
     }
 
-    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0, layered: Bool = false) throws -> SkinBinding {
+    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0, layered: Bool = false, tailored: Bool = false) throws -> SkinBinding {
         var vertices: [SceneMesh.Vertex] = []
         var indices: [UInt16] = []
         var groups: [SceneMesh.Submesh] = []
@@ -136,15 +189,21 @@ enum RigFigure {
                 for j in 0...sides {
                     let theta = Float(j % sides) * 2 * .pi / Float(sides)
                     let c = cos(theta), s = sin(theta)
+                    func ease(_ r: Ring) -> Float {
+                        guard tailored, x == 0, material == 0 else { return 0 }
+                        return Self.hipEase*RigMotion.ease((1.045-r.y)/0.165)
+                    }
                     func point(_ r: Ring) -> V {
                         let center = r.centerX ?? (r.y == rings[0].y ? (firstX ?? x) : x)
-                        return [center + r.rx*c, height(r.y), r.z + r.rz*s]
+                        return [center + r.rx*c, height(r.y), r.z + r.rz*s*(1 + ease(r)*c*c)]
                     }
-                    let tangent = unit(V(-ring.rx*s, 0, ring.rz*c))
+                    let tangent = unit(V(-ring.rx*s, 0, ring.rz*c*(1 + ease(ring)*(c*c-2*s*s))))
                     let up = point(rings[min(i+1, rings.count-1)]) - point(rings[max(i-1,0)])
                     let normal = unit(simd_cross(up, tangent))
                     let v = (ring.y - rings[0].y) / (rings[rings.count - 1].y - rings[0].y)
                     var uv = SIMD2(Float(j) / Float(sides), v)
+                    // Reserve the lower six percent for the optional extension.
+                    if tailored && material == 0 && x == 0 { uv.y = 0.06 + 0.94*v }
                     if study && material == 0 && x != 0 {
                         // Keep the jacket zipper off the two sleeves.
                         uv.x = 0.34 + 0.54*uv.x
@@ -165,7 +224,8 @@ enum RigFigure {
         }
         // Jacket, waistband, raised collar and a featureless fitted head.
         try section(0, 0, [
-            .init(0.84,0.16,0.112,.hips), .init(0.93,0.173,0.116,.hips), .init(1.045,0.15,0.106,.hips),
+            .init(tailored ? 0.88 : 0.84,tailored ? 0.195 : 0.16,tailored ? 0.144 : 0.112,.hips),
+            .init(0.93,tailored ? 0.182 : 0.173,tailored ? 0.126 : 0.116,.hips), .init(1.045,0.15,0.106,.hips),
             .init(1.15,0.162,0.117,.chest,0,0.52), .init(1.31,0.205,0.132,.chest,0.008),
             .init(1.405,0.222,0.114,.chest), .init(1.465,0.148,0.087,.chest), .init(1.483,0.068,0.067,.chest)
         ])
@@ -187,6 +247,7 @@ enum RigFigure {
                                .init(1.693,0.086,0.101,.head), .init(1.738,0.057,0.067,.head),
                                .init(1.75,0.008,0.008,.head)])
         }
+        var cuffRims = [Range<Int>]()
         for right in [false,true] {
             let side: Float = right ? 1 : -1
             let hip: Bone = right ? .rightHip : .leftHip
@@ -199,14 +260,16 @@ enum RigFigure {
                 .init(0.015,0.05,0.063,knee), .init(0.17,0.063,0.077,knee,-0.01),
                 .init(0.32,0.07,0.078,knee), .init(0.407,0.064,0.068,knee,0,0.93),
                 .init(0.45,0.065,0.074,knee,0.007,0.5), .init(0.502,0.067,0.072,knee,0,0.08),
-                .init(0.70,0.085,0.102,hip), .init(0.835,0.091,0.109,hip,0,0.78),
-                .init(0.885,0.085,0.098,hip,0,0.25), .init(0.93,0.065,0.075,.hips)
-            ])
+                .init(0.70,0.085,0.102,hip),
+                .init(0.835,tailored ? 0.067 : 0.091,tailored ? 0.076 : 0.109,hip,0,tailored ? 0.5 : 0.78),
+                .init(0.885,tailored ? 0.065 : 0.085,tailored ? 0.076 : 0.098,hip,0,0.25),
+                .init(0.93,0.065,0.075,.hips)
+            ], sides: tailored ? 14 : 16)
             try section(side*0.1, 3, [
                 .init(-0.08,0.058,0.123,ankle,0.042), .init(-0.061,0.062,0.126,ankle,0.042),
                 .init(-0.027,0.06,0.116,ankle,0.042), .init(0.016,0.056,0.071,ankle),
                 .init(0.06,0.055,0.065,ankle)
-            ])
+            ], sides: tailored ? 12 : 16)
             let gripping = right && grip != nil
             // Nest the sleeve opening inside the ribbing, with both rims
             // carried by the same forearm throughout the reach.
@@ -246,6 +309,20 @@ enum RigFigure {
                     inside: cuffIndex..<indices.count, vertices: vertices, indices: indices)
                 try RigStudy.checkRim((vertices.count-cuffSides-1)..<vertices.count,
                     inside: sleeveIndex..<cuffIndex, vertices: vertices, indices: indices)
+            } else if tailored {
+                // Turn the ribbing in toward the wrist. Embed its inside
+                // edge in the palm and the upper edge inside the sleeve.
+                let first = vertices.count, cuffIndex = indices.count
+                try section(side*0.246, 1, [
+                    .init(0.834,0.012,0.018,hand,0.041,centerX: side*0.259),
+                    .init(0.854,0.056,0.056,elbow,0.032),
+                    .init(0.895,0.04,0.04,elbow,0.024)
+                ], sides: 10)
+                cuffRims.append(first..<(first+11))
+                try RigStudy.checkRim(sleeveStart..<(sleeveStart+sleeveSides+1),
+                    inside: cuffIndex..<indices.count, vertices: vertices, indices: indices)
+                try RigStudy.checkRim((vertices.count-11)..<vertices.count,
+                    inside: sleeveIndex..<cuffIndex, vertices: vertices, indices: indices)
             } else {
                 try section(side*0.252, 1, [.init(0.839,0.043,0.044,elbow,0.035),.init(0.895,0.05,0.05,elbow,0.03)])
             }
@@ -260,9 +337,10 @@ enum RigFigure {
                                   influences: influences, lift: hipHeight - 0.9,
                                   performance: grip == nil && rig.joints.count > RigMotion.Bone.allCases.count,
                                   secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue)
-            try detail.hands(grip, layered: layered)
-            try detail.head(layered: layered)
-            if layered { try detail.movingSurfaces() }
+            try detail.hands(grip, layered: layered, cuffRims: cuffRims)
+            try detail.head(layered: layered, tailored: tailored)
+            if tailored { try detail.sweptLocks() }
+            if layered { try detail.movingSurfaces(joinLocks: tailored) }
             else if detail.secondary { try detail.jacketFlap() }
             vertices = detail.vertices
             indices = detail.indices

@@ -21,6 +21,7 @@ struct RigMovingSurfaces {
     let rest: [V]
     private(set) var contacts: RigSurfaceContacts
     private var solver: S
+    private(set) var tailoring: RigTailoring?
     private(set) var pose: Skeleton.Pose
     private(set) var report: S.Report?
     var points: [V] { solver.posedPositions }
@@ -32,7 +33,7 @@ struct RigMovingSurfaces {
         i < hair ? i % nodes == nodes-1 : (i-hair) % sheet >= sheet-columns
     }
 
-    init(figure: SkinBinding, initial: Skeleton.Pose) throws {
+    init(figure: SkinBinding, initial: Skeleton.Pose, tailored: Bool = false) throws {
         let base = figure.skeleton
         let start = figure.mesh.vertices.count - Self.vertex(Self.count)
         guard base.joints.count == Self.bodyCount, base.id == initial.skeletonID, start >= 0,
@@ -80,8 +81,12 @@ struct RigMovingSurfaces {
             }
         }
         solver = try S(binding: figure, particles: particles, edges: edges, configuration: config, separations: pairs)
-        guard joints.count == Self.renderCount,
-              let rig = Skeleton(id: 81000 + base.id, joints: joints, maximumJoints: Self.renderCount),
+        if tailored {
+            tailoring = try RigTailoring(figure: figure, end: start, joints: &joints, influences: &influences)
+        }
+        let count = Self.renderCount + (tailored ? RigTailoring.jointCount : 0)
+        guard joints.count == count,
+              let rig = Skeleton(id: (tailored ? 82000 : 81000) + base.id, joints: joints, maximumJoints: count),
               let binding = SkinBinding(skeleton: rig, mesh: figure.mesh, influences: influences),
               let startPose = rig.pose(localTransforms: initial.locals + joints.dropFirst(Self.bodyCount).map(\.restLocal))
         else { throw RenderError.resources }
@@ -101,7 +106,7 @@ struct RigMovingSurfaces {
     /// Update on the same staged copy as the body. Fractional display samples
     /// are discarded, so they cannot add velocity to the next accepted tick.
     mutating func advance(body: Skeleton.Pose, seconds: Double, reduced: Bool,
-                          extraProxy: S.Sphere? = nil) throws {
+                          extraProxy: S.Sphere? = nil, blockTailoring: Bool = false) throws {
         let hairDrive = body.locals[RigSecondary.Joint.fringe.rawValue].translation
         let flapDrive = body.locals[RigSecondary.Joint.flap.rawValue].translation
         let before = points
@@ -146,6 +151,8 @@ struct RigMovingSurfaces {
             report = try solver.advance(pose: solver.binding.skeleton.restPose, seconds: seconds,
                 accelerations: loads, proxies: extraProxy.map { [$0] } ?? [], capsules: capsules,
                 sampling: .swept, detail: reduced ? .reduced : .full)
+            try tailoring?.advance(body: body, seconds: seconds, reduced: reduced,
+                                   reset: report?.outcome == .skinnedFallback, blocked: blockTailoring)
             contacts = next
         }
         let p = points
@@ -165,6 +172,7 @@ struct RigMovingSurfaces {
             else { throw RenderError.resources }
             locals.append(local)
         }
+        try tailoring?.append(to: &locals, rig: rig)
         guard let fitted = rig.pose(localTransforms: locals) else { throw RenderError.resources }
         pose = fitted
     }

@@ -149,6 +149,7 @@ struct RigMeasurements: Encodable {
     }
 
     private var validPalette: Bool {
+        if movingSurfaces?.tailored != nil { return joints == 207 && paletteBytes == 13248 }
         if movingSurfaces != nil { return joints == 120 && paletteBytes == 7680 }
         if gripCheck?.opposition != nil { return joints == 26 && paletteBytes == 1664 }
         return joints <= 24 && paletteBytes <= 1536
@@ -422,6 +423,7 @@ struct RigMeasurements: Encodable {
         let head = globals[RigMotion.Bone.head.rawValue].inverse
         let chest = globals[RigMotion.Bone.chest.rawValue].inverse
         if let detail = motion.surfaces {
+            try movingSurfaces?.tailored?.checkGPU(detail, volume: volume, vertices: vertices)
             movingSurfaces?.checkAttachment(detail, globals: globals, vertices: vertices)
         }
         var hemMin = Float.infinity, hemMax = -Float.infinity
@@ -571,7 +573,10 @@ extension RigLab {
                                             budgetBytes: lab.skin.budgetBytes, deformation: lab.skin.deformation,
                                             sharedBudget: lab.skinLedger)
         var result = RigMeasurements()
-        if lab.initial.surfaces != nil { result.movingSurfaces = .init() }
+        if let detail = lab.initial.surfaces {
+            result.movingSurfaces = .init()
+            if detail.tailoring != nil { result.movingSurfaces?.tailored = .init() }
+        }
         result.slow = lab.slow
         result.neighborPoses = lab.neighbor?.entries.count ?? 0
         result.tableBytes = lab.table.estimatedLogicalBytes
@@ -793,7 +798,7 @@ extension RigLab {
                 withUnsafeBytes(of: globals[0]) { rootHash.update(bufferPointer: $0) }
                 globals.withUnsafeBytes { hash.update(bufferPointer: $0) }
                 if let detail = current.surfaces {
-                    for point in detail.points {
+                    for point in detail.points + (detail.tailoring?.positions ?? []) {
                         withUnsafeBytes(of: SIMD4(point,1)) { hash.update(bufferPointer: $0) }
                     }
                 }
@@ -822,6 +827,7 @@ extension RigLab {
             gpu.append(ms)
             if let detail = current.surfaces, i == 432 * stride {
                 try detail.verifyRecovery(body: current.pose)
+                try result.movingSurfaces?.tailored?.checkRecovery(detail, body: current.pose)
                 guard let press = try result.movingSurfaces?.checkPalm(current) else { throw RenderError.resources }
                 try result.movingSurfaces?.checkPressedVertices(deformed(press), binding: binding, pose: press)
                 result.movingSurfaces?.recovered = true
@@ -837,6 +843,20 @@ extension RigLab {
                     let resting = try draw(1, override: detail.control(hair ? .strands : .panels), view: close).0
                     let label = hair ? "strands" : "panels"
                     try writeWeatherCaptures([(label,active),(label+"-rest",resting)], width: 640, height: 360)
+                    if detail.tailoring != nil {
+                        let distance = hair ? SIMD3<Float>(0.155,0.06,0.195) : SIMD3<Float>(0.23,-0.085,0.66)
+                        let orbit = parent * SIMD4(distance,0)
+                        let point = hair ? target : target - SIMD3<Float>(0,0.19,0)
+                        guard let view = BoxSceneSnapshot(eye: point+SIMD3(orbit.x,orbit.y,orbit.z), target: point,
+                            boxes: [], meshPlacements: session.snapshot.meshPlacements)
+                        else { throw RenderError.resources }
+                        let live = try draw(0, view: view).0
+                        let still = try draw(1, override: detail.control(hair ? .locks : .jacket), view: view).0
+                        let name = hair ? "locks" : "jacket"
+                        try writeWeatherCaptures([(name,live),(name+"-rest",still)], width: 640, height: 360)
+                        if hair { result.movingSurfaces?.tailored?.lockPixels = changedPixels(live,still) }
+                        else { result.movingSurfaces?.tailored?.jacketPixels = changedPixels(live,still) }
+                    }
                     if hair { result.movingSurfaces?.strandPixels = changedPixels(active,resting) }
                     else {
                         result.movingSurfaces?.panelPixels = changedPixels(active,resting)
@@ -1036,6 +1056,7 @@ extension RigLab {
                   result.neighborPoses == (lab.fixed ? 3 : 7), result.tableBytes <= 8 * 1024 * 1024
             else { throw RenderError.badCommand("Neighbor did not yield, clear and resume") }
         }
+        try result.movingSurfaces?.tailored?.validate()
         try result.movingSurfaces?.validate(end: previous.end, reduced: result.reducedTicks)
         if previous.secondary != nil {
             guard (0.001...0.008).contains(result.fringePeak), (0.001...0.015).contains(result.flapPeak),
