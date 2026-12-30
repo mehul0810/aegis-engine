@@ -57,6 +57,8 @@ struct RigMotion {
     let performance: FacialPerformance?
     private(set) var neighbor: RigNeighbor?
     private(set) var secondary: RigSecondary?
+    var surfaces: RigMovingSurfaces?
+    var renderPose: Skeleton.Pose { surfaces?.pose ?? pose }
     let keyCount: Int
     let transferMS: Double
     let curb: Bool
@@ -472,6 +474,9 @@ struct RigMotion {
             else { throw RenderError.resources }
         } else if !player.advance(seconds: dt) { throw RenderError.resources }
         try evaluate()
+        if let secondary {
+            try surfaces?.advance(body: pose, seconds: dt, reduced: secondary.reduced)
+        }
     }
 
     mutating func interruptCup(_ reason: RigCup.Interruption) {

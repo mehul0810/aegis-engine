@@ -669,6 +669,60 @@ do not measure all intersections with the head, arms or other garments.
 General cloth constraints, transparent strands and body pose LOD remain
 separate. Omit the flag for the rigid study surfaces.
 
+### Individual strands and two cloth layers on the moving figure
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --long-legs --reaction --study --performance --phonemes --volume --secondary --surfaces --fixed
+    .build/release/aegis-demo --rig-lab --locomotion --course stairs --lighting overcast --study --performance --secondary --surfaces --volume --portrait
+
+Use a release build. Add `--slow` to the replay for half-speed sampling,
+or omit `--fixed` to track the body. The extra `--surfaces` flag requires
+`--secondary` here. The separate [tabletop check](secondary-surface.md#local-strand-and-layered-fold-study)
+still runs without `--locomotion`.
+
+On the original study, six tapered strand strips supplement the nine
+existing locks. Each strip has six particles with one fixed root. Two
+11 × 4 grids replace the single flap with a lining and a stitched facing.
+Both pin the top row. Each free particle drives a render joint attached
+to the fitted head or chest. The original 24 joints retain clip, event,
+body and contact ownership. The display palette has 120 rigid transforms
+(7,680 bytes) in each existing skin slot, with a 2 MiB ring limit.
+
+Solve in the carriers’ bind axes. The existing locomotion and wind
+responses supply displacement targets. Per-particle spring loads vary
+along the strands, across the pleats and between layers. Head and chest
+motion is applied once by the display palette. A scalp sphere and nine
+torso spheres constrain free points. Distance floors separate adjacent
+strands, alternate columns in a fold and corresponding layer particles.
+Four substeps use eight iterations nearby and six at reduced detail.
+A failed solve restores the attached rest surfaces. Rotation follows
+strand direction or a local grid normal so the fabric shading moves
+with the folds. No new mesh upload is required on each tick.
+
+The `movingSurfaces` replay report checks accepted and interpolated
+samples. Require edge error ≤0.7 mm, residual penetration ≤0.1 mm,
+signed layer depth ≥1 mm at matching nodes, tip response spread >0.25 mm,
+step ≤3 mm and endpoint residual ≤1 mm. Every 24 ticks, compare the GPU
+positions against the carrier-transformed particle coordinates at the
+first vertex of each strand row and every fabric vertex (≤0.1 mm, pins
+≤0.01 mm). The existing all-vertex skin check still runs. `pairOverlap`
+and `proxyOverlap` are peaks in metres before correction. The stairs test
+requires a pair correction above 0.001 mm. A positive guide contact count
+alone does not imply a particle touched a body proxy.
+
+At tick 432 force an impossible proxy on a copy, check attached fallback
+and retry. Compare each moving patch to its attached rest pose and compare
+the loaded panels with the same positions and frozen shading basis.
+Require at least ten pixels changing by more than three RGB code values
+in one or more channels per comparison. Set `AEGIS_WEATHER_EVIDENCE_DIR`
+to a fresh empty directory for the five matched PNGs. Compare the full
+pose hash only at the same cadence policy. Body, root, expression and
+event outputs must match the original take across detail settings.
+
+These tests cover an opaque strip approximation, selected particle pairs
+and local carrier proxies on one diagnostic figure. They do not establish
+continuous collision, full garment or strand coverage, multiple actors,
+live outfit replacement, physical display quality or production readiness.
+
 ### Relight the same study
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --curb --study --performance --secondary --volume

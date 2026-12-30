@@ -70,6 +70,8 @@ final class SecondarySurfaceTests: XCTestCase {
         let reset = try guide.advance(pose: teleported, seconds: 1.0/60,
             acceleration: .zero, proxies: [], detail: .reduced, reset: true)
         XCTAssertEqual(reset.outcome, .skinnedReset)
+        XCTAssertEqual(reset.peakPairOverlapMetres, 0)
+        XCTAssertEqual(reset.peakProxyOverlapMetres, 0)
         XCTAssertEqual(guide.posedPositions, [[5,1,0],[5,0,0],[6,0,0]])
     }
 
@@ -82,6 +84,8 @@ final class SecondarySurfaceTests: XCTestCase {
             acceleration: .zero, proxies: [sphere], detail: .full)
         XCTAssertEqual(report.outcome, .skinnedFallback)
         XCTAssertGreaterThan(report.maximumConstraintErrorMetres, 1)
+        XCTAssertGreaterThanOrEqual(report.peakProxyOverlapMetres, 2)
+        XCTAssertEqual(report.peakPairOverlapMetres, 0)
         XCTAssertEqual(patch.posedPositions, [[0,0,0],[0,-1,0],[1,-1,0]])
         let after = try patch.advance(pose: patch.binding.skeleton.restPose, seconds: 1.0/60,
             acceleration: .zero, proxies: [], detail: .full)
@@ -97,6 +101,8 @@ final class SecondarySurfaceTests: XCTestCase {
             acceleration: .zero, proxies: [], detail: .full)
         XCTAssertEqual(report.outcome, .simulated)
         XCTAssertEqual(report.collisionVisits, 16)
+        XCTAssertGreaterThan(report.peakPairOverlapMetres, 0.08)
+        XCTAssertEqual(report.peakProxyOverlapMetres, 0)
         XCTAssertEqual(patch.posedPositions[0], .zero)
         XCTAssertGreaterThanOrEqual(simd_length(patch.posedPositions[2]), 1.49)
         XCTAssertLessThanOrEqual(report.maximumPenetrationMetres, 0.01)

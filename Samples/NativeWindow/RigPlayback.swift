@@ -73,13 +73,13 @@ final class RigPlayback {
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, weightShift: Bool, doubleSupport: Bool,
          reaction: Bool, study: Bool, portrait: Bool,
-         performance: Bool, phonemes: Bool, secondary: Bool,
+         performance: Bool, phonemes: Bool, secondary: Bool, surfaces: Bool = false,
          lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, cup: Bool = false, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
         self.fixed = fixed
         self.study = study
         self.portrait = portrait
-        let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
+        var motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
                                    performance: performance, phonemes: phonemes, secondary: secondary,
                                    fixed: fixed, social: social, grip: grip, cup: cup, walk: imported?.clip,
                                    packedBody: imported?.body, weightShift: weightShift, doubleSupport: doubleSupport)
@@ -92,7 +92,13 @@ final class RigPlayback {
                   imported.binding.influences == author.influences else { throw RenderError.badCommand("Incompatible diagnostic binding") }
             binding = try transferLegacy ? RigFigure.binding(motion.rig) : imported.binding
         } else {
-            binding = try RigFigure.binding(motion.rig, study: study, grip: grip, wetness: lighting?.wetness ?? 0)
+            let base = try RigFigure.binding(motion.rig, study: study, grip: grip,
+                                             wetness: lighting?.wetness ?? 0, layered: surfaces)
+            if surfaces {
+                let detail = try RigMovingSurfaces(figure: base, initial: motion.pose)
+                motion.surfaces = detail
+                binding = detail.skin
+            } else { binding = base }
         }
         var entries = [SceneMeshResourceTable.Entry(handle: Self.handle, mesh: binding.mesh)]
         if cup {
@@ -249,7 +255,7 @@ final class RigPlayback {
         }
         guard let view = BoxSceneSnapshot(eye: eye, target: target,
                                          boxes: boxes, meshPlacements: placements) else { return nil }
-        return Frame(snapshot: view, pose: motion.pose)
+        return Frame(snapshot: view, pose: motion.renderPose)
     }
 
     private func stage(_ input: NativeStreetSceneInput) -> NativeStreetScene.StagedSkinnedUpdate? {

@@ -84,7 +84,7 @@ enum RigFigure {
         return map
     }
 
-    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0) throws -> SkinBinding {
+    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0, layered: Bool = false) throws -> SkinBinding {
         var vertices: [SceneMesh.Vertex] = []
         var indices: [UInt16] = []
         var groups: [SceneMesh.Submesh] = []
@@ -243,7 +243,8 @@ enum RigFigure {
                                   secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue)
             try detail.hands(grip)
             try detail.head()
-            if detail.secondary { try detail.jacketFlap() }
+            if layered { try detail.movingSurfaces() }
+            else if detail.secondary { try detail.jacketFlap() }
             vertices = detail.vertices
             indices = detail.indices
             groups = detail.groups
@@ -259,7 +260,10 @@ enum RigFigure {
             else { throw RenderError.resources }
             return m
         }
-        if study { materials += try RigStudy.materials(secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue) }
+        if study {
+            materials += try RigStudy.materials(secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue,
+                                                layered: layered, wetness: wetness)
+        }
         guard let mesh = SceneMesh(vertices: vertices, indices: indices, materials: materials, submeshes: groups)
         else { throw RenderError.badCommand("Invalid diagnostic mesh") }
         guard let binding = SkinBinding(skeleton: rig, mesh: mesh, influences: influences)

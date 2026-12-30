@@ -50,9 +50,13 @@ existing state is retained when changing detail. A reset/teleport
 explicitly replaces the current state with the new skinned pose and
 zero velocity.
 
-The result reports maximum absolute distance error and proxy penetration
-from attempted substep solves plus projection counts. Failed residual
-limits replace the state with current skinned fallback; this does not
+The result reports maximum absolute distance error and remaining pair or
+proxy penetration after each attempted substep, plus visit counts.
+`peakPairOverlapMetres` and `peakProxyOverlapMetres` measure the largest
+overlap just before each kind of correction. A visit can require no
+correction, and a corrected contact can leave zero residual. Both peaks
+are zero on reset. Failed residual limits replace the state with current
+skinned fallback. This does not
 claim the fallback is collision-free. Unrepresentable state or malformed
 inputs throw without replacing the previous state. The consumer can
 discard a speculative value copy when its fixed-step gameplay is refused.
@@ -66,6 +70,8 @@ Regression sources include moving pins and reduced/full iteration
 continuity, reset, impossible stretch/collision constraints, fallback and
 subsequent recovery, malformed input and disconnected topology. See
 [SecondarySurfaceTests](../../Tests/Unit/SecondarySurfaceTests.swift).
+The [moving figure](skinned-mesh.md#individual-strands-and-two-cloth-layers-on-the-moving-figure)
+uses the same solver in the head and chest frames.
 
 Remaining qualification under #81: independently authored hair cards and
 layered garments, dynamic proxy and self/layer collision correctness,

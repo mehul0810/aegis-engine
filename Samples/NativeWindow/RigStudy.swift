@@ -9,9 +9,10 @@ struct RigStudy {
     typealias Bone = RigMotion.Bone
     // Material handles 0–3 belong to the original work clothes and boots.
     enum Surface: UInt16, CaseIterable {
-        case skin = 4, hair, lip, sclera, iris, tear, mouth, enamel, face, flap
+        case skin = 4, hair, lip, sclera, iris, tear, mouth, enamel, face, flap, lining
         var finish: (V, Float, Float) {
             switch self {
+            case .lining: ([0.057,0.025,0.012], 0.92, 0)
             case .flap: ([0.43,0.086,0.014], 0.77, 0)
             case .skin: ([0.308,0.129,0.083], 1, 0)
             case .face: ([0.47,0.214,0.138], 1, 0)
@@ -87,7 +88,44 @@ struct RigStudy {
         return map
     }
 
-    static func materials(secondary: Bool) throws -> [SceneMesh.Material] {
+    // Double topstitching and bound edges follow the moving fabric UVs.
+    private static func pocket(wetness: Float) throws -> SceneMesh.Material {
+        var dye = [UInt8](), relief = [UInt8]()
+        for y in 0..<96 {
+            for x in 0..<96 {
+                let edge = min(x,95-x,y,95-y)
+                let line = min(x,95-x) == edge ? y : x
+                let stitch = (edge == 4 || edge == 7) && line % 5 < 3
+                let twill = (x+2*y) % 5 - 2
+                let tone = twill*3 + (stitch ? 35 : 0) - (edge < 3 ? 34 : 0)
+                let radius = hypot(Float(x)-47.5,Float(y)-14)
+                if radius < 5 {
+                    let cap: UInt8 = radius < 4 ? 68 : 32
+                    dye += [cap,cap,cap,255]
+                } else {
+                    dye += [UInt8(188+tone),UInt8(89+tone),UInt8(42+tone),255]
+                }
+                let slope = edge == 2 ? 44 : (edge == 3 ? -44 : 0)
+                let nx = (x < 48 ? 1 : -1) * (min(x,95-x) == edge ? slope : 0)
+                let ny = (y < 48 ? 1 : -1) * (min(y,95-y) == edge ? slope : 0)
+                if radius < 5 {
+                    relief += [UInt8(128+(x-48)*14),UInt8(128+(y-14)*14),235,255]
+                } else {
+                    relief += [UInt8(128+nx+6*twill),UInt8(128+ny-5*twill),250,255]
+                }
+            }
+        }
+        guard let tint = SceneMesh.BaseColor(width: 96, height: 96, rgba: dye),
+              let weave = SceneMesh.LinearTexture(width: 96, height: 96, rgba: relief),
+              let finish = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.77),
+              let material = SceneMesh.Material(handle: .init(rawValue: Surface.flap.rawValue),
+                linearColor: [1,1,1], baseColor: tint, metallicRoughness: finish, normalMap: weave, normalScale: 0.65,
+                emissiveFactor: .zero, clearcoatFactor: wetness*0.78, clearcoatRoughnessFactor: wetness > 0 ? 0.2 : 0)
+        else { throw RenderError.resources }
+        return material
+    }
+
+    static func materials(secondary: Bool, layered: Bool, wetness: Float) throws -> [SceneMesh.Material] {
         var pores = [UInt8](), skinFinish = [UInt8](), faceFinish = [UInt8]()
         var iris = [UInt8](), sclera = [UInt8](), fibers = [UInt8](), fiberNormals = [UInt8]()
         for y in 0..<64 {
@@ -126,7 +164,8 @@ struct RigStudy {
               let white = SceneMesh.BaseColor(width: 64, height: 64, rgba: sclera),
               let fiberMap = SceneMesh.LinearTexture(width: 64, height: 64, rgba: fiberNormals),
               let hair = SceneMesh.BaseColor(width: 64, height: 64, rgba: fibers) else { throw RenderError.resources }
-        return try Surface.allCases.filter { $0 != .flap || secondary }.map { surface in
+        return try Surface.allCases.filter { ($0 != .flap || secondary) && ($0 != .lining || layered) }.map { surface in
+            if layered && surface == .flap { return try pocket(wetness: wetness) }
             let (color, rough, coat) = surface.finish
             let data: SceneMesh.LinearTexture? = surface == .face ? faceData : (surface == .skin ? skinData : nil)
             let tint: SceneMesh.BaseColor?
@@ -234,6 +273,34 @@ struct RigStudy {
         guard let group = SceneMesh.Submesh(indexRange: start..<indices.count,
                                              material: .init(rawValue: surface.rawValue)) else { throw RenderError.resources }
         groups.append(group)
+    }
+
+    // The final eight patches form one ordered skin attachment. Each strand
+    // has two vertices across its width. Both sheets share the same grid.
+    mutating func movingSurfaces() throws {
+        typealias Layout = RigMovingSurfaces
+        for strand in 0..<Layout.strands {
+            let side: Float = strand.isMultiple(of: 2) ? -1 : 1
+            let part = Float(strand/2 - 1)
+            try patch(.hair, .head, 1, Layout.nodes-1) { u,v in
+                let arch = sin(.pi*v)
+                let x = (0.027*part + side*0.0028)*(1-0.35*v)
+                    + 0.013*arch + (u-0.5)*(0.0014+0.0012*v)
+                let y = 1.663 + 0.076*v + (0.003*side-0.002*part)*(1-v)
+                let radius = 1 - pow(x/0.093,2) - pow((y-1.657)/0.105,2)
+                let z = 0.117*sqrt(max(0.03,radius)) - 0.004 + 0.008*arch
+                return [x,y,z]
+            }
+        }
+        for outer in [false,true] {
+            try patch(outer ? .flap : .lining, .chest, Layout.columns-1, Layout.rows-1) { u,v in
+                let hem = (outer ? Float(0.006) : 0)*(1-v)
+                // Turn the facing back towards the top stitching.
+                let depth: Float = outer ? 0.153 - 0.008*v*v*v : 0.147 - 0.004*v*v
+                let fold = 0.003*sin(6*Float.pi*u + 2*v)*(1-v)
+                return [0.11*(u-0.5),1.225+0.119*v+0.009*abs(u-0.5)+hem,depth+fold]
+            }
+        }
     }
 
     mutating func jacketFlap() throws {

@@ -94,6 +94,10 @@ public struct SecondarySurface: Sendable {
         public let maximumPenetrationMetres: Double
         public let constraintVisits: Int
         public let collisionVisits: Int
+        /// Largest overlap immediately before an individual projection.
+        /// These distinguish active corrections from visits and residuals.
+        public let peakPairOverlapMetres: Double
+        public let peakProxyOverlapMetres: Double
     }
 
     private struct Constraint: Sendable {
@@ -233,7 +237,8 @@ public struct SecondarySurface: Sendable {
             lastPose = pose
             resetToSkin(targets)
             return .init(outcome: .skinnedReset, maximumConstraintErrorMetres: 0,
-                         maximumPenetrationMetres: 0, constraintVisits: 0, collisionVisits: 0)
+                         maximumPenetrationMetres: 0, constraintVisits: 0, collisionVisits: 0,
+                         peakPairOverlapMetres: 0, peakProxyOverlapMetres: 0)
         }
 
         let iterations = detail == .full ? configuration.fullIterations : configuration.reducedIterations
@@ -241,6 +246,7 @@ public struct SecondarySurface: Sendable {
         var next = positions, speed = velocities
         var visits = 0, collisions = 0
         var maxError = 0.0, maxPenetration = 0.0
+        var pairOverlap = 0.0, proxyOverlap = 0.0
         for substep in 1...configuration.substeps {
             let alpha = Double(substep) / Double(configuration.substeps)
             let before = next
@@ -277,6 +283,7 @@ public struct SecondarySurface: Sendable {
                     let offset = next[c.second] - next[c.first]
                     let length = simd_length(offset)
                     if length < c.length {
+                        pairOverlap = max(pairOverlap, c.length-length)
                         let direction = length > 1e-12 ? offset / length : c.restDirection
                         let correction = direction * ((c.length - length) / (a + b))
                         next[c.first] -= correction * a
@@ -291,6 +298,7 @@ public struct SecondarySurface: Sendable {
                         let length = simd_length(offset)
                         let radius = Double(proxy.radiusMetres)
                         if length < radius {
+                            proxyOverlap = max(proxyOverlap, radius-length)
                             let direction: SIMD3<Double> = length > 1e-12 ? offset / length : [1,0,0]
                             next[index] = center + direction * radius
                         }
@@ -334,7 +342,8 @@ public struct SecondarySurface: Sendable {
         }
         lastPose = pose
         return .init(outcome: outcome, maximumConstraintErrorMetres: maxError,
-                     maximumPenetrationMetres: maxPenetration, constraintVisits: visits, collisionVisits: collisions)
+                     maximumPenetrationMetres: maxPenetration, constraintVisits: visits, collisionVisits: collisions,
+                     peakPairOverlapMetres: pairOverlap, peakProxyOverlapMetres: proxyOverlap)
     }
 
     private mutating func resetToSkin(_ targets: [SIMD3<Double>]) {

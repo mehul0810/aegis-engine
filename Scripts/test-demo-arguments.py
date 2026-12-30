@@ -2376,6 +2376,48 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertIn("changed pixels", report)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_moving_strands_and_layers_preserve_the_actor(self):
+        route = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
+                 "--long-legs", "--reaction", "--study", "--performance", "--phonemes", "--volume",
+                 "--secondary"]
+
+        def play(*flags):
+            proc = subprocess.run([*route, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+
+        original = play("--fixed")
+        fixed = play("--fixed", "--surfaces")
+        half = play("--fixed", "--surfaces", "--slow")
+        close = play("--portrait", "--surfaces")
+        self.assertNotIn("movingSurfaces", original)
+        self.assertEqual(original["joints"], 24)
+        self.assertEqual(fixed["poseSHA256"], half["poseSHA256"])
+        self.assertEqual(fixed["movingSurfaces"]["reducedTicks"], 145)
+        self.assertEqual(close["movingSurfaces"]["fullTicks"], 576)
+        self.assertEqual(close["visibleIrisPixels"][1:], [0, 0])
+        for take in (fixed, half, close):
+            for key in ("bodySHA256", "rootSHA256", "expressionSHA256", "eventTicks",
+                        "eventIDs", "movingSupport", "recoveredContacts", "recoveryTicks"):
+                self.assertEqual(take[key], original[key], key)
+            self.assertEqual((take["joints"], take["paletteBytes"]), (120, 7680))
+            self.assertLessEqual(take["logicalSkinBytes"], 2 * 1024 * 1024)
+            detail = take["movingSurfaces"]
+            self.assertTrue(detail["recovered"])
+            for key in ("strandPixels", "panelPixels", "shadingPixels"):
+                self.assertGreaterEqual(detail[key], 10)
+            self.assertLessEqual(detail["pinError"], 0.00001)
+            self.assertLessEqual(detail["gpuError"], 0.0001)
+            self.assertGreater(detail["strandSpread"], 0.00025)
+            self.assertGreater(take["hemFlex"], 0.002)
+            self.assertGreaterEqual(detail["layerGap"], 0.001)
+            self.assertGreater(detail["pairOverlap"], 0.000001)
+            self.assertLessEqual(detail["edgeError"], 0.0007)
+            self.assertLessEqual(detail["penetration"], 0.0001)
+            self.assertLessEqual(detail["peakStep"], 0.003)
+            self.assertLessEqual(detail["residual"], 0.001)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_secondary_panels_release_and_adapt(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
                    "--long-legs", "--reaction", "--study", "--performance", "--phonemes", "--volume"]
@@ -2749,6 +2791,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--lighting", "unknown", "--study"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "interior", "--study", "--warm"],
                  ["--rig-clip-check", "--locomotion", "--secondary"],
+                 ["--rig-clip-check", "--locomotion", "--course", "stairs", "--study", "--performance", "--surfaces"],
+                 ["--rig-lab", "--locomotion", "--surfaces"],
                  ["--rig-clip-check", "--locomotion", "--performance"],
                  ["--rig-clip-check", "--locomotion", "--study", "--phonemes"],
                  ["--rig-clip-check", "--locomotion", "--portrait"],

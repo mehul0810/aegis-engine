@@ -28,6 +28,7 @@ struct RigMeasurements: Encodable {
     var neighborStep: Float = 0, glanceStep: Float = 0, peakGlance: Float = 0
     var neighborPixels = 0
     var bodySHA256 = "", expressionSHA256 = ""
+    var movingSurfaces: RigMovingSurfaceCheck?
     var secondaryUpdates = 0, reducedTicks = 0, secondaryChanges = 0
     var clothContacts = 0
     var flapRelease: Float = 0, hemFlex: Float = 0
@@ -144,8 +145,13 @@ struct RigMeasurements: Encodable {
             && (gripCheck?.passed ?? true)
             && vertices <= 4096 && indices <= 12288 && keys <= (extended ? 2048 : 1024)
             && logicalSkinBytes <= 2 * 1024 * 1024
-            && (gripCheck?.opposition == nil ? (joints <= 24 && paletteBytes <= 1536)
-                                             : (joints == 26 && paletteBytes == 1664))
+            && validPalette
+    }
+
+    private var validPalette: Bool {
+        if movingSurfaces != nil { return joints == 120 && paletteBytes == 7680 }
+        if gripCheck?.opposition != nil { return joints == 26 && paletteBytes == 1664 }
+        return joints <= 24 && paletteBytes <= 1536
     }
 
     private static func error(_ ankle: simd_float4x4, sole: V, anchor: SIMD4<Float>) -> Float {
@@ -405,7 +411,8 @@ struct RigMeasurements: Encodable {
         return expected
     }
 
-    mutating func compare(_ output: SkinDeformationPass.Output, skin: SkinBinding, pose: Skeleton.Pose) throws {
+    mutating func compare(_ output: SkinDeformationPass.Output, skin: SkinBinding, motion: RigMotion) throws {
+        let pose = motion.renderPose
         guard let palette = skin.palette(for: pose) else { throw RenderError.resources }
         let vertices = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
         let tangents = output.tangents.contents().assumingMemoryBound(to: SIMD4<Float>.self)
@@ -414,16 +421,27 @@ struct RigMeasurements: Encodable {
         guard let globals = skin.skeleton.globalMatrices(for: pose) else { throw RenderError.resources }
         let head = globals[RigMotion.Bone.head.rawValue].inverse
         let chest = globals[RigMotion.Bone.chest.rawValue].inverse
+        if let detail = motion.surfaces {
+            movingSurfaces?.checkAttachment(detail, globals: globals, vertices: vertices)
+        }
         var hemMin = Float.infinity, hemMax = -Float.infinity
         for (i, rest) in skin.mesh.vertices.enumerated() {
             let row = skin.influences[i]
-            if gripCheck == nil, let part = RigSecondary.Joint(rawValue: Int(row.jointIndices.x)) {
+            var part = RigSecondary.Joint(rawValue: Int(row.jointIndices.x))
+            var isLining = false
+            if let detail = motion.surfaces, i >= detail.first {
+                let offset = i - detail.first
+                let cloth = RigMovingSurfaces.vertex(RigMovingSurfaces.hair)
+                part = offset < cloth ? .fringe : .flap
+                isLining = offset < cloth + RigMovingSurfaces.sheet
+            }
+            if gripCheck == nil, let part {
                 if part == .fringe {
                     let gap = (head * vertices[i].point).y - 0.120
                     fringeClearance = min(fringeClearance ?? gap, gap)
                 } else {
                     let depth = (chest * vertices[i].point).z
-                    if rest.uv.y == 0 {
+                    if !isLining && rest.uv.y == 0 {
                         // Subtract the authored relief so a rigidly lifted
                         // flap cannot satisfy the differential motion gate.
                         let shift = depth - rest.position.z
@@ -553,6 +571,7 @@ extension RigLab {
                                             budgetBytes: lab.skin.budgetBytes, deformation: lab.skin.deformation,
                                             sharedBudget: lab.skinLedger)
         var result = RigMeasurements()
+        if lab.initial.surfaces != nil { result.movingSurfaces = .init() }
         result.slow = lab.slow
         result.neighborPoses = lab.neighbor?.entries.count ?? 0
         result.tableBytes = lab.table.estimatedLogicalBytes
@@ -663,7 +682,7 @@ extension RigLab {
         let initialView = session.snapshot
         @MainActor func verifyReset(_ label: String, slot: Int) throws {
             guard session.advance(reset) == .updated, lab.displayed.tick == 0,
-                  session.pose?.locals == lab.initial.pose.locals else {
+                  session.pose?.locals == lab.initial.renderPose.locals else {
                 throw RenderError.badCommand("\(label) reset did not restore the pose")
             }
             guard session.snapshot.eye == initialView.eye, session.snapshot.target == initialView.target,
@@ -688,7 +707,7 @@ extension RigLab {
         for _ in 0..<(35 * (lab.slow ? 2 : 1)) where lab.displayed.tick < 35 {
             guard session.advance(input) == .updated else { throw RenderError.resources }
         }
-        guard lab.displayed.tick == 35, session.pose?.locals != lab.initial.pose.locals, try draw(1).0 != start
+        guard lab.displayed.tick == 35, session.pose?.locals != lab.initial.renderPose.locals, try draw(1).0 != start
         else { throw RenderError.badCommand("Interrupted transition did not move") }
         try verifyReset("Interrupted", slot: 2)
         let massBinding = lab.initial.body
@@ -714,16 +733,17 @@ extension RigLab {
                 let update = session.advanceFrame(liveInput: .init(elapsedSeconds: 0))
                 cpu.append(Double(DispatchTime.now().uptimeNanoseconds - before) / 1e6)
                 guard update.result == .updated, case let .skinned(_, pose, id) = update.frame,
-                      pose.locals == lab.displayed.pose.locals,
-                      id == (pose.locals != previous.pose.locals ? UInt64(i) : nil)
+                      pose.locals == lab.displayed.renderPose.locals,
+                      id == (pose.locals != previous.renderPose.locals ? UInt64(i) : nil)
                 else { throw RenderError.badCommand("Skinned replay step mismatch") }
                 if id != nil { result.taggedPoseSteps += 1 }
             }
             let current = lab.displayed
+            try result.movingSurfaces?.measure(current, previous: previous)
             if i == 35 * stride { try current.verifyPlaybackCheckpoint() }
             if current.digitSolveMS > 0 { digitTimes.append(current.digitSolveMS) }
             guard current.sampleTime == Float(i) / Float(stride),
-                  session.pose?.locals == current.pose.locals else { throw RenderError.badCommand("Replay clock mismatch") }
+                  session.pose?.locals == current.renderPose.locals else { throw RenderError.badCommand("Replay clock mismatch") }
             let displacement = session.snapshot.eye - eye
             let startBinding = DispatchTime.now().uptimeNanoseconds
             guard let sample = massBinding.sample(current.pose) else { throw RenderError.resources }
@@ -764,6 +784,11 @@ extension RigLab {
                 let globals = sample.globals
                 withUnsafeBytes(of: globals[0]) { rootHash.update(bufferPointer: $0) }
                 globals.withUnsafeBytes { hash.update(bufferPointer: $0) }
+                if let detail = current.surfaces {
+                    for point in detail.points {
+                        withUnsafeBytes(of: SIMD4(point,1)) { hash.update(bufferPointer: $0) }
+                    }
+                }
                 globals.prefix(RigMotion.Bone.allCases.count).withUnsafeBytes { body.update(bufferPointer: $0) }
                 if current.performance != nil {
                     for part in [RigExpression.gaze, .lid, .brow, .corner] {
@@ -776,11 +801,11 @@ extension RigLab {
             let checkingGrip = current.grip != nil && (335...455).contains(current.sampleTime)
             if checkingGrip || i.isMultiple(of: 24 * stride) {
                 guard let cmd = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
-                let output = try probe.encode(pose: current.pose, slot: 0, command: cmd)
+                let output = try probe.encode(pose: current.renderPose, slot: 0, command: cmd)
                 cmd.commit()
                 cmd.waitUntilCompleted()
                 guard cmd.status == .completed else { throw RenderError.resources }
-                try result.compare(output, skin: binding, pose: current.pose)
+                try result.compare(output, skin: binding, motion: current)
                 if checkingGrip {
                     try result.gripCheck?.measure(output, binding: binding, motion: current, scene: session.snapshot)
                 }
@@ -791,6 +816,30 @@ extension RigLab {
             }
             let (pixels, ms) = try draw(i % 3)
             gpu.append(ms)
+            if let detail = current.surfaces, i == 432 * stride {
+                try detail.verifyRecovery(body: current.pose)
+                result.movingSurfaces?.recovered = true
+                for hair in [true,false] {
+                    let parent = sample.globals[(hair ? RigMotion.Bone.head : .chest).rawValue]
+                    let focus = parent * SIMD4<Float>(0,hair ? 0.165 : 0.17,hair ? 0.1 : 0.15,1)
+                    let offset = parent * SIMD4<Float>(0.09,0.01,0.17,0)
+                    let target = SIMD3(focus.x,focus.y,focus.z)
+                    guard let close = BoxSceneSnapshot(eye: target + SIMD3(offset.x,offset.y,offset.z), target: target,
+                        boxes: session.snapshot.boxes, meshPlacements: session.snapshot.meshPlacements)
+                    else { throw RenderError.resources }
+                    let active = try draw(0, view: close).0
+                    let resting = try draw(1, override: detail.control(hair ? .strands : .panels), view: close).0
+                    let label = hair ? "strands" : "panels"
+                    try writeWeatherCaptures([(label,active),(label+"-rest",resting)], width: 640, height: 360)
+                    if hair { result.movingSurfaces?.strandPixels = changedPixels(active,resting) }
+                    else {
+                        result.movingSurfaces?.panelPixels = changedPixels(active,resting)
+                        let frozen = try draw(2, override: detail.control(.shading), view: close).0
+                        try writeWeatherCaptures([("panels-frozen",frozen)], width: 640, height: 360)
+                        result.movingSurfaces?.shadingPixels = changedPixels(active,frozen)
+                    }
+                }
+            }
             if current.grip != nil, i == 394 * stride {
                 // Keep the wrist, object and cameras fixed. Open just the four digits.
                 var locals = current.pose.locals
@@ -852,7 +901,9 @@ extension RigLab {
                       let retry = massBinding.fitting(input, contacts: targets, positionToleranceMetres: 0.003,
                                                        angleToleranceRadians: 0.001),
                       retry.locals == current.pose.locals,
-                      try draw((i+1) % 3, override: retry).0 == pixels
+                      let retryView = binding.skeleton.pose(localTransforms:
+                        retry.locals + current.renderPose.locals.dropFirst(retry.locals.count)),
+                      try draw((i+1) % 3, override: retryView).0 == pixels
                 else { throw RenderError.badCommand("Contact miss or recovery mismatch") }
                 result.recoveredContacts = targets.count
             }
@@ -865,14 +916,14 @@ extension RigLab {
                     let base = current.tick < 360 ? 61 : current.tick < 455 ? 360 : 455
                     guard var restored = checkpoints[base] else { throw RenderError.resources }
                     for _ in base..<current.tick { try restored.step() }
-                    guard restored.pose.locals == current.pose.locals,
+                    guard restored.renderPose.locals == current.renderPose.locals,
                           restored.reaction?.delivered == reaction.delivered,
-                          try draw((i+1) % 3, override: restored.pose).0 == pixels
+                          try draw((i+1) % 3, override: restored.renderPose).0 == pixels
                     else { throw RenderError.badCommand("Rollback changed the rendered pose") }
                     if current.tick == 466 || current.tick == 467 {
                         guard try lab.seekFrame(to: lab.initial.end + 1) == nil,
                               let sought = try lab.seekFrame(to: current.tick),
-                              sought.pose.locals == current.pose.locals,
+                              sought.pose.locals == current.renderPose.locals,
                               try draw((i+2) % 3, override: sought.pose, view: sought.snapshot).0 == pixels
                         else { throw RenderError.badCommand("Seek changed the rendered pose or camera") }
                     }
@@ -886,10 +937,10 @@ extension RigLab {
             if lab.portrait, current.performance != nil, [80,84,346].contains(current.sampleTime) {
                 // Compare the same view with only the iris patches tucked
                 // inside the skull. A fully closed lid must hide both patches.
-                var locals = current.pose.locals
+                var locals = current.renderPose.locals
                 guard let hidden = Skeleton.Transform(translation: [0,0,-0.04]) else { throw RenderError.resources }
                 locals[RigExpression.gaze.rawValue] = hidden
-                guard let control = current.rig.pose(localTransforms: locals) else { throw RenderError.resources }
+                guard let control = binding.skeleton.pose(localTransforms: locals) else { throw RenderError.resources }
                 let other = try draw(i % 3, override: control).0
                 result.visibleIrisPixels.append(changedPixels(pixels, other))
                 let front = session.snapshot
@@ -918,7 +969,7 @@ extension RigLab {
         }
         let exhausted = session.advanceFrame(liveInput: reset)
         guard result.taggedPoseSteps >= 3, exhausted.result == .unchanged,
-              case let .skinned(_, held, nil) = exhausted.frame, held.locals == previous.pose.locals
+              case let .skinned(_, held, nil) = exhausted.frame, held.locals == previous.renderPose.locals
         else { throw RenderError.badCommand("Missing or stale skinned replay steps") }
         if let reaction = previous.reaction {
             // Build an independent effect sink. A rewind must not play a
@@ -951,13 +1002,13 @@ extension RigLab {
                     guard session.advance(.init(elapsedSeconds: 0, action: true)) == .unchanged,
                           session.advance(input) == .unchanged,
                           lab.displayed.reaction?.delivered == before.reaction?.delivered,
-                          lab.displayed.pose.locals == before.pose.locals,
+                          lab.displayed.renderPose.locals == before.renderPose.locals,
                           session.advance(.init(elapsedSeconds: 0, action: true)) == .updated
                     else { throw RenderError.badCommand("Reaction pause mismatch") }
                     paused = true
                 }
             }
-            guard paused, lab.displayed.tick == previous.end, lab.displayed.pose.locals == previous.pose.locals,
+            guard paused, lab.displayed.tick == previous.end, lab.displayed.renderPose.locals == previous.renderPose.locals,
                   lab.displayed.reaction?.delivered == reaction.delivered else {
                 throw RenderError.badCommand("Catch-up duplicated or lost events")
             }
@@ -978,6 +1029,7 @@ extension RigLab {
                   result.neighborPoses == (lab.fixed ? 3 : 7), result.tableBytes <= 8 * 1024 * 1024
             else { throw RenderError.badCommand("Neighbor did not yield, clear and resume") }
         }
+        try result.movingSurfaces?.validate(end: previous.end, reduced: result.reducedTicks)
         if previous.secondary != nil {
             guard (0.001...0.008).contains(result.fringePeak), (0.001...0.015).contains(result.flapPeak),
                   result.clothContacts > 0, result.flapRelease > 0.004, result.hemFlex > 0.002,
