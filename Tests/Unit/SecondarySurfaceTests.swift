@@ -32,6 +32,22 @@ final class SecondarySurfaceTests: XCTestCase {
                   configuration: config(stretch: stretch))
     }
 
+    func testParticleLoadsValidateBeforeMutationAndMatchUniformPath() throws {
+        var a = try surface(), b = a
+        let pose = a.binding.skeleton.restPose
+        let force = SIMD3<Float>(0,0,5)
+        for invalid: [SIMD3<Float>] in [[], [force,force], [force,force,[0,0,.nan]],
+                                        [[1001,0,0],force,force]] {
+            XCTAssertThrowsError(try a.advance(pose: pose, seconds: 1/60, accelerations: invalid,
+                                               proxies: [], detail: .full))
+        }
+        try a.advance(pose: pose, seconds: 1/60, accelerations: [.zero,force,force], proxies: [], detail: .full)
+        try b.advance(pose: pose, seconds: 1/60, acceleration: force, proxies: [], detail: .full)
+        XCTAssertEqual(a.posedPositions, b.posedPositions)
+        try a.advance(pose: pose, seconds: 1/60, accelerations: [.zero,force,-force], proxies: [], detail: .full)
+        XCTAssertGreaterThan(a.posedPositions[1].z, a.posedPositions[2].z)
+    }
+
     func testPinnedGuideAndDetailChangesKeepAdvancingState() throws {
         var guide = try surface()
         let rig = guide.binding.skeleton

@@ -201,8 +201,27 @@ public struct SecondarySurface: Sendable {
     @discardableResult
     public mutating func advance(pose: Skeleton.Pose, seconds: Double, acceleration: SIMD3<Float>,
                                  proxies: [Sphere], detail: Detail, reset: Bool = false) throws -> Report {
+        try integrate(pose: pose, seconds: seconds, uniform: acceleration, loads: nil,
+                      proxies: proxies, detail: detail, reset: reset)
+    }
+
+    /// One total character-local acceleration per particle, in authored order.
+    /// Pins ignore their loads but all entries must satisfy the uniform limit.
+    @discardableResult
+    public mutating func advance(pose: Skeleton.Pose, seconds: Double, accelerations: [SIMD3<Float>],
+                                 proxies: [Sphere], detail: Detail, reset: Bool = false) throws -> Report {
+        guard accelerations.count == particles.count,
+              accelerations.allSatisfy({ simd_length(SIMD3<Double>($0)) <= 1_000 })
+        else { throw Failure.invalidAcceleration }
+        return try integrate(pose: pose, seconds: seconds, uniform: .zero, loads: accelerations,
+                             proxies: proxies, detail: detail, reset: reset)
+    }
+
+    private mutating func integrate(pose: Skeleton.Pose, seconds: Double, uniform: SIMD3<Float>,
+                                    loads: [SIMD3<Float>]?, proxies: [Sphere], detail: Detail,
+                                    reset: Bool) throws -> Report {
         guard (0.000_001...(1.0 / 15)).contains(seconds) else { throw Failure.invalidStep }
-        let force = SIMD3<Double>(acceleration)
+        let force = SIMD3<Double>(uniform)
         guard simd_length(force) <= 1_000 else { throw Failure.invalidAcceleration }
         guard proxies.count <= 16, proxies.allSatisfy({
             Self.inside(SIMD3<Double>($0.center), configuration.maximumLocalMetres)
@@ -229,7 +248,8 @@ public struct SecondarySurface: Sendable {
                 if particles[index].pinned {
                     next[index] = priorTargets[index] * (1 - alpha) + targets[index] * alpha
                 } else {
-                    speed[index] = Self.capped((speed[index] + force * step) * configuration.damping,
+                    let applied = loads.map { SIMD3<Double>($0[index]) } ?? force
+                    speed[index] = Self.capped((speed[index] + applied * step) * configuration.damping,
                                                configuration.maximumSpeed)
                     next[index] += speed[index] * step
                 }

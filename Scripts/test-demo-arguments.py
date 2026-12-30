@@ -2368,6 +2368,14 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertLessEqual(run["secondaryStep"], 0.003)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_strands_layers_and_shading(self):
+        report = subprocess.check_output([str(DEMO), "--rig-clip-check", "--surfaces"],
+                                         timeout=90, text=True)
+        self.assertIn("strand spacing", report)
+        self.assertIn("penetration", report)
+        self.assertIn("changed pixels", report)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_secondary_panels_release_and_adapt(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
                    "--long-legs", "--reaction", "--study", "--performance", "--phonemes", "--volume"]

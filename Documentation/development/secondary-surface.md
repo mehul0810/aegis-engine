@@ -90,3 +90,34 @@ centres need to follow the guides exactly. Pass the contour to
 hair or exposed body ID. Validate the resulting triangles and coverage
 under motion. The guide residual measures the sampled points only.
 Dual-quaternion deformation needs a different mapping.
+
+## Local strand and layered fold study
+
+Run `.build/release/aegis-demo --rig-clip-check --surfaces` on a Metal Mac.
+Optionally set `AEGIS_WEATHER_EVIDENCE_DIR` to an empty directory for the
+640 × 360 early, loaded and frozen-normal frames. This isolated rig study
+leaves the locomotion character's two guide controls unchanged.
+
+Use `SecondarySurface.advance(pose:seconds:accelerations:proxies:detail:reset:)`
+to provide one total local acceleration per particle in authored order.
+Include pins. Count mismatch, nonfinite loads or magnitude above 1,000
+m/s² fail before integration. Uniform acceleration retains its original API.
+
+The study drives a moving seam for 60 ticks at 60 Hz. Six independent
+six-node chains respond to differing lateral and depth loads. Each sheet
+uses five columns and six rows. Four substeps run eight iterations each
+for 30 ticks, then six. Reject fallback, edge error over 0.7 mm or contact
+penetration over 0.1 mm at any substep. Compare authored gaps of 3 mm
+between adjacent strands, 26 mm across a pleat and 7 mm between paired
+layer nodes with a run omitting all separation constraints. Check layer
+order at matching nodes and repeat the loaded pose exactly.
+
+At ticks 12 and 36, build diagnostic meshes from posed points. Render
+individual chains as widened strips and leave the final outer row out of
+the render mesh to expose the lining. Recompute area-weighted normals per
+sheet. At tick 36 require at least 100 red-channel changes of three code
+values or more for each comparison against the early pose, the identical
+geometry with rest normals and the loaded pose with hair removed.
+This is discrete particle contact for named pairs. Segment crossings,
+arbitrary triangle contact, true fibre shading, continuous uploads,
+actor scaling and production performance remain unverified.
