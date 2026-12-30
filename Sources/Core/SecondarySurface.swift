@@ -54,7 +54,7 @@ public struct SecondarySurface: Sendable {
 
     /// A round-ended segment at the accepted and requested poses. Endpoints
     /// are interpolated at substeps, in the affected particles' local frame.
-    /// A zero-length segment behaves as a sphere. No continuous sweep is implied.
+    /// A zero-length segment behaves as a sphere. Sampling defaults to substeps.
     public struct Capsule: Sendable {
         public typealias Point = SIMD3<Float>
         public let start, end: Point
@@ -80,7 +80,7 @@ public struct SecondarySurface: Sendable {
 
     // Compute the segment geometry once per substep. Even exact axial
     // coincidence needs a perpendicular response, never an axial nudge.
-    private struct Segment {
+    struct Segment {
         typealias V = SIMD3<Double>
         let start, axis, startTravel, endTravel: V
         let inverseLengthSquared: Double
@@ -108,6 +108,28 @@ public struct SecondarySurface: Sendable {
         }
 
         func nearest(_ p: V) -> V { start + axis * fraction(p) }
+
+        func sweep(from p: V, to q: V) -> V? {
+            let a = p - start + startTravel, b = p - (start + axis) + endTravel
+            let c = q - start, d = q - (start + axis)
+            if simd_reduce_max(simd_max(simd_min(simd_min(a,b),simd_min(c,d)),
+                                        -simd_max(simd_max(a,b),simd_max(c,d)))) >= radius { return .zero }
+            if startTravel == endTravel {
+                // For a translating axis the unclamped closest fraction is
+                // affine in time. Within one region (shaft or either cap),
+                // the relative radial path is therefore an exact straight
+                // line. This also avoids roundoff from a distant endpoint
+                // during tangential sliding on a long stationary band.
+                let u = simd_dot(a,axis)*inverseLengthSquared
+                let v = simd_dot(c,axis)*inverseLengthSquared
+                if max(u,v) <= 0 { return SecondarySurface.pointSweep(a,c,radius) }
+                if min(u,v) >= 1 { return SecondarySurface.pointSweep(b,d,radius) }
+                if min(u,v) >= 0 && max(u,v) <= 1 {
+                    return SecondarySurface.pointSweep(a-u*axis, c-v*axis, radius)
+                }
+            }
+            return SecondarySurface.sweep(a,b,c,d,radius)
+        }
 
         func axialNormal(at center: V, previous: V) -> V {
             // Keep the particle on its incoming side relative to this part
@@ -152,6 +174,7 @@ public struct SecondarySurface: Sendable {
     }
 
     public enum Detail: Sendable { case full, reduced }
+    public enum ContactSampling: Sendable { case substeps, swept }
     public enum Outcome: Equatable, Sendable { case simulated, skinnedReset, skinnedFallback }
     public enum Failure: Error, Equatable { case invalidTopology, invalidPose, invalidStep, invalidProxy, invalidAcceleration }
 
@@ -170,6 +193,10 @@ public struct SecondarySurface: Sendable {
         public let peakProxyOverlapMetres: Double
         /// Capsule-only peaks in input order, included in the overall proxy peak.
         public let peakCapsuleOverlapsMetres: [Double]
+        /// Largest swept end correction, separate from sampled penetration.
+        public let maximumSweepCorrectionMetres: Double
+        /// The final sweep could not prove clearance within its iteration cap.
+        public let unresolvedSweep: Bool
     }
 
     private struct Constraint: Sendable {
@@ -295,15 +322,88 @@ public struct SecondarySurface: Sendable {
     public mutating func advance(pose: Skeleton.Pose, seconds: Double, accelerations: [SIMD3<Float>],
                                  proxies: [Sphere], capsules: [Capsule],
                                  detail: Detail, reset: Bool = false) throws -> Report {
+        try advance(pose: pose, seconds: seconds, accelerations: accelerations, proxies: proxies,
+                    capsules: capsules, sampling: .substeps, detail: detail, reset: reset)
+    }
+
+    /// Swept mode protects authored separation pairs and moving capsules along
+    /// linear substep paths. Legacy sphere proxies remain sampled at endpoints.
+    @discardableResult
+    public mutating func advance(pose: Skeleton.Pose, seconds: Double, accelerations: [SIMD3<Float>],
+                                 proxies: [Sphere], capsules: [Capsule], sampling: ContactSampling,
+                                 detail: Detail, reset: Bool = false) throws -> Report {
         guard accelerations.count == particles.count,
               accelerations.allSatisfy({ simd_length(SIMD3<Double>($0)) <= 1_000 })
         else { throw Failure.invalidAcceleration }
         return try integrate(pose: pose, seconds: seconds, uniform: .zero, loads: accelerations,
-                             proxies: proxies, capsules: capsules, detail: detail, reset: reset)
+                             proxies: proxies, capsules: capsules, sampling: sampling, detail: detail, reset: reset)
+    }
+
+    private typealias Vector = SIMD3<Double>
+
+    // Exact relative line versus sphere. Use the first intersection normal
+    // so a point can slide tangentially but cannot emerge on the far side.
+    private static func pointSweep(_ from: Vector, _ to: Vector, _ radius: Double) -> Vector {
+        let step = to-from, speed2 = simd_length_squared(step)
+        // Match axialNormal's coincidence threshold. Subtracting the
+        // projected axis can leave a few ulps along the shaft. They must
+        // not turn into a full-radius push when endpoints are reversed.
+        guard speed2 > 0, simd_length_squared(from) > 1e-24 else { return .zero }
+        let t = max(0, min(1, -simd_dot(from,step)/speed2))
+        guard simd_length_squared(from+t*step) < radius*radius else { return .zero }
+        let middle = -simd_dot(from,step)/speed2
+        let chord2 = max(0, radius*radius - simd_length_squared(from+middle*step))
+        let hit = max(0, middle - sqrt(chord2/speed2))
+        let normal = simd_normalize(from + hit*step)
+        return normal * max(0, radius - simd_dot(to,normal))
+    }
+
+    // Relative vectors from both ends of a moving segment. The whole axis
+    // stays outside a separating plane until one endpoint reaches it.
+    private static func sweep(_ a: Vector, _ b: Vector, _ c: Vector, _ d: Vector, _ radius: Double) -> Vector? {
+        // A rotating line can clear the point even when its endpoints
+        // cross the initial plane. Its unnormalized moment is quadratic in
+        // time. Bound all three Bézier controls along the same direction.
+        if b-a != d-c {
+            let moment = simd_cross(a,b)
+            let limit = radius * max(simd_length(b-a),simd_length(d-c))
+            if simd_length(moment) > limit {
+                let n = simd_normalize(moment)
+                let middle = 0.5*(simd_cross(a,d) + simd_cross(c,b))
+                if min(simd_dot(n,middle),simd_dot(n,simd_cross(c,d))) > limit { return .zero }
+            }
+        }
+        var t = 0.0
+        for _ in 0..<12 {
+            let x = a + (c-a)*t, y = b + (d-b)*t
+            let axis = y-x
+            let squared = simd_length_squared(axis)
+            let fraction = squared > 1e-24 ? min(1, max(0, -simd_dot(x,axis)/squared)) : 0.5
+            let radial = x + fraction*axis
+            let distance = simd_length(radial)
+            // A coincident start has no incoming side. The existing endpoint
+            // projection still resolves any overlap there.
+            guard distance > 1e-12 else { return t == 0 ? .zero : nil }
+            let normal = radial / distance
+            let gap = distance - radius
+            let depth = radius - min(simd_dot(c,normal), simd_dot(d,normal))
+            guard depth > 0 else { return .zero }
+            if gap <= radius * 1e-8 {
+                // Carry the material point at contact, not the fastest
+                // endpoint of the entire rotating limb.
+                let push = radius - simd_dot(c + fraction*(d-c),normal)
+                if push > 0 { return normal * push }
+                return nil
+            }
+            t += (1-t) * (gap / (gap+depth))
+        }
+        // Never turn an exhausted search into an invented impulse.
+        return nil
     }
 
     private mutating func integrate(pose: Skeleton.Pose, seconds: Double, uniform: SIMD3<Float>,
-                                    loads: [SIMD3<Float>]?, proxies: [Sphere], capsules: [Capsule] = [], detail: Detail,
+                                    loads: [SIMD3<Float>]?, proxies: [Sphere], capsules: [Capsule] = [],
+                                    sampling: ContactSampling = .substeps, detail: Detail,
                                     reset: Bool) throws -> Report {
         guard (0.000_001...(1.0 / 15)).contains(seconds) else { throw Failure.invalidStep }
         let force = SIMD3<Double>(uniform)
@@ -327,7 +427,8 @@ public struct SecondarySurface: Sendable {
             resetToSkin(targets)
             return .init(outcome: .skinnedReset, maximumConstraintErrorMetres: 0,
                          maximumPenetrationMetres: 0, constraintVisits: 0, collisionVisits: 0,
-                         peakPairOverlapMetres: 0, peakProxyOverlapMetres: 0, peakCapsuleOverlapsMetres: capsulePeaks)
+                         peakPairOverlapMetres: 0, peakProxyOverlapMetres: 0, peakCapsuleOverlapsMetres: capsulePeaks,
+                         maximumSweepCorrectionMetres: 0, unresolvedSweep: false)
         }
 
         let iterations = detail == .full ? configuration.fullIterations : configuration.reducedIterations
@@ -336,6 +437,8 @@ public struct SecondarySurface: Sendable {
         var visits = 0, collisions = 0
         var maxError = 0.0, maxPenetration = 0.0
         var pairOverlap = 0.0, proxyOverlap = 0.0
+        var sweepCorrection = 0.0
+        var unresolvedSweep = false
         for substep in 1...configuration.substeps {
             let alpha = Double(substep) / Double(configuration.substeps)
             let segments = capsules.map { Segment($0, alpha: alpha, substeps: configuration.substeps) }
@@ -374,6 +477,18 @@ public struct SecondarySurface: Sendable {
                     let length = simd_length(offset)
                     if length < c.length {
                         pairOverlap = max(pairOverlap, c.length-length)
+                    }
+                    if sampling == .swept {
+                        let old = before[c.second] - before[c.first]
+                        let push = Self.pointSweep(old, offset, c.length)
+                        if push != .zero {
+                            sweepCorrection = max(sweepCorrection, simd_length(push))
+                            next[c.first] -= push * (a / (a+b))
+                            next[c.second] += push * (b / (a+b))
+                            continue
+                        }
+                    }
+                    if length < c.length {
                         let direction = length > 1e-12 ? offset / length : c.restDirection
                         let correction = direction * ((c.length - length) / (a + b))
                         next[c.first] -= correction * a
@@ -404,6 +519,14 @@ public struct SecondarySurface: Sendable {
                             let overlap = segment.radius - length
                             capsulePeaks[slot] = max(capsulePeaks[slot], overlap)
                             proxyOverlap = max(proxyOverlap, overlap)
+                        }
+                        if sampling == .swept, let push = segment.sweep(from: before[index], to: next[index]),
+                           push != .zero {
+                            sweepCorrection = max(sweepCorrection, simd_length(push))
+                            next[index] += push
+                            continue
+                        }
+                        if length < segment.radius {
                             let normal = length > 1e-12 ? offset / length
                                 : segment.axialNormal(at: center, previous: before[index])
                             next[index] = center + normal * segment.radius
@@ -427,11 +550,20 @@ public struct SecondarySurface: Sendable {
             }
             for c in separations {
                 maxPenetration = max(maxPenetration, c.length - simd_distance(next[c.first], next[c.second]))
+                if sampling == .swept {
+                    let old = before[c.second] - before[c.first], offset = next[c.second] - next[c.first]
+                    maxPenetration = max(maxPenetration, simd_length(Self.pointSweep(old, offset, c.length)))
+                }
             }
             for segment in segments {
                 for index in segment.particles where !particles[index].pinned {
                     let point = next[index]
                     maxPenetration = max(maxPenetration, segment.radius - simd_distance(point, segment.nearest(point)))
+                    if sampling == .swept {
+                        if let push = segment.sweep(from: before[index], to: point) {
+                            maxPenetration = max(maxPenetration, simd_length(push))
+                        } else { unresolvedSweep = true }
+                    }
                 }
             }
             for index in next.indices where !particles[index].pinned {
@@ -443,7 +575,8 @@ public struct SecondarySurface: Sendable {
         }
 
         let outcome: Outcome
-        if maxError > configuration.stretchToleranceMetres || maxPenetration > configuration.penetrationToleranceMetres {
+        if unresolvedSweep || maxError > configuration.stretchToleranceMetres ||
+            maxPenetration > configuration.penetrationToleranceMetres {
             resetToSkin(targets)
             outcome = .skinnedFallback
         } else {
@@ -456,7 +589,8 @@ public struct SecondarySurface: Sendable {
         return .init(outcome: outcome, maximumConstraintErrorMetres: maxError,
                      maximumPenetrationMetres: maxPenetration, constraintVisits: visits, collisionVisits: collisions,
                      peakPairOverlapMetres: pairOverlap, peakProxyOverlapMetres: proxyOverlap,
-                     peakCapsuleOverlapsMetres: capsulePeaks)
+                     peakCapsuleOverlapsMetres: capsulePeaks, maximumSweepCorrectionMetres: sweepCorrection,
+                     unresolvedSweep: unresolvedSweep)
     }
 
     private mutating func resetToSkin(_ targets: [SIMD3<Double>]) {

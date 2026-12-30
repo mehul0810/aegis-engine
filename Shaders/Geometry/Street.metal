@@ -2176,6 +2176,30 @@ fragment float4 street_fragment_material_textured_probe_shadow_hdr(Varying in [[
                                 emissiveFactor.xyz, clearcoatLayer);
 }
 
+// Integrate three curved fibers over a pixel in local strip coordinates.
+// A guard band leaves room for the filter before raster coverage ends.
+static float fiber_coverage(float2 uv, float4 gradients) {
+    float width = max(length(gradients.xz), 1.0e-5f);
+    float root = smoothstep(0.0f, 0.65f, uv.y);
+    float3 middle = float3(0.265f, 0.5f, 0.735f)
+        + float3(0.026f, -0.018f, -0.031f) * sin(6.28f * uv.y);
+    float3 radius = float3(0.068f, 0.084f, 0.058f) * mix(0.32f, 1.0f, root);
+    float3 left = max(middle - radius, uv.x - 0.5f * width);
+    float3 right = min(middle + radius, uv.x + 0.5f * width);
+    return saturate(dot(max(right - left, 0.0f), float3(0.87f, 0.95f, 0.8f)) / width);
+}
+
+fragment float4 street_fragment_skin_fibers_probe(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
+        texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
+        constant float4 *coefficients [[buffer(6)]], constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]]) {
+    float4 gradients = in.gradients();
+    Varying v = in.center();
+    float4 result = shade_mapped_probe(v, camera, factors, baseColor, metallicRoughness, normalMap, 1.0f,
+                                       coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients);
+    return float4(result.rgb, fiber_coverage(v.uv, gradients));
+}
+
 fragment float4 street_fragment_skin_mapped_probe(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
         texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
@@ -2282,6 +2306,18 @@ static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 
     }
     return shade_material_normal(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb, n,
                                  sunVisibility, upper, lower, hasEnvironment, environment, emissiveFactor, clearcoat, diffusion, data.a);
+}
+
+fragment float4 street_fragment_skin_fibers(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
+        texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
+        constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float4 gradients = in.gradients();
+    Varying v = in.center();
+    float4 result = shade_mapped(v, camera, factors, baseColor, metallicRoughness, normalMap, s, 1.0f,
+                                 float3(0), float3(0), false, nullptr, emissiveFactor.xyz, clearcoatLayer, &gradients);
+    return float4(result.rgb, fiber_coverage(v.uv, gradients));
 }
 
 fragment float4 street_fragment_skin_mapped(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],

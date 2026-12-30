@@ -132,6 +132,7 @@ final class RigPlayback {
         var stream = StreetMeshSkin(handle: Self.handle, binding: binding, framesInFlight: 3, budgetBytes: Self.ringLimit,
                                     deformation: volume ? .rigidDualQuaternion : .linear)
         stream.usesSurfaceGradients = true
+        if surfaces { stream.fiberMaterial = .init(rawValue: RigStudy.Surface.wisps.rawValue) }
         if diffusion {
             // Authored study parameters, not measured tissue properties.
             guard study, let profile = SkinDiffuseProfile(material: .init(rawValue: RigStudy.Surface.face.rawValue),

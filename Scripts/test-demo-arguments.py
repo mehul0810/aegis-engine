@@ -2376,6 +2376,20 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertIn("changed pixels", report)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_two_simulated_actors_change_workwear_during_submission(self):
+        route = [str(DEMO), "--rig-clip-check", "--surfaces", "--wardrobe"]
+        report = json.loads(subprocess.check_output(route, text=True, timeout=90))
+        self.assertEqual(report["ticks"], [144, 168])
+        self.assertTrue(report["rejected"] and report["swappedWhilePending"])
+        self.assertEqual((report["peerChanges"], report["oldFrameChanges"], report["drainedBytes"]), (0, 0, 0))
+        self.assertGreater(report["changedPixels"], 500)
+        self.assertGreater(report["peerPosePixels"], 500)
+        self.assertGreater(min(report["movingPixels"]), 500)
+        self.assertGreater(report["overlappingSkinBytes"], 0)
+        self.assertGreater(report["peakSkinBytes"], report["overlappingSkinBytes"])
+        self.assertLessEqual(report["peakSkinBytes"], 4 * 1024 * 1024)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_moving_strands_and_layers_preserve_the_actor(self):
         route = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
                  "--long-legs", "--reaction", "--study", "--performance", "--phonemes", "--volume",
@@ -2404,6 +2418,7 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLessEqual(take["logicalSkinBytes"], 2 * 1024 * 1024)
             detail = take["movingSurfaces"]
             self.assertEqual((detail["guideCount"], detail["ribbonCount"]), (10, 20))
+            self.assertGreater(detail["sweepCorrection"], 0.000001)
             self.assertEqual(len(detail["ribbonTipTravel"]), detail["ribbonCount"])
             self.assertGreater(min(detail["ribbonTipTravel"]), 0.00025)
             self.assertLessEqual(take["indices"], 12288)

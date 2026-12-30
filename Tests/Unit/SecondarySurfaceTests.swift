@@ -1,4 +1,4 @@
-import AegisCore
+@testable import AegisCore
 import simd
 import XCTest
 
@@ -100,6 +100,159 @@ final class SecondarySurfaceTests: XCTestCase {
                 accelerations: [.zero,.zero,.zero], proxies: [], capsules: [reversed], detail: detail)
             XCTAssertEqual(swapped.posedPositions, guide.posedPositions)
         }
+    }
+
+    func testSweptCapsuleCatchesBetweenSamplesInBothDirections() throws {
+        typealias S = SecondarySurface
+        for sign in [Float(1),-1] {
+            for mode in [S.Detail.full, .reduced] {
+                for span in [Float(0),0.25] {
+                    // Both samples at -60 and +40 mm miss this 10 mm proxy.
+                    let cap = try XCTUnwrap(S.Capsule(start: [-span,-1,0.04*sign], end: [span,-1,0.04*sign],
+                        previous: ([-span,-1,-0.16*sign], [span,-1,-0.16*sign]), radiusMetres: 0.01, particles: 1..<2))
+                    var discrete = try surface(), swept = discrete
+                    let pose = swept.binding.skeleton.restPose
+                    let loads = [SIMD3<Float>](repeating: .zero, count: 3)
+                    let original = try discrete.advance(pose: pose, seconds: 1/60, accelerations: loads,
+                        proxies: [], capsules: [cap], detail: mode)
+                    XCTAssertEqual(original.maximumSweepCorrectionMetres, 0)
+                    XCTAssertEqual(discrete.posedPositions[1].z, 0)
+                    let hit = try swept.advance(pose: pose, seconds: 1/60, accelerations: loads,
+                        proxies: [], capsules: [cap], sampling: .swept, detail: mode)
+                    XCTAssertEqual(hit.outcome, .simulated)
+                    XCTAssertEqual(hit.maximumSweepCorrectionMetres, 0.05, accuracy: 1e-6)
+                    XCTAssertEqual(hit.collisionVisits, original.collisionVisits)
+                    // The edge constraints can slide the contact along the cap.
+                    let point = swept.posedPositions[1]
+                    XCTAssertGreaterThan(point.z * sign, 0.04)
+                    let closest = SIMD3<Float>(min(span,max(-span,point.x)),-1,0.04*sign)
+                    XCTAssertGreaterThanOrEqual(simd_distance(point,closest), cap.radiusMetres - 1e-6)
+                    XCTAssertEqual(swept.posedPositions[0], .zero)
+                    let reset = try swept.advance(pose: pose, seconds: 1/60, accelerations: loads,
+                        proxies: [], capsules: [cap], sampling: .swept, detail: mode, reset: true)
+                    XCTAssertEqual(reset.maximumSweepCorrectionMetres, 0)
+                    XCTAssertEqual(swept.posedPositions, discrete.posedPositions)
+                }
+            }
+        }
+    }
+
+    func testRotatingSweepNearMissAndConflictingSweepRecovery() throws {
+        typealias S = SecondarySurface
+        var guide = try surface(stretch: 0.000001)
+        let pose = guide.binding.skeleton.restPose, rest = guide.posedPositions
+        func step(_ arms: [S.Capsule]) throws -> S.Report {
+            return try guide.advance(pose: pose, seconds: 1/60, accelerations: [.zero,.zero,.zero],
+                proxies: [], capsules: arms, sampling: .swept, detail: .reduced)
+        }
+        let clear = try XCTUnwrap(S.Capsule(start: [-0.1,-1.011,0.12], end: [0.1,-1.011,0.08],
+            previous: ([-0.2,-1.011,-0.25], [0.2,-1.011,-0.35]), radiusMetres: 0.01, particles: 1..<2))
+        XCTAssertEqual(try step([clear]).maximumSweepCorrectionMetres, 0)
+        // A wide bar moves outward along the taut edge through the free point.
+        let bar = try XCTUnwrap(S.Capsule(start: [-2,-1.1,0], end: [2,-1.1,0],
+            previous: ([-2,-0.6,0],[2,-0.6,0]), radiusMetres: 0.01, particles: 1..<2))
+        let blocked = try step([bar])
+        XCTAssertGreaterThan(blocked.maximumSweepCorrectionMetres, 0.05)
+        XCTAssertEqual(blocked.outcome, .skinnedFallback)
+        XCTAssertEqual(guide.posedPositions, rest)
+        XCTAssertEqual(try step([clear]).outcome, .simulated)
+        XCTAssertEqual(guide.posedPositions, rest)
+    }
+
+    func testSweepDoesNotDragClearParticlesWithRotatingOrGrazingProxies() throws {
+        typealias V = SIMD3<Float>
+        let a = V(-0.25,-1,0.011), b = V(0.25,-1,0.011)
+        let c = V(-0.25,-1,-0.049), d = V(0.25,-1,0.071)
+        // These pass the AABB filter. The rotating line never gets closer
+        // than .011 / sqrt(1 + (.06/.25)^2). The point clears by 1 µm.
+        let p = V(-0.1880008,-1,-0.2339994), q = V(0.0519992,-1,0.0860006)
+        for (x,y,z,w) in [(a,b,c,d),(b,a,d,c),(p,p,q,q)] {
+            let arm = try XCTUnwrap(SecondarySurface.Capsule(start: z, end: w, previous: (x,y),
+                radiusMetres: 0.01, particles: 1..<2))
+            var guide = try surface()
+            let rest = guide.posedPositions
+            let report = try guide.advance(pose: guide.binding.skeleton.restPose, seconds: 1/60,
+                accelerations: [.zero,.zero,.zero], proxies: [], capsules: [arm], sampling: .swept, detail: .full)
+            XCTAssertEqual(report.outcome, .simulated)
+            XCTAssertEqual(report.maximumSweepCorrectionMetres, 0)
+            XCTAssertEqual(guide.posedPositions, rest)
+        }
+    }
+
+    func testCoincidentSweepDoesNotNormalizeAxialRoundoff() throws {
+        let point = SIMD3<Double>(0,-1,0)
+        for (x,y) in [(Float(-0.05),Float(0.21)),(0.21,-0.05)] {
+            let cap = try XCTUnwrap(SecondarySurface.Capsule(start: [x,-1,0.08], end: [y,-1,0.08],
+                previous: ([x,-1,0],[y,-1,0]), radiusMetres: 0.01, particles: 1..<2))
+            let segment = SecondarySurface.Segment(cap, alpha: 0.5, substeps: 2)
+            XCTAssertEqual(segment.sweep(from: point, to: point), .zero)
+        }
+    }
+
+    func testSlidingJacketContactClearsTheTangentPlane() throws {
+        // Replay tick 349, substep three. A projection on the full axis
+        // puts the far end one Double ulp behind the local contact plane.
+        let band = try XCTUnwrap(SecondarySurface.Capsule(start: [-0.055,1.272,0.044],
+            end: [0.055,1.272,0.044], radiusMetres: 0.1, particles: 1..<2))
+        let segment = SecondarySurface.Segment(band, alpha: 0.75, substeps: 4)
+        let p = SIMD3<Double>(0.010998032391341383,1.2709006829249931,0.1439939590722507)
+        let q = SIMD3<Double>(0.010996560802407202,1.2709003765557088,0.14399395570378837)
+        // Verify the closest point in the perpendicular plane independently.
+        let a = SIMD2(p.y-segment.start.y,p.z-segment.start.z)
+        let velocity = SIMD2(q.y-p.y,q.z-p.z)
+        let t = -simd_dot(a,velocity)/simd_length_squared(velocity)
+        XCTAssertTrue((0...1).contains(t))
+        XCTAssertGreaterThan(simd_length(a+t*velocity), segment.radius)
+        XCTAssertEqual(segment.sweep(from: p, to: q), .zero)
+    }
+
+    func testUnresolvedSweepFallsBackWithoutInventingContactAndRecovers() throws {
+        // A fast rotating end defeats the line clearance bound and all
+        // twelve advancement steps even though neither sample penetrates.
+        let arm = try XCTUnwrap(SecondarySurface.Capsule(start: [-0.25,-1,-0.085], end: [0.25,-1,0.115],
+            previous: ([-0.25,-1,0.0101],[0.25,-1,0.0101]), radiusMetres: 0.01, particles: 1..<2))
+        var guide = try surface()
+        let rest = guide.posedPositions
+        let attempt = try guide.advance(pose: guide.binding.skeleton.restPose, seconds: 1/60,
+            accelerations: [.zero,.zero,.zero], proxies: [], capsules: [arm], sampling: .swept, detail: .full)
+        XCTAssertTrue(attempt.unresolvedSweep)
+        XCTAssertEqual(attempt.outcome, .skinnedFallback)
+        XCTAssertEqual(attempt.maximumSweepCorrectionMetres, 0)
+        XCTAssertEqual(attempt.maximumPenetrationMetres, 0)
+        XCTAssertEqual(guide.posedPositions, rest)
+        let clear = try XCTUnwrap(SecondarySurface.Capsule(start: arm.start, end: arm.end,
+            radiusMetres: arm.radiusMetres, particles: arm.particles))
+        let retry = try guide.advance(pose: guide.binding.skeleton.restPose, seconds: 1/60,
+            accelerations: [.zero,.zero,.zero], proxies: [], capsules: [clear], sampling: .swept, detail: .full)
+        XCTAssertFalse(retry.unresolvedSweep)
+        XCTAssertEqual(retry.outcome, .simulated)
+        XCTAssertEqual(guide.posedPositions, rest)
+    }
+
+    func testSweptGarmentPairCannotExchangeSidesBetweenSamples() throws {
+        let original = try binding()
+        let mesh = try XCTUnwrap(SceneMesh(vertices: [
+            .init(position: .zero, normal: [0,0,1]),
+            .init(position: [-0.02,-1,0], normal: [0,0,1]),
+            .init(position: [0.02,-1,0], normal: [0,0,1])
+        ], indices: [0,1,2], linearColor: [0.4,0.4,0.4]))
+        let skin = try XCTUnwrap(SkinBinding(skeleton: original.skeleton, mesh: mesh, influences: original.influences))
+        let configuration = try XCTUnwrap(SecondarySurface.Configuration(substeps: 1, fullIterations: 8,
+            reducedIterations: 4, damping: 1, maximumSpeed: 5, maximumLocalMetres: 2,
+            stretchToleranceMetres: 0.000001, penetrationToleranceMetres: 0.000001))
+        var patch = try SecondarySurface(binding: skin, particles: particles, edges: [.init(0,1),.init(0,2)],
+            configuration: configuration, separations: [.init(1,2,minimumMetres: 0.01)])
+        var discrete = patch
+        let loads: [SIMD3<Float>] = [.zero,[144,0,0],[-144,0,0]]
+        try discrete.advance(pose: skin.skeleton.restPose, seconds: 1/60, accelerations: loads,
+                             proxies: [], detail: .full)
+        XCTAssertGreaterThan(discrete.posedPositions[1].x, discrete.posedPositions[2].x)
+        let report = try patch.advance(pose: skin.skeleton.restPose, seconds: 1/60, accelerations: loads,
+                                       proxies: [], capsules: [], sampling: .swept, detail: .full)
+        XCTAssertEqual(report.outcome, .simulated)
+        XCTAssertEqual(report.peakPairOverlapMetres, 0)
+        XCTAssertEqual(report.maximumSweepCorrectionMetres, 0.05, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(patch.posedPositions[2].x - patch.posedPositions[1].x, 0.009999)
     }
 
     func testCollapsedCapsuleUsesSymmetricIncomingMotion() throws {

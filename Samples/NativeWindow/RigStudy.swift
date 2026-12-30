@@ -9,14 +9,14 @@ struct RigStudy {
     typealias Bone = RigMotion.Bone
     // Material handles 0–3 belong to the original work clothes and boots.
     enum Surface: UInt16, CaseIterable {
-        case skin = 4, hair, lip, sclera, iris, tear, mouth, enamel, face, flap, lining
+        case skin = 4, hair, lip, sclera, iris, tear, mouth, enamel, face, flap, lining, wisps
         var finish: (V, Float, Float) {
             switch self {
             case .lining: ([0.057,0.025,0.012], 0.92, 0)
             case .flap: ([0.43,0.086,0.014], 0.77, 0)
             case .skin: ([0.308,0.129,0.083], 1, 0)
             case .face: ([0.47,0.214,0.138], 1, 0)
-            case .hair: ([0.067,0.046,0.033], 0.86, 0)
+            case .hair, .wisps: ([0.067,0.046,0.033], 0.86, 0)
             case .lip: ([0.236,0.095,0.075], 0.59, 0.04)
             case .sclera: ([0.41,0.365,0.325], 0.4, 0.31)
             case .iris: ([1,1,1], 0.25, 0.95)
@@ -89,8 +89,20 @@ struct RigStudy {
     }
 
     // Double topstitching and bound edges follow the moving fabric UVs.
-    private static func pocket(wetness: Float) throws -> SceneMesh.Material {
+    static func pocket(wetness: Float, field: Bool = false) throws -> SceneMesh.Material {
         var dye = [UInt8](), relief = [UInt8]()
+        // Height in texels. Bias folds fan out from the snap and dissipate
+        // at the bound edges. Differentiate in material space so these ride
+        // on the coarser, moving tangent frame without painting shadows.
+        func wrinkle(_ x: Float, _ y: Float) -> Float {
+            let dx = x - 47.5, dy = y - 14
+            let falloff = RigMotion.ease((min(x,95-x,y,95-y)-4)/10)
+            let radius = hypot(dx,dy)
+            let tension = exp(-radius/33) * RigMotion.ease((radius-4)/6)
+            let fan = sin(9*atan2(dy,dx) + 0.1*radius)
+            let gather = sin(0.36*dx + 0.9*sin(0.13*y) + 0.05*y)
+            return falloff * (2.4*tension*fan + 0.68*gather*exp(-y/64))
+        }
         for y in 0..<96 {
             for x in 0..<96 {
                 let edge = min(x,95-x,y,95-y)
@@ -103,7 +115,8 @@ struct RigStudy {
                     let cap: UInt8 = radius < 4 ? 68 : 32
                     dye += [cap,cap,cap,255]
                 } else {
-                    dye += [UInt8(188+tone),UInt8(89+tone),UInt8(42+tone),255]
+                    dye += field ? [UInt8(48+tone),UInt8(110+tone),UInt8(119+tone),255] :
+                        [UInt8(188+tone),UInt8(89+tone),UInt8(42+tone),255]
                 }
                 let slope = edge == 2 ? 44 : (edge == 3 ? -44 : 0)
                 let nx = (x < 48 ? 1 : -1) * (min(x,95-x) == edge ? slope : 0)
@@ -111,13 +124,16 @@ struct RigStudy {
                 if radius < 5 {
                     relief += [UInt8(128+(x-48)*14),UInt8(128+(y-14)*14),235,255]
                 } else {
-                    relief += [UInt8(128+nx+6*twill),UInt8(128+ny-5*twill),250,255]
+                    let u = Float(x), v = Float(y)
+                    let sx = Int(62*(wrinkle(u-1,v)-wrinkle(u+1,v)))
+                    let sy = Int(62*(wrinkle(u,v-1)-wrinkle(u,v+1)))
+                    relief += [UInt8(clamping: 128+nx+6*twill+sx),UInt8(clamping: 128+ny-5*twill+sy),250,255]
                 }
             }
         }
         guard let tint = SceneMesh.BaseColor(width: 96, height: 96, rgba: dye),
               let weave = SceneMesh.LinearTexture(width: 96, height: 96, rgba: relief),
-              let finish = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.77),
+              let finish = SceneMesh.MetallicRoughness(metallic: 0, roughness: field ? 0.64 : 0.77),
               let material = SceneMesh.Material(handle: .init(rawValue: Surface.flap.rawValue),
                 linearColor: [1,1,1], baseColor: tint, metallicRoughness: finish, normalMap: weave, normalScale: 0.65,
                 emissiveFactor: .zero, clearcoatFactor: wetness*0.78, clearcoatRoughnessFactor: wetness > 0 ? 0.2 : 0)
@@ -141,15 +157,29 @@ struct RigStudy {
                 let strandX = x + Int(3 + 2.4*sin(Float(y)*0.092))
                 let lock = grain(strandX/4,1)
                 let fiber = UInt8(108 + 61*grain(strandX,1) + 56*lock + 26*noise)
-                // The layered fringe has visible tips. Carry a warmer,
-                // lighter shaft through to the ends and keep the roots dark.
                 if layered {
+                    // Move continuously along the lock instead of snapping
+                    // the strand pattern a whole texel at a time. Prefilter
+                    // across the grain before deriving the tangent slope.
+                    let flow = Float(x) + 3 + 2.4*sin(Float(y)*0.092)
+                    func shaft(_ column: Int) -> Float {
+                        let clump = grain((column+4)/4,1)
+                        return 0.52*grain(column,1) + 0.48*clump
+                    }
+                    let k = Int(floor(flow))
+                    let blend = flow - Float(k)
+                    func sample(_ i: Int) -> Float { shaft(i)*(1-blend) + shaft(i+1)*blend }
+                    let left = sample(k-1), right = sample(k+1)
+                    let signal = (left + 2*sample(k) + right)*0.25
                     let lift = (1 - Float(y)/63) * 26
-                    let value = Int(0.89 * Float(fiber) + lift + 13)
+                    let value = Int(118 + 104*signal + 6*noise + lift)
                     fibers += [UInt8(clamping: value + 5),UInt8(clamping: value),UInt8(clamping: value - 4),255]
-                } else { fibers += [fiber,fiber,fiber,255] }
-                let slope = grain(strandX+1,1) - grain(strandX-1,1)
-                fiberNormals += [UInt8(128 + 89*slope), UInt8(116 + 24*noise), 234, 255]
+                    fiberNormals += [UInt8(128 + 85*(right-left)), UInt8(124 + 8*noise), 244, 255]
+                } else {
+                    fibers += [fiber,fiber,fiber,255]
+                    let slope = grain(strandX+1,1) - grain(strandX-1,1)
+                    fiberNormals += [UInt8(128 + 89*slope), UInt8(116 + 24*noise), 234, 255]
+                }
                 let u = (Float(x) - 31.5) / 32, v = (Float(y) - 31.5) / 32
                 // Recess the corners and darken beneath the upper lid.
                 let corner = RigMotion.ease((abs(u)-0.49)/0.5)
@@ -170,7 +200,9 @@ struct RigStudy {
               let white = SceneMesh.BaseColor(width: 64, height: 64, rgba: sclera),
               let fiberMap = SceneMesh.LinearTexture(width: 64, height: 64, rgba: fiberNormals),
               let hair = SceneMesh.BaseColor(width: 64, height: 64, rgba: fibers) else { throw RenderError.resources }
-        return try Surface.allCases.filter { ($0 != .flap || secondary) && ($0 != .lining || layered) }.map { surface in
+        return try Surface.allCases.filter {
+            ($0 != .flap || secondary) && (layered || ($0 != .lining && $0 != .wisps))
+        }.map { surface in
             if layered && surface == .flap { return try pocket(wetness: wetness) }
             let (color, rough, coat) = surface.finish
             let data: SceneMesh.LinearTexture? = surface == .face ? faceData : (surface == .skin ? skinData : nil)
@@ -179,17 +211,18 @@ struct RigStudy {
             case .face: tint = try complexion()
             case .iris: tint = eye
             case .sclera: tint = white
-            case .hair: tint = hair
+            case .hair, .wisps: tint = hair
             default: tint = nil
             }
-            let detail = surface == .hair ? fiberMap : (data == nil ? nil : normal)
-            let groom = layered && surface == .hair
+            let fibers = surface == .hair || surface == .wisps
+            let detail = fibers ? fiberMap : (data == nil ? nil : normal)
+            let groom = layered && fibers
             let finish = groom ? 0.77 - wetness*0.08 : rough
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: finish),
                   let material = SceneMesh.Material(handle: .init(rawValue: surface.rawValue), linearColor: color,
                     baseColor: tint, metallicRoughness: factors,
                     metallicRoughnessMap: data, normalMap: detail,
-                    normalScale: surface == .hair ? 0.68 : (data == nil ? 1 : 0.22), emissiveFactor: .zero,
+                    normalScale: fibers ? 0.68 : (data == nil ? 1 : 0.22), emissiveFactor: .zero,
                     clearcoatFactor: coat, clearcoatRoughnessFactor: coat > 0 ? 0.17 : 0)
             else { throw RenderError.resources }
             return material
@@ -300,16 +333,16 @@ struct RigStudy {
             let part = Float(strand) - 0.5 * Float(Layout.strands-1)
             let side: Float = strand.isMultiple(of: 2) ? -1 : 1
             let texture = Self.grain(strand,4)
-            let tip = 1.662 + 0.009*texture + 0.002*cos(part*1.4)
+            let tip = 1.661 + 0.012*texture + 0.003*cos(part*1.4)
+            let curl = (Self.grain(ribbon,11)-0.5)*0.007
             let sweep: Float = part < -2 ? -0.003 : 0.009
-            try patch(.hair, .head, 1, Layout.nodes-1, join: ribbon > 0) { u,v in
+            try patch(.wisps, .head, 1, Layout.nodes-1, join: ribbon > 0) { u,v in
                 let arch = sin(.pi*v)
                 let track = 0.011*part*(1 - 0.45*v) + (sweep + 0.004*texture)*arch
                 let wisp: Float = follower ? side*(0.0038*(1-v) + 0.002*arch) : 0
-                // These strips stand for small locks. Submillimetre ends
-                // break into isolated pixels in the 640 × 360 portrait turn.
-                let width: Float = (follower ? 0.0015 : 0.0017) + (0.0005+0.00075*texture)*arch
-                let x = track + wisp + (u-0.5)*width
+                // Leave a transparent margin for the three filtered fibers.
+                let width: Float = (follower ? 0.0046 : 0.0052) + (0.0007+0.001*texture)*arch
+                let x = track + wisp + curl*(1-v)*(1-2*arch) + (u-0.5)*width
                 let end = tip + (follower ? side*0.004 : 0)
                 let y = end + (1.739-end)*v
                 let radius = 1 - pow(x/0.09,2) - pow((y-1.657)/0.105,2)

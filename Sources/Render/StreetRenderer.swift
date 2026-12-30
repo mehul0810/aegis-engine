@@ -100,6 +100,7 @@ public final class StreetRenderer {
     private let pipeline: any MTLRenderPipelineState
     private var textureFootprintProbePipeline: (any MTLRenderPipelineState)?
     private let depthState: any MTLDepthStencilState
+    private let fibers: (material: SceneMesh.MaterialHandle, depth: any MTLDepthStencilState)?
     private let mesh: any MTLBuffer
     private let street: any MTLBuffer
     private let instanceCount: Int
@@ -255,6 +256,13 @@ public final class StreetRenderer {
             throw RenderError.badCommand("Skin binding does not match the registered mesh")
         }
         let skinDiffusion = skin?.diffusion
+        let fiberMaterial = skin?.fiberMaterial
+        if let fiberMaterial {
+            guard let skin, skin.usesSurfaceGradients, directionalShadow == nil, environment == nil,
+                  skinDiffusion?.material != fiberMaterial,
+                  skin.binding.mesh.materials.contains(where: { $0.handle == fiberMaterial && $0.variantV1 == .mapped })
+            else { throw RenderError.badCommand("Fringe coverage requires a dedicated mapped skin material") }
+        }
         if let profile = skinDiffusion {
             guard let skin, skin.usesSurfaceGradients, directionalShadow == nil, environment == nil,
                   skin.binding.mesh.materials.contains(where: { $0.handle == profile.material && $0.variantV1 == .mapped })
@@ -361,6 +369,11 @@ public final class StreetRenderer {
               let streetBuffer = device.makeBuffer(bytes: props, length: props.count * MemoryLayout<Instance>.stride)
         else { throw RenderError.resources }
         depthState = state
+        if let fiberMaterial {
+            depth.isDepthWriteEnabled = false
+            guard let readOnly = device.makeDepthStencilState(descriptor: depth) else { throw RenderError.resources }
+            fibers = (fiberMaterial, readOnly)
+        } else { fibers = nil }
         mesh = meshBuffer
         street = streetBuffer
         if let options = directionalShadow {
@@ -525,10 +538,19 @@ public final class StreetRenderer {
                     pipelineLabel = "Street / legacy decoration"
                 }
                 let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
-                func pipeline(for name: String) throws -> any MTLRenderPipelineState {
+                func pipeline(for name: String, translucent: Bool = false) throws -> any MTLRenderPipelineState {
                     func makePipeline() throws -> any MTLRenderPipelineState {
                         guard let fragment = library.makeFunction(name: name),
                               let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
+                        // Keep the reusable opaque descriptor and cached opaque pipelines untouched.
+                        guard let d = d.copy() as? MTLRenderPipelineDescriptor else { throw RenderError.resources }
+                        if translucent {
+                            let target = d.colorAttachments[0]!
+                            target.isBlendingEnabled = true
+                            target.sourceRGBBlendFactor = .sourceAlpha
+                            target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                            target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                        }
                         d.label = pipelineLabel
                         d.vertexFunction = vertex
                         d.fragmentFunction = fragment
@@ -541,8 +563,10 @@ public final class StreetRenderer {
                 let skinPipeline: (any MTLRenderPipelineState)?
                 let diffusion = skinned && skinDiffusion?.material == material.handle ? skinDiffusion : nil
                 if skinned && mapped && directionalShadow == nil && environment == nil {
-                    let entry = diffusion == nil ? "street_fragment_skin_mapped" : "street_fragment_skin_diffusion"
-                    skinPipeline = try pipeline(for: diffuseProbe == nil ? entry : entry + "_probe")
+                    let translucent = material.handle == fiberMaterial
+                    let entry = translucent ? "street_fragment_skin_fibers" :
+                        (diffusion == nil ? "street_fragment_skin_mapped" : "street_fragment_skin_diffusion")
+                    skinPipeline = try pipeline(for: diffuseProbe == nil ? entry : entry + "_probe", translucent: translucent)
                 } else {
                     skinPipeline = nil
                 }
@@ -1452,12 +1476,14 @@ public final class StreetRenderer {
             submission.draws += 1
             view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         }
-        forEachMesh { decoration, instances, deformation in
+        func drawMesh(_ decoration: Decoration, _ instances: [Instance]?, _ deformation: SkinDeformationPass.Output?,
+                      fringe: Bool) {
             var instances = instances
             let meshCount = instances?.count ?? 1
             view.setVertexBuffer(deformation?.vertices ?? decoration.vertices, offset: 0, index: 0)
             if let tangents = decoration.tangents { view.setVertexBuffer(deformation?.tangents ?? tangents, offset: 0, index: 3) }
             for draw in decoration.draws {
+                guard fringe == (deformation != nil && draw.material == fibers?.material) else { continue }
                 let material = decoration.materials[draw.material]!
                 let skinPipeline = deformation == nil ? nil : material.skinPipeline
                 bind(skinPipeline ?? material.materialPipeline ?? pipeline)
@@ -1503,6 +1529,14 @@ public final class StreetRenderer {
                                            indexBufferOffset: draw.indexRange.lowerBound * MemoryLayout<UInt16>.stride,
                                            instanceCount: meshCount)
             }
+        }
+        forEachMesh { drawMesh($0, $1, $2, fringe: false) }
+        // All opaque geometry must establish depth first. The small fringe group
+        // self-blends in authored order and never occludes later fibers with its proxy.
+        if let fibers, let skinOutput, let handle = skinnedMesh?.handle, let instances = batches[handle],
+           let asset = meshResources[handle] {
+            view.setDepthStencilState(fibers.depth)
+            drawMesh(asset, instances, skinOutput, fringe: true)
         }
         view.endEncoding()
         if let diagnostic = motionDiagnostic, let frame = motionFrame {

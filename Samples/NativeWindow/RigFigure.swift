@@ -21,11 +21,11 @@ enum RigFigure {
 
     // Paint storm panels, a narrow light band and a less rough taped
     // seam in the jacket UVs. Colour is sRGB. Surface data is linear.
-    private static func jacket(wetness: Float, study: Bool) throws -> SceneMesh.Material {
+    private static func jacket(wetness: Float, study: Bool, field: Bool = false) throws -> SceneMesh.Material {
         var color = [UInt8](), data = [UInt8](), weave = [UInt8]()
         for y in 0..<64 {
             for x in 0..<96 {
-                let band = (42...44).contains(y)
+                let band = field ? (y == 39 || y == 42) : (42...44).contains(y)
                 let seam = (23...24).contains(x) || (71...72).contains(x)
                 let panel = y > 53 || y < 4 || ((x < 5 || x > 90) && y < 41)
                 if study {
@@ -43,6 +43,7 @@ enum RigFigure {
                     else if front { dye = y.isMultiple(of: 2) ? [88,87,81] : [62,66,68] }
                     else if stitch { dye = [106,108,96] }
                     else if band { dye = [184,189,177] }
+                    else if field { dye = panel || (y > 43 && x < 48) ? [28,51,58] : [39,104,115] }
                     else if panel { dye = [54,65,71] }
                     else { dye = [183,87,42] }
                     color += [UInt8(dye.x+tone),UInt8(dye.y+tone),UInt8(dye.z+tone),255]
@@ -52,7 +53,7 @@ enum RigFigure {
                 else if band { color += [209,216,203,255] }
                 else if panel { color += [49,62,72,255] }
                 else { color += [209,96,39,255] }
-                data += [255, band ? 92 : (seam ? 125 : 203), 0, 255]
+                data += [255, band ? 92 : (seam ? 125 : (field ? 162 : 203)), 0, 255]
             }
         }
         let normal = study ? SceneMesh.LinearTexture(width: 96, height: 64, rgba: weave) : nil
@@ -67,6 +68,24 @@ enum RigFigure {
                                                clearcoatRoughnessFactor: wetness > 0 ? 0.2 : 0)
         else { throw RenderError.resources }
         return fabric
+    }
+
+    /// A lined field jacket cut on the same block. Reuse the exact simulated
+    /// seams and influences so changing fabrics need not restart the solver.
+    static func fieldJacket(_ source: SkinBinding) throws -> SkinBinding {
+        let mesh = source.mesh
+        let coat = try jacket(wetness: 0, study: true, field: true)
+        let pocket = try RigStudy.pocket(wetness: 0, field: true)
+        var materials = mesh.materials
+        for part in [coat,pocket] {
+            guard let index = materials.firstIndex(where: { $0.handle == part.handle }) else { throw RenderError.resources }
+            materials[index] = part
+        }
+        guard let replacement = SceneMesh(vertices: mesh.vertices, indices: mesh.indices,
+                materials: materials, submeshes: mesh.submeshes),
+              let binding = SkinBinding(skeleton: source.skeleton, mesh: replacement, influences: source.influences)
+        else { throw RenderError.resources }
+        return binding
     }
 
     // The collar, cuffs and trousers share the same dark woven fabric.

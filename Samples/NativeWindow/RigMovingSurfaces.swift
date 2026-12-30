@@ -123,7 +123,16 @@ struct RigMovingSurfaces {
                 let crease = sin(6*Float.pi*u + 2*(1-hem))
                 let exposed = RigMotion.ease(abs(u-0.5)*3)
                 let lift: Float = 0.3 + 0.08*crease + (outer ? exposed*(1+0.24*crease) : 0)
-                target = flapDrive * (hem*hem*lift)
+                // Resist changes of curvature across the grain. Use relative
+                // displacement so a rigid translation leaves the folds intact.
+                let column = slot % Self.columns
+                var bend: Float = 0
+                if column > 0 && column+1 < Self.columns {
+                    let left = before[i-1].z - rest[i-1].z
+                    let right = before[i+1].z - rest[i+1].z
+                    bend = 0.26*(left+right-2*(before[i].z-rest[i].z))
+                }
+                target = flapDrive * (hem*hem*lift) + V(0,0,bend)
             }
             return (target - (before[i]-rest[i])) * 680
         }
@@ -136,7 +145,7 @@ struct RigMovingSurfaces {
             let capsules = extraProxy == nil ? next.capsules : Array(next.capsules.dropFirst())
             report = try solver.advance(pose: solver.binding.skeleton.restPose, seconds: seconds,
                 accelerations: loads, proxies: extraProxy.map { [$0] } ?? [], capsules: capsules,
-                detail: reduced ? .reduced : .full)
+                sampling: .swept, detail: reduced ? .reduced : .full)
             contacts = next
         }
         let p = points

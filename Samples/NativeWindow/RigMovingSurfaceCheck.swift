@@ -15,6 +15,7 @@ struct RigMovingSurfaceCheck: Encodable {
     var palmSamples = 0
     var palmClearance: Float = .infinity
     var pairOverlap = 0.0, proxyOverlap = 0.0
+    var sweepCorrection = 0.0
     var edgeError = 0.0, penetration = 0.0
     var strandSpread: Float = 0, layerGap: Float = .infinity
     var peakStep: Float = 0, residual: Float = 0, gpuError: Float = 0, pinError: Float = 0
@@ -30,6 +31,7 @@ struct RigMovingSurfaceCheck: Encodable {
                 throw RenderError.badCommand("Unexpected surface fallback at \(current.sampleTime): \(report)")
             }
             pairOverlap = max(pairOverlap, report.peakPairOverlapMetres)
+            sweepCorrection = max(sweepCorrection, report.maximumSweepCorrectionMetres)
             proxyOverlap = max(proxyOverlap, report.peakProxyOverlapMetres)
             let peaks = report.peakCapsuleOverlapsMetres
             guard peaks.count == RigSurfaceContacts.limbs.upperBound else { throw RenderError.resources }
@@ -201,7 +203,7 @@ struct RigMovingSurfaceCheck: Encodable {
         guard fullTicks + reducedTicks == end, reducedTicks == reduced,
               edgeError <= 0.0007, penetration <= 0.0001, layerGap >= 0.001,
               pinError <= 0.00001, gpuError <= 0.0001, limbFrameError <= 0.00001,
-              limbStep > 0.001, browOverlap > 0.000001, jacketOverlap > 0.000001,
+              limbStep > 0.001, browOverlap > 0.000001, jacketOverlap > 0.000001, sweepCorrection > 0.000001,
               ribbonTipTravel.allSatisfy({ $0 > 0.00025 }),
               peakStep <= 0.003, residual <= 0.001, strandSpread > 0.00025,
               strandPixels >= 10, panelPixels >= 10, shadingPixels >= 10, recovered

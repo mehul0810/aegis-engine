@@ -682,7 +682,11 @@ still runs without `--locomotion`.
 Ten four-particle guides supplement nine underlying locks. Each guide
 has one fixed root and three free points. A finer companion shares its
 row transforms but follows a different taper, sweep and length. That
-gives 20 opaque ribbons in one draw. The underlocks use two spans across
+gives 20 ribbons in one draw. Each carries three tapered fiber profiles
+filtered over the local UV footprint. The direct and diffuse-probe paths
+blend that group over opaque depth, keeping depth writes off. Draw order
+within the group follows authored order. Underlocks, lashes and brows
+retain their opaque materials. The underlocks use two spans across
 each lock to keep the combined mesh within 12,288 indices. Two
 11 × 4 grids replace the single flap with a lining and a stitched facing.
 Both pin the top row. Each free particle drives a render joint attached
@@ -702,6 +706,11 @@ representations must reconstruct the same joint and palm endpoints in
 world space within 0.01 mm at readback. Distance floors separate adjacent
 strands, alternate columns in a fold and corresponding layer particles.
 Four substeps use eight iterations nearby and six at reduced detail.
+Select [swept sampling](secondary-surface.md) for the pairs and capsules.
+Measure the largest attempted end correction in `sweepCorrection`.
+Across each cloth row the change in curvature from rest resists bending.
+Material-space wrinkle slopes gather around the snap and fade toward
+the stitching. They move with the deformed tangent frame.
 A failed solve restores the attached rest surfaces. Rotation follows
 strand direction or a local grid normal so the fabric shading moves
 with the folds. No new mesh upload is required on each tick.
@@ -741,11 +750,34 @@ Compare the full
 pose hash only at the same cadence policy. Body, root, expression and
 event outputs must match the original take across detail settings.
 
-The finer companion ribbons share guide corrections. They have no
-independent collision particles. These tests cover selected pairs
-and local proxies on one diagnostic figure. They do not establish
-continuous collision, full garment or strand coverage, multiple actors,
-live outfit replacement, physical display quality or production readiness.
+The 60 filtered profiles share ten simulated guides. The strip edges
+and companions have no independent collision particles. These checks
+cover selected point pairs and local proxies. Full garment and strand
+coverage, physical display quality and production qualification remain open.
+
+### Change jacket fabric while two actors walk
+
+    .build/release/aegis-demo --rig-clip-check --surfaces --wardrobe
+
+Run two native sessions on the level course with different leg lengths
+and a 24-tick offset. The fixed camera shows one actor on each side. The
+two Metal queues draw serially into the same color and depth attachments.
+At tick 96 compare a second pose of the taller actor, require over 500
+changed pixels on its side only, and restore the original view. Deny
+staging of the lead jacket and require byte-identical playback. Retry,
+then switch to the prepared field jacket while a submitted old frame
+waits on a Metal event. Require identical old output, over 500 changed
+pixels on the lead side only after replacement, and motion on both sides
+through ticks 144 and 168. A fresh `AEGIS_WEATHER_EVIDENCE_DIR` receives
+`work.png`, `field.png` and `walking.png`.
+
+The replacement changes panels, weave finish and pocket dye on identical
+topology and preserves both simulations. The shared ledger caps resident
+skin buffers at 3 MiB, staging at 512 KiB and total charges at 4 MiB.
+Require three live rings during the swap, two after retirement and zero
+on drain. These charges exclude renderer tables and driver allocations.
+This offscreen study leaves different garment cuts, interaction between
+actors, crowd throughput and user-driven outfit selection open.
 
 ### Relight the same study
 

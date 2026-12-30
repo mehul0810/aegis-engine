@@ -41,7 +41,29 @@ acts as a sphere. A point exactly on the axis uses its prior side relative
 to the moving segment, with a deterministic perpendicular for a tie.
 At collapse use the midpoint velocity to avoid choosing an arbitrary end.
 Capsules follow spheres in input order. Residuals include every relevant
-proxy after all corrections. Paths between substeps are untested.
+proxy after all corrections. The default overload samples substep ends.
+
+Pass `sampling: .swept` on the per-particle capsule overload to check
+linear paths from the last substep through the current candidate. This
+also checks authored separation pairs. Use a collapsed capsule for a
+moving sphere. The original sphere list keeps its endpoint behavior.
+Pairs and collapsed capsules use a relative line against a sphere.
+Translating capsules use the same exact check when the closest point
+stays on the shaft or on a single end cap throughout the interval.
+For moving segments, first reject clear bounds. A quadratic bound on the
+cross product can prove a rotating line stays clear even when its endpoints
+cross a tangent plane. Otherwise advance the separating plane up to
+12 times per candidate. Slide relative to the material point at contact.
+An initially coincident point has no incoming side and uses the existing
+endpoint projection. Use reset for discontinuities.
+
+The solver checks the corrected path again at the end of each substep.
+An inconclusive final search sets `unresolvedSweep` and restores the
+skinned fallback. A projected contact and an unresolved path are distinct.
+`maximumSweepCorrectionMetres` measures the largest swept end correction.
+The penetration tolerance also bounds any remaining swept correction.
+The iteration limit and contact visits bound work even on near-tangent
+paths. This mode has no triangle or curved-path guarantee.
 
 Optionally declare up to 2,048 unordered unique particle separation pairs
 when constructing the surface. Each pair has a finite positive minimum

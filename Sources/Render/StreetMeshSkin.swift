@@ -22,6 +22,8 @@ public struct StreetMeshSkin: Sendable {
     }
     /// Lab opt-in for per-primitive texture footprints on mapped skin draws.
     package var usesSurfaceGradients = false
+    /// Tapered fringe strips with u across the strip and v towards the root.
+    package var fiberMaterial: SceneMesh.MaterialHandle?
     package var diffusion: SkinDiffuseProfile?
 
     public init(handle: SceneMeshResourceTable.Handle, binding: SkinBinding,
