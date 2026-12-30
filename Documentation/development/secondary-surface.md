@@ -17,7 +17,7 @@ include multiple authored triangle edges or distance braces. No morphology
 or topology changes are inferred, and consumer geometry remains external.
 
 Bound each patch to 256 skeleton joints, 512 particles, 2048 distance
-edges, 16 explicit character-local spherical body proxies, 1–4 substeps
+edges, 16 total character-local spheres and capsules, 1–4 substeps
 and 1–8 projection iterations. Configure finite local bounds, speed cap,
 per-substep velocity damping, full/reduced iterations and frozen
 stretch/penetration tolerances. At most 65,536 constraint projections and
@@ -26,6 +26,22 @@ post-substep residual measurement). Supply a fixed tick interval in
 0.000001...1/15 seconds and a bounded combined gravity/wind acceleration
 in skeleton-space metres per second squared. The game allocates actor
 and upload budgets separately.
+
+Use the per-particle `advance` overload with `capsules` for articulated
+contacts. Supply the previous accepted and current segment endpoints in
+the affected particles' frame, a positive radius and a nonempty particle
+range. The solver bounds all four endpoints, the radius, the range and
+the combined proxy count before a reset or update. Omit the previous
+endpoints for a static segment or the first pose after a discontinuity.
+The caller owns these endpoints alongside its staged pose.
+
+Each substep interpolates both endpoints, then projects free particles
+against the finite segment including its round caps. A collapsed segment
+acts as a sphere. A point exactly on the axis uses its prior side relative
+to the moving segment, with a deterministic perpendicular for a tie.
+At collapse use the midpoint velocity to avoid choosing an arbitrary end.
+Capsules follow spheres in input order. Residuals include every relevant
+proxy after all corrections. Paths between substeps are untested.
 
 Optionally declare up to 2,048 unordered unique particle separation pairs
 when constructing the surface. Each pair has a finite positive minimum
@@ -42,9 +58,9 @@ discovery, or contact between separate surface instances.
 
 The advance method skins the selected vertices from the accepted pose
 using their original joint weights. Pins follow interpolated animated
-targets during substeps; free points integrate capped velocity, distance
+targets during substeps. Free points integrate capped velocity, distance
 corrections and explicit proxy projections. Only free points are checked
-against spheres (pins are author-owned attachments). Reduced detail lowers
+against body proxies (pins are author-owned attachments). Reduced detail lowers
 solver iterations but does not skip pin refresh or collision, and the
 existing state is retained when changing detail. A reset/teleport
 explicitly replaces the current state with the new skinned pose and
@@ -53,11 +69,11 @@ zero velocity.
 The result reports maximum absolute distance error and remaining pair or
 proxy penetration after each attempted substep, plus visit counts.
 `peakPairOverlapMetres` and `peakProxyOverlapMetres` measure the largest
-overlap just before each kind of correction. A visit can require no
+overlap just before each kind of correction. `peakCapsuleOverlapsMetres`
+breaks out capsule peaks in input order. A visit can require no
 correction, and a corrected contact can leave zero residual. Both peaks
 are zero on reset. Failed residual limits replace the state with current
-skinned fallback. This does not
-claim the fallback is collision-free. Unrepresentable state or malformed
+skinned fallback. The fallback may still intersect. Unrepresentable state or malformed
 inputs throw without replacing the previous state. The consumer can
 discard a speculative value copy when its fixed-step gameplay is refused.
 The posedPositions property is skeleton-space output in the particle-table

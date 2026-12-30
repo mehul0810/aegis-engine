@@ -75,6 +75,131 @@ final class SecondarySurfaceTests: XCTestCase {
         XCTAssertEqual(guide.posedPositions, [[5,1,0],[5,0,0],[6,0,0]])
     }
 
+    func testArticulatedContactAtIntermediateSubstepOnly() throws {
+        typealias C = SecondarySurface.Capsule
+        let moving = try XCTUnwrap(C(start: [-0.5,-1,0.2], end: [0.5,-1,0.2],
+            previous: ([-0.5,-1,-0.2], [0.5,-1,-0.2]), radiusMetres: 0.02, particles: 1..<2))
+        let still = try XCTUnwrap(C(start: moving.start, end: moving.end,
+            radiusMetres: moving.radiusMetres, particles: 1..<2))
+        let disjoint = try XCTUnwrap(C(start: moving.start, end: moving.end, previous: moving.previous,
+            radiusMetres: moving.radiusMetres, particles: 2..<3))
+        let reversed = try XCTUnwrap(C(start: moving.end, end: moving.start,
+            previous: (moving.previous.end,moving.previous.start), radiusMetres: moving.radiusMetres, particles: 1..<2))
+        for detail in [SecondarySurface.Detail.full, .reduced] {
+            var guide = try surface()
+            let report = try guide.advance(pose: guide.binding.skeleton.restPose, seconds: 1.0/60,
+                accelerations: [.zero,.zero,.zero], proxies: [], capsules: [still,moving,disjoint], detail: detail)
+            XCTAssertEqual(report.outcome, .simulated)
+            XCTAssertEqual(report.peakCapsuleOverlapsMetres, [0,Double(moving.radiusMetres),0])
+            XCTAssertEqual(report.collisionVisits, 3 * 2 * (detail == .full ? 8 : 4))
+            XCTAssertLessThan(report.maximumPenetrationMetres, 1e-8)
+            XCTAssertEqual(guide.posedPositions[0], .zero)
+            XCTAssertGreaterThan(guide.posedPositions[1].z, 0.015)
+            var swapped = try surface()
+            try swapped.advance(pose: swapped.binding.skeleton.restPose, seconds: 1.0/60,
+                accelerations: [.zero,.zero,.zero], proxies: [], capsules: [reversed], detail: detail)
+            XCTAssertEqual(swapped.posedPositions, guide.posedPositions)
+        }
+    }
+
+    func testCollapsedCapsuleUsesSymmetricIncomingMotion() throws {
+        let a = SIMD3<Float>(0.2,-1,-0.5), b = SIMD3<Float>(0.2,-1,0.5)
+        for detail in [SecondarySurface.Detail.full, .reduced] {
+            var samples = [[SIMD3<Float>]]()
+            for ends in [(a,b),(b,a)] {
+                var patch = try surface()
+                let cap = try XCTUnwrap(SecondarySurface.Capsule(start: [0,-1,0], end: [0,-1,0],
+                    previous: ends, radiusMetres: 0.02, particles: 1..<2))
+                let report = try patch.advance(pose: patch.binding.skeleton.restPose, seconds: 1.0/60,
+                    accelerations: [.zero,.zero,.zero], proxies: [], capsules: [cap], detail: detail)
+                XCTAssertEqual(report.outcome, .simulated)
+                XCTAssertLessThan(patch.posedPositions[1].x, 0)
+                XCTAssertEqual(patch.posedPositions[1].z, 0)
+                samples.append(patch.posedPositions)
+            }
+            XCTAssertEqual(samples[0], samples[1])
+        }
+    }
+
+    func testConflictingCapsulesRejectResidualAndResetPeaks() throws {
+        var guide = try surface()
+        let pose = guide.binding.skeleton.restPose
+        let both = try [Float(-0.02),0.02].map { z in
+            try XCTUnwrap(SecondarySurface.Capsule(start: [-0.5,-1,z], end: [0.5,-1,z],
+                radiusMetres: 0.03, particles: 1..<2))
+        }
+        let report = try guide.advance(pose: pose, seconds: 1.0/60,
+            accelerations: [.zero,.zero,.zero], proxies: [], capsules: both, detail: .full)
+        XCTAssertEqual(report.outcome, .skinnedFallback)
+        XCTAssertLessThan(report.maximumConstraintErrorMetres, 0.1)
+        XCTAssertGreaterThan(report.maximumPenetrationMetres, 0.01)
+        XCTAssertTrue(report.peakCapsuleOverlapsMetres.allSatisfy { $0 > 0 })
+        let reset = try guide.advance(pose: pose, seconds: 1.0/60,
+            accelerations: [.zero,.zero,.zero], proxies: [], capsules: both, detail: .full, reset: true)
+        XCTAssertEqual(reset.peakCapsuleOverlapsMetres, [0,0])
+        XCTAssertEqual(reset.collisionVisits, 0)
+    }
+
+    func testCapsuleEndCapAndCollapsedAxisMatchPointProxy() throws {
+        let center = SIMD3<Float>(0,-1,0.01)
+        let sphere = try XCTUnwrap(SecondarySurface.Sphere(center: center, radiusMetres: 0.03))
+        var reference = try surface()
+        let pose = reference.binding.skeleton.restPose
+        let control = try reference.advance(pose: pose, seconds: 1.0/60,
+            acceleration: .zero, proxies: [sphere], detail: .full)
+        XCTAssertGreaterThan(control.peakProxyOverlapMetres, 0.019)
+        for end in [center, center + [0,0,0.3]] {
+            let cap = try XCTUnwrap(SecondarySurface.Capsule(start: center, end: end,
+                radiusMetres: sphere.radiusMetres, particles: 0..<3))
+            var patch = try surface()
+            let report = try patch.advance(pose: pose, seconds: 1.0/60, accelerations: [.zero,.zero,.zero],
+                proxies: [], capsules: [cap], detail: .full)
+            XCTAssertEqual(report.outcome, .simulated)
+            XCTAssertEqual(report.peakProxyOverlapMetres, control.peakProxyOverlapMetres)
+            XCTAssertEqual(patch.posedPositions, reference.posedPositions)
+        }
+    }
+
+    func testCapsuleBoundsRollbackAndRecovery() throws {
+        typealias C = SecondarySurface.Capsule
+        XCTAssertNil(C(start: .zero, end: .zero, radiusMetres: 1, particles: -1..<1))
+        XCTAssertNil(C(start: .zero, end: .zero, radiusMetres: 1, particles: 0..<0))
+        XCTAssertNil(C(start: .zero, end: .zero, previous: (.zero,[0,.nan,0]), radiusMetres: 1, particles: 0..<1))
+        XCTAssertNil(C(start: .zero, end: .zero, radiusMetres: .infinity, particles: 0..<1))
+        var guide = try surface()
+        let pose = guide.binding.skeleton.restPose
+        let off = try XCTUnwrap(C(start: [4,0,0], end: [5,0,0], radiusMetres: 1, particles: 0..<3))
+        let sphere = try XCTUnwrap(SecondarySurface.Sphere(center: [4,0,0], radiusMetres: 1))
+        let loads = [SIMD3<Float>](repeating: [0,0,1], count: 3)
+        try guide.advance(pose: pose, seconds: 1.0/60, accelerations: loads, proxies: [sphere],
+                          capsules: Array(repeating: off, count: 15), detail: .full)
+        let last = guide.posedPositions
+        var control = guide
+        for bad in [Array(repeating: off, count: 16),
+                    [try XCTUnwrap(C(start: .zero, end: .zero, radiusMetres: 1, particles: 0..<4))],
+                    [try XCTUnwrap(C(start: .zero, end: .zero, previous: ([21,0,0],.zero),
+                                     radiusMetres: 1, particles: 0..<3))]] {
+            XCTAssertThrowsError(try guide.advance(pose: pose, seconds: 1.0/60, accelerations: loads,
+                proxies: [sphere], capsules: bad, detail: .full, reset: true)) {
+                XCTAssertEqual($0 as? SecondarySurface.Failure, .invalidProxy)
+            }
+            XCTAssertEqual(guide.posedPositions, last)
+        }
+        try guide.advance(pose: pose, seconds: 1.0/60, accelerations: loads, proxies: [], detail: .full)
+        try control.advance(pose: pose, seconds: 1.0/60, accelerations: loads, proxies: [], detail: .full)
+        XCTAssertEqual(guide.posedPositions, control.posedPositions)
+        let impossible = try XCTUnwrap(C(start: [-1,-1,0], end: [1,-1,0], radiusMetres: 4, particles: 0..<3))
+        let failed = try guide.advance(pose: pose, seconds: 1.0/60, accelerations: loads, proxies: [],
+                                       capsules: [impossible], detail: .full)
+        XCTAssertEqual(failed.outcome, .skinnedFallback)
+        XCTAssertGreaterThan(failed.peakCapsuleOverlapsMetres[0], 3)
+        XCTAssertEqual(guide.posedPositions, [[0,0,0],[0,-1,0],[1,-1,0]])
+        let resumed = try guide.advance(pose: pose, seconds: 1.0/60, accelerations: loads, proxies: [],
+                                        capsules: [off], detail: .full)
+        XCTAssertEqual(resumed.outcome, .simulated)
+        XCTAssertEqual(resumed.peakCapsuleOverlapsMetres, [0])
+    }
+
     func testImpossibleProxyReportsFallbackRatherThanStaleSimulation() throws {
         var patch = try surface(stretch: 0.001)
         let sphere = try XCTUnwrap(SecondarySurface.Sphere(center: [0,0,0], radiusMetres: 3))

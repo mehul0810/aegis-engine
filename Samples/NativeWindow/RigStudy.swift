@@ -141,7 +141,13 @@ struct RigStudy {
                 let strandX = x + Int(3 + 2.4*sin(Float(y)*0.092))
                 let lock = grain(strandX/4,1)
                 let fiber = UInt8(108 + 61*grain(strandX,1) + 56*lock + 26*noise)
-                fibers += [fiber,fiber,fiber,255]
+                // The layered fringe has visible tips. Carry a warmer,
+                // lighter shaft through to the ends and keep the roots dark.
+                if layered {
+                    let lift = (1 - Float(y)/63) * 26
+                    let value = Int(0.89 * Float(fiber) + lift + 13)
+                    fibers += [UInt8(clamping: value + 5),UInt8(clamping: value),UInt8(clamping: value - 4),255]
+                } else { fibers += [fiber,fiber,fiber,255] }
                 let slope = grain(strandX+1,1) - grain(strandX-1,1)
                 fiberNormals += [UInt8(128 + 89*slope), UInt8(116 + 24*noise), 234, 255]
                 let u = (Float(x) - 31.5) / 32, v = (Float(y) - 31.5) / 32
@@ -177,7 +183,9 @@ struct RigStudy {
             default: tint = nil
             }
             let detail = surface == .hair ? fiberMap : (data == nil ? nil : normal)
-            guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: rough),
+            let groom = layered && surface == .hair
+            let finish = groom ? 0.77 - wetness*0.08 : rough
+            guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: finish),
                   let material = SceneMesh.Material(handle: .init(rawValue: surface.rawValue), linearColor: color,
                     baseColor: tint, metallicRoughness: factors,
                     metallicRoughnessMap: data, normalMap: detail,
@@ -200,7 +208,7 @@ struct RigStudy {
     /// retain the same shading normal on closed profiles.
     private mutating func patch(_ surface: Surface, _ bone: Bone, _ w: Int, _ h: Int,
                                 closed: Bool = false, tip: V? = nil, control: RigExpression? = nil,
-                                panel: RigSecondary.Joint? = nil,
+                                panel: RigSecondary.Joint? = nil, join: Bool = false,
                                 weight: (Float, Float) -> Float = { _,_ in 1 }, point: (Float, Float) throws -> V) throws {
         let start = indices.count, offset = vertices.count
         guard (1...48).contains(w), (1...32).contains(h), groups.count < SceneMesh.submeshLimit,
@@ -270,25 +278,43 @@ struct RigStudy {
                 indices += [end,a+1,a]
             }
         }
-        guard let group = SceneMesh.Submesh(indexRange: start..<indices.count,
+        var lower = start
+        if join {
+            guard let previous = groups.last, previous.indexRange.upperBound == start,
+                  previous.material.rawValue == surface.rawValue else { throw RenderError.resources }
+            lower = previous.indexRange.lowerBound
+            groups.removeLast()
+        }
+        guard let group = SceneMesh.Submesh(indexRange: lower..<indices.count,
                                              material: .init(rawValue: surface.rawValue)) else { throw RenderError.resources }
         groups.append(group)
     }
 
-    // The final eight patches form one ordered skin attachment. Each strand
-    // has two vertices across its width. Both sheets share the same grid.
+    // Guide ribbons first, then their finer companions in the same order.
+    // Keep them in one draw. Every pair has a distinct sweep, taper and part.
     mutating func movingSurfaces() throws {
         typealias Layout = RigMovingSurfaces
-        for strand in 0..<Layout.strands {
+        for ribbon in 0..<Layout.ribbons {
+            let strand = ribbon % Layout.strands
+            let follower = ribbon >= Layout.strands
+            let part = Float(strand) - 0.5 * Float(Layout.strands-1)
             let side: Float = strand.isMultiple(of: 2) ? -1 : 1
-            let part = Float(strand/2 - 1)
-            try patch(.hair, .head, 1, Layout.nodes-1) { u,v in
+            let texture = Self.grain(strand,4)
+            let tip = 1.662 + 0.009*texture + 0.002*cos(part*1.4)
+            let sweep: Float = part < -2 ? -0.003 : 0.009
+            try patch(.hair, .head, 1, Layout.nodes-1, join: ribbon > 0) { u,v in
                 let arch = sin(.pi*v)
-                let x = (0.027*part + side*0.0028)*(1-0.35*v)
-                    + 0.013*arch + (u-0.5)*(0.0014+0.0012*v)
-                let y = 1.663 + 0.076*v + (0.003*side-0.002*part)*(1-v)
-                let radius = 1 - pow(x/0.093,2) - pow((y-1.657)/0.105,2)
-                let z = 0.117*sqrt(max(0.03,radius)) - 0.004 + 0.008*arch
+                let track = 0.011*part*(1 - 0.45*v) + (sweep + 0.004*texture)*arch
+                let wisp: Float = follower ? side*(0.0038*(1-v) + 0.002*arch) : 0
+                // These strips stand for small locks. Submillimetre ends
+                // break into isolated pixels in the 640 × 360 portrait turn.
+                let width: Float = (follower ? 0.0015 : 0.0017) + (0.0005+0.00075*texture)*arch
+                let x = track + wisp + (u-0.5)*width
+                let end = tip + (follower ? side*0.004 : 0)
+                let y = end + (1.739-end)*v
+                let radius = 1 - pow(x/0.09,2) - pow((y-1.657)/0.105,2)
+                let z = 0.113*sqrt(max(0.03,radius)) + (0.010+0.003*texture-0.001*abs(part))*arch
+                    + (follower ? 0.0018*(1-v) : 0)
                 return [x,y,z]
             }
         }
@@ -413,10 +439,43 @@ struct RigStudy {
         try Self.checkRim((end-sides-1)..<end, inside: palm, vertices: vertices, indices: indices)
     }
 
-    mutating func hands(_ grip: RigGrip?) throws {
+    // The palm press exposes the inside of the study hand. Close the tips
+    // and bury each root inside the palm, including the offset thumb.
+    private mutating func contactHand(_ hand: Bone, side: Float) throws {
+        let x = side * 0.259
+        let first = indices.count
+        try patch(.skin, hand, 10, 3, closed: true, tip: V(x,0.738,0.052)) { u,v in
+            let a = 2*Float.pi*u
+            let width = 0.036 + 0.010*sin(.pi*v) - 0.009*v*v
+            return [x + (0.021 + 0.004*sin(.pi*v))*sin(a), 0.748 + 0.127*v,
+                    0.052 - 0.017*v + width*cos(a)]
+        }
+        let palm = first..<indices.count
+        for i in 0..<5 {
+            let thumb = i == 4
+            let endY: Float = [0.704,0.686,0.679,0.685,0.752][i]
+            let endZ = 0.022 + 0.020*Float(i)
+            let rootZ: Float = thumb ? 0.059 : 0.049 + (Float(i)-1.5)*0.015
+            let curl: Float = side * (thumb ? 0.042 : 0.016)
+            let tip = V(x-curl,endY,endZ)
+            try patch(.skin, hand, 6, 2, closed: true, tip: tip) { u,v in
+                let t = 0.10 + 0.90*v
+                let a = 2*Float.pi*u
+                let r: Float = (thumb ? 0.013 : 0.0096) * (0.75 + 0.25*min(1,2*v))
+                let base: Float = thumb ? 0.811 : 0.774
+                return [x - curl*(1-t)*(1-t) + r*sin(a), endY + t*(base-endY),
+                        endZ + t*(rootZ-endZ) + r*cos(a)]
+            }
+            let cap = vertices.count-1
+            try Self.checkRim((cap-7)..<cap, inside: palm, vertices: vertices, indices: indices)
+        }
+    }
+
+    mutating func hands(_ grip: RigGrip?, layered: Bool) throws {
         for side: Float in [-1,1] {
             if side > 0, let grip { try grippingHand(grip); continue }
             let hand: Bone = side < 0 ? .leftHand : .rightHand
+            if layered { try contactHand(hand, side: side); continue }
             let x = side * 0.259
             try patch(.skin, hand, 10, 3, closed: true) { u, v in
                 let a = 2 * Float.pi * u
@@ -438,7 +497,7 @@ struct RigStudy {
         }
     }
 
-    mutating func head() throws {
+    mutating func head(layered: Bool) throws {
         // Chin, lower lip, nasal bridge, orbital rim and cranial vault.
         let profile: [(Float, Float, Float, Float)] = [
             (1.507,0.030,0.053,0.036), (1.519,0.045,0.070,0.035),
@@ -522,16 +581,21 @@ struct RigStudy {
         // Overlapping tapered locks break up the part and the front edge.
         for i in 0..<9 {
             let x = Float(i-4)*0.014
-            try patch(.hair, .head, 3, 3, panel: .fringe, weight: { _,v in
+            // Spend one span of each underlock on the fine fringe instead.
+            try patch(.hair, .head, layered ? 2 : 3, 3, panel: .fringe, weight: { _,v in
                 // Outer locks flex less. Keep each upper edge pinned.
                 (1-v) * (1 - 0.22 * abs(x/0.056))
             }) { u,v in
                 let arc = sin(.pi*v)
                 let direction: Float = i < 2 ? -0.25 : 0.68
-                let strand = (u-0.5)*(0.011+0.024*arc+0.005*v)
+                // Taper the underside towards an uneven point below the
+                // fine fibres instead of ending all locks in blunt bands.
+                let taper: Float = layered ? 0.008*(1-RigMotion.ease(3*v)) : 0
+                let strand = (u-0.5)*(0.011+0.024*arc+0.005*v-taper)
                 let offset = (x+strand)*(1-0.58*v) + direction*0.018*arc + 0.004*v
                 let root = 1.674 + 0.004*sin(Float(i)*1.7) - 0.002*pow(x/0.056,2)
-                let y = root + 0.069*v + 0.005*(u-0.5)*(1-v)
+                let curl = layered ? (Self.grain(i,8)-0.5)*0.009*(1-v) : 0
+                let y = root + 0.069*v + 0.005*(u-0.5)*(1-v) + curl
                 let arch = pow((offset-0.002*arc)/0.089,2) + pow((y-1.657)/0.107,2)
                 let z = 0.120*sqrt(max(0.03,1-arch)) - 0.014 + 0.011*arc + 0.005*sin(.pi*u)*arc
                 return [offset,y,z]

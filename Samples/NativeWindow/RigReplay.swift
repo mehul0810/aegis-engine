@@ -612,6 +612,14 @@ extension RigLab {
         result.transferMS = lab.initial.transferMS
         result.paletteBytes = result.joints * MemoryLayout<simd_float4x4>.stride
 
+        @MainActor func deformed(_ pose: Skeleton.Pose) throws -> SkinDeformationPass.Output {
+            guard let cmd = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
+            let output = try probe.encode(pose: pose, slot: 0, command: cmd)
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { throw RenderError.resources }
+            return output
+        }
         @MainActor func readback(_ cmd: any MTLCommandBuffer) throws {
             if let resolve {
                 guard let source = frame.radiance,
@@ -800,11 +808,7 @@ extension RigLab {
             let shift = history && i.isMultiple(of: stride) ? RigHistory.shift(current.tick) : nil
             let checkingGrip = current.grip != nil && (335...455).contains(current.sampleTime)
             if checkingGrip || i.isMultiple(of: 24 * stride) {
-                guard let cmd = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
-                let output = try probe.encode(pose: current.renderPose, slot: 0, command: cmd)
-                cmd.commit()
-                cmd.waitUntilCompleted()
-                guard cmd.status == .completed else { throw RenderError.resources }
+                let output = try deformed(current.renderPose)
                 try result.compare(output, skin: binding, motion: current)
                 if checkingGrip {
                     try result.gripCheck?.measure(output, binding: binding, motion: current, scene: session.snapshot)
@@ -818,6 +822,8 @@ extension RigLab {
             gpu.append(ms)
             if let detail = current.surfaces, i == 432 * stride {
                 try detail.verifyRecovery(body: current.pose)
+                guard let press = try result.movingSurfaces?.checkPalm(current) else { throw RenderError.resources }
+                try result.movingSurfaces?.checkPressedVertices(deformed(press), binding: binding, pose: press)
                 result.movingSurfaces?.recovered = true
                 for hair in [true,false] {
                     let parent = sample.globals[(hair ? RigMotion.Bone.head : .chest).rawValue]
@@ -835,7 +841,8 @@ extension RigLab {
                     else {
                         result.movingSurfaces?.panelPixels = changedPixels(active,resting)
                         let frozen = try draw(2, override: detail.control(.shading), view: close).0
-                        try writeWeatherCaptures([("panels-frozen",frozen)], width: 640, height: 360)
+                        let hand = try draw(1, override: press, view: close).0
+                        try writeWeatherCaptures([("panels-frozen",frozen),("panels-pressed",hand)], width: 640, height: 360)
                         result.movingSurfaces?.shadingPixels = changedPixels(active,frozen)
                     }
                 }

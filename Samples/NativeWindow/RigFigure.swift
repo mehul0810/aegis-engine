@@ -241,8 +241,8 @@ enum RigFigure {
                                   influences: influences, lift: hipHeight - 0.9,
                                   performance: grip == nil && rig.joints.count > RigMotion.Bone.allCases.count,
                                   secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue)
-            try detail.hands(grip)
-            try detail.head()
+            try detail.hands(grip, layered: layered)
+            try detail.head(layered: layered)
             if layered { try detail.movingSurfaces() }
             else if detail.secondary { try detail.jacketFlap() }
             vertices = detail.vertices

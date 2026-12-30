@@ -2,14 +2,15 @@ import AegisCore
 import AegisMetal
 import simd
 
-/// Six thin strand strips and two overlapping panels on RigStudy's moving
+/// Paired strand strips and two overlapping panels on RigStudy's moving
 /// head and chest. The solver works in the respective carrier's bind axes.
 /// Only the display skeleton has the extra point transforms. Do not feed
 /// them into clip playback, mass, body fitting, or gameplay events.
 struct RigMovingSurfaces {
     typealias V = SIMD3<Float>
     typealias S = SecondarySurface
-    static let strands = 6, nodes = 6, columns = 11, rows = 4
+    static let strands = 10, nodes = 4, columns = 11, rows = 4
+    static let ribbons = 2*strands
     static let hair = strands * nodes, sheet = columns * rows
     static let count = hair + 2*sheet
     static let bodyCount = RigSecondary.Joint.flap.rawValue + 1
@@ -18,14 +19,15 @@ struct RigMovingSurfaces {
     let skin: SkinBinding
     let first: Int
     let rest: [V]
-    private let proxies: [S.Sphere]
+    private(set) var contacts: RigSurfaceContacts
     private var solver: S
     private(set) var pose: Skeleton.Pose
     private(set) var report: S.Report?
     var points: [V] { solver.posedPositions }
 
-    // Each particle drives one row of a two-vertex strip, or one sheet vertex.
-    static func vertex(_ i: Int) -> Int { i + min(i,hair) }
+    // Each hair particle drives a row in both the main and companion
+    // ribbon. The two sheet grids follow both blocks in the vertex stream.
+    static func vertex(_ i: Int) -> Int { i < hair ? 2*i : 4*hair + (i-hair) }
     static func pinned(_ i: Int) -> Bool {
         i < hair ? i % nodes == nodes-1 : (i-hair) % sheet >= sheet-columns
     }
@@ -59,7 +61,8 @@ struct RigMovingSurfaces {
             }
             guard let single = SkinBinding.Influences(jointIndices: [UInt16(joint),0,0,0], weights: [1,0,0,0])
             else { throw RenderError.resources }
-            for v in index..<(start + Self.vertex(i+1)) {
+            let mate = index + 2*Self.hair
+            for v in strand ? [index,index+1,mate,mate+1] : [index] {
                 guard Int(influences[v].jointIndices.x) == parent else { throw RenderError.resources }
                 influences[v] = single
             }
@@ -84,19 +87,7 @@ struct RigMovingSurfaces {
         else { throw RenderError.resources }
         skin = binding
         pose = startPose
-        let lift = base.joints[RigMotion.Bone.hips.rawValue].restLocal.translation.y - 0.9
-        guard let scalp = S.Sphere(center: [0,1.653+lift,-0.005], radiusMetres: 0.107)
-        else { throw RenderError.resources }
-        var spheres = [scalp]
-        for row in 0..<(Self.rows-1) {
-            for column in [1,5,9] {
-                let p = positions[Self.hair + row*Self.columns + column]
-                guard let torso = S.Sphere(center: [p.x,p.y,0.042], radiusMetres: 0.1)
-                else { throw RenderError.resources }
-                spheres.append(torso)
-            }
-        }
-        proxies = spheres
+        contacts = try RigSurfaceContacts(rig: base, body: initial)
     }
 
     private static func axis(_ points: [V], _ i: Int) -> V {
@@ -120,7 +111,7 @@ struct RigMovingSurfaces {
                 let lock = i / Self.nodes
                 let tip = 1 - Float(i % Self.nodes)/Float(Self.nodes-1)
                 let side: Float = lock.isMultiple(of: 2) ? 1 : -1
-                let drag = 0.64 + 0.11*Float(lock)
+                let drag = 0.64 + 0.11*Float((lock*5 + lock/2) % 6)
                 target = (hairDrive*drag + V(side*0.32*hairDrive.z,0,0))*tip
             } else {
                 let outer = i >= Self.hair+Self.sheet
@@ -139,9 +130,14 @@ struct RigMovingSurfaces {
         // Pins are rigid in the parent frame. The final fitted head/chest
         // apply once, through the render palette, including on solver fallback.
         if seconds >= 0.000001 {
+            let next = try RigSurfaceContacts(rig: solver.binding.skeleton, body: body, previous: contacts)
+            // The exhaustion control replaces the forehead, never adding
+            // a seventeenth proxy or changing the accepted body pose.
+            let capsules = extraProxy == nil ? next.capsules : Array(next.capsules.dropFirst())
             report = try solver.advance(pose: solver.binding.skeleton.restPose, seconds: seconds,
-                accelerations: loads, proxies: extraProxy.map { proxies + [$0] } ?? proxies,
+                accelerations: loads, proxies: extraProxy.map { [$0] } ?? [], capsules: capsules,
                 detail: reduced ? .reduced : .full)
+            contacts = next
         }
         let p = points
         var locals = body.locals

@@ -679,8 +679,11 @@ or omit `--fixed` to track the body. The extra `--surfaces` flag requires
 `--secondary` here. The separate [tabletop check](secondary-surface.md#local-strand-and-layered-fold-study)
 still runs without `--locomotion`.
 
-On the original study, six tapered strand strips supplement the nine
-existing locks. Each strip has six particles with one fixed root. Two
+Ten four-particle guides supplement nine underlying locks. Each guide
+has one fixed root and three free points. A finer companion shares its
+row transforms but follows a different taper, sweep and length. That
+gives 20 opaque ribbons in one draw. The underlocks use two spans across
+each lock to keep the combined mesh within 12,288 indices. Two
 11 × 4 grids replace the single flap with a lining and a stitched facing.
 Both pin the top row. Each free particle drives a render joint attached
 to the fitted head or chest. The original 24 joints retain clip, event,
@@ -690,8 +693,13 @@ body and contact ownership. The display palette has 120 rigid transforms
 Solve in the carriers’ bind axes. The existing locomotion and wind
 responses supply displacement targets. Per-particle spring loads vary
 along the strands, across the pleats and between layers. Head and chest
-motion is applied once by the display palette. A scalp sphere and nine
-torso spheres constrain free points. Distance floors separate adjacent
+motion is applied once by the display palette. One forehead sphere and
+three horizontal jacket bands constrain the free points. The fitted
+shoulder, elbow, wrist and palm form three moving capsules on each arm.
+Express each arm in both carrier frames and restrict each copy to the
+corresponding particle range. The total is 16 proxies. The two arm
+representations must reconstruct the same joint and palm endpoints in
+world space within 0.01 mm at readback. Distance floors separate adjacent
 strands, alternate columns in a fold and corresponding layer particles.
 Four substeps use eight iterations nearby and six at reduced detail.
 A failed solve restores the attached rest surfaces. Rotation follows
@@ -703,23 +711,39 @@ samples. Require edge error ≤0.7 mm, residual penetration ≤0.1 mm,
 signed layer depth ≥1 mm at matching nodes, tip response spread >0.25 mm,
 step ≤3 mm and endpoint residual ≤1 mm. Every 24 ticks, compare the GPU
 positions against the carrier-transformed particle coordinates at the
-first vertex of each strand row and every fabric vertex (≤0.1 mm, pins
+first vertex of each guide row and every fabric vertex (≤0.1 mm, pins
 ≤0.01 mm). The existing all-vertex skin check still runs. `pairOverlap`
 and `proxyOverlap` are peaks in metres before correction. The stairs test
-requires a pair correction above 0.001 mm. A positive guide contact count
-alone does not imply a particle touched a body proxy.
+requires pair, forehead and jacket corrections above 0.001 mm each.
+`limbOverlap` includes only contacts from ordinary playback. A limb
+can move through the whole route without touching the fringe or pocket.
 
 At tick 432 force an impossible proxy on a copy, check attached fallback
 and retry. Compare each moving patch to its attached rest pose and compare
 the loaded panels with the same positions and frozen shading basis.
 Require at least ten pixels changing by more than three RGB code values
 in one or more channels per comparison. Set `AEGIS_WEATHER_EVIDENCE_DIR`
-to a fresh empty directory for the five matched PNGs. Compare the full
+to a fresh empty directory for the five matched PNGs and a separate
+`panels-pressed.png` control. For that control, two copies use the
+existing two-bone fit to move the right palm toward the outer hem.
+One stops clear, the other presses and withdraws. This study closes
+the fingertip ends and checks each finger root against the palm skin
+at construction, including the thumb exposed by the press. Require a peak palm
+overlap above 0.05 mm, an inward displacement above 0.1 mm compared with
+the clear take and no palm correction on withdrawal. Read back the pressed
+mesh, project the hand vertices into the facing triangles in chest axes
+and require at least eight samples with minimum depth clearance from
+zero to 15 mm. This samples one pose and excludes unsampled intersections.
+The control does not affect live playback or count as a normal reach.
+At the regular GPU checkpoints every ribbon tip must move more than
+0.25 mm relative to its attachment at least once, including companions.
+Compare the full
 pose hash only at the same cadence policy. Body, root, expression and
 event outputs must match the original take across detail settings.
 
-These tests cover an opaque strip approximation, selected particle pairs
-and local carrier proxies on one diagnostic figure. They do not establish
+The finer companion ribbons share guide corrections. They have no
+independent collision particles. These tests cover selected pairs
+and local proxies on one diagnostic figure. They do not establish
 continuous collision, full garment or strand coverage, multiple actors,
 live outfit replacement, physical display quality or production readiness.
 

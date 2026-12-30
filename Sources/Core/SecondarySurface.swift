@@ -2,7 +2,7 @@ import simd
 
 /// Optional character-local pinned distance constraints for authored hair
 /// guides or garment patches. SkinBinding owns the rig and pin targets. The
-/// game owns topology, spherical proxies, wind, rendering and actor budgets.
+/// game owns topology, collision proxies, wind, rendering and actor budgets.
 public struct SecondarySurface: Sendable {
     public struct Particle: Sendable {
         public let vertex: Int
@@ -52,6 +52,76 @@ public struct SecondarySurface: Sendable {
         }
     }
 
+    /// A round-ended segment at the accepted and requested poses. Endpoints
+    /// are interpolated at substeps, in the affected particles' local frame.
+    /// A zero-length segment behaves as a sphere. No continuous sweep is implied.
+    public struct Capsule: Sendable {
+        public typealias Point = SIMD3<Float>
+        public let start, end: Point
+        public let previous: (start: Point, end: Point)
+        public let radiusMetres: Float
+        public let particles: Range<Int>
+
+        public init?(start: Point, end: Point, previous: (start: Point, end: Point)? = nil,
+                     radiusMetres: Float, particles: Range<Int>) {
+            let prior = previous ?? (start, end)
+            guard radiusMetres.isFinite, radiusMetres > 0,
+                  particles.lowerBound >= 0, particles.lowerBound < particles.upperBound,
+                  particles.upperBound <= 512,
+                  [start, end, prior.0, prior.1].allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite })
+            else { return nil }
+            self.start = start
+            self.end = end
+            self.previous = prior
+            self.radiusMetres = radiusMetres
+            self.particles = particles
+        }
+    }
+
+    // Compute the segment geometry once per substep. Even exact axial
+    // coincidence needs a perpendicular response, never an axial nudge.
+    private struct Segment {
+        typealias V = SIMD3<Double>
+        let start, axis, startTravel, endTravel: V
+        let inverseLengthSquared: Double
+        let radius: Double
+        let particles: Range<Int>
+
+        init(_ capsule: Capsule, alpha: Double, substeps: Int) {
+            let a = V(capsule.previous.start)*(1-alpha) + V(capsule.start)*alpha
+            let b = V(capsule.previous.end)*(1-alpha) + V(capsule.end)*alpha
+            start = a
+            axis = b-a
+            let length = simd_length_squared(axis)
+            inverseLengthSquared = length > 1e-24 ? 1 / length : 0
+            startTravel = (V(capsule.start) - V(capsule.previous.start)) / Double(substeps)
+            endTravel = (V(capsule.end) - V(capsule.previous.end)) / Double(substeps)
+            radius = Double(capsule.radiusMetres)
+            particles = capsule.particles
+        }
+
+        func fraction(_ p: V) -> Double {
+            // All fractions coincide on a collapsed segment. Only the
+            // midpoint also averages the two incoming endpoint velocities.
+            guard inverseLengthSquared != 0 else { return 0.5 }
+            return min(1, max(0, simd_dot(p-start,axis)*inverseLengthSquared))
+        }
+
+        func nearest(_ p: V) -> V { start + axis * fraction(p) }
+
+        func axialNormal(at center: V, previous: V) -> V {
+            // Keep the particle on its incoming side relative to this part
+            // of the limb. A stationary tie must also ignore endpoint order.
+            let t = fraction(center)
+            let incoming = previous - center + startTravel*(1-t) + endTravel*t
+            func perpendicular(_ v: V) -> V { v - axis * (simd_dot(v,axis)*inverseLengthSquared) }
+            let radial = perpendicular(incoming)
+            if simd_length_squared(radial) > 1e-24 { return simd_normalize(radial) }
+            let other: V = abs(axis.x) <= abs(axis.y) ? [1,0,0] : [0,1,0]
+            return simd_normalize(perpendicular(other))
+        }
+    }
+
     public struct Configuration: Sendable {
         public let substeps: Int
         public let fullIterations: Int
@@ -98,6 +168,8 @@ public struct SecondarySurface: Sendable {
         /// These distinguish active corrections from visits and residuals.
         public let peakPairOverlapMetres: Double
         public let peakProxyOverlapMetres: Double
+        /// Capsule-only peaks in input order, included in the overall proxy peak.
+        public let peakCapsuleOverlapsMetres: [Double]
     }
 
     private struct Constraint: Sendable {
@@ -214,31 +286,48 @@ public struct SecondarySurface: Sendable {
     @discardableResult
     public mutating func advance(pose: Skeleton.Pose, seconds: Double, accelerations: [SIMD3<Float>],
                                  proxies: [Sphere], detail: Detail, reset: Bool = false) throws -> Report {
+        try advance(pose: pose, seconds: seconds, accelerations: accelerations,
+                    proxies: proxies, capsules: [], detail: detail, reset: reset)
+    }
+
+    /// Spheres and capsules share the same 16-proxy work limit.
+    @discardableResult
+    public mutating func advance(pose: Skeleton.Pose, seconds: Double, accelerations: [SIMD3<Float>],
+                                 proxies: [Sphere], capsules: [Capsule],
+                                 detail: Detail, reset: Bool = false) throws -> Report {
         guard accelerations.count == particles.count,
               accelerations.allSatisfy({ simd_length(SIMD3<Double>($0)) <= 1_000 })
         else { throw Failure.invalidAcceleration }
         return try integrate(pose: pose, seconds: seconds, uniform: .zero, loads: accelerations,
-                             proxies: proxies, detail: detail, reset: reset)
+                             proxies: proxies, capsules: capsules, detail: detail, reset: reset)
     }
 
     private mutating func integrate(pose: Skeleton.Pose, seconds: Double, uniform: SIMD3<Float>,
-                                    loads: [SIMD3<Float>]?, proxies: [Sphere], detail: Detail,
+                                    loads: [SIMD3<Float>]?, proxies: [Sphere], capsules: [Capsule] = [], detail: Detail,
                                     reset: Bool) throws -> Report {
         guard (0.000_001...(1.0 / 15)).contains(seconds) else { throw Failure.invalidStep }
         let force = SIMD3<Double>(uniform)
         guard simd_length(force) <= 1_000 else { throw Failure.invalidAcceleration }
-        guard proxies.count <= 16, proxies.allSatisfy({
+        let limit = configuration.maximumLocalMetres
+        guard proxies.count <= 16, capsules.count <= 16 - proxies.count,
+              capsules.allSatisfy({ c in
+                  c.particles.upperBound <= particles.count && Double(c.radiusMetres) <= limit &&
+                  [c.start, c.end, c.previous.start, c.previous.end].allSatisfy {
+                      Self.inside(SIMD3<Double>($0), limit)
+                  }
+              }), proxies.allSatisfy({
             Self.inside(SIMD3<Double>($0.center), configuration.maximumLocalMetres)
                 && Double($0.radiusMetres) <= configuration.maximumLocalMetres
         }) else { throw Failure.invalidProxy }
         guard let targets = Self.skin(binding, particles: particles, pose: pose,
                                       limit: configuration.maximumLocalMetres) else { throw Failure.invalidPose }
+        var capsulePeaks = [Double](repeating: 0, count: capsules.count)
         if reset {
             lastPose = pose
             resetToSkin(targets)
             return .init(outcome: .skinnedReset, maximumConstraintErrorMetres: 0,
                          maximumPenetrationMetres: 0, constraintVisits: 0, collisionVisits: 0,
-                         peakPairOverlapMetres: 0, peakProxyOverlapMetres: 0)
+                         peakPairOverlapMetres: 0, peakProxyOverlapMetres: 0, peakCapsuleOverlapsMetres: capsulePeaks)
         }
 
         let iterations = detail == .full ? configuration.fullIterations : configuration.reducedIterations
@@ -249,6 +338,7 @@ public struct SecondarySurface: Sendable {
         var pairOverlap = 0.0, proxyOverlap = 0.0
         for substep in 1...configuration.substeps {
             let alpha = Double(substep) / Double(configuration.substeps)
+            let segments = capsules.map { Segment($0, alpha: alpha, substeps: configuration.substeps) }
             let before = next
             for index in next.indices {
                 if particles[index].pinned {
@@ -304,6 +394,22 @@ public struct SecondarySurface: Sendable {
                         }
                     }
                 }
+                for (slot, segment) in segments.enumerated() {
+                    for index in segment.particles where !particles[index].pinned {
+                        collisions += 1
+                        let center = segment.nearest(next[index])
+                        let offset = next[index] - center
+                        let length = simd_length(offset)
+                        if length < segment.radius {
+                            let overlap = segment.radius - length
+                            capsulePeaks[slot] = max(capsulePeaks[slot], overlap)
+                            proxyOverlap = max(proxyOverlap, overlap)
+                            let normal = length > 1e-12 ? offset / length
+                                : segment.axialNormal(at: center, previous: before[index])
+                            next[index] = center + normal * segment.radius
+                        }
+                    }
+                }
             }
             guard next.allSatisfy({ Self.inside($0, configuration.maximumLocalMetres) }) else {
                 // Unrepresentable intermediate state is never committed.
@@ -321,6 +427,12 @@ public struct SecondarySurface: Sendable {
             }
             for c in separations {
                 maxPenetration = max(maxPenetration, c.length - simd_distance(next[c.first], next[c.second]))
+            }
+            for segment in segments {
+                for index in segment.particles where !particles[index].pinned {
+                    let point = next[index]
+                    maxPenetration = max(maxPenetration, segment.radius - simd_distance(point, segment.nearest(point)))
+                }
             }
             for index in next.indices where !particles[index].pinned {
                 for proxy in proxies {
@@ -343,7 +455,8 @@ public struct SecondarySurface: Sendable {
         lastPose = pose
         return .init(outcome: outcome, maximumConstraintErrorMetres: maxError,
                      maximumPenetrationMetres: maxPenetration, constraintVisits: visits, collisionVisits: collisions,
-                     peakPairOverlapMetres: pairOverlap, peakProxyOverlapMetres: proxyOverlap)
+                     peakPairOverlapMetres: pairOverlap, peakProxyOverlapMetres: proxyOverlap,
+                     peakCapsuleOverlapsMetres: capsulePeaks)
     }
 
     private mutating func resetToSkin(_ targets: [SIMD3<Double>]) {
