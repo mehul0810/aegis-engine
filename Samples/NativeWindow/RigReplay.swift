@@ -58,6 +58,7 @@ struct RigMeasurements: Encodable {
     var course = "legacy"
     var volume = false, study = false, portrait = false
     var lighting: String?, exposureStops: Float?, wetness: Float?
+    var humanFinishes: Int?
     var materialCount = 0, submeshCount = 0, diffusionBytes = 0
     var legSegment: Float = 0, boneLengthError: Float = 0
     var massStep = 0.0, massHeight = 0.0, supportOffset = 0.0, bindingP99MS = 0.0
@@ -590,6 +591,7 @@ extension RigLab {
         if lab.portrait, lab.initial.performance != nil {
             result.turnedIrisPixels = [.init(yawDegrees: -35), .init(yawDegrees: 45)]
         }
+        result.humanFinishes = lab.skin.finishes.isEmpty ? nil : lab.skin.finishes.count
         result.diffusionBytes = (lab.skin.diffusion?.samples.count ?? 0) * MemoryLayout<SIMD4<Float>>.stride
         result.materialCount = binding.mesh.materials.count
         result.submeshCount = binding.mesh.submeshes.count

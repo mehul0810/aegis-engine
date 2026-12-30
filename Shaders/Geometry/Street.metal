@@ -1909,12 +1909,38 @@ static float3 environment_normal(float3 normal) {
     return lengthSquared > 1e-8f ? normal * rsqrt(lengthSquared) : float3(0, 1, 0);
 }
 
+// Slot 7.w on the skinned probe variants. See StreetMeshSkin.Finish.
+enum HumanFinish : uint { Tissue = 1, Cornea, Hair, Textile, Moist };
+
+static float3 surface_direct(float3 n, float3 v, float3 l, float3 base, float metallic, float roughness,
+                             constant float4 *diffusion, uint finish, float3 tangent) {
+    float3 regular = material_direct(n, v, l, base, metallic, roughness, diffusion);
+    if (finish != Hair && finish != Textile) return regular;
+    float nl = saturate(dot(n, l));
+    float3 halfVector = environment_normal(l + v);
+    if (finish == Hair) {
+        // V runs along each lock. Shift the longitudinal highlight with
+        // its deformed frame. No view-space glitter or time-dependent noise.
+        float3 fiber = cross(n, tangent);
+        float length2 = dot(fiber, fiber);
+        if (length2 < 1e-8f) return regular;
+        float along = dot(fiber * rsqrt(length2), halfVector);
+        float width = 0.08f + 0.17f * roughness;
+        float band = exp(-along * along / (width * width));
+        float facing = saturate(dot(n, halfVector));
+        return regular * 0.90f + 0.024f * band * facing * nl;
+    }
+    float fuzz = pow(1.0f - saturate(dot(n, v)), 3.0f) * roughness;
+    return regular * (1.0f - 0.12f * fuzz) + 0.12f * sqrt(max(base, 0.0f)) * nl * fuzz;
+}
+
 static float4 shade_material_probe(Varying in, constant Camera &camera, float2 factors,
                                    float3 sampledColor, float3 n, float sunVisibility,
                                    constant float4 *coefficients,
                                    float3 emissiveFactor = float3(0.0f),
                                    float2 clearcoat = float2(0.0f),
-                                   constant float4 *diffusion = nullptr) {
+                                   constant float4 *diffusion = nullptr,
+                                   uint finish = 0, float occlusion = 1.0f) {
     float3 base = in.color.rgb * sampledColor;
     float metallic = factors.x;
     float roughness = max(factors.y, 0.05f);
@@ -1929,8 +1955,21 @@ static float4 shade_material_probe(Varying in, constant Camera &camera, float2 f
     float clearcoatFresnel = 0.04f + 0.96f * pow(1.0f - saturate(dot(clearcoatNormal, v)), 5.0f);
     float3 lit = diffuse_probe_radiance(n, coefficients) * base * (1.0f - metallic) * (1.0f - fresnel)
         * (1.0f - saturate(clearcoat.x) * clearcoatFresnel);
+    if (finish != 0) {
+        // Reflected sky/floor contrast only. The probe is already cosine
+        // filtered and cannot reproduce sharp images or local occluders.
+        float3 reflected = diffuse_probe_radiance(reflect(-v, n), coefficients);
+        float coat = saturate(clearcoat.x) * clearcoatFresnel;
+        // The cosine probe has no mirror detail. Limit the grazing
+        // return to the unresolved smooth fraction to avoid a grey rim
+        // on silhouettes and tiny nearly edge-on wisps.
+        float smoothFraction = 1.0f - saturate(roughness);
+        float3 broad = (f0 + (fresnel - f0) * (smoothFraction * smoothFraction)) * (0.35f + 0.65f * smoothFraction);
+        float layer = coat * (1.0f - saturate(clearcoat.y));
+        lit = occlusion * (lit + reflected * (broad * (1.0f - coat) + layer));
+    }
     const float3 sun = directionalLightDirection(camera, float3(-0.64f, 0.74f, 0.33f));
-    lit += clearcoat_over_direct(material_direct(n, v, sun, base, metallic, roughness, diffusion),
+    lit += clearcoat_over_direct(surface_direct(n, v, sun, base, metallic, roughness, diffusion, finish, in.tangent.xyz),
                                  clearcoatNormal, v, sun, clearcoat)
         * directionalLightRadiance(camera, float3(3.0f)) * sunVisibility;
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
@@ -1941,7 +1980,7 @@ static float4 shade_material_probe(Varying in, constant Camera &camera, float2 f
         float fade = saturate(1.0f - distanceSquared / rangeSquared);
         float attenuation = fade * fade / (1.0f + distanceSquared);
         float3 direction = toLight * rsqrt(distanceSquared);
-        lit += clearcoat_over_direct(material_direct(n, v, direction, base, metallic, roughness, diffusion),
+        lit += clearcoat_over_direct(surface_direct(n, v, direction, base, metallic, roughness, diffusion, finish, in.tangent.xyz),
                                      clearcoatNormal, v, direction, clearcoat)
             * camera.lightColorIntensity.rgb * (camera.lightColorIntensity.w * attenuation);
     }
@@ -2041,11 +2080,40 @@ static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant f
                                  float3 emissiveFactor = float3(0.0f),
                                  float2 clearcoat = float2(0.0f),
                                  thread const float4 *gradients = nullptr,
-                                 constant float4 *diffusion = nullptr) {
+                                 constant float4 *diffusion = nullptr, uint finish = 0) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     float4 data = sample_mapped(metallicRoughness, uvSampler, in.uv, gradients);
     float2 sampledFactors = factors.xy * float2(data.b, data.g);
     float3 n = environment_normal(in.normal);
+    float2 pigmentUV = in.uv;
+    float visibility = 1.0f;
+    if (finish != 0) {
+        // Bound the angular footprint before sampling fine normal detail.
+        // Only smooth the highlight. Keep pigment and coverage gradients.
+        float3 dx = dfdx(n), dy = dfdy(n);
+        float variance = min(0.035f, 0.075f * (dot(dx,dx) + dot(dy,dy)));
+        // A wet corneal layer retains a compact reflection of the key.
+        if (finish == Cornea) variance *= 0.25f;
+        if (finish == Tissue) visibility = data.r;
+        if (finish == Cornea) {
+            // Approximate a recessed iris behind the convex clear coat.
+            // Offset only pigment. Anchor the limbus to the moving patch.
+            float3 u = environment_normal(in.tangent.xyz);
+            float3 w = cross(n, u) * sign(in.tangent.w);
+            float3 view = environment_normal(-in.eyeRelative);
+            float2 radial = 2.0f * in.uv - 1.0f;
+            float inset = saturate(1.0f - dot(radial, radial));
+            pigmentUV -= 0.090f * inset * float2(dot(view,u), dot(view,w));
+            visibility = 0.68f + 0.32f * inset;
+        }
+        // GGX alpha is roughness squared. Filter its squared width so
+        // a subpixel glint broadens instead of blinking on and off.
+        float2 alpha = float2(sampledFactors.y, clearcoat.y);
+        alpha *= alpha;
+        float2 filtered = sqrt(sqrt(min(alpha * alpha + variance, 1.0f)));
+        sampledFactors.y = filtered.x;
+        clearcoat.y = filtered.y;
+    }
     if (factors.z > 0.5f) {
         float3 tangent = in.tangent.xyz - n * dot(n, in.tangent.xyz);
         float t2 = dot(tangent, tangent);
@@ -2079,8 +2147,8 @@ static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant f
             }
         }
     }
-    return shade_material_probe(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb,
-                                n, sunVisibility, coefficients, emissiveFactor, clearcoat, diffusion);
+    return shade_material_probe(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, pigmentUV, gradients).rgb,
+                                n, sunVisibility, coefficients, emissiveFactor, clearcoat, diffusion, finish, visibility);
 }
 
 static float4 shade_instanced_probe(Varying in, constant Camera &camera,
@@ -2196,7 +2264,7 @@ fragment float4 street_fragment_skin_fibers_probe(SkinSurface in [[stage_in]], c
     float4 gradients = in.gradients();
     Varying v = in.center();
     float4 result = shade_mapped_probe(v, camera, factors, baseColor, metallicRoughness, normalMap, 1.0f,
-                                       coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients);
+                                       coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients, nullptr, uint(emissiveFactor.w));
     return float4(result.rgb, fiber_coverage(v.uv, gradients));
 }
 
@@ -2206,7 +2274,7 @@ fragment float4 street_fragment_skin_mapped_probe(SkinSurface in [[stage_in]], c
         constant float4 *coefficients [[buffer(6)]], constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]]) {
     float4 gradients = in.gradients();
     return shade_mapped_probe(in.center(), camera, factors, baseColor, metallicRoughness, normalMap, 1.0f,
-                              coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients);
+                              coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients, nullptr, uint(emissiveFactor.w));
 }
 
 fragment float4 street_fragment_skin_diffusion_probe(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
@@ -2216,7 +2284,7 @@ fragment float4 street_fragment_skin_diffusion_probe(SkinSurface in [[stage_in]]
         constant float4 *diffusion [[buffer(9)]]) {
     float4 gradients = in.gradients();
     return shade_mapped_probe(in.center(), camera, factors, baseColor, metallicRoughness, normalMap, 1.0f,
-                              coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients, diffusion);
+                              coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients, diffusion, uint(emissiveFactor.w));
 }
 
 fragment float4 street_fragment_material_mapped_probe(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],

@@ -119,6 +119,7 @@ public final class StreetRenderer {
         let normalMap: (any MTLTexture)?
         let materialPipeline: (any MTLRenderPipelineState)?
         let skinPipeline: (any MTLRenderPipelineState)?
+        let finish: StreetMeshSkin.Finish?
         let diffusion: SkinDiffuseProfile?
         let metallicRoughness: SIMD2<Float>?
         let mapped: Bool
@@ -262,6 +263,20 @@ public final class StreetRenderer {
                   skinDiffusion?.material != fiberMaterial,
                   skin.binding.mesh.materials.contains(where: { $0.handle == fiberMaterial && $0.variantV1 == .mapped })
             else { throw RenderError.badCommand("Fringe coverage requires a dedicated mapped skin material") }
+        }
+        if let skin, !skin.finishes.isEmpty {
+            guard skin.usesSurfaceGradients, diffuseProbe != nil, directionalShadow == nil, environment == nil,
+                  skin.finishes.count <= SceneMesh.materialLimit,
+                  skin.finishes.allSatisfy({ handle, role in
+                      (handle != fiberMaterial || role == .hair) &&
+                      (handle != skinDiffusion?.material || role == .tissue) &&
+                      skin.binding.mesh.materials.contains {
+                          // SceneMesh validates same-handed tangent frames on
+                          // triangles carrying their own normal map.
+                          $0.handle == handle && $0.variantV1 == .mapped &&
+                              (role != .hair && role != .cornea || $0.normalMap != nil)
+                      }
+                  }) else { throw RenderError.badCommand("Surface finishes require matching mapped skin and a diffuse probe") }
         }
         if let profile = skinDiffusion {
             guard let skin, skin.usesSurfaceGradients, directionalShadow == nil, environment == nil,
@@ -573,6 +588,7 @@ public final class StreetRenderer {
                 resources[material.handle] = DecorationMaterial(
                     tint: material.linearColor, texture: texture, metallicRoughnessMap: materialMap,
                     normalMap: normalMap, materialPipeline: materialPipeline, skinPipeline: skinPipeline,
+                    finish: skinned ? skin?.finishes[material.handle] : nil,
                     diffusion: diffusion, metallicRoughness: factors,
                     mapped: mapped, hasNormalMap: material.normalMap != nil,
                     normalScale: material.normalScale,
@@ -1496,7 +1512,9 @@ public final class StreetRenderer {
                         view.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 9)
                     }
                 }
-                var emissiveFactor = SIMD4(material.emissiveFactor, 0)
+                // Slot 7.w is reserved for opted-in skinned probe finishes.
+                let finish = skinPipeline == nil ? 0 : Float(material.finish?.rawValue ?? 0)
+                var emissiveFactor = SIMD4(material.emissiveFactor, finish)
                 view.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD4<Float>>.stride, index: 7)
                 var clearcoat = material.clearcoat
                 view.setFragmentBytes(&clearcoat, length: MemoryLayout<SIMD2<Float>>.stride, index: 8)

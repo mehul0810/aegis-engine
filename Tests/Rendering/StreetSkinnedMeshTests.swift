@@ -90,7 +90,7 @@ final class StreetSkinnedMeshTests: XCTestCase {
         let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: 8, height: 4,
                                     linearRGB: Array(repeating: [0.2, 0.2, 0.2], count: 32)))
 
-        func draw(_ size: Int, probe: StreetDiffuseEnvironmentProbe?) throws -> Data {
+        func draw(_ size: Int, probe: StreetDiffuseEnvironmentProbe?, finish: StreetMeshSkin.Finish? = nil) throws -> Data {
             // The one-texel oracle is the linear-light mean of every 2x2
             // cell in the checker. Only the colour map is sRGB.
             var color = [UInt8](), surface = [UInt8](), normals = [UInt8]()
@@ -119,6 +119,38 @@ final class StreetSkinnedMeshTests: XCTestCase {
                 XCTAssertThrowsError(try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
                                                        diffuseProbe: probe, meshTable: table, skin: invalid))
             }
+            if let finish {
+                let key = asset.materials[0].handle
+                func reject(_ invalid: StreetMeshSkin, lighting: StreetDiffuseEnvironmentProbe?) {
+                    XCTAssertThrowsError(try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                                           diffuseProbe: lighting, meshTable: table, skin: invalid))
+                }
+                skin.finishes[key] = finish
+                reject(skin, lighting: nil)
+                var missing = skin
+                missing.finishes[.init(rawValue: 99)] = finish
+                reject(missing, lighting: probe)
+                var incompatible = skin
+                incompatible.diffusion = try XCTUnwrap(SkinDiffuseProfile(material: key, radius: 0.08,
+                    lengths: [0.0036, 0.0016, 0.0009]))
+                if finish == .tissue { incompatible.fiberMaterial = key }
+                reject(incompatible, lighting: probe)
+                var plain = skin
+                plain.usesSurfaceGradients = false
+                reject(plain, lighting: probe)
+                let mrOnly = try XCTUnwrap(SceneMesh(vertices: plane.vertices, indices: plane.indices,
+                    linearColor: [1,1,1], metallicRoughness: plane.metallicRoughness,
+                    metallicRoughnessMap: asset.metallicRoughnessMap))
+                let mrBinding = try XCTUnwrap(SkinBinding(skeleton: rig, mesh: mrOnly, influences: binding.influences))
+                let mrTable = try XCTUnwrap(SceneMeshResourceTable([.init(handle: handle, mesh: mrOnly)]))
+                var noFrame = StreetMeshSkin(handle: handle, binding: mrBinding, framesInFlight: 2, budgetBytes: 4096)
+                noFrame.usesSurfaceGradients = true
+                for role in [StreetMeshSkin.Finish.hair, .cornea] {
+                    noFrame.finishes[key] = role
+                    XCTAssertThrowsError(try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                                           diffuseProbe: probe, meshTable: mrTable, skin: noFrame))
+                }
+            }
             let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
                                                diffuseProbe: probe, meshTable: table, skin: skin)
             func render(_ resource: SceneMeshResourceTable.Handle, _ slot: Int? = nil) throws -> Data {
@@ -130,9 +162,22 @@ final class StreetSkinnedMeshTests: XCTestCase {
             XCTAssertEqual(try render(handle), reference)
             let first = try render(handle, 0)
             XCTAssertEqual(try render(handle, 1), first)
+            XCTAssertEqual(try render(other), reference)
+            if finish != nil { XCTAssertNotEqual(first, reference) }
             return first
         }
 
+        let plain = try draw(1, probe: probe)
+        let tissue = try draw(1, probe: probe, finish: .tissue)
+        // Identical textures, mesh and lighting. Vary only the fragment role.
+        let iris = try draw(1, probe: probe, finish: .cornea)
+        let lock = try draw(1, probe: probe, finish: .hair)
+        let cloth = try draw(1, probe: probe, finish: .textile)
+        XCTAssertNotEqual(tissue, plain)
+        XCTAssertNotEqual(tissue, iris)
+        XCTAssertNotEqual(tissue, lock)
+        XCTAssertNotEqual(lock, cloth)
+        XCTAssertEqual(try draw(1, probe: probe), plain)
         for lighting in [nil, probe] {
             let mean = try draw(1, probe: lighting)
             let distant = try draw(256, probe: lighting)

@@ -2449,6 +2449,41 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLessEqual(detail["residual"], 0.001)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_human_probe_lighting_preserves_blinks_and_motion(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs"]
+        options = ["--long-legs", "--reaction", "--study", "--performance", "--phonemes",
+                   "--volume", "--secondary", "--surfaces", "--tailored", "--portrait", "--diffusion"]
+
+        def play(light, *flags):
+            return json.loads(subprocess.check_output([*command, "--lighting", light, *options, *flags], text=True, timeout=90))
+
+        for light in ("overcast", "interior", "rain"):
+            with self.subTest(light=light):
+                plain = play(light)
+                lit = play(light, "--human-light")
+                self.assertNotIn("humanFinishes", plain)
+                self.assertEqual(lit["humanFinishes"], 13)
+                self.assertNotEqual(plain["surfaces"], lit["surfaces"])
+                for key in ("poseSHA256", "expressionSHA256", "rootSHA256", "bodySHA256", "vertices",
+                            "indices", "eventTicks", "eventIDs", "recoveryTicks", "exposureStops",
+                            "peakSkinBytes"):
+                    self.assertEqual(lit[key], plain[key], key)
+                # Pixels count RGB differences >3 against the tucked iris.
+                # Pigment can move an open edge across that threshold.
+                def coverage(take):
+                    return {0: take["visibleIrisPixels"],
+                            **{view["yawDegrees"]: view["pixels"] for view in take["turnedIrisPixels"]}}
+
+                before, after = coverage(plain), coverage(lit)
+                self.assertEqual(set(after), {-35, 0, 45})
+                for angle, counts in after.items():
+                    self.assertGreaterEqual(counts[0], 20)
+                    self.assertLessEqual(abs(counts[0] - before[angle][0]), 2)
+                    self.assertEqual(counts[1:], [0, 0])
+                self.assertLessEqual(lit["peakSkinBytes"], 2 * 1024 * 1024)
+                self.assertTrue(all(t["clippedWhite"] == 0 for t in lit["surfaces"]))
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_tailored_groom_and_coat(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
                    "--long-legs", "--reaction", "--study", "--performance", "--phonemes",
@@ -2852,7 +2887,9 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertGreaterEqual(drained[peak], max(row[field] for _, row in phases[:-1]))
 
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--rig-clip-check", "--locomotion", "--diffusion"],
+        cases = [["--rig-clip-check", "--locomotion", "--study", "--human-light", "--diffusion"],
+                 ["--rig-lab", "--locomotion", "--lighting", "rain", "--study", "--human-light"],
+                 ["--rig-clip-check", "--locomotion", "--diffusion"],
                  ["--rig-lab", "--locomotion", "--diffusion"],
                  ["--rig-clip-check", "--locomotion", "--course", "ramp", "--study", "--social"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--portrait"],

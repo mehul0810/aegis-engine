@@ -73,7 +73,7 @@ final class RigPlayback {
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, weightShift: Bool, doubleSupport: Bool,
          reaction: Bool, study: Bool, portrait: Bool,
-         performance: Bool, phonemes: Bool, secondary: Bool, surfaces: Bool = false, tailored: Bool = false,
+         performance: Bool, phonemes: Bool, secondary: Bool, surfaces: Bool = false, tailored: Bool = false, humanLight: Bool = false,
          lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, cup: Bool = false, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
         self.fixed = fixed
@@ -93,7 +93,8 @@ final class RigPlayback {
             binding = try transferLegacy ? RigFigure.binding(motion.rig) : imported.binding
         } else {
             let base = try RigFigure.binding(motion.rig, study: study, grip: grip,
-                                             wetness: lighting?.wetness ?? 0, layered: surfaces, tailored: tailored)
+                                             wetness: lighting?.wetness ?? 0, layered: surfaces, tailored: tailored,
+                                             humanLight: humanLight)
             if surfaces {
                 let detail = try RigMovingSurfaces(figure: base, initial: motion.pose, tailored: tailored)
                 motion.surfaces = detail
@@ -133,6 +134,12 @@ final class RigPlayback {
                                     deformation: volume ? .rigidDualQuaternion : .linear)
         stream.usesSurfaceGradients = true
         if surfaces { stream.fiberMaterial = .init(rawValue: RigStudy.Surface.wisps.rawValue) }
+        if humanLight {
+            guard study, lighting != nil, diffusion, imported == nil else { throw RenderError.resources }
+            for material in binding.mesh.materials {
+                stream.finishes[material.handle] = RigStudy.finish(for: material.handle.rawValue)
+            }
+        }
         if diffusion {
             // Authored study parameters, not measured tissue properties.
             guard study, let profile = SkinDiffuseProfile(material: .init(rawValue: RigStudy.Surface.face.rawValue),

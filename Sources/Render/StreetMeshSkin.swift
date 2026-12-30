@@ -26,6 +26,14 @@ public struct StreetMeshSkin: Sendable {
     package var fiberMaterial: SceneMesh.MaterialHandle?
     package var diffusion: SkinDiffuseProfile?
 
+    /// Mapped probe draws only. These roles are assigned by the caller,
+    /// never inferred from the order or names of imported materials.
+    /// Values match HumanFinish in Street.metal. Zero keeps standard shading.
+    package enum Finish: UInt8, Sendable {
+        case tissue = 1, cornea, hair, textile, moist
+    }
+    package var finishes: [SceneMesh.MaterialHandle: Finish] = [:]
+
     public init(handle: SceneMeshResourceTable.Handle, binding: SkinBinding,
                 framesInFlight: Int, budgetBytes: Int) {
         self.init(handle: handle, binding: binding, framesInFlight: framesInFlight, budgetBytes: budgetBytes,

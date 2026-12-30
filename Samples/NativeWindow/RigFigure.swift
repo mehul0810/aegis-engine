@@ -156,7 +156,7 @@ enum RigFigure {
         return map
     }
 
-    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0, layered: Bool = false, tailored: Bool = false) throws -> SkinBinding {
+    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0, layered: Bool = false, tailored: Bool = false, humanLight: Bool = false) throws -> SkinBinding {
         var vertices: [SceneMesh.Vertex] = []
         var indices: [UInt16] = []
         var groups: [SceneMesh.Submesh] = []
@@ -359,7 +359,7 @@ enum RigFigure {
         }
         if study {
             materials += try RigStudy.materials(secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue,
-                                                layered: layered, wetness: wetness)
+                                                layered: layered, wetness: wetness, humanLight: humanLight)
         }
         guard let mesh = SceneMesh(vertices: vertices, indices: indices, materials: materials, submeshes: groups)
         else { throw RenderError.badCommand("Invalid diagnostic mesh") }

@@ -870,6 +870,51 @@ those with all three channels at most 3 or all at least 252. This measure
 does not detect individual-channel clipping. Both paths use the same
 lighting parameters and tone map.
 
+### Moving character lighting (#79)
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --lighting overcast --long-legs --reaction --study --performance --phonemes --volume --secondary --surfaces --tailored --portrait --diffusion --human-light
+
+Use `--rig-lab` for native playback. Change only the lighting name to
+`interior` or `rain` to compare setups. For a matched control remove only
+`--human-light`. For a full-body view omit `--portrait`. The serial
+`--frames` option writes 640 × 360 BGRA to redirected stdout. The normal
+take has 576 steps plus the initial frame. Use `--slow` for half speed.
+
+This opt-in requires the study, diffusion and a lighting preset. The
+mapped skin probe shaders in `Street.metal` use the existing skinned
+vertices, mip gradients and frame ring. A package-only table selects
+finishes by material handle. Standard draws and other registered meshes
+retain their original shaders. Missing materials, incompatible diffusion
+or fringe roles, and hair or cornea without a normal map and validated
+tangents fail during renderer construction. The snapshot and vertex
+history diagnostics are separate paths.
+
+- The face uses matching 320 × 144 pigment, relief and finish maps.
+  Finish red attenuates indirect light around folds and sockets. Green
+  controls roughness. The direct diffuse term uses the study profile.
+- The iris moves beneath a convex highlight using a bounded view-dependent
+  UV offset. Lids still hide the patch geometrically. The offset and
+  limbal ring approximate depth. No ray tracing or measured anatomy.
+- Hair highlights follow the deformed strand direction. Cloth gains a
+  grazing sheen. Moist surfaces retain their authored clear coat.
+  A cosine-filtered sky/floor probe provides broad reflected contrast.
+  It cannot resolve a room reflection or cast a local shadow.
+- Normal derivatives broaden narrow specular lobes within a pixel.
+  This pass uses no history, new draws or per-frame texture uploads.
+  Two full RGBA8 face maps including mips total 491,464 logical bytes.
+  The additional maps and fallback texels fit within 512 KiB per study
+  relative to the control. This excludes allocation rounding, staging
+  and CPU scratch. The skin ledger reports deformation buffers separately.
+
+The reference uses an original diagnostic actor. Check open and closed
+iris visibility at ticks 80, 84 and 346 in all three views, identical
+pose, event and recovery records, and unchanged exposure. The iris check
+counts differences above three RGB codes against a hidden patch, so
+an open edge can change by a pixel when pigment changes. Neither closed
+sample permits any difference. This is an offscreen SDR regression.
+Photorealistic likeness, display qualification and performance in a
+pinned consumer remain open.
+
 ### Vertex history reference
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --curb --fixed --study --performance --secondary --volume --history

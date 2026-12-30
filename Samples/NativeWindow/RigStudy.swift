@@ -43,10 +43,34 @@ struct RigStudy {
         return Float((n ^ (n >> 16)) & 65535) / 65535
     }
 
-    private static func complexion() throws -> SceneMesh.BaseColor {
+    static func finish(for handle: UInt16) -> StreetMeshSkin.Finish? {
+        if handle == 0 || handle == 1 { return .textile }
+        guard let surface = Surface(rawValue: handle) else { return nil }
+        switch surface {
+        case .face, .skin: return .tissue
+        case .iris: return .cornea
+        case .hair, .wisps: return .hair
+        case .lip, .sclera, .tear, .enamel: return .moist
+        case .flap, .lining: return .textile
+        case .mouth: return nil
+        }
+    }
+
+    private struct Complexion {
+        let pigment: SceneMesh.BaseColor
+        var normal: SceneMesh.LinearTexture?
+        var finish: SceneMesh.LinearTexture?
+    }
+
+    private static func complexion(relight: Bool) throws -> Complexion {
         var pixels = [UInt8]()
         let width = 320, height = 144
         pixels.reserveCapacity(width * height * 4)
+        var heights = [Float](), packed = [UInt8]()
+        if relight {
+            heights.reserveCapacity(width * height)
+            packed.reserveCapacity(width * height * 4)
+        }
         for j in 0..<height {
             for i in 0..<width {
                 let theta = azimuth((Float(i)+0.5)/Float(width))
@@ -79,13 +103,44 @@ struct RigStudy {
                 let edge = 10.44 - 2.24*RigMotion.ease((u-26)/20) - 2.25*RigMotion.ease((u-50)/25)
                 let fade = RigMotion.ease((v-edge+0.27*pore+0.07*sin(16*theta))/0.74)
                 luma *= 1 - (0.64-0.13*pore)*max(fade,0.56*oval(46,8.5,5,1.35))
+                if relight {
+                    // Red is indirect visibility. Green is perceptual roughness.
+                    // Keep pores, the lid creases and stubble in the same UV
+                    // chart as the pigment, including the mobile upper lid.
+                    let oil = oval(0,7,7,2.1) + 0.6*oval(0,9.7,18,0.7)
+                    let shade = 0.24*socket + 0.005*crease + 0.12*fold + 0.29*fade
+                    let gloss = 0.54 - 0.14*oil + 0.18*beard + 0.11*fade
+                    packed += [UInt8(255*(1-min(0.65,shade))),
+                               UInt8(255*min(1,gloss + 0.07*(pore-0.5))),0,255]
+                    let relief = pore*(0.09 + 0.10*beard) - 0.006*crease
+                    heights.append(relief - 0.10*fold - 0.08*socket)
+                }
                 func code(_ x: Float) -> UInt8 { UInt8(max(0,min(255,x))) }
                 pixels += [code(luma + 6*flush), code(luma - 17*flush + 9*beard),
                            code(luma - 11*flush + 17*beard), 255]
             }
         }
         guard let map = SceneMesh.BaseColor(width: width, height: height, rgba: pixels) else { throw RenderError.resources }
-        return map
+        var result = Complexion(pigment: map)
+        if relight {
+            var normals = [UInt8]()
+            normals.reserveCapacity(packed.count)
+            for y in 0..<height {
+                for x in 0..<width {
+                    func h(_ i: Int, _ j: Int) -> Float {
+                        heights[max(0,min(height-1,j))*width + (i+width)%width]
+                    }
+                    let n = simd_normalize(V(h(x-1,y)-h(x+1,y), h(x,y-1)-h(x,y+1), 1))
+                    normals += [UInt8(128+127*n.x), UInt8(128+127*n.y), UInt8(128+127*n.z), 255]
+                }
+            }
+            guard let detail = SceneMesh.LinearTexture(width: width, height: height, rgba: normals),
+                  let finish = SceneMesh.LinearTexture(width: width, height: height, rgba: packed)
+            else { throw RenderError.resources }
+            result.normal = detail
+            result.finish = finish
+        }
+        return result
     }
 
     // Double topstitching and bound edges follow the moving fabric UVs.
@@ -141,7 +196,7 @@ struct RigStudy {
         return material
     }
 
-    static func materials(secondary: Bool, layered: Bool, wetness: Float) throws -> [SceneMesh.Material] {
+    static func materials(secondary: Bool, layered: Bool, wetness: Float, humanLight: Bool = false) throws -> [SceneMesh.Material] {
         var pores = [UInt8](), skinFinish = [UInt8](), faceFinish = [UInt8]()
         var iris = [UInt8](), sclera = [UInt8](), fibers = [UInt8](), fiberNormals = [UInt8]()
         for y in 0..<64 {
@@ -188,7 +243,16 @@ struct RigStudy {
                 sclera += [UInt8(white+6*corner), UInt8(white-12*corner), UInt8(white-10*corner), 255]
                 let radius = sqrt(u*u + v*v)
                 let strand = Int(13 * sin(atan2(v,u) * 37) + 16*noise - 10*v)
-                if radius < 0.41 { iris += [13,10,9,255] }
+                if humanLight {
+                    // Radial fibres break up the collarette. Both dark
+                    // boundaries soften before mip construction.
+                    let a = atan2(v,u)
+                    let rays = sin(53*a + 2*radius) + 0.6*cos(31*a - 4*radius)
+                    let opening = RigMotion.ease((radius-0.34)/0.09)
+                    let rim = RigMotion.ease((0.99-radius)/0.20)
+                    let amber = opening*rim*(65 + 12*rays + 11*noise)
+                    iris += [UInt8(13 + amber), UInt8(9 + 0.64*amber), UInt8(8 + 0.36*amber),255]
+                } else if radius < 0.41 { iris += [13,10,9,255] }
                 else if radius > 0.86 { iris += [39,29,23,255] }
                 else { iris += [UInt8(68 + strand),UInt8(47 + strand),31,255] }
             }
@@ -200,29 +264,51 @@ struct RigStudy {
               let white = SceneMesh.BaseColor(width: 64, height: 64, rgba: sclera),
               let fiberMap = SceneMesh.LinearTexture(width: 64, height: 64, rgba: fiberNormals),
               let hair = SceneMesh.BaseColor(width: 64, height: 64, rgba: fibers) else { throw RenderError.resources }
+        let face = try complexion(relight: humanLight)
+        guard let uniform = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [255,255,0,255]),
+              let cornea = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [128,128,255,255])
+        else { throw RenderError.resources }
         return try Surface.allCases.filter {
             ($0 != .flap || secondary) && (layered || ($0 != .lining && $0 != .wisps))
         }.map { surface in
             if layered && surface == .flap { return try pocket(wetness: wetness) }
             let (color, rough, coat) = surface.finish
-            let data: SceneMesh.LinearTexture? = surface == .face ? faceData : (surface == .skin ? skinData : nil)
+            var data: SceneMesh.LinearTexture?
+            switch surface {
+            case .face: data = face.finish ?? faceData
+            case .skin: data = skinData
+            case .hair, .wisps: break
+            default:
+                if humanLight, Self.finish(for: surface.rawValue) != nil { data = uniform }
+            }
             let tint: SceneMesh.BaseColor?
             switch surface {
-            case .face: tint = try complexion()
+            case .face: tint = face.pigment
             case .iris: tint = eye
             case .sclera: tint = white
             case .hair, .wisps: tint = hair
             default: tint = nil
             }
             let fibers = surface == .hair || surface == .wisps
-            let detail = fibers ? fiberMap : (data == nil ? nil : normal)
+            let detail: SceneMesh.LinearTexture?
+            switch surface {
+            case .face: detail = face.normal ?? normal
+            case .skin: detail = normal
+            case .iris: detail = humanLight ? cornea : nil
+            default: detail = fibers ? fiberMap : nil
+            }
+            let scale: Float
+            if fibers { scale = 0.68 }
+            else if surface == .iris && humanLight { scale = 0 }
+            else if detail == nil || (humanLight && surface == .face) { scale = 1 }
+            else { scale = 0.22 }
             let groom = layered && fibers
             let finish = groom ? 0.77 - wetness*0.08 : rough
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: finish),
                   let material = SceneMesh.Material(handle: .init(rawValue: surface.rawValue), linearColor: color,
                     baseColor: tint, metallicRoughness: factors,
                     metallicRoughnessMap: data, normalMap: detail,
-                    normalScale: fibers ? 0.68 : (data == nil ? 1 : 0.22), emissiveFactor: .zero,
+                    normalScale: scale, emissiveFactor: .zero,
                     clearcoatFactor: coat, clearcoatRoughnessFactor: coat > 0 ? 0.17 : 0)
             else { throw RenderError.resources }
             return material
