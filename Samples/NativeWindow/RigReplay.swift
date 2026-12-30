@@ -29,6 +29,8 @@ struct RigMeasurements: Encodable {
     var neighborPixels = 0
     var bodySHA256 = "", expressionSHA256 = ""
     var secondaryUpdates = 0, reducedTicks = 0, secondaryChanges = 0
+    var clothContacts = 0
+    var flapRelease: Float = 0, hemFlex: Float = 0
     var hairContacts = 0
     var fringeRelease: Float = 0
     var fringeDrop: Float = 0, flapDrop: Float = 0
@@ -189,6 +191,7 @@ struct RigMeasurements: Encodable {
             }
         }
         if let secondary = motion.secondary {
+            clothContacts = secondary.clothContacts
             hairContacts = secondary.hairContacts
             secondaryUpdates = secondary.updates
             secondaryChanges = secondary.changes
@@ -201,6 +204,7 @@ struct RigMeasurements: Encodable {
                     fringePeak = max(fringePeak,value)
                     fringeDrop = max(fringeDrop, -offset.y)
                 } else {
+                    if clothContacts > 0 { flapRelease = max(flapRelease, offset.z) }
                     flapPeak = max(flapPeak,value)
                     flapDrop = max(flapDrop, -offset.y)
                 }
@@ -410,6 +414,7 @@ struct RigMeasurements: Encodable {
         guard let globals = skin.skeleton.globalMatrices(for: pose) else { throw RenderError.resources }
         let head = globals[RigMotion.Bone.head.rawValue].inverse
         let chest = globals[RigMotion.Bone.chest.rawValue].inverse
+        var hemMin = Float.infinity, hemMax = -Float.infinity
         for (i, rest) in skin.mesh.vertices.enumerated() {
             let row = skin.influences[i]
             if gripCheck == nil, let part = RigSecondary.Joint(rawValue: Int(row.jointIndices.x)) {
@@ -417,7 +422,15 @@ struct RigMeasurements: Encodable {
                     let gap = (head * vertices[i].point).y - 0.120
                     fringeClearance = min(fringeClearance ?? gap, gap)
                 } else {
-                    let gap = (chest * vertices[i].point).z - 0.140
+                    let depth = (chest * vertices[i].point).z
+                    if rest.uv.y == 0 {
+                        // Subtract the authored relief so a rigidly lifted
+                        // flap cannot satisfy the differential motion gate.
+                        let shift = depth - rest.position.z
+                        hemMin = min(hemMin, shift)
+                        hemMax = max(hemMax, shift)
+                    }
+                    let gap = depth - 0.140
                     flapClearance = min(flapClearance ?? gap, gap)
                 }
             }
@@ -430,6 +443,7 @@ struct RigMeasurements: Encodable {
             positionError = max(positionError, error)
             basisError = max(basisError, abs(simd_length(n) - 1), abs(simd_length(tangent) - 1), abs(simd_dot(V(n.x,n.y,n.z), tangent)))
         }
+        if clothContacts > 0, hemMin <= hemMax { hemFlex = max(hemFlex, hemMax - hemMin) }
         samples += 1
     }
 }
@@ -966,6 +980,7 @@ extension RigLab {
         }
         if previous.secondary != nil {
             guard (0.001...0.008).contains(result.fringePeak), (0.001...0.015).contains(result.flapPeak),
+                  result.clothContacts > 0, result.flapRelease > 0.004, result.hemFlex > 0.002,
                   result.hairContacts > 0, result.fringeRelease > 0.002,
                   result.secondaryStep <= 0.003,
                   (result.fringeClearance ?? 0) >= 0.001, (result.flapClearance ?? 0) >= 0.001,

@@ -625,6 +625,17 @@ and cancels inward normal velocity while preserving sliding. This is a
 discrete local proxy, without strand collisions. `hairContacts` counts
 contact ticks and `fringeRelease` measures subsequent outward travel.
 The sampled GPU brow clearance remains a separate check.
+
+The jacket uses the same pressure with a slower response and a chest-local
+plane 1.5 mm behind rest. The top seam stays attached. Across the free hem,
+the three authored folds vary the guide influence from 60% to 100%.
+Require contact and subsequent release over 4 mm. After contact, measure
+the range of chest-local Z displacement across the hem every 24 ticks
+after subtracting each vertex’s original relief. Require over 2 mm
+differential motion and at least 1 mm sampled chest clearance. This
+models changing fold depth with skin weights. It does not solve layered
+fabric, self-contact or continuous collision between samples.
+
 The fixed
 camera reduces target updates to every other tick beyond 3.45 m, returning
 to full cadence at or below 3.35 m. The spring integration and body clocks continue

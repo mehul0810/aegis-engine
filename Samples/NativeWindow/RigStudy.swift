@@ -239,9 +239,13 @@ struct RigStudy {
     mutating func jacketFlap() throws {
         // A folded pocket cover held by its upper seam. The existing front
         // panel reaches at most z = 0.140 in the short and tall bind meshes.
-        try patch(.flap, .chest, 10, 5, panel: .flap, weight: { _,v in 1-v }) { u,v in
+        func crease(_ u: Float, _ v: Float) -> Float { sin(6*Float.pi*u + 2*v) }
+        try patch(.flap, .chest, 10, 5, panel: .flap, weight: { u,v in
+            // Fold valleys resist lifting while crests catch the gust.
+            (1-v) * (0.8 + 0.2 * crease(u,v))
+        }) { u,v in
             let x = 0.11*(u-0.5)
-            let fold = 0.003*sin(6*Float.pi*u + 2*v)*(1-v)
+            let fold = 0.003*crease(u,v)*(1-v)
             return [x,1.231+0.113*v+0.009*abs(u-0.5),0.146+fold]
         }
     }

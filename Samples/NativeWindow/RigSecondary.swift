@@ -13,6 +13,7 @@ struct RigSecondary {
     private var cloth = DampedResponse3()
     private var carrier = DampedResponse3()
     private var previousHeight: Float?
+    private(set) var clothContacts = 0
     private(set) var hairContacts = 0
     private var hairGoal = SIMD3<Float>.zero
     private var clothGoal = SIMD3<Float>.zero
@@ -61,14 +62,18 @@ struct RigSecondary {
             let phase = min(1, max(0, (sampleTime - 336) / 128))
             let wind = -sin(2 * Float.pi * phase)
             let load = wind * abs(wind)
-            hairGoal += SIMD3<Float>(cos(heading), 0, sin(heading)) * (0.005 * load)
+            let pressureVector = SIMD3<Float>(cos(heading), 0, sin(heading)) * load
+            hairGoal += pressureVector * 0.005
+            clothGoal += pressureVector * 0.010
             updates += 1
         }
         guard hair.advance(toward: hairGoal, angularFrequency: 28, seconds: seconds),
               cloth.advance(toward: clothGoal, angularFrequency: 19, seconds: seconds),
               let brow = hair.resolveFrontContact(minimumZ: -0.001),
+              let chest = cloth.resolveFrontContact(minimumZ: -0.0015),
               simd_length(hair.value) <= 0.008, simd_length(cloth.value) <= 0.015
         else { throw RenderError.badCommand("Secondary displacement outside authored envelope") }
+        if chest { clothContacts += 1 }
         if brow { hairContacts += 1 }
     }
 
