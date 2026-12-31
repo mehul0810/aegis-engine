@@ -30,10 +30,6 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
         addSubview(guides)
         inspector.send = { [weak self] in self?.handle($0) }
         creator.send = inspector.send
-        creator.snapshot = { [weak state] in
-            guard let state else { throw CharacterLabAsset.Failure.invalidCapture }
-            return try state.picture()
-        }
         delegate = self
         setAccessibilityLabel("Character Lab viewport. Arrow keys select and orbit. Space plays or pauses.")
     }

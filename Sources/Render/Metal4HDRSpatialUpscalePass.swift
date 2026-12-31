@@ -12,7 +12,7 @@ public final class Metal4SpatialUpscalePass {
         case perceptualSRGB
         case linearHDR
 
-        fileprivate var pixelFormat: MTLPixelFormat {
+        var pixelFormat: MTLPixelFormat {
             switch self {
             case .perceptualSRGB: .bgra8Unorm_srgb
             case .linearHDR: ToneMapPass.sceneFormat

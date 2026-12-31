@@ -1,5 +1,4 @@
 import CryptoKit
-import Darwin
 import Foundation
 
 /// One actor at a time. Publish the whole directory with an exclusive rename,
@@ -26,7 +25,7 @@ final class CharacterCastExport {
 
     private let cast: CharacterCast
     private let workspace: CharacterLabSession
-    private let output: CastDirectory
+    private let output: CharacterOutputDirectory
     private var manifest: Manifest
     var completed: Int { manifest.actors.count }
 
@@ -42,7 +41,7 @@ final class CharacterCastExport {
                             template: .init(design: cast.template, pack: source.hero.pack, alternate: alternate))
         let base = manifest.template.base + (alternate ? "-alt" : "")
         let prefix = cast.population == nil ? "Cast" : "People"
-        output = try CastDirectory(parent: folder, name: "\(prefix)-\(base)-\(cast.seed)-\(cast.first)")
+        output = try CharacterOutputDirectory(parent: folder, name: "\(prefix)-\(base)-\(cast.seed)-\(cast.first)")
         workspace = try CharacterLabSession(portraitsOf: source)
     }
 
@@ -73,88 +72,5 @@ final class CharacterCastExport {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try output.write(encoder.encode(manifest), name: "cast.json")
         return try output.publish()
-    }
-}
-
-/// Hold the chosen parent and our private staging directory open across
-/// AppKit turns. Never recursively remove a folder supplied by the caller.
-private final class CastDirectory {
-    typealias Failure = CharacterCast.Failure
-    let parent: URL
-    private let root: Int32
-    private let staging = ".aegis-cast-" + UUID().uuidString
-    private let directory: Int32
-    private let name: String
-    private var files = [String: ino_t]()
-    private var published = false
-
-    init(parent: URL, name: String) throws {
-        guard parent.isFileURL, (parent.host ?? "").isEmpty, !parent.path.utf8.contains(0)
-        else { throw Failure.destination }
-        self.parent = parent
-        self.name = name
-        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        let fd = open(parent.path, flags)
-        guard fd >= 0 else { throw Failure.destination }
-        var info = stat()
-        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT,
-              mkdirat(fd, staging, 0o700) == 0 else {
-            close(fd)
-            throw Failure.destination
-        }
-        let child = openat(fd, staging, flags)
-        guard child >= 0 else {
-            unlinkat(fd, staging, AT_REMOVEDIR)
-            close(fd)
-            throw Failure.destination
-        }
-        root = fd
-        directory = child
-    }
-
-    private var stillOwned: Bool {
-        var opened = stat(), named = stat()
-        return fstat(directory, &opened) == 0 &&
-            fstatat(root, staging, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
-            opened.st_ino == named.st_ino && opened.st_dev == named.st_dev
-    }
-
-    private func matches(_ file: String, _ inode: ino_t) -> Bool {
-        var current = stat()
-        return fstatat(directory, file, &current, AT_SYMLINK_NOFOLLOW) == 0 && current.st_ino == inode
-    }
-
-    deinit {
-        if !published {
-            for (file, inode) in files where matches(file, inode) { unlinkat(directory, file, 0) }
-            if stillOwned { unlinkat(root, staging, AT_REMOVEDIR) }
-        }
-        close(directory)
-        close(root)
-    }
-
-    func write(_ bytes: Data, name file: String) throws {
-        guard !published, stillOwned else { throw Failure.destination }
-        let fd = openat(directory, file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw Failure.destination }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(fd, &info) == 0 else { throw Failure.destination }
-        files[file] = info.st_ino
-        do {
-            try handle.write(contentsOf: bytes)
-            try handle.close()
-        } catch { throw Failure.destination }
-    }
-
-    func publish() throws -> URL {
-        let path = parent.appendingPathComponent(staging, isDirectory: true)
-        guard !published, stillOwned,
-              let contents = try? FileManager.default.contentsOfDirectory(atPath: path.path),
-              Set(contents) == Set(files.keys), files.allSatisfy({ matches($0.key, $0.value) }),
-              renameatx_np(root, staging, root, name, UInt32(RENAME_EXCL)) == 0
-        else { throw Failure.destination }
-        published = true
-        return parent.appendingPathComponent(name, isDirectory: true)
     }
 }

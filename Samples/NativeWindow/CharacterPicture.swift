@@ -2,6 +2,8 @@ import AppKit
 import Metal
 
 extension CharacterLabInspectorState {
+    var canSaveUHD: Bool { scenario == .portrait && hero.model.detailed && session.count == 1 }
+
     // Freeze the same session and camera. No screen capture or window access.
     func picture() throws -> Data {
         try session.picture(tick: tick, yaw: yaw, light: light, portrait: camera == 1,
@@ -48,7 +50,12 @@ extension CharacterLabSession {
                         destinationOffset: 0, destinationBytesPerRow: width*4, destinationBytesPerImage: size)
             }
         }
-        let bytes = Data(bytes: buffer.contents(), count: size)
+        return try Self.picturePNG(Data(bytes: buffer.contents(), count: size), width: width, height: height)
+    }
+
+    static func picturePNG(_ bytes: Data, width: Int, height: Int) throws -> Data {
+        guard (1...4096).contains(width), (1...4096).contains(height), bytes.count == width * height * 4
+        else { throw Failure.invalidCapture }
         guard let provider = CGDataProvider(data: bytes as CFData),
               let space = CGColorSpace(name: CGColorSpace.sRGB),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,

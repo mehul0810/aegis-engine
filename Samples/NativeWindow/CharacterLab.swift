@@ -27,7 +27,7 @@ final class CharacterLab {
 
     // Keep gaze rotations centered on the moved orbital pivots. The rest
     // skeleton stays immutable, including its original inverse bind matrices.
-    private func fittedPose(_ pose: Skeleton.Pose) throws -> Skeleton.Pose {
+    func fittedPose(_ pose: Skeleton.Pose) throws -> Skeleton.Pose {
         guard let sculpt else { return pose }
         var locals = pose.locals
         for i in [11, 21] {

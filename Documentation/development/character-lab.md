@@ -449,6 +449,48 @@ The snapshots use the Metal lab renderer without presenting a window.
 The motor measurements on the original rig do not certify contact or
 garment fit for an arbitrary edited mesh.
 
+### Save a 4K studio study
+
+With one detailed actor in Portrait, choose **Save PNG** and use the size
+menu in the save panel. The default portrait stays at 640 × 896. **4K
+landscape** renders a new 3840 × 2160 image at the same vertical field of
+view, showing more of the scene on each side. It uses the current camera,
+pose, design and light on a separate copy of the actor. It always samples
+at the output resolution. If there is insufficient budget, return to the
+portrait size or retry after freeing resources.
+
+For a repeatable offscreen comparison, point `pack` at a detailed fitted
+ACL3 pack, and `project` at one of its saved designs. Use a fresh output
+directory for each study.
+
+```sh
+out=$(mktemp -d)
+for mode in native adaptive; do
+  AEGIS_WEATHER_EVIDENCE_DIR="$out" .build/release/aegis-demo \
+    --character-lab-check "$pack" --uhd "$mode" --lash-coverage \
+    --project "$project" --view face --light studio
+done
+```
+
+Omit `--project` for the original actor. The views are `face`, `profile`,
+`body`, `eye` and `hairline`. The lights are `studio`, `grazing`, `daylight`,
+`interior` and `night`. Each run reports 96 samples and checks a return to
+tick zero. When the directory is set, it also saves a receipt and frames
+0, 12, 19, 42 and 68 together in a new subdirectory. Existing studies
+are never overwritten.
+
+- `native` samples at 3840 × 2160.
+- `metal4` explicitly requests a 2880 × 1620 input with a Metal 4 MetalFX
+  spatial resolve. This diagnostic refuses an unsupported or denied request.
+- `adaptive` compares both tiers within this shot and defaults to native
+  when the device gate, pressure, image or timing checks do not admit the
+  optional tier. Inspect `comparison`, `widthByTick` and `reasons`. A supported
+  scaler can still be slower or lose detail around the lids and hair.
+
+See [ADR 0298](../adr/0298-character-uhd-studies.md) for the thresholds
+and measurement limits. All modes use the existing serial scene renderer
+and SDR output. Nothing is presented or enabled for other users.
+
 ### Generate a cast from a few choices
 
 On a detailed pack, **New person** or Command-N samples a new face, build,

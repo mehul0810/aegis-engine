@@ -206,13 +206,19 @@ struct CharacterDesign: Equatable {
 
         static let limit = 16 * 1024
         static func read(_ url: URL) throws -> Project {
+            try readWithBytes(url).project
+        }
+
+        // Keep the bytes whose identity was checked. Never reopen a mutable
+        // input for the receipt after it has already been decoded.
+        static func readWithBytes(_ url: URL) throws -> (project: Project, bytes: Data) {
             // DecodingError can include untrusted field names in its
             // coding path. Keep both filenames and JSON out of CLI errors.
             guard let data = try? BoundedAssetFile.read(url, maximumBytes: limit),
                   let file = try? JSONDecoder().decode(Project.self, from: data)
             else { throw CharacterLabAsset.Failure.invalidPack }
             _ = try file.design()
-            return file
+            return (file, data)
         }
 
         func encoded() throws -> Data {

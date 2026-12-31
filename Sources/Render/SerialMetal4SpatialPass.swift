@@ -1,7 +1,7 @@
 import Dispatch
 import Metal
 
-/// Opt-in serial bridge for a completed linear HDR frame. The scene producer
+/// Opt-in serial bridge for a completed HDR or perceptual sRGB frame. The scene producer
 /// must finish before resolve. The returned texture is independent per call,
 /// ready for use by a subsequent retaining command on any queue of this device.
 /// This path intentionally trades overlap for unambiguous cross-queue ordering.
@@ -19,6 +19,7 @@ public final class SerialMetal4SpatialPass {
     public var outputWidth: Int { pass.outputWidth }
     public var outputHeight: Int { pass.outputHeight }
     public var requiredInputUsage: MTLTextureUsage { pass.requiredInputUsage }
+    package var requiredOutputUsage: MTLTextureUsage { pass.requiredOutputUsage }
     public private(set) var lastGPUTimeMS: Double?
 
     // Metal 4 doesn't retain encoded resources. The handler keeps every
@@ -32,11 +33,20 @@ public final class SerialMetal4SpatialPass {
         init(_ resources: [AnyObject]) { self.resources = resources }
     }
 
-    public init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
-                outputWidth: Int, outputHeight: Int, maximumOutputBytes: Int) throws {
+    public convenience init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
+                            outputWidth: Int, outputHeight: Int, maximumOutputBytes: Int) throws {
+        try self.init(device: device, inputWidth: inputWidth, inputHeight: inputHeight,
+                      outputWidth: outputWidth, outputHeight: outputHeight,
+                      maximumOutputBytes: maximumOutputBytes, colorMode: .linearHDR)
+    }
+
+    package init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
+                outputWidth: Int, outputHeight: Int, maximumOutputBytes: Int,
+                colorMode: Metal4SpatialUpscalePass.ColorMode) throws {
         guard device.supportsFamily(.metal4) else { throw Failure.unsupported }
         pass = try Metal4SpatialUpscalePass(device: device, inputWidth: inputWidth, inputHeight: inputHeight,
-            outputWidth: outputWidth, outputHeight: outputHeight, maximumOutputBytes: maximumOutputBytes)
+            outputWidth: outputWidth, outputHeight: outputHeight, maximumOutputBytes: maximumOutputBytes,
+            colorMode: colorMode)
         guard let queue = device.makeMTL4CommandQueue() else { throw Failure.unsupported }
         self.queue = queue
     }
@@ -49,23 +59,47 @@ public final class SerialMetal4SpatialPass {
 
     /// Scheduled output becomes usable after the frame's next GPU dependency.
     public func resolve(source: any MTLTexture, frame: Metal4Frame?) throws -> any MTLTexture {
+        try resolve(source: source, frame: frame, target: nil, keeping: [])
+    }
+
+    // The lab owns dedicated, ledger-backed targets. It must finish the
+    // previous read before reuse and retire the whole pair on timeout.
+    package func resolve(source: any MTLTexture, into target: any MTLTexture, keeping owner: AnyObject) throws {
+        _ = try resolve(source: source, frame: nil, target: target, keeping: [owner])
+    }
+
+    private func resolve(source: any MTLTexture, frame: Metal4Frame?, target: (any MTLTexture)?,
+                         keeping resources: [AnyObject]) throws -> any MTLTexture {
         lastGPUTimeMS = nil
         guard !retired else { throw Failure.retired }
         let device = queue.device
         guard source.device === device, source.textureType == .type2D,
               source.width == inputWidth, source.height == inputHeight,
-              source.sampleCount == 1, source.pixelFormat == ToneMapPass.sceneFormat,
+              source.sampleCount == 1, source.pixelFormat == pass.colorMode.pixelFormat,
               source.usage.contains(requiredInputUsage), !source.isFramebufferOnly,
               source.storageMode != .memoryless else { throw Failure.invalidInput }
 
-        let target = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
-            width: outputWidth, height: outputHeight, mipmapped: false)
-        target.storageMode = .private
-        target.usage = [.shaderRead, pass.requiredOutputUsage]
+        let output: any MTLTexture
+        if let target {
+            guard target.device === device, target !== source, target.textureType == .type2D,
+                  target.width == outputWidth, target.height == outputHeight,
+                  target.sampleCount == 1, target.pixelFormat == pass.colorMode.pixelFormat,
+                  target.storageMode == .private, !target.isFramebufferOnly,
+                  target.parent == nil, target.heap == nil, target.buffer == nil, target.iosurface == nil,
+                  source.parent == nil, source.heap == nil, source.buffer == nil, source.iosurface == nil,
+                  target.usage.contains(pass.requiredOutputUsage) else { throw Failure.invalidInput }
+            output = target
+        } else {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pass.colorMode.pixelFormat,
+                width: outputWidth, height: outputHeight, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.usage = [.shaderRead, pass.requiredOutputUsage]
+            guard let fresh = device.makeTexture(descriptor: descriptor) else { throw Failure.allocation }
+            output = fresh
+        }
         let descriptor = MTLResidencySetDescriptor()
         descriptor.initialCapacity = 2
-        guard let output = device.makeTexture(descriptor: target),
-              let residency = try? device.makeResidencySet(descriptor: descriptor),
+        guard let residency = try? device.makeResidencySet(descriptor: descriptor),
               let command = device.makeCommandBuffer() else { throw Failure.allocation }
         let allocator: any MTL4CommandAllocator
         if let frame {
@@ -88,7 +122,7 @@ public final class SerialMetal4SpatialPass {
             try frame.submit(command, resources: [pass, source, output, residency, allocator])
             return output
         }
-        let submission = Submission([queue, pass, source, output, residency, allocator, command])
+        let submission = Submission([queue, pass, source, output, residency, allocator, command] + resources)
         let options = MTL4CommitOptions()
         options.addFeedbackHandler { feedback in
             submission.succeeded = feedback.error == nil

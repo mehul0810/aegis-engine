@@ -10,7 +10,6 @@ final class CharacterCreator: NSView {
     typealias Group = CharacterDesign.Group
     typealias Point = CharacterDesign.Point
     var send: ((State.Action) -> Void)?
-    var snapshot: (() throws -> Data)?
     private let state: State
     private let nextSeed: () -> UInt64
     private var saved: CharacterDesign.Project
@@ -466,15 +465,34 @@ final class CharacterCreator: NSView {
         NSApp.mainMenu = root
     }
 
+    private func imageSizes() -> NSPopUpButton {
+        let choices = NSPopUpButton()
+        choices.addItem(withTitle: "Portrait  ·  \(CharacterLab.width) × \(CharacterLab.height)")
+        if state.canSaveUHD { choices.addItem(withTitle: "4K landscape  ·  3840 × 2160") }
+        choices.setAccessibilityLabel("PNG framing and dimensions")
+        choices.toolTip = "Landscape keeps the camera angle and shows more on the sides."
+        choices.sizeToFit()
+        return choices
+    }
+
+    private func image(for choices: NSPopUpButton) throws -> Data {
+        switch choices.indexOfSelectedItem {
+        case 0: return try state.picture()
+        case 1: return try CharacterLabUHD.still(state)
+        default: throw State.Failure.invalidCapture
+        }
+    }
+
     private func saveFile(picture: Bool) -> Bool {
         let dialog = NSSavePanel()
         dialog.allowedContentTypes = picture ? [.png] : [.json]
+        let choices = imageSizes()
+        if picture && choices.numberOfItems > 1 { dialog.accessoryView = choices }
         dialog.nameFieldStringValue = state.hero.model.name + (picture ? ".png" : ".character.json")
         guard dialog.runModal() == .OK, let url = dialog.url else { return false }
         do {
             if picture {
-                guard let snapshot else { throw State.Failure.invalidCapture }
-                try snapshot().write(to: url, options: .atomic)
+                try image(for: choices).write(to: url, options: .atomic)
             } else {
                 let project = state.project
                 try project.write(url)
@@ -704,6 +722,26 @@ extension CharacterCreator {
         guard state.showPoints else { throw failure() }
         let guide = CharacterLabInspectorGuide(frame: NSRect(x: 0, y: 0, width: 500, height: 700))
         _ = try state.picture()
+        if state.canSaveUHD && folder != nil {
+            let choices = editor.imageSizes()
+            let original = try state.picture()
+            let ledger = state.session.ledger
+            let held = ledger.snapshot
+            let previous = (state.session.lastDraws, state.camera, state.tick, state.yaw, state.design, editor.dirty, state.paused, state.detail, state.light, state.smoothMotion)
+            guard choices.numberOfItems == 2, choices.indexOfSelectedItem == 0,
+                  try editor.image(for: choices) == original else { throw failure() }
+            choices.selectItem(at: 1)
+            let pixels = try autoreleasepool { try editor.image(for: choices) }
+            let drained = ledger.snapshot
+            guard let image = NSBitmapImageRep(data: pixels), image.pixelsWide == 3840, image.pixelsHigh == 2160,
+                  previous.0 == state.session.lastDraws, previous.1 == state.camera, previous.2 == state.tick,
+                  previous.3 == state.yaw, previous.4 == state.design, previous.5 == editor.dirty,
+                  previous.6 == state.paused, previous.7 == state.detail, previous.8 == state.light,
+                  previous.9 == state.smoothMotion, held.liveLeaseCount == drained.liveLeaseCount,
+                  held.currentLogicalByteCount == drained.currentLogicalByteCount,
+                  held.currentEstimatedByteCount == drained.currentEstimatedByteCount,
+                  try state.picture() == original else { throw failure() }
+        }
         guide.update(state)
         guard guide.points.count == Point.allCases.count,
               let tip = guide.points[.tip], guide.nearest(tip) == .tip else { throw failure() }
