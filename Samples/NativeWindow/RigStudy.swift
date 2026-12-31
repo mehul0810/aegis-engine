@@ -701,6 +701,7 @@ struct RigStudy {
             (1.715,0.067,0.087,-0.004), (1.736,0.045,0.059,-0.01),
             (1.75,0.013,0.022,-0.01)
         ]
+        let recess: Float = tailored ? 0.0045 : 0
         let faceStart = indices.count, columns = 32
         try patch(.face, .head, columns, profile.count-1, closed: true) { u, v in
             let f = v * Float(profile.count-1)
@@ -722,6 +723,12 @@ struct RigStudy {
                 z += 0.014*bump(0,1.603,0.012,0.029) + 0.014*bump(0,1.582,0.013,0.012)
                 z += 0.010*bump(0.012,1.577,0.008,0.010)
                 z += 0.010*bump(0.041,1.600,0.021,0.019)
+                // Move the socket and brow rows together so the brow
+                // remains supported throughout its 3 mm lift.
+                let orbitY = min(1.636, max(1.619, y))
+                z -= 1.16*recess*bump(0.0315,orbitY,0.022,0.009)
+                // Keep the nasal bridge between the eyes in three-quarter view.
+                z += 1.25*recess*bump(0,1.619,0.005,0.012)
                 // Fill the cheek below the socket without moving the orbit
                 // used to fit the mobile eyelid and brow.
                 let cheek = RigMotion.ease((1.619-y)/0.024)
@@ -780,8 +787,11 @@ struct RigStudy {
                 // interrupt the smooth dome. Fade to zero at the whorl.
                 let part = exp(-pow((sin(a)+0.36-0.26*v)/0.23,2))*front
                 let roll = (0.004 + comb - 0.007*part + 0.002*sin(8*a + 5*v))*crown
-                return [(width+roll)*r*sin(a)+0.006*body, y + rise + wave*crown - 0.006*part*crown,
-                        (0.112 + 0.008*crown + roll)*r*cos(a)-0.004]
+                // Embed the lower ring beneath the forehead so the finer
+                // locks, rather than a continuous rim, define the hairline.
+                let inset = front * (0.009 + 0.002*sin(7*a)) * max(0, 1-5*v)
+                return [(width+roll-inset)*r*sin(a)+0.006*body, y + rise + wave*crown - 0.006*part*crown,
+                        (0.112 + 0.008*crown + roll-inset)*r*cos(a)-0.004]
             }
             return [width*r*sin(a)+sweep,y+wave*crown,(0.112+0.008*crown)*r*cos(a)-0.004]
         }
@@ -834,11 +844,11 @@ struct RigStudy {
                 let z = 0.120*sqrt(max(0.03,1-arch)) - 0.014 + 0.011*arc + 0.005*sin(.pi*u)*arc
                 // Curve the opaque backing into the scalp. Let the finer
                 // translucent guides form the free edge of the fringe.
-                let tuck = tailored ? (0.0065 + 0.001*sin(.pi*u))*pow(1-v,2) - 0.003*arc : 0
+                let tuck = tailored ? (0.008 + 0.002*sin(.pi*u))*pow(1-v,2) - 0.003*arc : 0
                 return [offset,y,z-tuck]
             }
         }
-        try features(nose: nose, forehead: forehead, ridge: profile[9].0, tailored: tailored)
+        try features(nose: nose, forehead: forehead, ridge: profile[9].0, recess: recess, tailored: tailored)
     }
 
     // Project onto the frontmost triangle of the authored head from +Z.
@@ -884,7 +894,7 @@ struct RigStudy {
         }
     }
 
-    private mutating func features(nose: [V], forehead: [V], ridge: Float, tailored: Bool) throws {
+    private mutating func features(nose: [V], forehead: [V], ridge: Float, recess: Float, tailored: Bool) throws {
         for side: Float in [-1,1] {
             let opening = indices.count
             try patch(.mouth, .head, 2, 1) { u,v in
@@ -900,6 +910,7 @@ struct RigStudy {
                 return z...z
             }
             let cx: Float = side*0.0315
+            // Seat the whole eye assembly together to preserve lid clearance.
             func eye(_ u: Float, _ v: Float) -> V {
                 let t = 2*u-1
                 let x = cx + 0.015*t
@@ -909,13 +920,13 @@ struct RigStudy {
                 let aperture = tailored ? 1 - 0.65*t*t - 0.065*side*t*(1-t*t) : 1 - 0.66*t*t
                 let y = 1.619 + side*0.0016*t + 0.011*(v-0.46)*aperture
                 let z = 0.104 - 0.006*side*t - 0.005*t*t - 0.006*(v-0.5)*(v-0.5)
-                return [x,y,z]
+                return [x,y,z-recess]
             }
             try patch(.sclera, .head, 5, 2, point: eye)
             try patch(.iris, .head, 3, 2, control: .gaze) { u,v in
                 let t = 2*u-1, s = 2*v-1
                 let x = t*sqrt(1-0.34*s*s), y = s*sqrt(1-0.34*t*t)
-                return [cx+0.0061*x,1.6197+0.0051*y,0.106-0.0023*side*x-0.0019*(x*x+y*y)]
+                return [cx+0.0061*x,1.6197+0.0051*y,0.106-recess-0.0023*side*x-0.0019*(x*x+y*y)]
             }
             try patch(.tear, .head, 5, 1) { u,v in
                 let rim = 1 - 0.25*pow(2*u-1,2)
@@ -966,7 +977,7 @@ struct RigStudy {
                 if !tailored { return rim + V(0,0.00165*(v-0.55),0.0014) }
                 let t = 2*u-1
                 let length = 0.00159*(1-0.06*t*t + 0.02*side*t)
-                return rim + V(0.00025*side*v, length*(v-0.47), 0.00072 + 0.64*length*v)
+                return rim + V(0.00025*side*v, length*(v-0.47), 0.00048 + 0.42*length*v)
             }
             // Follow the spacing of the forehead columns from nose to temple.
             let anchors: [Float] = [0.009,0.0145,0.022,0.0305,0.039,0.048,0.056]

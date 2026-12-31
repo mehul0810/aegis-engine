@@ -933,6 +933,24 @@ check measures iris coverage. Inspect the eye whites and lash edges
 separately in the close-ups. The reference is an original offscreen
 diagnostic actor resolved to SDR.
 
+For the tailored silhouette regression, capture the second blink from
+the right. Keep the camera distance fixed so the bridge can occlude the
+far lash naturally.
+
+```sh
+.build/release/aegis-demo --rig-clip-check --locomotion --course stairs \
+  --lighting overcast --photo 346 45 0 0.65 --long-legs --reaction \
+  --study --performance --phonemes --volume --secondary --surfaces \
+  --portrait --tailored --human-light --diffusion > closed-right.png
+```
+
+Check that no dark lash projects past the bridge or exposes white.
+Repeat with photo arguments `10 0 0 0.65`, `11 45 0 0.65` and
+`12 -35 0 0.65`, using separate outputs. Check the open eye whites and
+the transition from finer locks to forehead. A smooth opaque band below
+the locks or a bright gap at the part fails the check. Iris counts alone
+can miss both a projecting lash and an eye sunk too deeply into its socket.
+
 Photorealistic likeness, display qualification and performance in a
 pinned consumer remain open.
 
