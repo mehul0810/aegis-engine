@@ -544,6 +544,14 @@ layers, soft curls, side part, bob with fringe or rounded curls. Use the
 other controls to adjust the cut and eyebrows. Brows have individual shade,
 length, slope and fullness in addition to the face controls.
 
+In the fitted wardrobe, part of the inner eye socket uses the body
+skin chart. With the complexion response enabled, this surface estimates
+how much sky the rim blocks and how much of the directional key enters
+the opening. The estimate follows the posed normal and the original
+socket depth. Check both sides of the face during a turn and a blink.
+It leaves the globe, lids and local lamps alone. A poor globe fit or
+an exposed gap still requires a geometry correction.
+
 For new detailed characters, append `--restyle` after `--detail --wardrobe`
 in the [wardrobe cook](#inspect-the-three-person-wardrobe) in a fresh
 folder. This removes fixed hair occlusion from the skin atlas, provides

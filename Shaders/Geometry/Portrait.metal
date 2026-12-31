@@ -792,6 +792,16 @@ static float2 chart_skin(thread float4 &sample, float3 bind, constant PortraitFi
     return fit.groom.w*float2(dot(dfdx(height),weights),dot(dfdy(height),weights));
 }
 
+// The fitted body chart also contains the inside of both eye sockets.
+// Estimate the sky cut off by the rim in the same neutral centimetres
+// as the lip seam. Keep the adjacent lid and globe charts independent.
+static float chart_socket(float3 q) {
+    float extent = max(abs(abs(q.x)-3.02f),abs(q.y));
+    float wall = 1.f-smoothstep(1.57f,1.90f,extent);
+    float depth = smoothstep(-2.1f,-1.64f,q.z)*(1.f-smoothstep(.72f,1.64f,q.z));
+    return wall*depth;
+}
+
 // Submental shadow, two horizontal folds and paired neck bands fade to
 // the unmodified body atlas below the collar and around the back.
 static float2 chart_neck(thread float4 &sample, float3 bind, constant PortraitFit &fit) {
@@ -895,6 +905,19 @@ static float4 skin_response(SkinSurface surface, constant Camera &camera, consta
         response = mix(float2(grazing),skin_sky_return(float2(cosine),float2(rough,coat)),fit.groom.w);
         response *= 1.f-.96f*overhang;
         sky *= 1.f-.62f*overhang;
+        if (fit.chart == 6) {
+            float3 q = (p.tangent.xyz-fit.chartOrigin.xyz)/float3(fit.chartOrigin.w,fit.proportions.xy);
+            float cover = .92f*chart_socket(q);
+            sky *= 1.f-fit.groom.w*cover;
+            // Resolve the angular opening below the shadow map's bias.
+            // A cone with cosine h excludes h squared of a diffuse hemisphere.
+            // Use the posed normal before any view-dependent lobe fit.
+            float3 key = directionalLightDirection(camera,float3(-.64f,.74f,.33f));
+            float elevation = dot(environment_normal(p.normal),key);
+            float h = sqrt(cover);
+            float clear = smoothstep(h-.17f,h+.09f,elevation);
+            rootLight *= 1.f-fit.groom.w*cover*(1.f-clear);
+        }
     }
     return shade_material_normal(p, camera, float2(0, rough), texel.rgb, n, rootLight,
                                  float3(0), float3(0), false, environment, rim,

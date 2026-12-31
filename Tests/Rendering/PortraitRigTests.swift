@@ -65,7 +65,7 @@ final class PortraitRigTests: XCTestCase {
                       blocker: SceneSunBlocker? = nil, shadow: Bool = false, expectLight: Bool = true,
                       additionalPart: SceneRenderIdentifier? = nil, scale: Float = 1,
                       litOffsetY: Double? = nil, mirrorX: Bool = false,
-                      localLights: SceneLocalLightSet? = nil) throws -> [UInt8] {
+                      localLights: SceneLocalLightSet? = nil, omitKey: Bool = false) throws -> [UInt8] {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
         let offset = SIMD3<Double>(0, litOffsetY ?? 0, 0)
         let object = try XCTUnwrap(WorldPosition(meters: offset))
@@ -90,7 +90,7 @@ final class PortraitRigTests: XCTestCase {
                                                              linearColor: .one, intensity: intensity))
         let view = try XCTUnwrap(SceneRenderView(identifier: id, previousCameraPose: camera,
             currentCameraPose: camera, projection: lens, worldOrigin: origin,
-            maximumAxisOffsetMeters: litOffsetY == nil ? 16 : 2048, directionalLight: key))
+            maximumAxisOffsetMeters: litOffsetY == nil ? 16 : 2048, directionalLight: omitKey ? nil : key))
         let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: instances.count,
                                                                maximumLogicalBytes: 16384))
         let snapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
@@ -131,6 +131,58 @@ final class PortraitRigTests: XCTestCase {
         color.getBytes(&result, bytesPerRow: size*4, from: MTLRegionMake2D(0,0,size,size), mipmapLevel: 0)
         if expectLight && intensity > 0 { XCTAssertGreaterThan(result[(size*size/2+size/2)*4+2], 0) }
         return result
+    }
+
+    func testBodyChartSocketOcclusionFollowsBindSpaceAndReleases() throws {
+        let binding = try part()
+        let renderer = try make(binding, nil)
+        let cost = renderer.logicalResourceByteCount
+        // This patch is centred at (0, .036, .018) in bind space. Place
+        // the same patch on each socket, then in front of the opening.
+        func render(_ x: Float, _ depth: Float, _ strength: Float = 1,
+                    key: SIMD3<Float> = [0.6,0.3,1], y: Float = 0) throws -> [UInt8] {
+            let look = try XCTUnwrap(SceneSnapshotRenderer.PortraitAppearance(
+                surface: .neck, eyeMidpointCM: [-x, 0.036 - y, 0.018 - depth], scale: .one,
+                maturity: 0, weathering: 0, freckles: 0, pattern: 0, creases: 0,
+                silver: 0, iris: 0, lightness: 0, irisPattern: 0, rim: 0, complexion: strength))
+            try renderer.editParts([id: .init(vertices: binding.mesh.vertices, appearance: look)])
+            return try draw(renderer, keyDirection: key)
+        }
+        let outside = try render(6, 0)
+        let socket = try render(3.02, 0)
+        let red = (32*64+32)*4+2
+        XCTAssertGreaterThan(socket[red], 0)
+        XCTAssertLessThan(Int(socket[red]) + 12, Int(outside[red]))
+        XCTAssertEqual(try render(-3.02, 0), socket)
+        let middle = try render(3.02, 0, 0.5)
+        XCTAssertGreaterThan(middle[red], socket[red])
+        XCTAssertLessThan(middle[red], outside[red])
+        XCTAssertEqual(try render(3.02, 2), outside)
+        XCTAssertEqual(try render(3.02, -2.5), outside)
+        XCTAssertEqual(try render(3.02, 0, y: 3), outside)
+        // A key pointing down the opening still reaches the tissue.
+        let axial = try render(3.02, 0, key: [0,0,1])
+        let reference = try render(6, 0, key: [0,0,1])
+        XCTAssertGreaterThan(Int(axial[red])*2, Int(reference[red]))
+        XCTAssertLessThan(Int(reference[red])-Int(axial[red]), Int(outside[red])-Int(socket[red]))
+        XCTAssertEqual(try render(3.02, 0, 0), try render(6, 0, 0))
+        XCTAssertEqual(try render(3.02, 0), socket)
+        let fallback = try draw(renderer, omitKey: true)
+        let matched = try draw(renderer, keyDirection: [-0.64,0.74,0.33])
+        XCTAssertEqual(Int(fallback[red]), Int(matched[red]), accuracy: 1)
+        // A local-only light is independent of the studio key and sky.
+        let dark = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0, wetness: 0,
+            reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false,
+            skylight: .init(zenith: .zero, ground: .zero)))
+        let at = try XCTUnwrap(WorldPosition(meters: [0.1,0.036,0.22]))
+        let lamp = try XCTUnwrap(SceneLocalLight(identifier: id, position: at, linearColor: .one,
+                                                 intensity: 0.18, rangeMeters: 1))
+        let lights = try XCTUnwrap(SceneLocalLightSet([lamp]))
+        let local = try draw(renderer, atmosphere: dark, intensity: 0, localLights: lights)
+        XCTAssertGreaterThan(local[red], 0)
+        _ = try render(6, 0)
+        XCTAssertEqual(try draw(renderer, atmosphere: dark, intensity: 0, localLights: lights), local)
+        XCTAssertEqual(renderer.logicalResourceByteCount, cost)
     }
 
     func testRigidPortraitRejectsScaleAndReleasesItsFrameForRecovery() throws {
