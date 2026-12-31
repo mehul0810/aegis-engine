@@ -39,6 +39,11 @@ struct RigMeasurements: Encodable {
     var fringeClearance: Float?, flapClearance: Float?
     var faceKeys = 0, blinks = 0
     var visibleIrisPixels = [Int]()
+    struct BlinkSample: Encodable {
+        let tick: Int
+        let front, left, right: Int
+    }
+    var blinkSamples: [BlinkSample]?
     struct IrisView: Encodable {
         let yawDegrees: Float
         var pixels = [Int]()
@@ -963,7 +968,12 @@ extension RigLab {
                 try motionCheck.measure(points: points, view: session.snapshot, shift: shift, color: pixels,
                                         empty: background(), shifted: shiftedDraw(shift), shiftedEmpty: background(shift))
             }
-            if lab.portrait, current.performance != nil, [80,84,346].contains(current.sampleTime) {
+            let checkpoint = [80,84,346].contains(current.sampleTime)
+            // Sample each authored tick, including the closed hold and
+            // reopening. Half-speed playback uses the same integer ticks.
+            let blinkWindow = result.humanFinishes != nil && i.isMultiple(of: stride)
+                && ((80...93).contains(current.tick) || (342...352).contains(current.tick))
+            if lab.portrait, current.performance != nil, checkpoint || blinkWindow {
                 // Compare the same view with only the iris patches tucked
                 // inside the skull. A fully closed lid must hide both patches.
                 var locals = current.renderPose.locals
@@ -971,7 +981,9 @@ extension RigLab {
                 locals[RigExpression.gaze.rawValue] = hidden
                 guard let control = binding.skeleton.pose(localTransforms: locals) else { throw RenderError.resources }
                 let other = try draw(i % 3, override: control).0
-                result.visibleIrisPixels.append(changedPixels(pixels, other))
+                let visible = changedPixels(pixels, other)
+                if checkpoint { result.visibleIrisPixels.append(visible) }
+                var turned = [Int]()
                 let front = session.snapshot
                 for index in result.turnedIrisPixels.indices {
                     let eye = orbitEye(target: front.target, offset: front.eye - front.target,
@@ -980,7 +992,19 @@ extension RigLab {
                                                       meshPlacements: front.meshPlacements) else { throw RenderError.resources }
                     let posed = try draw(i % 3, view: view).0
                     let hidden = try draw(i % 3, override: control, view: view).0
-                    result.turnedIrisPixels[index].pixels.append(changedPixels(posed, hidden))
+                    let count = changedPixels(posed, hidden)
+                    if checkpoint { result.turnedIrisPixels[index].pixels.append(count) }
+                    turned.append(count)
+                }
+                if blinkWindow {
+                    guard turned.count == 2 else { throw RenderError.resources }
+                    if (84...86).contains(current.tick) || current.tick == 346 {
+                        guard visible == 0, turned.allSatisfy({ $0 == 0 }) else {
+                            throw RenderError.badCommand("Visible iris during closed hold at tick \(current.tick)")
+                        }
+                    }
+                    if result.blinkSamples == nil { result.blinkSamples = [] }
+                    result.blinkSamples?.append(.init(tick: current.tick, front: visible, left: turned[0], right: turned[1]))
                 }
             }
             if lab.neighbor != nil && current.sampleTime == 110 {

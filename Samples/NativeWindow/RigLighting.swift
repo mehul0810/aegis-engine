@@ -13,7 +13,7 @@ struct RigLighting {
     let exposure: ToneMapPass.Exposure
     let wetness: Float
 
-    init(_ setup: Setup) throws {
+    init(_ setup: Setup, humanLight: Bool = false) throws {
         self.setup = setup
         typealias V = SIMD3<Float>
         let sky, floor, color: V
@@ -45,7 +45,22 @@ struct RigLighting {
         var texels = [V]()
         for row in 0..<8 {
             let weight = 0.5 + 0.5 * cos((Float(row)+0.5)*Float.pi/8)
-            texels += Array(repeating: floor + (sky-floor)*weight, count: 16)
+            let ambient = floor + (sky-floor)*weight
+            for column in 0..<16 {
+                var radiance = ambient
+                if humanLight && setup == .rain {
+                    // A broad warm shopfront on the +Z side and its dimmer
+                    // return off wet paving. This is fixed in the world.
+                    let longitude = 2*Float.pi*(Float(column)+0.5)/16 - Float.pi
+                    let elevation = 2*weight-1
+                    let front = max(0, sin(longitude-0.35))
+                    let window = exp(-pow((elevation-0.16)/0.47,2))
+                    let paving = exp(-pow((elevation+0.61)/0.30,2))
+                    let fill = front*front*(window + 0.36*paving)
+                    radiance += V(0.98,0.77,0.55)*fill
+                }
+                texels.append(radiance)
+            }
         }
         guard let probe = StreetDiffuseEnvironmentProbe(width: 16, height: 8, linearRGB: texels),
               let key = ScenePointLight(position: [1.45,2.25,2.68], linearColor: color, range: 7,

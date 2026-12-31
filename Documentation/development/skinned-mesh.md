@@ -875,8 +875,8 @@ lighting parameters and tone map.
     .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --lighting overcast --long-legs --reaction --study --performance --phonemes --volume --secondary --surfaces --tailored --portrait --diffusion --human-light
 
 Use `--rig-lab` for native playback. Change only the lighting name to
-`interior` or `rain` to compare setups. For a matched control remove only
-`--human-light`. For a full-body view omit `--portrait`. The serial
+`interior` or `rain` to compare setups. For the same pose without the new finishes, remove only
+`--human-light`. In rain the lighting changes too, as described below. For a full-body view omit `--portrait`. The serial
 `--frames` option writes 640 × 360 BGRA to redirected stdout. The normal
 take has 576 steps plus the initial frame. Use `--slow` for half speed.
 
@@ -906,12 +906,33 @@ history diagnostics are separate paths.
   relative to the control. This excludes allocation rounding, staging
   and CPU scratch. The skin ledger reports deformation buffers separately.
 
-The reference uses an original diagnostic actor. Check open and closed
-iris visibility at ticks 80, 84 and 346 in all three views, identical
-pose, event and recovery records, and unchanged exposure. The iris check
-counts differences above three RGB codes against a hidden patch, so
-an open edge can change by a pixel when pigment changes. Neither closed
-sample permits any difference. This is an offscreen SDR regression.
+The tailored head shares six spans between each upper lid and its lash
+strip. Both follow the same blink weights, with less travel at the corners.
+The extra four quads bring the stair study to 2,846 vertices and 12,186
+indices. Even with the longer jacket the count stays at 12,282 of 12,288
+indices. The crown has a shallow part and the underlocks vary in length
+and lean. With layered surfaces and human lighting, the 128 × 64 color
+and normal maps mirror their half rows so the edges still agree after
+mip reduction. The separate fine fringe keeps its filtered lanes.
+
+For rain, human lighting adds a broad warm source on the +Z side of
+the 16 × 8 diffuse environment and a weaker bounce below the horizon.
+The source stays fixed in the world. A rougher clear coat on the jacket
+and pocket spreads the highlight. The original cool point light,
+900 permille wetness and −1.25 stop exposure remain fixed. Compare the
+combined rain setup against the original. This does not isolate material
+changes and does not simulate falling rain or dynamic reflections.
+
+For the command above, inspect `blinkSamples` at ticks 80–93 and 342–352.
+Each row compares the rendered eyes against the same pose with the irises
+hidden, counting differences greater than three RGB codes. The views are
+front, left (−35°) and right (+45°). Require at least 20 pixels before
+and after each blink, partial coverage during travel, and exactly zero
+at 84–86 and 346. Compare the same integer ticks with `--slow`. The
+check measures iris coverage. Inspect the eye whites and lash edges
+separately in the close-ups. The reference is an original offscreen
+diagnostic actor resolved to SDR.
+
 Photorealistic likeness, display qualification and performance in a
 pinned consumer remain open.
 

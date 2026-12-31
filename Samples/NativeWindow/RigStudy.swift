@@ -101,7 +101,8 @@ struct RigStudy {
                 luma -= 15*exp(-100*line*line)*oval(0,10,25,0.6)*(0.4+pore)
                 // Follow the temples down to the ears beneath the longer crown.
                 let edge = 10.44 - 2.24*RigMotion.ease((u-26)/20) - 2.25*RigMotion.ease((u-50)/25)
-                let fade = RigMotion.ease((v-edge+0.27*pore+0.07*sin(16*theta))/0.74)
+                let roots = relight ? 0.18*grain(i,7) + 0.14*sin(13*theta+0.7*v) : 0
+                let fade = RigMotion.ease((v-edge+0.27*pore+0.07*sin(16*theta)+roots)/0.74)
                 luma *= 1 - (0.64-0.13*pore)*max(fade,0.56*oval(46,8.5,5,1.35))
                 if relight {
                     // Red is indirect visibility. Green is perceptual roughness.
@@ -144,7 +145,7 @@ struct RigStudy {
     }
 
     // Double topstitching and bound edges follow the moving fabric UVs.
-    static func pocket(wetness: Float, field: Bool = false) throws -> SceneMesh.Material {
+    static func pocket(wetness: Float, field: Bool = false, humanLight: Bool = false) throws -> SceneMesh.Material {
         var dye = [UInt8](), relief = [UInt8]()
         // Height in texels. Bias folds fan out from the snap and dissipate
         // at the bound edges. Differentiate in material space so these ride
@@ -191,9 +192,46 @@ struct RigStudy {
               let finish = SceneMesh.MetallicRoughness(metallic: 0, roughness: field ? 0.64 : 0.77),
               let material = SceneMesh.Material(handle: .init(rawValue: Surface.flap.rawValue),
                 linearColor: [1,1,1], baseColor: tint, metallicRoughness: finish, normalMap: weave, normalScale: 0.65,
-                emissiveFactor: .zero, clearcoatFactor: wetness*0.78, clearcoatRoughnessFactor: wetness > 0 ? 0.2 : 0)
+                emissiveFactor: .zero, clearcoatFactor: wetness*0.78, clearcoatRoughnessFactor: wetFinish(wetness, humanLight: humanLight))
         else { throw RenderError.resources }
         return material
+    }
+
+    // The water film follows a rough woven substrate. Keep the original
+    // weather amount and clearcoat strength on both pocket and jacket.
+    static func wetFinish(_ wetness: Float, humanLight: Bool) -> Float {
+        guard wetness > 0 else { return 0 }
+        return humanLight ? 0.43 - 0.06*wetness : 0.2
+    }
+
+    /// Periodic shaft and clump slopes. One chart wraps the crown and
+    /// follows each lock. The two edge samples must match at the seam.
+    private static func combedHair() throws -> (SceneMesh.BaseColor, SceneMesh.LinearTexture) {
+        let width = 128, height = 64
+        var pigment = [UInt8](), normals = [UInt8]()
+        pigment.reserveCapacity(width*height*4)
+        normals.reserveCapacity(width*height*4)
+        for y in 0..<height {
+            let v = Float(y)/Float(height-1)
+            for x in 0..<width {
+                // With clamp sampling, matching the two endpoint texels is
+                // insufficient. Mirror the entire half row so every dyadic
+                // edge block also matches after mip reduction.
+                let column = min(x, width - 1 - x)
+                let a = 2*Float.pi*Float(column)/Float(width-1)
+                let comb = a + 0.09*sin(a*3+v*4) + 0.16*v
+                let lock = cos(11*comb + 0.7*sin(4*comb))
+                let fiber = sin(37*comb + v*2)
+                let tone = 152 + 22*lock + 15*fiber + 10*cos(22*comb)
+                pigment += [UInt8(tone+6), UInt8(tone), UInt8(tone-5),255]
+                let slope = 25*sin(11*comb + 0.7*sin(4*comb)) - 14*cos(37*comb + v*2)
+                normals += [UInt8(128+slope), UInt8(128+4*lock), 249,255]
+            }
+        }
+        guard let color = SceneMesh.BaseColor(width: width, height: height, rgba: pigment),
+              let normal = SceneMesh.LinearTexture(width: width, height: height, rgba: normals)
+        else { throw RenderError.resources }
+        return (color, normal)
     }
 
     static func materials(secondary: Bool, layered: Bool, wetness: Float, humanLight: Bool = false) throws -> [SceneMesh.Material] {
@@ -265,13 +303,14 @@ struct RigStudy {
               let fiberMap = SceneMesh.LinearTexture(width: 64, height: 64, rgba: fiberNormals),
               let hair = SceneMesh.BaseColor(width: 64, height: 64, rgba: fibers) else { throw RenderError.resources }
         let face = try complexion(relight: humanLight)
+        let comb = humanLight && layered ? try combedHair() : nil
         guard let uniform = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [255,255,0,255]),
               let cornea = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [128,128,255,255])
         else { throw RenderError.resources }
         return try Surface.allCases.filter {
             ($0 != .flap || secondary) && (layered || ($0 != .lining && $0 != .wisps))
         }.map { surface in
-            if layered && surface == .flap { return try pocket(wetness: wetness) }
+            if layered && surface == .flap { return try pocket(wetness: wetness, humanLight: humanLight) }
             let (color, rough, coat) = surface.finish
             var data: SceneMesh.LinearTexture?
             switch surface {
@@ -286,7 +325,8 @@ struct RigStudy {
             case .face: tint = face.pigment
             case .iris: tint = eye
             case .sclera: tint = white
-            case .hair, .wisps: tint = hair
+            case .hair: tint = comb?.0 ?? hair
+            case .wisps: tint = hair
             default: tint = nil
             }
             let fibers = surface == .hair || surface == .wisps
@@ -295,7 +335,9 @@ struct RigStudy {
             case .face: detail = face.normal ?? normal
             case .skin: detail = normal
             case .iris: detail = humanLight ? cornea : nil
-            default: detail = fibers ? fiberMap : nil
+            case .hair: detail = comb?.1 ?? fiberMap
+            case .wisps: detail = fiberMap
+            default: detail = nil
             }
             let scale: Float
             if fibers { scale = 0.68 }
@@ -721,7 +763,10 @@ struct RigStudy {
             let front = max(0,cos(a))
             let temple = exp(-pow((front-0.55)/0.17,2))
             let edge = 1.64 + 0.041*cos(a) + 0.006*temple - 0.003*sin(3*a) + 0.002*cos(8*a)
-            let y = edge + (1.76-edge)*sin(1.52*v)
+            // Behind the soft fringe, drop the middle of the hairline
+            // slightly and break up the straight span across the forehead.
+            let border = tailored ? edge - front*front*(0.003 + 0.0035*sin(6*a)) : edge
+            let y = border + (1.76-border)*sin(1.52*v)
             let r = sqrt(max(0.003,1-pow(max(0,y-1.657)/0.105,2)))
             let crown = sin(.pi*v)
             let sweep = 0.003*crown
@@ -731,8 +776,11 @@ struct RigStudy {
                 let body = RigMotion.ease(v*2)
                 let comb = 0.003*sin(5*a + 3*v) + 0.001*sin(9*a - 4*v)
                 let rise = body*(0.007 + 0.002*cos(a-0.5) + comb*crown) - 0.72*wave*crown
-                let roll = (0.005+comb)*crown
-                return [(width+roll)*r*sin(a)+0.006*body, y + rise + wave*crown,
+                // A shallow, off-centre part and a looser opposing wave
+                // interrupt the smooth dome. Fade to zero at the whorl.
+                let part = exp(-pow((sin(a)+0.36-0.26*v)/0.23,2))*front
+                let roll = (0.004 + comb - 0.007*part + 0.002*sin(8*a + 5*v))*crown
+                return [(width+roll)*r*sin(a)+0.006*body, y + rise + wave*crown - 0.006*part*crown,
                         (0.112 + 0.008*crown + roll)*r*cos(a)-0.004]
             }
             return [width*r*sin(a)+sweep,y+wave*crown,(0.112+0.008*crown)*r*cos(a)-0.004]
@@ -764,21 +812,33 @@ struct RigStudy {
                 (1-v) * (1 - 0.22 * abs(x/0.056))
             }) { u,v in
                 let arc = sin(.pi*v)
-                let direction: Float = i < 2 ? -0.25 : 0.68
+                let grain = Self.grain(i,17)
+                // Turn gradually across the part. Opposed sweeps on two
+                // adjacent guides can open a bright slit in the backing.
+                let sweep = RigMotion.ease((Float(i)-0.5)/4.5)
+                let direction: Float = tailored ? -0.38 + 0.88*sweep + 0.14*(grain-0.5)
+                    : (i < 2 ? -0.25 : 0.68)
                 // Taper the underside towards an uneven point below the
                 // fine fibres instead of ending all locks in blunt bands.
-                let taper: Float = layered ? 0.008*(1-RigMotion.ease(3*v)) : 0
+                let taper: Float = layered ? (tailored ? 0.003 : 0.008)*(1-RigMotion.ease(3*v)) : 0
                 let strand = (u-0.5)*(0.011+0.024*arc+0.005*v-taper)
                 let offset = (x+strand)*(1-0.58*v) + direction*0.018*arc + 0.004*v
                 let root = 1.674 + 0.004*sin(Float(i)*1.7) - 0.002*pow(x/0.056,2)
                 let curl = layered ? (Self.grain(i,8)-0.5)*0.009*(1-v) : 0
-                let y = root + 0.069*v + 0.005*(u-0.5)*(1-v) + curl
+                // Lift the opaque backing behind the fine fringe. Vary the
+                // fall and lean by lock rather than chopping a straight edge.
+                let ends = tailored ? 0.004*(grain-0.5) - 0.002*abs(x/0.056) : 0
+                let lean: Float = tailored ? 0.006*direction : 0.005
+                let y = root + 0.069*v + (ends + lean*(u-0.5))*(1-v) + curl
                 let arch = pow((offset-0.002*arc)/0.089,2) + pow((y-1.657)/0.107,2)
                 let z = 0.120*sqrt(max(0.03,1-arch)) - 0.014 + 0.011*arc + 0.005*sin(.pi*u)*arc
-                return [offset,y,z]
+                // Curve the opaque backing into the scalp. Let the finer
+                // translucent guides form the free edge of the fringe.
+                let tuck = tailored ? (0.0065 + 0.001*sin(.pi*u))*pow(1-v,2) - 0.003*arc : 0
+                return [offset,y,z-tuck]
             }
         }
-        try features(nose: nose, forehead: forehead, ridge: profile[9].0)
+        try features(nose: nose, forehead: forehead, ridge: profile[9].0, tailored: tailored)
     }
 
     // Project onto the frontmost triangle of the authored head from +Z.
@@ -824,7 +884,7 @@ struct RigStudy {
         }
     }
 
-    private mutating func features(nose: [V], forehead: [V], ridge: Float) throws {
+    private mutating func features(nose: [V], forehead: [V], ridge: Float, tailored: Bool) throws {
         for side: Float in [-1,1] {
             let opening = indices.count
             try patch(.mouth, .head, 2, 1) { u,v in
@@ -844,7 +904,9 @@ struct RigStudy {
                 let t = 2*u-1
                 let x = cx + 0.015*t
                 // Close down the canthi without collapsing the end triangles.
-                let aperture = 1 - 0.66*t*t
+                // The temporal corner sits a little higher. Keep the tear
+                // line continuous and give the outer corner a smaller opening.
+                let aperture = tailored ? 1 - 0.65*t*t - 0.065*side*t*(1-t*t) : 1 - 0.66*t*t
                 let y = 1.619 + side*0.0016*t + 0.011*(v-0.46)*aperture
                 let z = 0.104 - 0.006*side*t - 0.005*t*t - 0.006*(v-0.5)*(v-0.5)
                 return [x,y,z]
@@ -863,6 +925,18 @@ struct RigStudy {
                 // Keep the mobile centre clear of the gaze patch. Only
                 // the outermost strip turns back into the orbital rim.
                 let t = 2*u-1
+                if tailored {
+                    // Roll the rim back into the socket at both corners.
+                    // Raise the central fold where the levator pulls the lid.
+                    let inner = 1 - t*t
+                    let fold = sin(.pi*v)*inner
+                    let depth = 0.0054 - 0.0075*v*v + 0.0013*fold - 0.0031*t*t
+                    // The nasal corner lies on a steeper part of the
+                    // globe. Keep it forward across the whole closed hold.
+                    let corner = (0.007 + 0.004*side*t)*pow(abs(t), 6)
+                    let rise = 0.010*v - 0.0011 - 0.0007*t*t + 0.0012*fold
+                    return eye(u,1) + V(0.0045*t, rise, depth - corner - 0.0019*t*side)
+                }
                 let end = max(0, 3*abs(t)-2)
                 let depth = 0.0053 - 0.0075*v*v + 0.00085*sin(.pi*v) - 0.012*end - 0.003*t*t
                 let rise = 0.010*v - 0.0011 - 0.001*t*t
@@ -870,19 +944,29 @@ struct RigStudy {
             }
             // The corners travel less than the middle of a blink. Lash
             // vertices share both the position and weight of their lid anchors.
-            func blink(_ u: Float) -> Float { 1 - 0.54*pow(2*u-1,2) }
+            func blink(_ u: Float) -> Float {
+                let t = 2*u - 1
+                return 1 - (tailored ? 0.68 : 0.54)*t*t
+            }
             try patch(.face, .head, 6, 2, control: .lid, weight: { u,v in (1-v)*blink(u) }) { u,v in
                 // Clear the highest iris point throughout the closed lid,
                 // including the off-centre gaze at the second blink.
                 lid(u,v)
             }
             func lashAnchor(_ u: Float) -> Float {
+                if tailored { return u }
                 if u < 0.25 { return u*2/3 }
                 if u > 0.75 { return 1-(1-u)*2/3 }
                 return 0.5+(u-0.5)*4/3
             }
-            try patch(.hair, .head, 4, 1, control: .lid, weight: { u,_ in blink(lashAnchor(u)) }) { u,v in
-                lid(lashAnchor(u),0) + V(0,0.00165*(v-0.55),0.0014)
+            // Match all six lid spans on the tailored head. A chord across
+            // two spans can leave a gap at partial closure.
+            try patch(.hair, .head, tailored ? 6 : 4, 1, control: .lid, weight: { u,_ in blink(lashAnchor(u)) }) { u,v in
+                let rim = lid(lashAnchor(u),0)
+                if !tailored { return rim + V(0,0.00165*(v-0.55),0.0014) }
+                let t = 2*u-1
+                let length = 0.00159*(1-0.06*t*t + 0.02*side*t)
+                return rim + V(0.00025*side*v, length*(v-0.47), 0.00072 + 0.64*length*v)
             }
             // Follow the spacing of the forehead columns from nose to temple.
             let anchors: [Float] = [0.009,0.0145,0.022,0.0305,0.039,0.048,0.056]
@@ -892,7 +976,8 @@ struct RigStudy {
                 let i = min(Int(f),anchors.count-2)
                 let x = side * (anchors[i] + (anchors[i+1]-anchors[i])*(f-Float(i)))
                 let t = (x-cx)/0.025
-                let thickness = 0.0046*(1-0.52*t*t-0.21*side*t)
+                let width: Float = tailored ? 0.0040 : 0.0046
+                let thickness = width*(1-0.52*t*t-0.21*side*t)
                 let curve = 1.6305 + 0.0004*side + 0.0019*side*t - 0.0036*t*t
                 let y = curve + thickness*v
                 let support = try Self.browSupport(forehead, ridge: ridge, x: x, y: y)

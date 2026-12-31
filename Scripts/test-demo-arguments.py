@@ -2463,7 +2463,35 @@ class DemoArgumentsTest(unittest.TestCase):
                 lit = play(light, "--human-light")
                 self.assertNotIn("humanFinishes", plain)
                 self.assertEqual(lit["humanFinishes"], 13)
+                self.assertNotIn("blinkSamples", plain)
                 self.assertNotEqual(plain["surfaces"], lit["surfaces"])
+                self.assertEqual((lit["vertices"], lit["indices"]), (2846, 12186))
+                self.assertEqual((lit["materialCount"], lit["submeshCount"]), (16, 58))
+                if light == "rain":
+                    self.assertEqual(lit["exposureStops"], -1.25)
+                    self.assertAlmostEqual(lit["wetness"], 0.9)
+                    # The world-space fill must reach the actor at fixed exposure.
+                    for take in (plain, lit):
+                        self.assertEqual([s["tick"] for s in take["surfaces"]], [0, 110, 390])
+                    for control, sample in zip(plain["surfaces"], lit["surfaces"]):
+                        self.assertGreater(sample["meanRGB"][0], control["meanRGB"][0] * 1.10)
+                        self.assertLess(sample["nearBlack"], sample["pixels"] * 0.01)
+
+                samples = lit["blinkSamples"]
+                if light == "overcast":
+                    slow = play(light, "--human-light", "--slow")
+                    for key in ("blinkSamples", "surfaces", "expressionSHA256", "bodySHA256"):
+                        self.assertEqual(slow[key], lit[key], key)
+                self.assertEqual([s["tick"] for s in samples], [*range(80, 94), *range(342, 353)])
+                for axis in ("front", "left", "right"):
+                    for start, end, hold in ((80, 93, 86), (342, 352, 346)):
+                        visible = {s["tick"]: s[axis] for s in samples if start <= s["tick"] <= end}
+                        self.assertGreaterEqual(min(visible[start], visible[end]), 20)
+                        self.assertTrue(0 < visible[start + 1] < visible[start])
+                        for tick in range(start + 4, hold + 1):
+                            self.assertEqual(visible[tick], 0, (axis, tick))
+                        self.assertTrue(0 < visible[end - 2] < visible[end])
+
                 for key in ("poseSHA256", "expressionSHA256", "rootSHA256", "bodySHA256", "vertices",
                             "indices", "eventTicks", "eventIDs", "recoveryTicks", "exposureStops",
                             "peakSkinBytes"):

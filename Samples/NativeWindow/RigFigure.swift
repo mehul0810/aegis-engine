@@ -21,7 +21,7 @@ enum RigFigure {
 
     // Paint storm panels, a narrow light band and a less rough taped
     // seam in the jacket UVs. Colour is sRGB. Surface data is linear.
-    private static func jacket(wetness: Float, study: Bool, field: Bool = false) throws -> SceneMesh.Material {
+    private static func jacket(wetness: Float, study: Bool, field: Bool = false, humanLight: Bool = false) throws -> SceneMesh.Material {
         var color = [UInt8](), data = [UInt8](), weave = [UInt8]()
         for y in 0..<64 {
             for x in 0..<96 {
@@ -65,7 +65,7 @@ enum RigFigure {
                                                metallicRoughness: factors, metallicRoughnessMap: surface,
                                                normalMap: normal, normalScale: study ? 0.52 : 1,
                                                emissiveFactor: .zero, clearcoatFactor: wetness*0.78,
-                                               clearcoatRoughnessFactor: wetness > 0 ? 0.2 : 0)
+                                               clearcoatRoughnessFactor: RigStudy.wetFinish(wetness, humanLight: humanLight))
         else { throw RenderError.resources }
         return fabric
     }
@@ -349,7 +349,7 @@ enum RigFigure {
         }
         let colors: [V] = [study ? [0.036,0.053,0.066] : [0.045,0.082,0.13],
                            study ? RigStudy.Surface.skin.finish.0 : [0.62,0.58,0.47], [0.035,0.038,0.05]]
-        var materials = try [jacket(wetness: wetness, study: study)] + colors.enumerated().map { i, color -> SceneMesh.Material in
+        var materials = try [jacket(wetness: wetness, study: study, humanLight: humanLight)] + colors.enumerated().map { i, color -> SceneMesh.Material in
             let fabric = study && i == 0 ? try ribbing() : nil
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: [0.83,0.38,0.49][i]),
                   let m = SceneMesh.Material(handle: .init(rawValue: UInt16(i+1)), linearColor: color,

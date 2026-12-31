@@ -589,11 +589,11 @@ do {
             gripSize = size
             options = options.dropFirst(2)
         }
-        var lighting: RigLighting?
+        var lightingSetup: RigLighting.Setup?
         if options.first == "--lighting" {
             guard let name = options.dropFirst().first, let setup = RigLighting.Setup(rawValue: name)
             else { throw DemoArgumentsError.usage }
-            lighting = try RigLighting(setup)
+            lightingSetup = setup
             options = options.dropFirst(2)
         }
         var photo: RigLab.Photo?
@@ -605,6 +605,7 @@ do {
             options = options.dropFirst(5)
         }
         let flags = Set(options)
+        let lighting = try lightingSetup.map { try RigLighting($0, humanLight: flags.contains("--human-light")) }
         let frames = flags.contains("--frames")
         let grip = gripSize.map { RigGrip(size: $0, opposed: flags.contains("--opposition")) }
         let snapshotSkin = flags.contains("--snapshot-skin")
