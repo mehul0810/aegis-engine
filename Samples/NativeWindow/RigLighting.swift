@@ -12,6 +12,7 @@ struct RigLighting {
     let key: ScenePointLight
     let exposure: ToneMapPass.Exposure
     let wetness: Float
+    let ambientLevel: Float
 
     init(_ setup: Setup, humanLight: Bool = false) throws {
         self.setup = setup
@@ -42,6 +43,8 @@ struct RigLighting {
             let (_, state) = try RouteWeather.stormSample(tick: 31)
             wetness = Float(state.weather.wetnessPermille)/1000
         }
+        // A fixed adaptation level in the authored sky, before exposure.
+        ambientLevel = simd_dot(sky, V(0.2126,0.7152,0.0722))
         var texels = [V]()
         for row in 0..<8 {
             let weight = 0.5 + 0.5 * cos((Float(row)+0.5)*Float.pi/8)

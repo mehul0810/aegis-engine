@@ -32,6 +32,7 @@ final class RigPlayback {
     let fixed: Bool
     let study: Bool
     let portrait: Bool
+    let portraitFit: RigFace?
     static let rampHandle = SceneMeshResourceTable.Handle(rawValue: 2)
     private var clock = FixedStepClock()
     private var paused = false
@@ -74,13 +75,19 @@ final class RigPlayback {
          volume: Bool, longLegs: Bool, weightShift: Bool, doubleSupport: Bool,
          reaction: Bool, study: Bool, portrait: Bool,
          performance: Bool, phonemes: Bool, secondary: Bool, surfaces: Bool = false, tailored: Bool = false, humanLight: Bool = false,
-         lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, cup: Bool = false, imported: SkinnedMeshPack.Asset? = nil) throws {
+         face: RigFace.Shape? = nil, lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, cup: Bool = false, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
         self.fixed = fixed
         self.study = study
         self.portrait = portrait
+        if let face {
+            guard tailored, humanLight, performance, let lighting else { throw RenderError.resources }
+            portraitFit = try RigFace(shape: face, illumination: lighting.ambientLevel)
+        } else {
+            portraitFit = nil
+        }
         var motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
-                                   performance: performance, phonemes: phonemes, secondary: secondary,
+                                   performance: performance, phonemes: phonemes, secondary: secondary, face: portraitFit,
                                    fixed: fixed, social: social, grip: grip, cup: cup, walk: imported?.clip,
                                    packedBody: imported?.body, weightShift: weightShift, doubleSupport: doubleSupport)
         let binding: SkinBinding
@@ -94,7 +101,7 @@ final class RigPlayback {
         } else {
             let base = try RigFigure.binding(motion.rig, study: study, grip: grip,
                                              wetness: lighting?.wetness ?? 0, layered: surfaces, tailored: tailored,
-                                             humanLight: humanLight)
+                                             humanLight: humanLight, face: portraitFit)
             if surfaces {
                 let detail = try RigMovingSurfaces(figure: base, initial: motion.pose, tailored: tailored)
                 motion.surfaces = detail
@@ -143,7 +150,7 @@ final class RigPlayback {
         if diffusion {
             // Authored study parameters, not measured tissue properties.
             guard study, let profile = SkinDiffuseProfile(material: .init(rawValue: RigStudy.Surface.face.rawValue),
-                                                            radius: 0.08, lengths: [0.0036, 0.0016, 0.0009])
+                                                            radius: 0.08, lengths: portraitFit?.diffusion ?? [0.0036, 0.0016, 0.0009])
             else { throw RenderError.resources }
             stream.diffusion = profile
         }

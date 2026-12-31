@@ -2448,41 +2448,77 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLessEqual(detail["peakStep"], 0.003)
             self.assertLessEqual(detail["residual"], 0.001)
 
+    def _face_photo(self, tick, yaw, *variant, pitch=0):
+        args = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
+                "--lighting", "overcast", "--photo", str(tick), str(yaw), str(pitch), "0.65",
+                "--long-legs", "--reaction", "--study", "--performance", "--phonemes",
+                "--volume", "--secondary", "--surfaces", "--portrait", "--tailored",
+                "--human-light", "--diffusion", *variant]
+        with tempfile.TemporaryDirectory() as folder:
+            source, output = Path(folder) / "face.png", Path(folder) / "face.bmp"
+            source.write_bytes(subprocess.check_output(args, timeout=90))
+            # Use the macOS image decoder. A 640-wide 24/32-bit BMP has
+            # no row padding. Account for either scanline direction.
+            subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", source, "--out", output],
+                           stdout=subprocess.DEVNULL, check=True, timeout=15)
+            self.assertLessEqual(output.stat().st_size, 1024 * 1024)
+            raw = output.read_bytes()
+        self.assertEqual(raw[:2], b"BM")
+        offset = struct.unpack_from("<I", raw, 10)[0]
+        width, height, planes, bits, compression = struct.unpack_from("<iiHHI", raw, 18)
+        self.assertEqual((width, abs(height), planes, compression), (640, 360, 1, 0))
+        self.assertIn(bits, (24, 32))
+        stride = bits // 8
+        self.assertGreaterEqual(offset, 54)
+        self.assertLessEqual(offset + 640 * 360 * stride, len(raw))
+
+        def pixel(x, y):
+            row = y if height < 0 else 359 - y
+            start = offset + (row * width + x) * stride
+            return raw[start:start+3][::-1]  # BMP stores blue first.
+        return pixel
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_upper_lip_covers_mouth_backing(self):
+        # A matched light and head pitch expose a thin dark notch when
+        # the cavity rises with the smile instead of following the lip.
+        def dark(pixel, y0, y1):
+            return sum(pixel(x, y)[0] < 45 for y in range(y0, y1) for x in range(285, 330))
+
+        for variant in ("--soft-face", "--angular-face"):
+            with self.subTest(variant=variant):
+                closed = self._face_photo(324, 0, variant)
+                rounded = self._face_photo(351, 0, variant)
+                self.assertEqual(dark(closed, 336, 344), 0)
+                self.assertEqual(dark(rounded, 259, 264), 0)
+                self.assertGreater(dark(rounded, 265, 273), 20)
+
+        # In the high-angle view a strip of neutral enamel used to show
+        # above the rounded upper lip. The surrounding skin is warm here.
+        above = self._face_photo(351, 0, "--soft-face", pitch=20)
+        for y in range(306, 315):
+            for x in range(286, 336):
+                red, green, _ = above(x, y)
+                self.assertGreater(red-green, 15, (x, y))
+        # The opening starts at the corners and widens below the rim.
+        self.assertEqual(dark(above, 306, 314), 0)
+        self.assertGreater(dark(above, 316, 322), 20)
+
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_tailored_eye_whites_at_open_and_closed_poses(self):
         # The hidden-iris comparison cannot see a buried globe, a one-sided
         # opening or a sliver of exposed white beyond the closed lid.
-        def photograph(tick, yaw):
-            args = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
-                    "--lighting", "overcast", "--photo", str(tick), str(yaw), "0", "0.65",
-                    "--long-legs", "--reaction", "--study", "--performance", "--phonemes",
-                    "--volume", "--secondary", "--surfaces", "--portrait", "--tailored",
-                    "--human-light", "--diffusion"]
-            with tempfile.TemporaryDirectory() as folder:
-                source, output = Path(folder) / "eye.png", Path(folder) / "eye.bmp"
-                source.write_bytes(subprocess.check_output(args, timeout=90))
-                # Use the macOS image decoder. A 640-wide 24/32-bit BMP has
-                # no row padding. Account for either scanline direction.
-                subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", source, "--out", output],
-                               stdout=subprocess.DEVNULL, check=True, timeout=15)
-                self.assertLessEqual(output.stat().st_size, 1024 * 1024)
-                raw = output.read_bytes()
-            self.assertEqual(raw[:2], b"BM")
-            offset = struct.unpack_from("<I", raw, 10)[0]
-            width, height, planes, bits, compression = struct.unpack_from("<iiHHI", raw, 18)
-            self.assertEqual((width, abs(height), planes, compression), (640, 360, 1, 0))
-            self.assertIn(bits, (24, 32))
-            stride = bits // 8
-            self.assertGreaterEqual(offset, 54)
-            self.assertLessEqual(offset + 640 * 360 * stride, len(raw))
+        def photograph(tick, yaw, *variant):
+            pixel = self._face_photo(tick, yaw, *variant)
+
+            if variant and tick == 346:
+                self._check_lip_silhouette(pixel)
 
             def white_pixels(x0, x1, y0, y1, *, closed=False):
                 count = 0
                 for y in range(y0, y1):
-                    row = y if height < 0 else 359 - y
                     for x in range(x0, x1):
-                        start = offset + (row * width + x) * stride
-                        rgb = raw[start:start+3]
+                        rgb = pixel(x, y)
                         low, spread = min(rgb), max(rgb) - min(rgb)
                         # Include dimmer whites in the shadow of a closing lid.
                         if closed:
@@ -2493,17 +2529,119 @@ class DemoArgumentsTest(unittest.TestCase):
             return white_pixels
 
         # Fixed half-open pixel windows on each side of each moving iris.
-        opened = photograph(10, 0)
-        for left, right in ((244, 256), (370, 385)):
-            self.assertGreaterEqual(opened(left, right, 144, 165), 20, left)
-        for left, right in ((271, 293), (333, 353)):
-            self.assertGreaterEqual(opened(left, right, 144, 165), 80, left)
-        shut = photograph(84, 0)
-        for left, right in ((282, 334), (373, 422)):
-            self.assertEqual(shut(left, right, 174, 199, closed=True), 0, left)
-        # Only the near eye is visible during the second, turned hold.
-        turned = photograph(346, 45)
-        self.assertEqual(turned(203, 251, 143, 170, closed=True), 0)
+        for variant in ([], ["--soft-face"], ["--angular-face"]):
+            with self.subTest(variant=variant):
+                opened = photograph(10, 0, *variant)
+                for left, right in ((244, 256), (370, 385)):
+                    self.assertGreaterEqual(opened(left, right, 144, 165), 20, left)
+                for left, right in ((271, 293), (333, 353)):
+                    self.assertGreaterEqual(opened(left, right, 144, 165), 80, left)
+                shut = photograph(84, 0, *variant)
+                for left, right in ((282, 334), (373, 422)):
+                    self.assertEqual(shut(left, right, 174, 199, closed=True), 0, left)
+                # Only the near eye is visible during the second, turned hold.
+                turned = photograph(346, 45, *variant)
+                self.assertEqual(turned(203, 251, 143, 170, closed=True), 0)
+
+    def _check_lip_silhouette(self, pixel):
+        # At +45 degrees the blue wall can show between a floating lip
+        # and its backing. Flood only exterior pixels from the crop edge.
+        wall = set()
+        for y in range(218, 268):
+            for x in range(174, 220):
+                red, green, blue = pixel(x, y)
+                if blue-red >= 10 and blue-green >= 4:
+                    wall.add((x, y))
+        self.assertIn((174, 248), wall)
+        pending = [(x, y) for x, y in wall if x in (174, 219) or y in (218, 267)]
+        while pending:
+            x, y = pending.pop()
+            if (x, y) in wall:
+                wall.remove((x, y))
+                pending.extend(((x-1, y), (x+1, y), (x, y-1), (x, y+1)))
+        self.assertFalse(wall, sorted(wall))
+
+    def test_face_study_rejects_incompatible_options(self):
+        route = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
+                 "--lighting", "overcast", "--study", "--performance", "--secondary",
+                 "--surfaces", "--diffusion", "--soft-face"]
+        for flags in (["--human-light"], ["--tailored"],
+                      ["--tailored", "--human-light", "--angular-face"],
+                      ["--tailored", "--human-light", "--soft-face"]):
+            result = subprocess.run([*route, *flags], capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"Usage:", result.stderr)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_moving_face_variants(self):
+        def play(*extra, light="overcast", portrait=True, speech=True):
+            args = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
+                    "--lighting", light, "--long-legs", "--reaction", "--study", "--performance",
+                    "--volume", "--secondary", "--surfaces", "--tailored", "--human-light", "--diffusion"]
+            if portrait:
+                args.append("--portrait")
+            if speech:
+                args.append("--phonemes")
+            return json.loads(subprocess.check_output([*args, *extra], text=True, timeout=90))
+
+        control = play()
+        self.assertNotIn("faceStudy", control)
+        variants = {}
+        for shape in ("soft", "angular"):
+            pupil = []
+            for light in ("overcast", "interior", "rain"):
+                with self.subTest(shape=shape, light=light):
+                    run = play("--" + shape + "-face", light=light)
+                    variants[shape, light] = run
+                    face = run["faceStudy"]
+                    self.assertEqual(face["shape"], shape)
+                    pupil.append(face["pupilRadius"])
+                    self.assertEqual(len(face["sealErrors"]), 3)
+                    self.assertLessEqual(max(face["sealErrors"]), 0.00001)
+                    self.assertAlmostEqual(face["openings"][0], 0.00970, delta=0.00001)
+                    self.assertAlmostEqual(face["openings"][1], 0.00381, delta=0.00001)
+                    inhale, exhale = face["chestPitch"]
+                    self.assertAlmostEqual(inhale - exhale, 0.05, delta=0.002)
+                    self.assertEqual((run["vertices"], run["indices"]), (2894, 12258))
+                    self.assertEqual((run["joints"], run["materialCount"], run["submeshCount"]), (207, 15, 60))
+                    self.assertLessEqual(run["peakSkinBytes"], 2 * 1024 * 1024)
+                    self.assertLessEqual(run["tableBytes"] - control["tableBytes"], 24 * 1024)
+                    for key in ("bodySHA256", "rootSHA256", "eventIDs", "eventTicks", "recoveryTicks"):
+                        self.assertEqual(run[key], control[key], key)
+                    self.assertNotEqual(run["expressionSHA256"], control["expressionSHA256"])
+                    self.assertEqual([s["tick"] for s in run["surfaces"]], [0, 110, 390])
+                    self.assertEqual([s["tick"] for s in run["blinkSamples"]], [*range(80, 94), *range(342, 353)])
+                    self.assertTrue(all(s["clippedWhite"] == 0 for s in run["surfaces"]))
+                    self.assertLessEqual(run["movingSurfaces"]["tailored"]["seamError"], 0.00001)
+                    for axis in ("front", "left", "right"):
+                        visible = {s["tick"]: s[axis] for s in run["blinkSamples"]}
+                        for start, end, hold in ((80, 93, 86), (342, 352, 346)):
+                            self.assertGreaterEqual(min(visible[start], visible[end]), 20)
+                            self.assertTrue(0 < visible[start+1] < visible[start])
+                            self.assertTrue(0 < visible[end-2] < visible[end])
+                            for tick in range(start+4, hold+1):
+                                self.assertEqual(visible[tick], 0, (axis, tick))
+            self.assertTrue(0.23 < pupil[0] < pupil[1] < pupil[2] < 0.62)
+            self.assertEqual(len({variants[shape, light]["expressionSHA256"]
+                                  for light in ("overcast", "interior", "rain")}), 1)
+        near = variants["soft", "overcast"]
+        self.assertNotEqual(near["expressionSHA256"], variants["angular", "overcast"]["expressionSHA256"])
+        self.assertNotEqual(near["surfaces"], variants["angular", "overcast"]["surfaces"])
+        slow = play("--soft-face", "--slow")
+        self.assertEqual(slow["frames"], 1153)
+        for key in ("bodySHA256", "expressionSHA256", "blinkSamples", "surfaces", "faceStudy"):
+            self.assertEqual(near[key], slow[key], key)
+        far = play("--soft-face", "--fixed", portrait=False)
+        self.assertEqual(near["bodySHA256"], far["bodySHA256"])
+        self.assertEqual(near["expressionSHA256"], far["expressionSHA256"])
+        self.assertGreater(far["reducedTicks"], 0)
+        self.assertLess(far["secondaryUpdates"], near["secondaryUpdates"])
+        silent = play("--soft-face", speech=False)
+        self.assertEqual(near["expressionSHA256"], silent["expressionSHA256"])
+        self.assertEqual(silent["faceStudy"]["sealErrors"], [])
+        self.assertEqual(silent["faceStudy"]["openings"], [])
+        self.assertEqual(silent["jawDrop"], 0)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_human_probe_lighting_preserves_blinks_and_motion(self):

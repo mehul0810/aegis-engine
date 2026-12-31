@@ -55,6 +55,7 @@ struct RigMotion {
     private(set) var pelvisShift = V.zero
     private(set) var rejectedShift = false
     let performance: FacialPerformance?
+    let faceCues: [SIMD3<Float>]
     private(set) var neighbor: RigNeighbor?
     private(set) var secondary: RigSecondary?
     var surfaces: RigMovingSurfaces?
@@ -285,7 +286,7 @@ struct RigMotion {
     }
 
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
-         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil,
+         performance: Bool, phonemes: Bool, secondary: Bool, face: RigFace? = nil, fixed: Bool, social: Bool = false, grip: RigGrip? = nil,
          cup: Bool = false, walk: SkeletalClip? = nil, packedBody: SkeletalBody? = nil,
          weightShift: Bool = false, doubleSupport: Bool = false) throws {
         guard let window = SkeletalBody.SwingWindow(duration: 32, liftOff: doubleSupport ? 3 : 0,
@@ -300,7 +301,12 @@ struct RigMotion {
             guard grip != nil, course == .level else { throw RenderError.resources }
             self.cup = try RigCup(ground: curb ? Self.rise : 0)
         }
-        self.performance = try performance ? RigExpression.take(phonemes: phonemes) : nil
+        self.performance = try performance ? RigExpression.take(phonemes: phonemes, seal: face != nil) : nil
+        if let face, let take = self.performance {
+            faceCues = try face.cues(take: take, through: course == .legacy ? 480 : 576)
+        } else {
+            faceCues = []
+        }
         self.neighbor = try social ? RigNeighbor() : nil
         self.secondary = try secondary ? RigSecondary(fixed: fixed) : nil
         let skeleton = try Self.skeleton(performance: performance, secondary: secondary, grip: grip)
@@ -523,7 +529,13 @@ struct RigMotion {
                 ? performance.sample(audioFrame: UInt64(tick) * 800, sampleRate: 48_000, ticksPerSecond: 60)
                 : performance.sample(at: Double(sampleTime))
             guard let sample = value else { throw RenderError.resources }
-            try RigExpression.apply(sample, to: &locals)
+            var cue: V?
+            if !faceCues.isEmpty {
+                guard faceCues.indices.contains(tick) else { throw RenderError.resources }
+                let next = faceCues[min(tick+1, faceCues.count-1)]
+                cue = faceCues[tick] + (next-faceCues[tick])*fraction
+            }
+            try RigExpression.apply(sample, cue: cue, to: &locals)
         }
         let look = turnLook + (neighbor?.glance ?? 0)
         if look != 0 {

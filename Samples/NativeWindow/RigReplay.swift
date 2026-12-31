@@ -38,6 +38,36 @@ struct RigMeasurements: Encodable {
     var fringePeak: Float = 0, flapPeak: Float = 0, secondaryStep: Float = 0
     var fringeClearance: Float?, flapClearance: Float?
     var faceKeys = 0, blinks = 0
+    var faceStudy: FaceStudy?
+    struct FaceStudy: Encodable {
+        let shape: String
+        let pupilRadius: Float
+        var chestPitch = [Float]()
+        var sealErrors = [Float]()
+        var openings = [Float]()
+
+        // Two 8x2 grids. Measure all nine opposing edges after skinning,
+        // including the less mobile corners. Units are world metres.
+        mutating func mouth(_ output: SkinDeformationPass.Output, mesh: SceneMesh, tick: Int) throws {
+            let lips = mesh.submeshes.filter { $0.material.rawValue == RigStudy.Surface.lip.rawValue }
+            guard lips.count == 2, lips.allSatisfy({ $0.indexRange.count == 96 }),
+                  let lower = mesh.indices[lips[0].indexRange].min().map(Int.init),
+                  let upper = mesh.indices[lips[1].indexRange].min().map(Int.init),
+                  lower+26 < mesh.vertices.count, upper+26 < mesh.vertices.count
+            else { throw RenderError.resources }
+            let v = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+            let distances = (0..<9).map { simd_distance(v[lower+18+$0].point,v[upper+$0].point) }
+            guard distances.allSatisfy({ $0.isFinite }) else { throw RenderError.resources }
+            if tick == 334 || tick == 351 {
+                openings.append(distances[4])
+            } else {
+                guard let error = distances.max(), error <= 0.00001 else {
+                    throw RenderError.badCommand("Lips failed to meet on a closed consonant")
+                }
+                sealErrors.append(error)
+            }
+        }
+    }
     var visibleIrisPixels = [Int]()
     struct BlinkSample: Encodable {
         let tick: Int
@@ -621,6 +651,9 @@ extension RigLab {
         result.legSegment = -binding.skeleton.joints[RigMotion.Bone.leftKnee.rawValue].restLocal.translation.y
         result.keys = lab.initial.keyCount
         result.faceKeys = lab.initial.performance?.keyCount ?? 0
+        if let fit = lab.portraitFit {
+            result.faceStudy = .init(shape: fit.shape.rawValue, pupilRadius: fit.pupilRadius)
+        }
         result.transferMS = lab.initial.transferMS
         result.paletteBytes = result.joints * MemoryLayout<simd_float4x4>.stride
 
@@ -819,9 +852,19 @@ extension RigLab {
             var points = [SIMD4<Float>]()
             let shift = history && i.isMultiple(of: stride) ? RigHistory.shift(current.tick) : nil
             let checkingGrip = current.grip != nil && (335...455).contains(current.sampleTime)
-            if checkingGrip || i.isMultiple(of: 24 * stride) {
+            let checkingMouth = result.faceStudy != nil && i.isMultiple(of: stride)
+                && [324,334,341,351,377].contains(current.tick)
+                && (current.performance?.sample(at: 334)?.jaw ?? 0) > 0
+            if result.faceStudy != nil && i.isMultiple(of: stride) && [382,478].contains(current.tick) {
+                let q = current.pose.locals[RigMotion.Bone.chest.rawValue].rotationXYZW
+                result.faceStudy?.chestPitch.append(2*atan2(q.x,q.w))
+            }
+            if checkingGrip || checkingMouth || i.isMultiple(of: 24 * stride) {
                 let output = try deformed(current.renderPose)
                 try result.compare(output, skin: binding, motion: current)
+                if checkingMouth {
+                    try result.faceStudy?.mouth(output, mesh: binding.mesh, tick: current.tick)
+                }
                 if checkingGrip {
                     try result.gripCheck?.measure(output, binding: binding, motion: current, scene: session.snapshot)
                 }
@@ -1106,6 +1149,14 @@ extension RigLab {
                 for view in result.turnedIrisPixels { try checkIris(view.pixels, yaw: view.yawDegrees) }
             }
             let voiced = (take.sample(at: 334)?.jaw ?? 0) > 0
+            if let face = result.faceStudy {
+                guard face.chestPitch.count == 2,
+                      face.sealErrors.count == (voiced ? 3 : 0),
+                      face.openings.count == (voiced ? 2 : 0),
+                      !voiced || (abs(face.openings[0]-0.0097) <= 0.00001 &&
+                                  abs(face.openings[1]-0.00381) <= 0.00001)
+                else { throw RenderError.badCommand("Incomplete face sample or incorrect lip opening") }
+            }
             guard result.faceKeys <= 64, result.blinks == 2, result.gazeMin < -0.001, result.gazeMax > 0.001,
                   result.facialStep <= 0.006, result.smileError <= 0.00001,
                   voiced ? (result.jawPeakTick == 334 && (0.004...0.012).contains(result.jawDrop)

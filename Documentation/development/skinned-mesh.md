@@ -944,6 +944,56 @@ check measures iris coverage. Inspect the eye whites and lash edges
 separately in the close-ups. The reference is an original offscreen
 diagnostic actor resolved to SDR.
 
+### Moving face study
+
+Append one of `--soft-face` and `--angular-face` to the human-light
+stair command above. These original adult head studies require
+`--tailored` and `--human-light`. The unflagged study is the control.
+Use the same options with `--rig-lab` for interactive playback.
+For a reproducible close-up use the offscreen route below.
+
+```sh
+.build/release/aegis-demo --rig-clip-check --locomotion --course stairs \
+  --lighting overcast --photo 10 0 0 0.65 --long-legs --reaction --study \
+  --performance --phonemes --volume --secondary --surfaces --portrait \
+  --tailored --human-light --diffusion --soft-face > face.png
+```
+
+Remove `--photo 10 0 0 0.65` and the redirection for the replay JSON.
+Change only the light to `interior` or `rain` for matched views. Compare
+`--slow` at accepted ticks. Replace `--portrait` with `--fixed` for the
+whole-body camera and reduced secondary cadence. This keeps the same
+geometry and lets texture mip selection follow pixel coverage.
+
+- The two jaw, chin, nose and cheek profiles share the same skeleton.
+  Smile lift fades into the cheeks before the nose and lower lid. Pigment,
+  small folds, relief and roughness share the skin chart. Each profile
+  supplies separate RGB lengths to the existing direct diffuse model.
+- `PortraitActing.restingPupil(illumination:)` gives the equilibrium
+  drive used by the acting sampler. The lab uses normalized sky luminance
+  before exposure and bakes one pupil per fixed setup. The reported radius
+  is a fraction of the iris chart. The wet cornea and tear line keep
+  the existing probe and key light. This does not animate light adaptation.
+- The lash roots curl from the lid. Six independent strips per eye carry
+  filtered tips with their own tangent frames. The crown UV join sits
+  behind the head. Mirrored mip edges, staggered roots and filtered
+  underlocks soften the transition. The head still uses a solid cap.
+- Each preset caches eased gaze and brow motion at 60 Hz. Scrubbing and
+  half ticks interpolate that track without consuming a second random
+  sample. The authored blink, speech and body clocks remain independent.
+  The chest samples at ticks 382 and 478 measure existing idle breathing.
+- When `--phonemes` is active, `faceStudy` checks all nine lip pairs on
+  Metal at 324, 341 and 377 (maximum separation 0.01 mm) and centre
+  openings at 334 and 351 (9.70 and 3.81 mm, tolerance 0.01 mm).
+  The tooth divisions and gum margin share one upper enamel surface.
+  They are painted detail, with no individual tooth or tongue rig.
+
+Each variant uses 2,894 vertices, 12,258 indices, 60 submeshes, 15
+materials and 207 joints. The longer wardrobe cut is a separate test.
+These are bounded SDR diagnostics. Authored likeness, measured skin,
+anatomical muscle dynamics, individual strand scattering, continuous
+geometry LOD and physical presentation need separate evidence.
+
 For the tailored silhouette regression, capture the second blink from
 the right. Keep the camera distance fixed so the bridge can occlude the
 far lash naturally.

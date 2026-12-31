@@ -66,6 +66,13 @@ public struct PortraitActing: Sendable {
         blinkDelay = 1.4 + phase*2.5
     }
 
+    /// Equilibrium pupil drive for a fixed light field, without startle.
+    /// Input and output are normalized artistic controls, not physical units.
+    public static func restingPupil(illumination: Float) -> Float? {
+        guard (0...1).contains(illumination) else { return nil }
+        return 0.88 - 0.72*illumination
+    }
+
     public mutating func reset() {
         self = PortraitActing(actorID: actor, ticksPerSecond: rate, blinks: blinks,
                               gazeResponse: eyeResponse == nil ? .speedLimited : .eased)!
@@ -80,7 +87,8 @@ public struct PortraitActing: Sendable {
                                  focusMetres: Float, speaking: Bool,
                                  illumination: Float, effort: Float = 0,
                                  surprise: Float = 0, rain: Float = 0) -> Frame? {
-        guard (0.24...100).contains(focusMetres), (0...1).contains(illumination),
+        guard (0.24...100).contains(focusMetres),
+              let resting = Self.restingPupil(illumination: illumination),
               (0...1).contains(effort), (0...1).contains(surprise), (0...1).contains(rain)
         else { return nil }
         if let lastTick {
@@ -104,7 +112,7 @@ public struct PortraitActing: Sendable {
         let breath = sin(2 * Float.pi * breathing)
         let shift = sin(2 * Float.pi * sway)
         let lift = (0.86 + 0.14*shift) * breath
-        let pupilTarget = 0.88 - 0.72*illumination + 0.1*startle
+        let pupilTarget = resting + 0.1*startle
         pupil += (pupilTarget-pupil) * min(1,dt*4)
         // Interpolate vergence in reciprocal distance to bound near changes.
         let diopters = 1/focus + (1/focusMetres - 1/focus) * min(1,dt*12)

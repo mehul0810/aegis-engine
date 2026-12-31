@@ -11,6 +11,28 @@ final class PortraitActingTests: XCTestCase {
         .init(tick: 8,articulation: .roundedVowel)
     ], maximumKeys: 5)!
 
+    func testFixedLightPupilMatchesSettledActing() throws {
+        for bad: Float in [-0.01,1.01,.infinity,.nan] {
+            XCTAssertNil(PortraitActing.restingPupil(illumination: bad))
+        }
+        let key = try XCTUnwrap(take.sample(at: 0))
+        var previous: Float = 1
+        for level: Float in [0, 0.25, 0.5, 1] {
+            let target = try XCTUnwrap(PortraitActing.restingPupil(illumination: level))
+            XCTAssertLessThan(target, previous)
+            XCTAssertGreaterThan(target, 0)
+            previous = target
+            var actor = try XCTUnwrap(PortraitActing(actorID: 1, ticksPerSecond: 60))
+            var last: Float = 0
+            for tick in 0..<240 {
+                let frame = try XCTUnwrap(actor.advance(tick: UInt64(tick), authored: key,
+                    focusMetres: 2, speaking: false, illumination: level))
+                last = frame.expression.pupil
+            }
+            XCTAssertEqual(last, target, accuracy: 0.00001)
+        }
+    }
+
     // Close once to zero the per-actor dart, then sample before the next one.
     private func gazeStep(rate: Int, response: PortraitActing.GazeResponse, reverse: Bool = false) throws -> [Float] {
         let clip = try XCTUnwrap(FacialPerformance(expressions: [

@@ -156,7 +156,7 @@ enum RigFigure {
         return map
     }
 
-    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0, layered: Bool = false, tailored: Bool = false, humanLight: Bool = false) throws -> SkinBinding {
+    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0, layered: Bool = false, tailored: Bool = false, humanLight: Bool = false, face: RigFace? = nil) throws -> SkinBinding {
         var vertices: [SceneMesh.Vertex] = []
         var indices: [UInt16] = []
         var groups: [SceneMesh.Submesh] = []
@@ -237,7 +237,7 @@ enum RigFigure {
             // blends from chest to head and can flex inside the collar.
             try section(0, 1, [.init(1.44,0.105,0.091,.chest), .init(1.494,0.086,0.076,.chest),
                                .init(1.502,0.047,0.043,.chest)])
-            try section(0, 2, [
+            try section(0, face == nil ? 2 : RigStudy.Surface.skin.rawValue, [
                 .init(1.46,0.067,0.064,.chest), .init(1.551,0.052,0.063,.head,-0.008)])
         } else {
             try section(0, 1, [.init(1.44,0.109,0.093,.chest), .init(1.503,0.097,0.083,.chest),
@@ -336,7 +336,7 @@ enum RigFigure {
             var detail = RigStudy(vertices: vertices, indices: indices, groups: groups,
                                   influences: influences, lift: hipHeight - 0.9,
                                   performance: grip == nil && rig.joints.count > RigMotion.Bone.allCases.count,
-                                  secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue)
+                                  secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue, face: face)
             try detail.hands(grip, layered: layered, cuffRims: cuffRims)
             try detail.head(layered: layered, tailored: tailored)
             if tailored { try detail.sweptLocks() }
@@ -349,7 +349,10 @@ enum RigFigure {
         }
         let colors: [V] = [study ? [0.036,0.053,0.066] : [0.045,0.082,0.13],
                            study ? RigStudy.Surface.skin.finish.0 : [0.62,0.58,0.47], [0.035,0.038,0.05]]
-        var materials = try [jacket(wetness: wetness, study: study, humanLight: humanLight)] + colors.enumerated().map { i, color -> SceneMesh.Material in
+        var materials = try [jacket(wetness: wetness, study: study, humanLight: humanLight)] + colors.enumerated().compactMap { i, color -> SceneMesh.Material? in
+            // The new neck shares the ear and hand material, including
+            // its indirect lighting and the same roughness response.
+            if face != nil && i == 1 { return nil }
             let fabric = study && i == 0 ? try ribbing() : nil
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: [0.83,0.38,0.49][i]),
                   let m = SceneMesh.Material(handle: .init(rawValue: UInt16(i+1)), linearColor: color,
@@ -359,7 +362,7 @@ enum RigFigure {
         }
         if study {
             materials += try RigStudy.materials(secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue,
-                                                layered: layered, wetness: wetness, humanLight: humanLight)
+                                                layered: layered, wetness: wetness, humanLight: humanLight, fit: face)
         }
         guard let mesh = SceneMesh(vertices: vertices, indices: indices, materials: materials, submeshes: groups)
         else { throw RenderError.badCommand("Invalid diagnostic mesh") }
