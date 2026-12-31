@@ -19,6 +19,22 @@ struct RigFace {
         pupilRadius = 0.23 + 0.39*pupil
     }
 
+    // The fitted neck, pinnae and hands share one tissue material.
+    // Guard rows separate the contact shadows at the portrait mip levels.
+    static func neckV(_ v: Float) -> Float { 0.58 + 0.38*v }
+    static func earV(_ v: Float) -> Float { 0.29 + 0.20*v }
+    static func handV(_ v: Float) -> Float { 0.20*v }
+
+    static func contact(u: Float, v: Float) -> Float {
+        let angle = 2*Float.pi*u
+        let throat = RigMotion.ease((v-neckV(0.28))/0.16)
+        let front = RigMotion.ease((sin(angle)+0.65)/1.5)
+        let jaw = throat * (0.23 + 0.24*front)
+        let bowl = 1-RigMotion.ease((v-earV(0.1))/0.08)
+        let ear = RigMotion.ease((v-handV(1))/0.08) * bowl
+        return max(jaw,0.45*ear)
+    }
+
     var diffusion: SIMD3<Double> {
         shape == .soft ? [0.0041,0.0019,0.0011] : [0.0032,0.00145,0.00085]
     }
@@ -66,8 +82,8 @@ struct RigFace {
                 } else {
                     let seam = pow(abs(2*v-1),3)
                     let line = sin(126*u + 0.65*sin(47*u+v*3) + t*v*2)
-                    let value = 0.96 - 0.15*t*t - 0.16*seam - 0.11*pow(max(0,line),4)
-                    rgb = SIMD3<Float>(255,220,226)*value
+                    let value = 0.97 - 0.14*t*t - 0.09*seam - 0.10*pow(max(0,line),4)
+                    rgb = SIMD3<Float>(255,226,224)*value
                 }
                 pixels += [UInt8(rgb.x), UInt8(rgb.y), UInt8(rgb.z), 255]
             }

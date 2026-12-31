@@ -969,6 +969,21 @@ geometry and lets texture mip selection follow pixel coverage.
   Smile lift fades into the cheeks before the nose and lower lid. Pigment,
   small folds, relief and roughness share the skin chart. Each profile
   supplies separate RGB lengths to the existing direct diffuse model.
+  The nose wings, philtrum and folds around the lips contribute relief
+  independently of the pore roughness. The arch above each eye tilts
+  away from the brow ridge. At bind time the fitted strips sample each
+  triangle in twelfths through the supported 3 mm brow lift.
+- The lowest fitted head ring returns under the chin into the neck.
+  At bind time the collar, jaw and upper neck rims must lie at least
+  1 mm inside their supporting bands. Every 24 accepted ticks the replay
+  tests all 33 jaw rim vertices against both rigid end planes and all 32
+  deformed neck triangles read back from Metal. `faceStudy.jawSamples`
+  is 25 on the stair route. `minimumJawInset` reports the smallest
+  inward distance in metres and must be at least 0.001. This checks
+  sampled poses only. The neck and ear use separate areas of the existing
+  skin map for indirect occlusion. This shading is fixed to the surface.
+  Compare `--photo 11 45 0 0.65` with the frontal view to inspect the
+  lit cheek, recessed ear and shaded throat.
 - `PortraitActing.restingPupil(illumination:)` gives the equilibrium
   drive used by the acting sampler. The lab uses normalized sky luminance
   before exposure and bakes one pupil per fixed setup. The reported radius
@@ -977,7 +992,9 @@ geometry and lets texture mip selection follow pixel coverage.
 - The lash roots curl from the lid. Six independent strips per eye carry
   filtered tips with their own tangent frames. The crown UV join sits
   behind the head. Mirrored mip edges, staggered roots and filtered
-  underlocks soften the transition. The head still uses a solid cap.
+  underlocks soften the transition. The fitted nape curves back into
+  the head and combed locks vary the highlight direction. The head
+  still uses a solid cap.
 - Each preset caches eased gaze and brow motion at 60 Hz. Scrubbing and
   half ticks interpolate that track without consuming a second random
   sample. The authored blink, speech and body clocks remain independent.

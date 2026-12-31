@@ -202,6 +202,9 @@ enum RigFigure {
                     let normal = unit(simd_cross(up, tangent))
                     let v = (ring.y - rings[0].y) / (rings[rings.count - 1].y - rings[0].y)
                     var uv = SIMD2(Float(j) / Float(sides), v)
+                    if face != nil && material == RigStudy.Surface.skin.rawValue {
+                        uv.y = RigFace.neckV(v)
+                    }
                     // Reserve the lower six percent for the optional extension.
                     if tailored && material == 0 && x == 0 { uv.y = 0.06 + 0.94*v }
                     if study && material == 0 && x != 0 {
@@ -232,13 +235,23 @@ enum RigFigure {
         let jacketIndices = 0..<indices.count
         try section(0, 1, [.init(0.82,0.154,0.101,.hips), .init(0.843,0.166,0.116,.hips),
                            .init(0.89,0.174,0.118,.hips)])
+        var neck: (strip: Range<Int>, top: Range<Int>)?
         if study {
             // Tuck the chest-bound collar inside the neck at rest. The neck
             // blends from chest to head and can flex inside the collar.
             try section(0, 1, [.init(1.44,0.105,0.091,.chest), .init(1.494,0.086,0.076,.chest),
                                .init(1.502,0.047,0.043,.chest)])
+            let sides = RigStudy.neckSides
+            let collar = (vertices.count-sides-1)..<vertices.count
+            let start = indices.count
+            let narrow = face?.shape == .soft
             try section(0, face == nil ? 2 : RigStudy.Surface.skin.rawValue, [
-                .init(1.46,0.067,0.064,.chest), .init(1.551,0.052,0.063,.head,-0.008)])
+                .init(1.46,narrow ? 0.061 : 0.067,0.064,.chest),
+                .init(1.551,narrow ? 0.049 : 0.052,0.063,.head,-0.008)], sides: sides)
+            if face != nil {
+                neck = (start..<indices.count, (vertices.count-sides-1)..<vertices.count)
+                try RigStudy.checkRim(collar, inside: start..<indices.count, vertices: vertices, indices: indices)
+            }
         } else {
             try section(0, 1, [.init(1.44,0.109,0.093,.chest), .init(1.503,0.097,0.083,.chest),
                                .init(1.514,0.066,0.066,.chest)])
@@ -338,7 +351,7 @@ enum RigFigure {
                                   performance: grip == nil && rig.joints.count > RigMotion.Bone.allCases.count,
                                   secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue, face: face)
             try detail.hands(grip, layered: layered, cuffRims: cuffRims)
-            try detail.head(layered: layered, tailored: tailored)
+            try detail.head(layered: layered, tailored: tailored, neck: neck)
             if tailored { try detail.sweptLocks() }
             if layered { try detail.movingSurfaces(joinLocks: tailored) }
             else if detail.secondary { try detail.jacketFlap() }

@@ -2479,6 +2479,24 @@ class DemoArgumentsTest(unittest.TestCase):
         return pixel
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_fitted_jaw_contact(self):
+        # Fixed 45-degree crop. A fully exposed neck measured 82 and
+        # 54 in green. Require at least 10% attenuation on both heads
+        # without darkening the entire face or crushing the neck to black.
+        for variant, ceiling, cheek_floor in (("--soft-face", 73, 77), ("--angular-face", 48, 43)):
+            with self.subTest(variant=variant):
+                pixel = self._face_photo(11, 45, variant)
+
+                def green(x0, y0, w, h):
+                    return sum(pixel(x, y)[1] for y in range(y0, y0+h)
+                               for x in range(x0, x0+w)) / (w*h)
+
+                neck = green(321, 272, 22, 12)
+                self.assertGreater(neck, 30)
+                self.assertLessEqual(neck, ceiling)
+                self.assertGreater(green(266, 198, 25, 22), cheek_floor)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_upper_lip_covers_mouth_backing(self):
         # A matched light and head pitch expose a thin dark notch when
         # the cavity rises with the smile instead of following the lip.
@@ -2596,6 +2614,8 @@ class DemoArgumentsTest(unittest.TestCase):
                     variants[shape, light] = run
                     face = run["faceStudy"]
                     self.assertEqual(face["shape"], shape)
+                    self.assertEqual(face["jawSamples"], 25)
+                    self.assertGreaterEqual(face["minimumJawInset"], 0.001)
                     pupil.append(face["pupilRadius"])
                     self.assertEqual(len(face["sealErrors"]), 3)
                     self.assertLessEqual(max(face["sealErrors"]), 0.00001)

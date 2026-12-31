@@ -46,6 +46,53 @@ struct RigMeasurements: Encodable {
         var sealErrors = [Float]()
         var openings = [Float]()
 
+        var jawSamples = 0
+        var minimumJawInset = Float.greatestFiniteMagnitude
+
+        // Both neck rings move rigidly, with the chest and head respectively.
+        // Intersect their end planes with the inward half-spaces of the
+        // rendered triangles. This conservative test also covers the edges
+        // between the jaw vertices, even if the neck twists.
+        mutating func checkJaw(_ output: SkinDeformationPass.Output, mesh: SceneMesh) throws {
+            let sides = RigStudy.neckSides
+            let count = mesh.vertices.count
+            guard let neck = mesh.submeshes.first(where: { $0.material.rawValue == RigStudy.Surface.skin.rawValue }),
+                  let head = mesh.submeshes.first(where: { $0.material.rawValue == RigStudy.Surface.face.rawValue }),
+                  neck.indexRange.count == sides*6,
+                  let base = mesh.indices[neck.indexRange].min().map(Int.init),
+                  let jaw = mesh.indices[head.indexRange].min().map(Int.init),
+                  base + 2*(sides+1) <= count, jaw+RigStudy.headColumns < count,
+                  output.vertices.length >= count*MemoryLayout<SkinDeformationPass.Vertex>.stride
+            else { throw RenderError.resources }
+            let points = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+            func point(_ i: Int) -> SIMD3<Float> {
+                let p = points[i].point
+                return [p.x,p.y,p.z]
+            }
+            func plane(_ a: Int, _ b: Int, _ c: Int) throws -> Float {
+                let p = point(a)
+                let n = simd_normalize(simd_cross(point(b)-p,point(c)-p))
+                var inset = Float.greatestFiniteMagnitude
+                for i in jaw...(jaw+RigStudy.headColumns) {
+                    let distance = simd_dot(n,p-point(i))
+                    guard distance.isFinite, distance >= 0.001 else {
+                        throw RenderError.badCommand("Exposed moving jaw rim")
+                    }
+                    inset = min(inset,distance)
+                }
+                return inset
+            }
+            let top = base+sides+1
+            let bottomInset = try plane(base,base+sides/4,base+sides/2)
+            let topInset = try plane(top,top+sides/2,top+sides/4)
+            minimumJawInset = min(minimumJawInset,bottomInset,topInset)
+            for i in stride(from: neck.indexRange.lowerBound, to: neck.indexRange.upperBound, by: 3) {
+                let d = try plane(Int(mesh.indices[i]), Int(mesh.indices[i+1]), Int(mesh.indices[i+2]))
+                minimumJawInset = min(minimumJawInset,d)
+            }
+            jawSamples += 1
+        }
+
         // Two 8x2 grids. Measure all nine opposing edges after skinning,
         // including the less mobile corners. Units are world metres.
         mutating func mouth(_ output: SkinDeformationPass.Output, mesh: SceneMesh, tick: Int) throws {
@@ -862,6 +909,9 @@ extension RigLab {
             if checkingGrip || checkingMouth || i.isMultiple(of: 24 * stride) {
                 let output = try deformed(current.renderPose)
                 try result.compare(output, skin: binding, motion: current)
+                if i.isMultiple(of: 24 * stride) {
+                    try result.faceStudy?.checkJaw(output, mesh: binding.mesh)
+                }
                 if checkingMouth {
                     try result.faceStudy?.mouth(output, mesh: binding.mesh, tick: current.tick)
                 }
@@ -1150,7 +1200,7 @@ extension RigLab {
             }
             let voiced = (take.sample(at: 334)?.jaw ?? 0) > 0
             if let face = result.faceStudy {
-                guard face.chestPitch.count == 2,
+                guard face.chestPitch.count == 2, face.jawSamples == 1 + lab.initial.end/24,
                       face.sealErrors.count == (voiced ? 3 : 0),
                       face.openings.count == (voiced ? 2 : 0),
                       !voiced || (abs(face.openings[0]-0.0097) <= 0.00001 &&

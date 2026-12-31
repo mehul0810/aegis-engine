@@ -91,7 +91,12 @@ struct RigStudy {
                 let fold = oval(9+2.1*(5-v),4,1.1,1.2) + oval(0,2.21,7,0.26)
                     + 1.25*oval(15,3.2,2.3,0.35) + 0.74*oval(0,4.2,1.7,0.6)
                 let jaw = RigMotion.ease((3.7 + 0.066*u - v + 0.65*pore)/2.4)
-                let beard = (fit?.shape == .soft ? Float(0) : 1)*min(1, jaw + 0.88*oval(5,3.9,7,0.63) + oval(45,6.6,6,2.5))
+                var beard = (fit?.shape == .soft ? Float(0) : 1)*min(1, jaw + 0.88*oval(5,3.9,7,0.63) + oval(45,6.6,6,2.5))
+                if fit?.shape == .angular {
+                    // Thin the stubble above the jaw and along the philtrum.
+                    let edge = RigMotion.ease((v-1.7-0.055*u)/2.6)
+                    beard *= 0.91-0.38*edge-0.25*oval(0,4,3,0.6)
+                }
                 let spots: Float = pore > 0.96 ? 24*flush : 0
                 var luma = 239 + 12*(pore-0.5) + 3*sin(theta*23+v) - spots
                 luma -= 67*socket + crease + 27*fold + 55*oval(6,5.2,2.5,0.42)
@@ -101,6 +106,7 @@ struct RigStudy {
                 luma -= 15*exp(-100*line*line)*oval(0,10,25,0.6)*(0.4+pore)
                 var reliefBias: Float = 0
                 var pigmentBias: Float = 0
+                var form: Float = 0
                 if let fit {
                     // Broken freckles cluster over the cheek planes, while
                     // raised folds lose gloss. Pigment alone never dents skin.
@@ -114,6 +120,22 @@ struct RigStudy {
                     // a softer sheen than the adjacent wet margin.
                     pigmentBias = 8*field*dust + 55*speckle + 10*socket
                     reliefBias = -0.13*folds - 0.095*pow(pore,7)
+                    // Sub-ring relief in the same chart as the moving skin.
+                    // Curl the nasal wings around the openings, with a softer
+                    // central column and a paired ridge above the upper lip.
+                    let ala = oval(6.3,5.32,2.35,0.46)
+                    let sulcus = oval(8.2+0.55*(v-5),5.15,0.97,0.53)
+                    let tip = oval(0,5.9,4.3,0.51)
+                    let column = oval(0,4.88,1.65,0.36)
+                    let ridge = oval(2.1+0.7*(4.3-v),4.03,1.15,0.67)
+                    let pad = oval(0,3.28,11,0.48)
+                    let crease = oval(0,2.35,7.9,0.21)
+                    let hollow = oval(15.5,2.94,2.2,0.36)
+                    // Keep the larger forms out of the pore roughness term.
+                    form = 0.56*ala - 0.20*sulcus + 0.34*tip + 0.31*column
+                    form += 0.23*ridge + 0.45*pad - 0.20*crease - 0.20*hollow
+                    luma -= 16*sulcus + 12*crease + 19*hollow
+                    pigmentBias += 13*pad + 4*ala
                     if fit.shape == .soft { luma += 10*socket + 5*fold }
                 }
                 // Follow the temples down to the ears beneath the longer crown.
@@ -163,7 +185,7 @@ struct RigStudy {
                     packed += [UInt8(255*(1-min(0.65,shade))),
                                UInt8(255*min(1,gloss + 0.07*(pore-0.5) - 0.34*reliefBias)),0,255]
                     let relief = pore*(0.09 + 0.10*beard) - 0.006*crease
-                    heights.append(relief - 0.10*fold - 0.08*socket + reliefBias)
+                    heights.append(relief - 0.10*fold - 0.08*socket + reliefBias + form)
                 }
                 func code(_ x: Float) -> UInt8 { UInt8(max(0,min(255,x))) }
                 pixels += [code(luma + 6*flush), code(luma - 17*flush + 9*beard - pigmentBias),
@@ -273,10 +295,14 @@ struct RigStudy {
                 let fiber = sin(37*comb + v*2)
                 let flow = varied ? RigMotion.ease((Float(column)-16)/16)*(1-RigMotion.ease((v-0.69)/0.3)) : 0
                 let ridge = sin(Float(column)*2.71 + 2.4*sin(comb*5+v) + 4*v)
-                let tone = 152 + 22*lock + 15*fiber + 10*cos(22*comb) + flow*22*ridge
+                // Break the bright band across the crown into narrow
+                // locks. Keep the rear seam mirrored at every mip level.
+                let bundle = 0.56*sin(19*comb+0.41*ridge) + 0.44*ridge
+                let tone = 152 + 22*lock + 15*fiber + 10*cos(22*comb) + flow*37*bundle
                 pigment += [UInt8(tone+6), UInt8(tone), UInt8(tone-5),255]
                 let slope = 25*sin(11*comb + 0.7*sin(4*comb)) - 14*cos(37*comb + v*2)
-                normals += [UInt8(128+slope+flow*18*ridge), UInt8(128+4*lock), 249,255]
+                let bend = flow*15*sin(13*comb+1.6*v)
+                normals += [UInt8(128+slope+flow*29*ridge), UInt8(128+4*lock+bend), 249,255]
             }
         }
         guard let color = SceneMesh.BaseColor(width: width, height: height, rgba: pigment),
@@ -297,7 +323,8 @@ struct RigStudy {
                 let scalp = y >= 48 || (abs(x-32) > 12 && y > 36)
                 let base: Float = scalp ? 196 : (socket ? 147 : (tZone ? 103 : 121))
                 faceFinish += [255, UInt8(base + 24*noise), 0, 255]
-                skinFinish += [255, UInt8(121 + 24*noise), 0, 255]
+                let shadow = fit == nil ? 0 : RigFace.contact(u: (Float(x)+0.5)/64, v: (Float(y)+0.5)/64)
+                skinFinish += [UInt8(255*(1-shadow)), UInt8(121 + 24*noise + 55*shadow), 0, 255]
                 let strandX = x + Int(3 + 2.4*sin(Float(y)*0.092))
                 let lock = grain(strandX/4,1)
                 let fiber = UInt8(108 + 61*grain(strandX,1) + 56*lock + 26*noise)
@@ -474,6 +501,9 @@ struct RigStudy {
                 }
                 let p = try point(t,v)
                 var uv = SIMD2(u,v)
+                if face != nil && surface == .skin {
+                    uv.y = bone == .head ? RigFace.earV(v) : RigFace.handV(v)
+                }
                 let lash = surface == .wisps && control == .lid
                 if lash { uv.y = 1-v }
                 if surface == .wisps && control == .brow {
@@ -482,7 +512,10 @@ struct RigStudy {
                     // with the UV axes so the highlight follows the hairs.
                     let side: Float = p.x > 0 ? 1 : -1
                     let root = side > 0 ? 1-u : u
-                    uv = [0.5 + side*0.22*(v-0.5), 0.24 + 0.76*root]
+                    // Expose the filtered edges of the central fibre.
+                    // The old narrow crop made a solid ink-like band.
+                    let spread: Float = face == nil ? 0.22 : 0.30 + 0.035*cos(5*root)
+                    uv = [0.5 + side*spread*(v-0.5), 0.24 + 0.76*root]
                     tangent = side*simd_cross(normal,tangent)
                 }
                 if surface == .face && control == .lid {
@@ -798,10 +831,14 @@ struct RigStudy {
         }
     }
 
-    mutating func head(layered: Bool, tailored: Bool) throws {
+    static let neckSides = 16, headColumns = 32
+
+    mutating func head(layered: Bool, tailored: Bool, neck: (strip: Range<Int>, top: Range<Int>)?) throws {
         // Chin, lower lip, nasal bridge, orbital rim and cranial vault.
+        // Return the lowest ring under the chin into the neck. The next
+        // ring keeps the projection of the chin clear of the mobile lip.
         let profile: [(Float, Float, Float, Float)] = [
-            (1.507,0.030,0.053,0.036), (1.519,0.045,0.070,0.035),
+            face == nil ? (1.507,0.030,0.053,0.036) : (1.507,0.030,0.039,0.010), (1.519,0.045,0.070,0.035),
             (1.533,0.056,0.087,0.020), (1.548,0.063,0.092,0.013),
             (1.563,0.069,0.094,0.012), (1.574,0.072,0.096,0.009),
             (1.584,0.074,0.096,0.006), (1.603,0.076,0.096,0.003),
@@ -812,7 +849,7 @@ struct RigStudy {
         ]
         let fit = face
         let recess: Float = tailored ? 0.0045 : 0
-        let faceStart = indices.count, columns = 32
+        let jaw = vertices.count, faceStart = indices.count, columns = Self.headColumns
         try patch(.face, .head, columns, profile.count-1, closed: true) { u, v in
             let f = v * Float(profile.count-1)
             let i = min(profile.count-2,Int(f))
@@ -862,9 +899,16 @@ struct RigStudy {
                     z += (soft ? 0.004 : -0.002)*plane
                     z -= (soft ? 0.004 : 0.001)*bump(0,1.582,0.016,0.017)
                     z += 0.0015*bump(0.006,1.56,0.004,0.007)
+                    z += 0.0018*bump(0.017,1.55,0.010,0.010)
+                    z += 0.0014*bump(0,1.523,0.021,0.012)
+                    z -= 0.0018*bump(0,1.591,0.009,0.012)
                 }
             }
             return [x,y,z]
+        }
+        if let neck {
+            try Self.checkRim(jaw..<(jaw+columns+1), inside: neck.strip, vertices: vertices, indices: indices)
+            try Self.checkRim(neck.top, inside: faceStart..<indices.count, vertices: vertices, indices: indices)
         }
         // Only the two bands around the nose and brows need depth samples.
         let strip = columns * 6
@@ -878,6 +922,17 @@ struct RigStudy {
             try patch(.skin, .head, 8, 3, closed: true) { u,v in
                 // Concentric rings from the concha over the helix, with
                 // the inner and outer rims embedded in the side of the head.
+                if fit != nil {
+                    // Offset the upper arc behind the ear canal. Roll the
+                    // outer ring into the skull and tuck the lobe back in.
+                    let a = 2*Float.pi*(u+0.036)
+                    let r = 0.16+v, h = r*cos(a)
+                    let lobe = RigMotion.ease((-h-0.35)/0.6)
+                    let helix = sin(.pi*v)*(0.012+0.012*v)
+                    let flare = 0.067 + helix + 0.003*v - 0.005*lobe
+                    let z = 0.012 - 0.007*h - side*0.016*r*sin(a)*(1+0.17*h)
+                    return [side*(flare+0.002*h),1.604+0.029*h,z]
+                }
                 let a = 2*Float.pi*u
                 let r = 0.13 + v
                 let h = r*cos(a)
@@ -917,7 +972,10 @@ struct RigStudy {
                 // locks, rather than a continuous rim, define the hairline.
                 let sideburn = RigMotion.ease((0.84-front)/0.52)*RigMotion.ease((cos(a)+0.31)/0.55)
                 let depth = front * (0.009 + 0.002*sin(7*a)) + 0.0078*sideburn
-                let roots: Float = fit == nil ? 0 : 0.001*front + 0.003*sideburn
+                // The nape of the fitted crown previously ended outside
+                // the cranium, leaving a rigid shelf in three-quarter view.
+                let nape = RigMotion.ease((0.32-cos(a))/1.32)
+                let roots: Float = fit == nil ? 0 : 0.001*front + 0.003*sideburn + 0.032*nape
                 let inset = (depth+roots) * max(0, 1-5*v)
                 return [(width+roll-inset)*r*sin(a)+0.006*body, y + rise + wave*crown - 0.006*part*crown,
                         (0.112 + 0.008*crown + roll-inset)*r*cos(a)-0.004]
@@ -1005,16 +1063,17 @@ struct RigStudy {
     }
 
     // A strip can cut into the head between perfectly supported vertices.
-    // Sample its triangles at quarter intervals, including the diagonal.
-    private func checkFaceStrip(from start: Int, clearance: Float,
+    // Subdivide the diagonal too. The fitted arch crosses the orbital
+    // ridge between the original quarter samples at full lift.
+    private func checkFaceStrip(from start: Int, clearance: Float, steps: Int = 4,
                                 supportAt: (Float, Float) throws -> ClosedRange<Float>) throws {
         for i in stride(from: start, to: indices.count, by: 3) {
             let a = vertices[Int(indices[i])].position - V(0,lift,0)
             let b = vertices[Int(indices[i+1])].position - V(0,lift,0)
             let c = vertices[Int(indices[i+2])].position - V(0,lift,0)
-            for j in 0...4 {
-                for k in 0...(4-j) {
-                    let p = a + (b-a)*(Float(j)/4) + (c-a)*(Float(k)/4)
+            for j in 0...steps {
+                for k in 0...(steps-j) {
+                    let p = a + (b-a)*(Float(j)/Float(steps)) + (c-a)*(Float(k)/Float(steps))
                     let support = try supportAt(p.x, p.y)
                     guard p.z > support.upperBound, p.z - support.lowerBound <= clearance
                     else { throw RenderError.badCommand("Invalid study face clearance") }
@@ -1149,14 +1208,17 @@ struct RigStudy {
                 let t = (x-cx)/0.025
                 let width: Float = tailored ? 0.0040 : 0.0046
                 let thickness = fit == nil ? width*(1-0.52*t*t-0.21*side*t)
-                    : width*(0.91-0.55*t*t-0.14*side*t)
+                    : width*(1.26-0.77*t*t-0.26*side*t)
                 let curve = 1.6305 + 0.0004*side + 0.0019*side*t - 0.0036*t*t
                 let arch: Float = fit == nil ? 0 : 0.0019*exp(-pow((side*t-0.38)/0.45,2))
                 let y = curve + thickness*v + arch
                 let support = try Self.browSupport(forehead, ridge: ridge, x: x, y: y)
-                return [x,y,support.upperBound + 0.0008]
+                // Seat the lower edge and tilt the upper edge away from
+                // the ridge so the lifted arch clears the face.
+                let gap: Float = fit == nil ? 0.0008 : 0.00074 + 0.00027*v
+                return [x,y,support.upperBound + gap]
             }
-            try checkFaceStrip(from: start, clearance: 0.0025) { x,y in
+            try checkFaceStrip(from: start, clearance: 0.0025, steps: fit == nil ? 4 : 12) { x,y in
                 try Self.browSupport(forehead, ridge: ridge, x: x, y: y)
             }
         }
