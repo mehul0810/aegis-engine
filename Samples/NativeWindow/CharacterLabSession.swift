@@ -38,6 +38,17 @@ final class CharacterLabSession {
             maximumTotalEstimatedBytes: bytes, maximumTotalLogicalBytes: bytes, maximumLiveLeaseCount: 256)!)
     }
 
+    /// A single portrait renderer shares the immutable source and pressure
+    /// ledger. It never edits the actor being played, even on a failed cast.
+    init(portraitsOf source: CharacterLabSession) throws {
+        ledger = source.ledger
+        scenario = .portrait
+        count = 1
+        exchange = false
+        replay = []
+        labs = [try CharacterLab(pack: source.hero.pack, scenario: .portrait, ledger: source.ledger)]
+    }
+
     init(url: URL, scenario: CharacterLabScenario, count requested: Int? = nil,
          ledger: ResourceResidencyBudget, save: CharacterLabAsset.SaveMode = .memory,
          replacing prior: CharacterLabSession? = nil, exchange: Bool = false) throws {

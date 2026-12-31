@@ -18,6 +18,7 @@ swift build -c release -j 2
 
 | Control | Action |
 | --- | --- |
+| Command-N | Generate the next person with the current locks |
 | Up or Down | Cycle available subjects in the current directory |
 | Left or Right | Orbit the camera |
 | P | Switch between full body and portrait. In Conversation, switch between the group and the central participant. |
@@ -441,6 +442,66 @@ to inspect the restored design in different expressions, lights and poses.
 The snapshots use the Metal lab renderer without presenting a window.
 The motor measurements on the original rig do not certify contact or
 garment fit for an arbitrary edited mesh.
+
+### Create a person or an NPC cast
+
+Start with **New person** or Command-N. Each click uses the next positive
+actor ID from **Cast**. Use **Undo** to recover your last edit. The cursor
+stays at the next ID. **Save As** saves one editable project. Choose
+**Open** with the matching cooked base available to resume editing.
+
+1. Adjust any of the 51 detailed controls with the slider or number field.
+   Click its padlock to keep that value during generation. **Keep group**
+   locks a panel at once. Points always retain their 19 signed XYZ offsets.
+   A lock protects a value, including zero. Neighbouring edits can still
+   change its appearance. Manual edits, templates and resets remain available.
+2. In **Cast**, set a world seed and a first actor ID. Both accept up to
+   20 decimal digits in the unsigned 64-bit range. The seed may be zero.
+   Keep an outfit color for a uniform, or keep eyes and jaw to explore
+   related looks. A dash in a group means some controls are locked.
+3. Use **Preview 4** and page through portraits. Select one to apply it
+   as one edit. The header follows the actor ID through edits and undo.
+   A check marks a selected portrait. A pencil marks a changed design
+   when the original preview is still available. Go back to Face, Body,
+   Style or Points for individual changes. The front preview uses tick zero.
+   Use
+   the live camera and playback to inspect the fit.
+4. **Export cast** makes 4, 8, 16 or 32 editable projects and portraits
+   covering the displayed range. It resamples unlocked traits. Use
+   **Save As** to keep an individual edit. A V1 project stores the
+   settings without the session's actor label. Pick a parent folder.
+   A new directory
+   contains one JSON project and PNG per ID, plus a cast.json index with
+   the input template, locked keys, seed and preview digests. An existing
+   directory with the same name is never replaced. To keep a different
+   edit, use Save As or a new parent folder.
+
+For scripts, request 1–32 IDs in a batch. The optional --from project
+must match the exact base, wardrobe and digest. Use the keys from
+[CharacterDesign.Trait](../../Samples/NativeWindow/CharacterDesign.swift)
+for --keep, separated by commas without spaces. Missing pinned values
+are neutral. Without --from, the base starts neutral. Without --keep,
+all supported sliders vary. Sculpt edits are preserved either way.
+
+```sh
+demo=.build/release/aegis-demo
+out=$(mktemp -d)
+AEGIS_WEATHER_EVIDENCE_DIR="$out" "$demo" --character-lab-design-check "$CAST/F00.acl" --cast 70403 17 4
+p="$out/Cast-F00-70403-17/Actor-19.character.json"
+AEGIS_WEATHER_EVIDENCE_DIR="$out" "$demo" --character-lab-design-check "$CAST/F00.acl" --cast 70403 21 8 --from "$p" --keep jaw,iris,hair,dye
+python3 Scripts/test-character-cast.py "$demo" "$CAST"
+```
+
+Cast V1 uses [the same ID sampler](../adr/0296-character-cast.md) with
+a more restrained face profile than New face. It rejects repeated settings
+in a batch. Unlock more traits or choose another seed if that happens.
+Lock choices last for the editor session. To repeat a locked batch, use
+the same pack, seed, IDs, --keep keys and a project from that batch.
+Matching settings are reproducible, while pixels can depend on the GPU
+and renderer. Styling varies colors and volume within the chosen asset.
+Select a compatible wardrobe to change the garment or haircut geometry.
+This does not generate new meshes, guarantee visible uniqueness or
+validate arbitrary proportions in motion.
 
 ### Recreate an editable face
 

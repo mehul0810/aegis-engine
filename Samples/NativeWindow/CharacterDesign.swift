@@ -176,11 +176,17 @@ struct CharacterDesign: Equatable {
             return file
         }
 
-        func write(_ url: URL, replace: Bool = true) throws {
+        func encoded() throws -> Data {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(self)
-            guard data.count <= Self.limit, url.isFileURL, url.pathExtension.lowercased() == "json" else {
+            guard data.count <= Self.limit else { throw CharacterLabAsset.Failure.invalidPack }
+            return data
+        }
+
+        func write(_ url: URL, replace: Bool = true) throws {
+            let data = try encoded()
+            guard url.isFileURL, url.pathExtension.lowercased() == "json" else {
                 throw CharacterLabAsset.Failure.invalidPack
             }
             try data.write(to: url, options: replace ? .atomic : .withoutOverwriting)

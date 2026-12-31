@@ -4,6 +4,15 @@ import Metal
 extension CharacterLabInspectorState {
     // Freeze the same session and camera. No screen capture or window access.
     func picture() throws -> Data {
+        try session.picture(tick: tick, yaw: yaw, light: light, portrait: camera == 1,
+                            hand: camera == 2, detail: detail, smoothMotion: smoothMotion)
+    }
+}
+
+extension CharacterLabSession {
+    func picture(tick: Int = 0, yaw: Float = 0, light: CharacterLabLight = .studio,
+                 portrait: Bool = true, hand: Bool = false, detail: CharacterLab.Detail? = nil,
+                 smoothMotion: Bool = false) throws -> Data {
         let width = CharacterLab.width, height = CharacterLab.height
         let device = hero.renderer.device
         func target(_ format: MTLPixelFormat) throws -> any MTLTexture {
@@ -22,8 +31,8 @@ extension CharacterLabInspectorState {
         pass.depthAttachment.clearDepth = 1
         let size = width * height * 4
         guard let buffer = device.makeBuffer(length: size, options: .storageModeShared) else { throw Failure.invalidCapture }
-        try session.draw(tick: tick, yaw: yaw, light: light, portrait: camera == 1, hand: camera == 2,
-                         detail: detail, smoothMotion: smoothMotion, pass: pass) { frame in
+        try draw(tick: tick, yaw: yaw, light: light, portrait: portrait, hand: hand,
+                 detail: detail, smoothMotion: smoothMotion, pass: pass) { frame in
             try frame.withBlitCommandEncoder {
                 $0.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
                         sourceSize: MTLSize(width: width, height: height, depth: 1), to: buffer,

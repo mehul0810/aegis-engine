@@ -1,3 +1,4 @@
+import AegisAssets
 import Foundation
 
 /// One action path for native controls, keyboard shortcuts and the headless
@@ -9,6 +10,7 @@ final class CharacterLabInspectorState {
         case scenario(CharacterLabScenario), model(Int), next(Int), wardrobe, population(Int)
         case camera(Int), orbit(Float), light(CharacterLabLight), key(String), overlay
         case play, step, reset, seek(Int), speed(Int)
+        case select(CharacterCast.Actor), clearDesign
         case edit(CharacterDesign), undo, redo, compare, finishEdit, restore(CharacterDesign.Project)
         case beginEdit, cancelEdit, group(CharacterDesign.Group), point(CharacterDesign.Point), mirror
     }
@@ -27,15 +29,21 @@ final class CharacterLabInspectorState {
     private(set) var yaw: Float = 0.16
     private(set) var light = CharacterLabLight.studio
     private(set) var camera = 0
-    private(set) var design = CharacterDesign()
+    private struct Entry: Equatable {
+        let design: CharacterDesign
+        let actor: CharacterCast.Actor?
+    }
+    private var current = Entry(design: .init(), actor: nil)
+    var design: CharacterDesign { current.design }
+    var actor: CharacterCast.Actor? { current.actor }
     private(set) var comparing = false
     private(set) var group = CharacterDesign.Group.shape
     private(set) var point = CharacterDesign.Point.tip
     private(set) var mirror = true
     var showPoints: Bool { group == .points && !comparing && camera == 1 && session.count == 1 }
-    private var past = [CharacterDesign]()
-    private var future = [CharacterDesign]()
-    private var gesture: CharacterDesign?
+    private var past = [Entry]()
+    private var future = [Entry]()
+    private var gesture: Entry?
     var canUndo: Bool { !past.isEmpty }
     var canRedo: Bool { !future.isEmpty }
     var project: CharacterDesign.Project { .init(design: design, pack: hero.pack, alternate: alternate) }
@@ -77,12 +85,30 @@ final class CharacterLabInspectorState {
         directory.appendingPathComponent(code + (alternate ? "-alt.acl" : ".acl"))
     }
 
+    /// Projects reopen from the canonical filename. A renamed, replaced
+    /// or removed input must not silently create an unusable cast.
+    func verifyCastSource() throws {
+        let name = hero.pack.name
+        guard let current = try? CharacterAssetPack(url: file(name, alternate: alternate)),
+              current.sha256 == hero.pack.sha256 else { throw CharacterCast.Failure.source }
+    }
+
     private func load(_ code: String, alternate next: Bool, scenario target: CharacterLabScenario, count: Int?,
                       project: CharacterDesign.Project? = nil) throws {
         guard codes.contains(code) else { throw Failure.invalidPack }
         let candidate = try CharacterLabSession(url: file(code, alternate: next), scenario: target,
                                                count: count, ledger: session.ledger, replacing: session)
+        try install(candidate, code: code, alternate: next, project: project)
+    }
+
+    private func install(_ candidate: CharacterLabSession, code: String, alternate next: Bool,
+                         project: CharacterDesign.Project?) throws {
+        let target = candidate.scenario
         let item = candidate.hero
+        // A scenario change reloads the same actor, not a compatible recook.
+        // Check this before mutating the pose, comparison or playback cursor.
+        if project == nil, code == hero.model.name, next == alternate,
+           item.pack.sha256 != hero.pack.sha256 { throw Failure.invalidPack }
         guard item.model.name == code, item.model.detailed == hero.model.detailed,
               item.renderer.device.registryID == hero.renderer.device.registryID,
               code != hero.model.name || hero.pack.acceptsWardrobe(item.pack),
@@ -90,7 +116,7 @@ final class CharacterLabInspectorState {
         if let project, project.source != item.pack.sha256 { throw Failure.invalidPack }
         let nextDesign = try project?.design() ?? design
         try item.apply(nextDesign)
-        design = nextDesign
+        if project != nil { current = .init(design: nextDesign, actor: nil) }
         comparing = false
         gesture = nil
         if project != nil { past.removeAll(); future.removeAll() }
@@ -112,17 +138,35 @@ final class CharacterLabInspectorState {
         last = nil
     }
 
-    private func remember(_ old: CharacterDesign) {
-        guard old != design else { return }
+    func checkRejectedRecook() throws {
+        guard canChangeWardrobe else { return }
+        let before = session
+        let cursor = tick
+        let edits = design
+        let code = hero.pack.name
+        let other = try CharacterLabSession(url: file(code, alternate: !alternate),
+                                            scenario: .portrait, ledger: session.ledger)
+        guard hero.pack.acceptsWardrobe(other.hero.pack),
+              hero.pack.sha256 != other.hero.pack.sha256 else { throw Failure.invalidCapture }
+        do {
+            // Pass a different, compatible pack under the current outfit ID.
+            try install(other, code: code, alternate: alternate, project: nil)
+            throw Failure.invalidCapture
+        } catch Failure.invalidPack {}
+        guard session === before, tick == cursor, design == edits else { throw Failure.invalidCapture }
+    }
+
+    private func remember(_ old: Entry) {
+        guard old != current else { return }
         if past.count == 64 { past.removeFirst() }
         past.append(old)
         future.removeAll()
     }
 
-    private func display(_ next: CharacterDesign) throws {
-        try hero.apply(next)
+    private func display(_ next: Entry) throws {
+        try hero.apply(next.design)
         comparing = false
-        design = next
+        current = next
     }
 
     func apply(_ action: Action) throws {
@@ -141,29 +185,38 @@ final class CharacterLabInspectorState {
         case .point(let selected): point = selected
         case .mirror: mirror.toggle()
         case .beginEdit:
-            if gesture == nil { gesture = design }
+            if gesture == nil { gesture = current }
         case .cancelEdit:
             if let gesture { try display(gesture) }
             gesture = nil
         case .finishEdit:
             if let gesture { remember(gesture) }
             gesture = nil
+        case .select(let person):
+            guard session.count == 1, gesture == nil, !comparing else { throw Failure.invalidPose }
+            let old = current
+            try display(.init(design: person.design, actor: person))
+            remember(old)
+        case .clearDesign:
+            let old = current
+            try display(.init(design: .init(), actor: nil))
+            if gesture == nil { remember(old) }
         case .edit(let next):
-            let old = design
-            try display(next)
+            let old = current
+            try display(.init(design: next, actor: actor))
             if gesture == nil { remember(old) }
         case .compare:
             try hero.apply(comparing ? design : CharacterDesign())
             comparing.toggle()
         case .undo:
             guard let next = past.last else { return }
-            let old = design
+            let old = current
             try display(next)
             past.removeLast()
             future.append(old)
         case .redo:
             guard let next = future.last else { return }
-            let old = design
+            let old = current
             try display(next)
             future.removeLast()
             past.append(old)

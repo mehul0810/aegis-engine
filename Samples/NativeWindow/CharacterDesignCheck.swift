@@ -6,6 +6,7 @@ extension CharacterCreator {
         case editor
         case project(URL)
         case generate(seed: UInt64, actorID: UInt64)
+        case cast(seed: UInt64, first: UInt64, count: Int, locked: Set<Trait>, project: URL?)
     }
 
     static func verify(url: URL, mode: DesignCheck) throws {
@@ -24,6 +25,26 @@ extension CharacterCreator {
         }
         func digest(_ bytes: Data) -> String {
             SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
+        if case let .cast(seed, first, count, locked, project) = mode {
+            guard let folder else { throw failure }
+            do {
+                var base = state.design
+                if let project {
+                    let saved = try CharacterDesign.Project.read(project)
+                    guard saved.base == state.hero.pack.name, saved.alternate == state.alternate,
+                          saved.source == state.hero.pack.sha256 else { throw failure }
+                    base = try saved.design()
+                }
+                let cast = try CharacterCast(seed: seed, first: first, count: count, locked: locked,
+                                             base: base, detailed: state.hero.model.detailed)
+                let writer = try CharacterCastExport(cast: cast, state: state, folder: folder)
+                for _ in cast.designs { try autoreleasepool { try writer.append() } }
+                _ = try writer.publish()
+                print("cast=v1 first=\(first) count=\(count) locked=\(locked.count) presented=0")
+            } catch let error as CharacterCast.Failure { throw error }
+            catch { throw failure }
+            return
         }
         if case .generate(let seed, let actor) = mode {
             guard let folder else { throw failure }

@@ -116,9 +116,11 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
 
     private func handle(_ action: CharacterLabInspectorState.Action) {
         do {
+            // Release the scratch portrait before a possible model replacement.
+            let cancelled = creator.stopCasting(before: action)
             try state.apply(action)
             inspector.refresh()
-            creator.refresh()
+            creator.refresh(error: cancelled ? "Cast cancelled before changing models. No files were saved." : nil)
             isPaused = false
             redraw = true
             refreshTitle()
@@ -130,7 +132,7 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
         } catch {
             let message: String
             switch action {
-            case .edit, .undo, .redo, .compare, .cancelEdit:
+            case .edit, .select, .clearDesign, .undo, .redo, .compare, .cancelEdit:
                 message = "That combination could not be fitted. Reduce the adjustment and try again."
             case .key("b"):
                 message = "Smoothing requires a detailed solo model and portrait resolve support."
