@@ -104,6 +104,10 @@ struct PortraitFit {
     float4 left, right, mouth, aperture;
     float4 expression, eyes, response, surface;
     float4 margins, negativeRotation, positiveRotation, creases, roots, textile;
+    float4 chartOrigin, proportions, detail, optics, groom;
+    uint chart;
+    float browDensity;
+    float eyeFinish;
 };
 
 static float3 portrait_side(float3 p, constant PortraitFit &fit) {
@@ -648,8 +652,168 @@ static float4 fitted_skin(SkinSurface surface, constant Camera &camera, constant
 
 // A matte-to-oily roughness field in alpha. Its fine-scale variation also
 // perturbs the normal. Use the primitive's own UV derivatives at silhouettes.
+// Chart-based skin carries an immutable bind-space centimetre frame. Work
+// there rather than screen coordinates so freckles, fine lines and pores
+// follow their own surface through expressions, head turns and movement.
+static float chart_band(float p, float width) {
+    float t = saturate(1.f - p*p/(width*width));
+    return t*t;
+}
+
+// The lip seam straddles the face and body charts. Compute its
+// occlusion in the common rest frame, including the cavity side of
+// the split. The envelope is independent of camera and tessellation.
+static float chart_recess(float3 bind, constant PortraitFit &fit) {
+    float3 q = (bind - fit.chartOrigin.xyz) / float3(fit.chartOrigin.w,fit.proportions.xy);
+    float x = abs(q.x);
+    float mouth = abs(q.y+6.74f);
+    // The three fits use the same normalized muzzle. A soft envelope
+    // avoids faceted shadow edges on the short underside of the nose.
+    float lip = (1-smoothstep(.14f,.51f,mouth))*(1-smoothstep(2.44f,3.38f,x));
+    float ala = q.y+4.17f-.12f*x*x;
+    float nostril = (1-smoothstep(.19f,.79f,abs(ala)))*(1-smoothstep(1.43f,2.11f,x));
+    float recess = max(lip,.77f*nostril*(1-smoothstep(2.73f,4.51f,q.z)));
+    return recess*smoothstep(-.84f,1.03f,q.z)*fit.groom.w;
+}
+
+static float2 chart_skin(thread float4 &sample, float3 bind, constant PortraitFit &fit,
+                         thread float &sky) {
+    float3 q = (bind - fit.chartOrigin.xyz) / float3(fit.chartOrigin.w,fit.proportions.xy);
+    float footprint = max(length(dfdx(q)),length(dfdy(q)));
+    float x = abs(q.x), y = q.y;
+    if (fit.groom.x > 0 && y > -5.f) {
+        // Soft follicle coverage and contact follow the new cut in bind
+        // space. The old cook can also contain a fixed, baked fringe.
+        float3 r = q-float3(0,1,-7);
+        float angle = atan2(r.x,r.z+1e-5f);
+        float f = abs(angle);
+        // The lining and leading locks use CharacterHaircut.border.
+        float peak = .039f*cos(5*angle+.3f*fit.groom.z) + .017f*sin(11*angle);
+        float wisps = .013f*sin(23*angle+fit.groom.z)+.006f*cos(37*angle+fit.groom.y);
+        float fringe = fit.groom.x+.086f*fit.groom.y+peak+wisps+.027f*sin(3*angle+fit.groom.z);
+        float hairline = mix(fringe,1.54f,smoothstep(.57f,1.23f,f)) + .55f*smoothstep(1.74f,2.27f,f);
+        hairline += .137f*exp(-powr(abs(f-1.30f)/.12f,2.f)) - .078f*exp(-powr(abs(f-1.60f)/.14f,2.f));
+        float band = hairline - atan2(length(r.xz),r.y);
+        float comb = angle - band*(.24f*sin(3.f*angle)+.24f*fit.groom.z);
+        float roots = portrait_noise(float2(comb*33.f,band*14.f));
+        float shade = smoothstep(-.057f,.083f,band + .031f*(roots-.5f));
+        float direction = comb*361.f+band*17.f*sin(3.f*angle+1.1f);
+        float grain = (portrait_noise(float2(direction,band*10.f))-.5f)
+                     * (1-smoothstep(.012f,.062f,footprint));
+        float down = smoothstep(-.117f,-.01f,band + grain*.09f)*(1-smoothstep(-.005f,.078f,band));
+        shade = saturate(shade + .15f*down*(.5f+grain));
+        // Root coverage blocks the sky as well as darkening the skin.
+        // Without this term the grazing skin lobe draws a bright stripe
+        // under the leading hairs, especially with a high curly cut.
+        sky = 1.f - .965f*shade;
+        sample.rgb *= 1.f - float3(.65f,.69f,.71f)*shade;
+        sample.rgb *= 1.f + grain * 1.14f * shade;
+    }
+    if (fit.browDensity > 0) {
+        // Very short roots and their contact shadow between the longer
+        // hairs. Use the source attachment coordinates. The skin and the
+        // brow travel together through an arch edit or an expression.
+        float3 rel = bind - fit.chartOrigin.xyz;
+        float u = (abs(rel.x)-1.35f)/4.37f;
+        float t = saturate(u);
+        float line = 1.02f+.53f*sin(2.65f*t)-.25f*t*t*t;
+        float s = rel.y-line;
+        float inside = smoothstep(-.02f,.13f,u)*(1-smoothstep(.79f,1.f,u));
+        inside *= smoothstep(-2.7f,-.55f,rel.z);
+        float offset = t*139.f - s*(4.7f + t*33.f);
+        float bush = portrait_noise(float2(offset*.24f,rel.y*4.f));
+        float strand = portrait_noise(float2(offset,s*5.f));
+        float variation = (strand-.5f)*(1-smoothstep(.008f,.058f,footprint));
+        float density = chart_band(s+.044f*(bush-.5f),.42f-.22f*t);
+        density *= inside * (.68f + .58f*bush + .59f*variation);
+        sample.rgb *= 1 - float3(.73f,.83f,.86f)*saturate(fit.browDensity*density);
+    }
+    if (fit.groom.w == 0) return 0;
+    float4 initial = sample;
+    float front = smoothstep(-1.9f,1.1f,q.z);
+    float age = fit.proportions.z;
+    float exposure = fit.proportions.w;
+    float freckles = saturate(.21f+.69f*fit.detail.x);
+    float seed = fit.detail.y*17.f;
+    float crease = saturate(.017f + age*(.94f+.33f*fit.detail.z) + .09f*fit.detail.z + .075f*exposure);
+    float2 local = q.xy + float2(.11f*q.z,seed);
+    float region = chart_band(x-3.8f,3.4f)*chart_band(y+3.f,2.4f);
+    float cheek = front*region;
+    float mask = front * max(region,.63f*chart_band(y+2.8f,1.55f)*chart_band(x,3.1f));
+    float patch = portrait_noise(local*float2(1.8f,1.37f));
+    float skin = portrait_noise(local*.68f);
+    float2 cells = local*float2(6.7f,7.4f) + .33f*patch;
+    float2 key = floor(cells);
+    float chance = portrait_hash(key+float2(31.6f,13.7f));
+    float2 centre = .22f + .56f*float2(portrait_hash(key),portrait_hash(key.yx+.91f));
+    float dotSize = .10f+.15f*portrait_hash(key+.17f);
+    float coverage = 1-smoothstep(.025f,.17f,footprint);
+    float spot = 1-smoothstep(dotSize*.3f,dotSize+min(.26f,footprint*4.f),length(fract(cells)-centre));
+    spot *= coverage*smoothstep(.9f-.27f*freckles,1.f,chance)*mask*freckles;
+    float tone = (patch-.5f)*coverage + .6f*(skin-.5f);
+    sample.rgb *= 1.f + tone*float3(.085f,.115f,.096f)*front;
+    sample.rgb *= 1.f - float3(.37f,.58f,.64f)*spot;
+    sample.rgb *= 1.f + float3(.045f,-.053f,-.08f)*exposure*cheek;
+    // Keep a coherent pair of upper and lower planes beneath each orbit.
+    float under = y+1.55f-.13f*(x-3.1f)*(x-3.1f);
+    float orbit = chart_band(x-3.1f,2.42f);
+    float fold = chart_band(under,.35f)*orbit;
+    float line = x-(1.82f-.31f*(y+4.4f)-.035f*(y+5.f)*(y+5.f));
+    float smile = chart_band(line,.32f)*chart_band(y+5.7f,2.27f);
+    // Keep the geometry of each crease independent of the pixel
+    // footprint. Only its contrast falls away at distance.
+    float wave = .08f*sin(q.x*1.5f+seed)+.18f*cos(x*.96f)+.095f*(skin-.5f);
+    float brow = max(chart_band(y-3.08f+wave,.062f),.71f*chart_band(y-3.89f+wave*.68f,.065f));
+    brow *= chart_band(x,5.9f);
+    float side = x-4.85f;
+    float outer = y+.20f+.05f*(skin-.5f);
+    float corner = chart_band(side-.74f,1.1f)*max(chart_band(outer+side*.37f,.078f),
+                         .80f*chart_band(outer+side*.075f+.20f,.069f));
+    float bag = chart_band(under-.31f,.46f)*orbit;
+    float lipEdge = chart_band(y+6.63f,1.21f)*chart_band(x,2.48f);
+    float jaw = chart_band(x-(2.4f-.29f*(y+6.8f)),.25f)*chart_band(y+7.93f,1.54f);
+    float glabella = chart_band(x-.39f+.064f*wave,.115f)*chart_band(y-2.04f,1.44f);
+    float finer = chart_band(under+.48f+.067f*(patch-.5f),.083f)*orbit;
+    float broken = .65f+.5f*portrait_noise(local*2.9f);
+    float broad = .91f*fold+.93f*smile+.62f*jaw-.39f*bag;
+    float fine = (.87f*brow+.96f*corner+.65f*finer+.64f*glabella)*broken;
+    float2 height = crease*front*float2(broad,fine);
+    float2 weights = float2(1.f,coverage);
+    float furrow = dot(height,weights);
+    sample.rgb *= 1.f-furrow*float3(.33f,.40f,.44f);
+    float worn = age*front*max(.57f,1.f+exposure*.54f);
+    float blotch = smoothstep(.56f,.86f,portrait_noise(local*3.52f)) * (.46f+.54f*skin);
+    float surround = saturate(orbit*chart_band(y-.04f,1.83f));
+    float patina = worn*(.24f*blotch*coverage + .12f*surround + .062f - .12f*tone);
+    sample.rgb *= 1.f - patina*float3(.62f,.84f,.88f);
+    sample.rgb *= 1.f + worn*lipEdge*float3(-.15f,.07f,.08f);
+    sample.a = saturate(sample.a+.055f*age+.037f*exposure*cheek+.118f*furrow);
+    sample = mix(initial,sample,fit.groom.w);
+    return fit.groom.w*float2(dot(dfdx(height),weights),dot(dfdy(height),weights));
+}
+
+// Submental shadow, two horizontal folds and paired neck bands fade to
+// the unmodified body atlas below the collar and around the back.
+static float2 chart_neck(thread float4 &sample, float3 bind, constant PortraitFit &fit) {
+    float3 q = (bind - fit.chartOrigin.xyz) / float3(fit.chartOrigin.w,fit.proportions.xy);
+    float x = abs(q.x);
+    float throat = chart_band(x,6.6f)*chart_band(q.y+14.5f,6.2f)*chart_band(q.z+4.2f,7.4f);
+    float patch = portrait_noise(q.xy*1.24f+float2(q.z*.32f,fit.detail.y*8.f));
+    float y = q.y - x*x*.048f + .13f*(patch-.5f);
+    float bands = chart_band(x-1.35f+(q.y+12.7f)*.27f,.63f);
+    float folds = chart_band(y+14.49f,.16f) + .72f*chart_band(y+16.34f,.13f);
+    float worn = fit.groom.w*fit.proportions.z*throat;
+    float2 h = float2(.46f*bands,.83f*folds)*worn;
+    float footprint = max(length(dfdx(q)),length(dfdy(q)));
+    float2 response = float2(1.f,1.f-smoothstep(.07f,.21f,footprint));
+    float shadow = dot(h,response)+worn*(.39f+.39f*(patch-.5f));
+    sample.rgb *= 1.f - float3(.24f,.30f,.33f)*shadow;
+    sample.a = saturate(sample.a+.055f*shadow);
+    return float2(dot(dfdx(h),response),dot(dfdy(h),response));
+}
+
 static float4 skin_response(SkinSurface surface, constant Camera &camera, constant float4 *environment,
-                            constant float4 *profile, texture2d<float> map, sampler s, float visibility) {
+                            constant float4 *profile, texture2d<float> map, sampler s, float visibility, constant PortraitFit &fit) {
     Varying p = surface.center();
     float4 g = surface.gradients();
     float4 texel = sample_mapped(map, s, p.uv, &g);
@@ -665,6 +829,13 @@ static float4 skin_response(SkinSurface surface, constant Camera &camera, consta
                               sample_mapped(map, s, p.uv - g.zw, &g).a);
     float dx = neighbors.x - neighbors.y;
     float dy = neighbors.z - neighbors.w;
+    float sky = 1.f, overhang = 0;
+    if (fit.chart == 1 || fit.chart == 6) {
+        float2 slope = fit.chart == 1 ? chart_skin(texel,p.tangent.xyz,fit,sky) : chart_neck(texel,p.tangent.xyz,fit);
+        if (fit.groom.w > 0) overhang = chart_recess(p.tangent.xyz,fit);
+        dx += .88f*slope.x;
+        dy += .88f*slope.y;
+    }
     // Broaden unresolved highlights even when opposing slopes cancel.
     // Use the existing taps and bound the influence of atlas discontinuities.
     float4 residual = neighbors - texel.a;
@@ -696,8 +867,39 @@ static float4 skin_response(SkinSurface surface, constant Camera &camera, consta
     rough = sqrt(rough * rough + variance);
     float oil = (1.0f - smoothstep(.36f, .58f, texel.a))
               * (1.0f - smoothstep(.06f, .25f, length(float2(dx,dy))));
-    return shade_material_normal(p, camera, float2(0, rough), texel.rgb, n, visibility,
-                                 float3(0), float3(0), false, environment, float3(0), float2(.075f * oil, sqrt(.29f * .29f + variance)), profile);
+    float film = 0.f;
+    if (fit.chart == 1 && fit.groom.w > 0) {
+        // The wardrobe cook reserves this island for the actual moving
+        // lower margin. Keep the wet return on that surface at a blink.
+        float2 at = (p.uv*1024.f - float2(972,55))/float2(39,82);
+        if (all(at >= 0) && all(at <= 1)) {
+            float3 l = directionalLightDirection(camera,float3(0,0,1));
+            float3 r = reflect(-v,n);
+            float response = pow(saturate(dot(l,r)),14.f);
+            float bead = .69f+.31f*portrait_noise(float2(at.x*37.f,1.7f));
+            film = fit.groom.w * bead * (.15f+.85f*response) * visibility *
+                   smoothstep(.09f,.30f,at.x)*(1-smoothstep(.72f,.984f,at.x));
+        }
+    }
+    float3 rim = directionalLightRadiance(camera,float3(0)) * (.061f*film);
+    float2 response = float2(-1.f);
+    float rootLight = visibility * sky;
+    float coat = sqrt(.29f*.29f+variance);
+    if ((fit.chart == 1 || fit.chart == 6) && fit.groom.w > 0) {
+        // Use the fitted skin integral on both charts. A smooth
+        // mirror estimate at the grazing angle leaves a bright outline
+        // even on a rough jaw. Keep the key separate from the sky.
+        n = skin_lobe_normal(n,v);
+        float cosine = saturate(dot(n,v));
+        float grazing = .04f + .96f*pow(1.f-cosine,5.f);
+        response = mix(float2(grazing),skin_sky_return(float2(cosine),float2(rough,coat)),fit.groom.w);
+        response *= 1.f-.96f*overhang;
+        sky *= 1.f-.62f*overhang;
+    }
+    return shade_material_normal(p, camera, float2(0, rough), texel.rgb, n, rootLight,
+                                 float3(0), float3(0), false, environment, rim,
+                                 float2(.075f*oil+.195f*film, coat), profile,
+                                 1.f, true, nullptr, response, sky, float4(n,.70f*overhang));
 }
 
 fragment float4 portrait_skin(
@@ -708,7 +910,7 @@ fragment float4 portrait_skin(
         texture2d<float> masks [[texture(6)]],
         texture2d<float> map [[texture(0)]], sampler s [[sampler(0)]]) {
     if (fit.aperture.w > 0) return fitted_skin(surface,camera,environment,profile,fit,map,pigment,detail,masks,s,1.0f,1.0f);
-    return skin_response(surface, camera, environment, profile, map, s, 1.0f);
+    return skin_response(surface, camera, environment, profile, map, s, 1.0f, fit);
 }
 
 // The posed character already casts into this map. Bias the sample origin
@@ -769,7 +971,7 @@ fragment float4 portrait_skin_receiver(
         }
         return fitted_skin(surface,camera,environment,profile,fit,map,pigment,detail,masks,s,visibility,opposite);
     }
-    return skin_response(surface, camera, environment, profile, map, s, visibility);
+    return skin_response(surface, camera, environment, profile, map, s, visibility, fit);
 }
 
 // Refract the view ray through the fitted cap and intersect an iris plane.
@@ -869,6 +1071,55 @@ static float iris_irradiance(float2 target, float3 l, float depth) {
     return flux;
 }
 
+static float portrait_panel(float3 l, float3 reflected, float3 guide, bool chart) {
+    float3 horizontal = environment_normal(cross(abs(l.y)<.99f ? float3(0,1,0) : float3(1,0,0),l));
+    float2 q = float2(dot(reflected,horizontal),dot(reflected,cross(l,horizontal)));
+    // Integrate a compact rectangular source in reflected light space.
+    // A single divided reflection replaces disconnected modulated dots.
+    // Broaden and attenuate it with the pixel footprint at a distance.
+    float elevation = chart ? smoothstep(.38f,.77f,l.y) : smoothstep(.53f,.82f,l.y);
+    float2 offset = float2(0,(chart ? .29f : .21f)*elevation);
+    float2 extent = float2(.143f,.097f+.16f*elevation);
+    float2 panel = (q+offset) / extent;
+    // The fitted cap tilt uses position derivatives. Estimate its footprint
+    // on the smooth globe to avoid differentiating those derivatives.
+    float2 base = float2(dot(guide,horizontal),dot(guide,cross(l,horizontal)));
+    float2 spread = fwidth((base+offset)/extent);
+    float2 size = rsqrt(1+.35f*spread*spread);
+    float2 a = abs(panel)*size;
+    float edge = length(max(a-.41f,0.f));
+    float bar = (1-smoothstep(.036f,.18f,abs(panel.x+.31f))) * smoothstep(.35f,.88f,size.x);
+    float highlight = (1-smoothstep(.13f,.61f,edge)) * size.x*size.y * (1-.64f*bar);
+    // At high incident angles the brightest part may pass behind the lid.
+    // Keep a dimmer, wider skirt from the lower part of the same area light.
+    float2 spill = (q+float2(0,.24f))/float2(.17f,.22f);
+    float skirt = exp2(-2.6f*dot(spill,spill))*smoothstep(.39f,.76f,l.y);
+    // A world-up panel has no unique heading at the poles. Resolve a
+    // circular source before the tangent frame changes, with a footprint
+    // independent of either panel axis.
+    float pole = smoothstep(.90f,.984f,abs(l.y));
+    float3 span = fwidth(guide)/.126f;
+    float cover = 1.f/(1.f+.175f*dot(span,span));
+    float disk = cover*exp2(-2.32f*cover*dot(reflected-l,reflected-l)/(.126f*.126f));
+    return mix(highlight+.128f*skirt,disk,pole);
+}
+
+// Reconstruct the radial direction of a texture-space iris on a curved
+// eye. Solve the screen-space UV Jacobian before projecting onto the
+// tangent plane. Fall back to the authored normal at a seam or edge.
+static float3 corneal_tilt(float2 radial, float4 g, float3 n, float3 dx, float3 dy) {
+    float det = g.x*g.w - g.y*g.z;
+    float quality = abs(det)/max(1.e-16f,length(g.xy)*length(g.zw));
+    float x = radial.x*g.w - radial.y*g.z;
+    float y = radial.y*g.x - radial.x*g.y;
+    float3 ray = (x*dx + y*dy)*sign(det);
+    ray -= dot(ray,n)*n;
+    float magnitude = dot(ray,ray);
+    float radius = length(radial);
+    float gain = smoothstep(.12f,.48f,quality) * (1-smoothstep(.78f,1.33f,radius));
+    return ray * (gain*min(.27f,.24f*radius)*rsqrt(max(1.e-22f,magnitude)));
+}
+
 // The authored radial map contains pigment; the film and glints stay on
 // the moving outer surface. A single chart is shared by cap and sclera.
 static float4 fitted_eye(SkinSurface surface, constant Camera &camera, constant float4 *environment,
@@ -939,34 +1190,10 @@ static float4 fitted_eye(SkinSurface surface, constant Camera &camera, constant 
     float nasal = smoothstep(.56f,.92f,-uLid);
     albedo = mix(albedo,float3(.47f,.17f,.145f),nasal);
     float3 reflected = reflect(-v,n);
-    float3 horizontal = environment_normal(cross(abs(l.y)<.99f ? float3(0,1,0) : float3(1,0,0),l));
-    float2 q = float2(dot(reflected,horizontal),dot(reflected,cross(l,horizontal)));
-    // Integrate a compact rectangular source in reflected light space.
-    // A single divided reflection replaces disconnected modulated dots.
-    // Broaden and attenuate it with the pixel footprint at a distance.
-    float elevation = smoothstep(.53f,.82f,l.y);
-    float2 panel = (q + float2(0,.21f*elevation)) / float2(.143f,.097f+.16f*elevation);
-    float2 spread = fwidth(panel);
-    float2 size = rsqrt(1+.35f*spread*spread);
-    float2 a = abs(panel)*size;
-    float edge = length(max(a-.41f,0.f));
-    float bar = (1-smoothstep(.036f,.18f,abs(panel.x+.31f))) * smoothstep(.35f,.88f,size.x);
-    float highlight = (1-smoothstep(.13f,.61f,edge)) * size.x*size.y * (1-.64f*bar);
     float facing = saturate(dot(l,reflected));
     float nv = saturate(dot(v,n));
     float film = .024f + .976f*pow(1-nv,5.f);
-    // At high incident angles the brightest part may pass behind the lid.
-    // Keep a dimmer, wider skirt from the lower part of the same area light.
-    float2 spill = (q+float2(0,.24f))/float2(.17f,.22f);
-    float skirt = exp2(-2.6f*dot(spill,spill))*smoothstep(.39f,.76f,l.y);
-    // A world-up panel has no unique heading at the poles. Resolve a
-    // circular source before the tangent frame changes, with a footprint
-    // independent of either panel axis.
-    float pole = smoothstep(.90f,.984f,abs(l.y));
-    float3 span = fwidth(reflected)/.126f;
-    float cover = 1.f/(1.f+.175f*dot(span,span));
-    float disk = cover*exp2(-2.32f*cover*dot(reflected-l,reflected-l)/(.126f*.126f));
-    float source = mix(highlight+.128f*skirt,disk,pole);
+    float source = portrait_panel(l,reflected,reflected,false);
     float3 key = radiance*(.72f*source+.081f*pow(facing,39.f))*facing;
     // Suppress the opaque substrate's grazing reflection. The outer tear film
     // owns this lobe, including the narrow return at the lower margin.
@@ -1020,6 +1247,47 @@ fragment float4 portrait_eye_receiver(
 
 // A glossy eye over an opaque iris. Approximate a broad rectangular source
 // around the key. Its reflection moves with the view, gaze and light.
+// Give the pupil, pigment, limbal rim and reflection separate ranges.
+// An exposed grey source map and a large tint must never combine into
+// a self-luminous iris. The light panel and bounce are added afterwards.
+static float3 chart_iris(float3 base, float2 offset, float2 radii, float lid,
+                         constant PortraitFit &fit, float footprint) {
+    float radius = length(offset);
+    float u = saturate((radius-radii.x)/(radii.y-radii.x));
+    float a = atan2(offset.y,offset.x+1e-7f);
+    float phase = 7.3f*fit.optics.z;
+    float2 arc = float2(cos(a),sin(a));
+    float strand = portrait_noise(arc*35.f+phase+u*2.3f);
+    float tuft = portrait_noise(arc*13.f+phase+.58f*u);
+    float resolved = 1-smoothstep(.001f,.008f,footprint);
+    float collar = chart_band(u-.31f+.12f*(tuft-.5f),.105f);
+    float hue = fit.optics.x;
+    float3 brown = mix(float3(.024f,.010f,.006f),float3(.066f,.027f,.012f),smoothstep(-1.f,-.3f,hue));
+    float3 amber = float3(.126f,.071f,.026f);
+    float3 olive = float3(.066f,.087f,.052f);
+    float3 blue = mix(float3(.046f,.082f,.108f),float3(.097f,.12f,.14f),smoothstep(.68f,1.f,hue));
+    float3 tint = mix(brown,amber,smoothstep(-.30f,.19f,hue));
+    tint = mix(tint,olive,smoothstep(.06f,.40f,hue));
+    tint = mix(tint,blue,smoothstep(.37f,.68f,hue));
+    float light = exp2(1.2f*fit.optics.y);
+    float source = sqrt(saturate(dot(base,float3(.213f,.715f,.072f))));
+    float group = 1-smoothstep(.004f,.018f,footprint);
+    float radial = .76f+.33f*source+group*.42f*(tuft-.5f)+resolved*(.54f*(strand-.5f)+.21f*collar);
+    float flecks = portrait_noise(arc*64.f+phase+u*float2(6.f,4.f));
+    float ridge = portrait_noise(arc*22.f+float2(phase,u*11.f));
+    radial += resolved*(.37f*(flecks-.5f)+.44f*(ridge-.5f));
+    float rim = smoothstep(.75f+.08f*fit.optics.w,1.f,u);
+    float border = (.63f+.23f*fit.optics.w)*rim;
+    float3 pigment = mix(tint,amber,.22f*(1-u))*(light*radial*(1-border));
+    pigment = min(pigment,float3(.23f))*lid*(.74f+.26f*lid);
+    // Soften unresolved edges before handing back to the source mip.
+    float blur = min(radii.x,.44f*footprint);
+    float iris = 1-smoothstep(radii.y-.003f-blur,radii.y+.0015f+blur,radius);
+    float pupil = 1-smoothstep(radii.x-.002f-blur,radii.x+.003f+blur,radius);
+    pigment = mix(pigment,float3(.003f,.0025f,.002f),pupil);
+    return mix(base,pigment,iris*(1-smoothstep(radii.y,2.f*radii.y,footprint)));
+}
+
 fragment float4 portrait_eye(
         constant float4 *pigmentMask [[buffer(10)]], constant PortraitFit &fit [[buffer(11)]],
         SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
@@ -1054,7 +1322,10 @@ fragment float4 portrait_eye(
     // variation independent of the user's tint and separate from the glint.
     float sclera = smoothstep(.16f,.48f,dot(albedo,float3(.213f,.715f,.072f)));
     float lid = saturate(pigment.a);
+    float cavity = 1.f;
     albedo *= mix(float3(1), float3(.91f,.86f,.83f), sclera) * (.72f + .28f * lid);
+    float3 source = albedo;
+    float3 tilt = float3(0);
     if (pigmentMask[1].y > 0) {
         float4 centers = pigmentMask[0];
         float radius = min(distance(opticalUV, centers.xy), distance(opticalUV, centers.zw));
@@ -1062,7 +1333,43 @@ fragment float4 portrait_eye(
         float edge = min(0.006f, 0.25f * (bounds.y - bounds.x));
         float amount = smoothstep(bounds.x, bounds.x + edge, radius)
                      * (1 - smoothstep(bounds.y - edge, bounds.y, radius));
-        albedo *= mix(float3(1), pigmentMask[2].rgb, amount);
+        if (fit.chart == 2) {
+            bool first = distance(opticalUV,centers.xy) < distance(opticalUV,centers.zw);
+            float2 nearest = first ? centers.xy : centers.zw;
+            // Pattern and rim remain usable on the original artwork. Only
+            // the finish control blends in a different optical response.
+            float2 local = (opticalUV-nearest)/bounds.y;
+            float2 axis = local * rsqrt(max(1e-8f,dot(local,local)));
+            tilt = corneal_tilt((p.uv-nearest)/bounds.y, g, n, dfdx(p.world), dfdy(p.world));
+            float visible = 1-smoothstep(.001f,.007f,footprint);
+            float stripe = portrait_noise(axis*25.f+length(local)*2.f)-.5f;
+            float border = smoothstep(.73f,.98f,length(local));
+            source *= mix(float3(1), pigmentMask[2].rgb, amount);
+            source *= 1 + amount*(.52f*fit.optics.z*visible*stripe-.41f*fit.optics.w*border);
+            // Use the unshifted, rotating globe chart for the sclera.
+            // Keep capillaries outside the refracted iris and warm the
+            // transition into the inner and outer corners of the lids.
+            float2 globe = (p.uv-nearest)*(.47f/bounds.y);
+            float dist = length(globe);
+            float corner = smoothstep(.39f,1.02f,dist);
+            float aa = footprint*.47f/bounds.y;
+            float3 white = portrait_sclera(globe,first ? 1.f : -1.f,aa,corner);
+            float under = smoothstep(.45f,1.f,dist);
+            float upper = 1.f-smoothstep(-.38f,.015f,globe.y+.14f*globe.x*globe.x);
+            cavity = (1.f-.39f*corner-.15f*under)*(.98f-.39f*upper);
+            float junction = smoothstep(.7f,1.13f,abs(globe.x));
+            float nasal = smoothstep(.53f,.94f,first ? globe.x : -globe.x);
+            white *= mix(float3(1),float3(1.08f,.74f,.68f),junction);
+            white = mix(white,float3(.34f,.127f,.087f),.53f*nasal);
+            float3 scleral = white*(.79f+.21f*lid)*(.80f+.20f*saturate(albedo*1.9f));
+            albedo = mix(albedo,scleral,.88f*smoothstep(.42f,.55f,dist));
+            albedo = chart_iris(albedo,opticalUV-nearest,bounds,lid,fit,footprint);
+            // Shade the concave pigment separately from the convex film.
+            float relief = dot(tilt,l-n*dot(n,l));
+            albedo *= 1.f - 1.19f*relief*(1.f-smoothstep(.84f,1.03f,length(local)));
+        } else {
+            albedo *= mix(float3(1), pigmentMask[2].rgb, amount);
+        }
     }
     float3 r = reflect(-v,n);
     float3 x = environment_normal(cross(abs(l.y) < 0.99f ? float3(0,1,0) : float3(1,0,0), l));
@@ -1088,6 +1395,37 @@ fragment float4 portrait_eye(
     float3 glint = directionalLightRadiance(camera, float3(0)) *
         ((.30f * area + .48f * core) * strength + .025f * feather * coat.x * lid);
     // Keep the broad dielectric lobe below the tear-film highlight.
+    if (fit.chart == 2) {
+        // Bound the broad sky return separately from the reflected panel
+        // so that a bright studio doesn't fill in the pupil.
+        float blend = smoothstep(0.f,1.f,fit.eyeFinish);
+        float reflectance = .009f+.16f*(film-.025f);
+        // At close range the cap is steeper than the surrounding
+        // sclera. Its reflection rides above the refracted pigment.
+        float3 cap = normalize(n + tilt);
+        float3 reflected = reflect(-v,cap);
+        float3 radiance = directionalLightRadiance(camera,float3(0));
+        float area = portrait_panel(l,reflected,r,true);
+        float facing = saturate(dot(l,reflected));
+        float3 scatter = environment_normal(l+float3(0,.12f,.45f));
+        float window = pow(saturate(dot(reflected,scatter)),35.f);
+        float skirt = .46f*pow(saturate(dot(reflected,bounce)),42.f);
+        float fresnel = .025f + .975f*pow(1.f-saturate(dot(v,cap)),5.f);
+        // Compress by luminance so a warm lamp retains its full hue
+        // without its strongest channel suppressing the other two.
+        float bright = dot(radiance,float3(.213f,.715f,.072f));
+        float response = area * facing * (.390f/(1.f+.21f*bright));
+        float3 shine = radiance * (coat.x * (.78f+.22f*lid) * smoothstep(.18f,.63f,nv)) *
+                       (response + min(.032f,fresnel)*(window+skirt));
+        float4 fitted = shade_material_normal(p,camera,float2(factors.x,max(factors.y,.76f)),albedo,n,cavity,
+            float3(0),float3(0),false,environment,shine,float2(coat.x*.029f*lid,.32f),nullptr,1.f,true,
+            nullptr,float2(reflectance,film),cavity);
+        if (blend == 1) return fitted;
+        source *= 1.0f - coat.x * lid * film;
+        float4 original = shade_material_normal(p,camera,float2(factors.x,max(factors.y,.69f)),source,n,
+            1.f,float3(0),float3(0),false,environment,glint,float2(coat.x*.042f*pigment.a,.32f));
+        return mix(original,fitted,blend);
+    }
     return shade_material_normal(p, camera, float2(factors.x, max(factors.y,.69f)), albedo, n, 1.0f, float3(0), float3(0),
                                  false, environment, glint, float2(coat.x * 0.042f * pigment.a, 0.32f));
 }
@@ -1295,9 +1633,73 @@ static float4 portrait_fabric(Varying p, constant Camera &camera, constant float
 static float4 fiber_response(SkinSurface surface, constant Camera &camera, constant float4 *environment,
                              constant float2 &factors, constant PortraitFit &fit, texture2d<float> map,
                              float keyVisibility, FiberFrame frame) {
-    float4 strand = fiber_sample(surface, map);
     Varying p = surface.center();
+    // Estimate the footprint before alpha rejection. On narrow cards use
+    // this triangle's taps rather than a neighbouring ribbon's UV.
+    float width = 0;
+    if (fit.chart == 3) {
+        float3 q = (p.tangent.xyz-fit.chartOrigin.xyz)/float3(fit.chartOrigin.w,fit.proportions.xy);
+        float root = q.x+.27f*q.y+.09f*q.z;
+        float sweep = root+.20f*sin(.74f*(q.y-.35f*q.z)+.39f*root);
+        width = max(abs(dfdx(sweep)),abs(dfdy(sweep)));
+    } else if (fit.chart == 4 || fit.chart == 5) {
+        float4 g = surface.gradients();
+        float k = .20f*cos(.74f*p.uv.y*3.5f+.39f*p.uv.x*9.f);
+        float2 slope = float2((1.f+.39f*k)*9.f,.74f*k*3.5f);
+        width = max(abs(dot(slope,g.xy)),abs(dot(slope,g.zw)));
+    }
+    float4 strand = fiber_sample(surface, map);
     float3 n = frame.normal, v = frame.view;
+    if (fit.chart >= 3 && fit.chart <= 5) {
+        float3 q = (p.tangent.xyz-fit.chartOrigin.xyz)/float3(fit.chartOrigin.w,fit.proportions.xy);
+        float grey = saturate(fit.detail.w*.8f+smoothstep(.24f,1.05f,fit.proportions.z)*.85f);
+        // The cap and its finer groom share a stable root-to-tip flow.
+        // Filter unresolved strands back to the local average.
+        bool shell = fit.chart == 3;
+        bool brows = fit.chart == 5;
+        float temple = smoothstep(4.7f,7.4f,abs(q.x))*(1-smoothstep(3.f,9.f,q.y));
+        if (fit.groom.x > 0) temple = 0;
+        grey = saturate(grey*(brows ? .5f : .94f+temple*.5f));
+        float root = shell ? q.x+.27f*q.y+.09f*q.z : p.uv.x*9.f;
+        float along = shell ? q.y-.35f*q.z : p.uv.y*3.5f;
+        float sweep = root+.20f*sin(.74f*along+.39f*root);
+        float fiber = portrait_noise(float2(sweep*14.f,along*.45f));
+        float group = portrait_noise(float2(sweep*2.6f,along*.32f));
+        float high = 1-smoothstep(.017f,.09f,width);
+        float threadTone = (fiber-.5f)*high+.34f*(group-.5f);
+        float sliver = smoothstep(.94f-grey,1.f-grey,group*.5f+fiber*.5f);
+        sliver = mix(grey,sliver,.71f*high);
+        float lum = dot(strand.rgb,float3(.213f,.715f,.072f));
+        float3 tint = max(p.color.rgb,.001f);
+        float3 original = strand.rgb*tint;
+        float3 pigment = original * (shell ? .79f : .91f);
+        if (shell) {
+            // Reduce broad painted stripes that disagree with the groom.
+            pigment = fit.groom.x > 0 ? tint*float3(.042f,.027f,.020f)*(.54f+.43f*lum) :
+                mix(pigment, tint*float3(.31f,.245f,.21f),.5f);
+        }
+        if (fit.groom.x > 0 && !brows && !shell) {
+            // The old atlas supplies a light-to-dark dye palette to support
+            // the fixed cut. Recomb that variation into narrower highlights
+            // and darker roots on the independently shaped guide groups.
+            float u = p.uv.x*512.f;
+            float detail = portrait_noise(float2(u*.74f,p.uv.y*4.7f));
+            float visible = 1-smoothstep(.032f,.11f,width);
+            float streak = saturate(.46f + visible*(detail-.46f));
+            float locks = portrait_noise(float2(u*.19f,p.uv.y*3.7f));
+            float clump = (locks-.5f)*(1-smoothstep(.073f,.26f,width));
+            float dye = max(.25f,.63f+.53f*sqrt(lum)+.94f*(streak-.48f)+.74f*clump);
+            float rooted = .38f+.62f*smoothstep(.05f,.16f,p.uv.y);
+            pigment = tint*float3(.065f,.042f,.029f)*dye*rooted;
+            sliver = mix(grey, smoothstep(.77f-grey,1.2f-grey,detail*.72f+.28f*group),.65f*visible);
+            sliver *= .66f+.34f*rooted;
+        }
+        float3 greyPigment = float3(.28f,.27f,.25f)*(.63f+.37f*lum);
+        p.color.rgb = float3(1);
+        float3 groom = saturate(mix(pigment,greyPigment,sliver)*(.94f+.63f*threadTone));
+        float blend = !brows && fit.groom.x > 0 ? 1.f : smoothstep(0.f,.26f,grey);
+        strand.rgb = mix(original,groom,blend);
+    }
     if (fit.aperture.w > 0) p.normal = n;
     if (fit.aperture.w == 4 && p.surface != 0) {
         return portrait_groom(p,camera,environment,fit,strand,n,v,keyVisibility);
@@ -1361,6 +1763,18 @@ static float4 fiber_response(SkinSurface surface, constant Camera &camera, const
         float visibility = saturate(dot(n,l)) * saturate(dot(n,h)) * smoothstep(.04f,.25f,dot(n,v));
         highlight = directionalLightRadiance(camera, float3(0)) * visibility * strand.a
                   * (.017f * sheen + .024f * scatter + .008f * sqrt(saturate(strand.rgb)) * secondary);
+    }
+    if ((fit.chart == 3 || fit.chart == 4) && fit.groom.x > 0) {
+        // The combed lining sits behind the moving locks. Its rough,
+        // occluded pigment must not turn into a glossy sheet at a turn.
+        bool lining = fit.chart == 3;
+        float cavity = lining ? .61f : .54f+.35f*smoothstep(.051f,.146f,p.uv.y);
+        float shine = lining ? .24f : .42f+.91f*strand.a;
+        float unblocked;
+        float3 light = shade_material_normal(p,camera,factors,strand.rgb,n,cavity*keyVisibility,
+            float3(0),float3(0),false,environment,float3(0),float2(0),nullptr,1.f,false,&unblocked,
+            float2(lining ? .006f : .011f),cavity).rgb;
+        return portrait_finish(light + highlight*(shine*keyVisibility*unblocked),p,camera,environment);
     }
     if (fit.aperture.w == 3 || fit.aperture.w == 4) {
         // A combed underlayer, directional clumps and a finer strand scale.

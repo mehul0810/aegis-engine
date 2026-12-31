@@ -293,6 +293,14 @@ final class PortraitPlayer {
         var creases = SIMD4<Float>.zero
         var roots = SIMD4<Float>.zero
         var textile = SIMD4<Float>.zero
+        var chartOrigin = SIMD4<Float>.zero
+        var proportions = SIMD4<Float>.zero
+        var detail = SIMD4<Float>.zero
+        var optics = SIMD4<Float>.zero
+        var groom = SIMD4<Float>.zero
+        var chart: UInt32 = 0
+        var browDensity: Float = 0
+        var eyeFinish: Float = 0
     }
 
     func uniforms(_ id: ID) -> Uniforms {

@@ -23,7 +23,7 @@ final class CharacterLabSession {
     var hero: CharacterLab { labs[0] }
     private var load = AdaptiveDetail()
     private let policy = CharacterFidelity(closeMetres: 3, farMetres: 7)!
-    private var cache = [Int: [Int: Skeleton.Pose]]()
+    private var cache = [Int: [Int: (clearance: Float, pose: Skeleton.Pose)]]()
     private(set) var lastGPU: Double?
     private(set) var lastCPU = 0.0
     private(set) var lastDraws = 0
@@ -46,12 +46,14 @@ final class CharacterLabSession {
         count = 1
         exchange = false
         replay = []
-        labs = [try CharacterLab(pack: source.hero.pack, scenario: .portrait, ledger: source.ledger)]
+        labs = [try CharacterLab(pack: source.hero.pack, scenario: .portrait, ledger: source.ledger,
+                                 lashCoverage: source.hero.lashCoverage)]
     }
 
     init(url: URL, scenario: CharacterLabScenario, count requested: Int? = nil,
          ledger: ResourceResidencyBudget, save: CharacterLabAsset.SaveMode = .memory,
-         replacing prior: CharacterLabSession? = nil, exchange: Bool = false) throws {
+         replacing prior: CharacterLabSession? = nil, exchange: Bool = false,
+         lashCoverage: Bool = false) throws {
         guard !exchange || (scenario == .conversation && prior == nil) else { throw Failure.invalidPack }
         self.exchange = exchange
         let n = requested ?? (scenario == .population ? 4 : scenario == .conversation ? 3 : 1)
@@ -67,7 +69,8 @@ final class CharacterLabSession {
                }) {
                 return resident
             }
-            return try CharacterLab(pack: pack, scenario: scenario, ledger: ledger, handle: handle)
+            return try CharacterLab(pack: pack, scenario: scenario, ledger: ledger, handle: handle,
+                                    lashCoverage: prior?.hero.lashCoverage ?? lashCoverage)
         }
         let first = try load(url)
         var models = [first]
@@ -154,11 +157,13 @@ final class CharacterLabSession {
 
     private func sample(lab: CharacterLab, tick: Int, index: Int, shot: CharacterLabShot) throws -> Skeleton.Pose {
         let model = lab.model
+        let clearance = lab.sculpt?.swingAllowance ?? 0
         switch scenario {
         case .movement, .anatomy, .interaction, .recovery:
-            return try model.motorPose(tick: tick, scenario: scenario)
+            return try model.motorPose(tick: tick, scenario: scenario, swingAllowance: clearance)
         case .conversation, .environment:
-            return try model.performancePose(tick: tick, actor: index, scenario: scenario, attention: attention)
+            return try model.performancePose(tick: tick, actor: index, scenario: scenario,
+                                             attention: attention, swingAllowance: clearance)
         case .population:
             let distance = Double(simd_distance(shot.placement, (shot.target ?? .zero) + shot.eyeOffset))
             let observation = SimulationRelevance(id: UInt64(index+1), critical: index == 0, visible: true,
@@ -167,10 +172,11 @@ final class CharacterLabSession {
             else { throw Failure.invalidPose }
             tiers[timing.tier.rawValue, default: 0] += 1
             func key(_ tick: Int) throws -> Skeleton.Pose {
-                if let pose = cache[index]?[tick] { return pose }
-                let pose = try model.performancePose(tick: tick, actor: index, scenario: scenario)
+                if let entry = cache[index]?[tick], entry.clearance == clearance { return entry.pose }
+                let pose = try model.performancePose(tick: tick, actor: index, scenario: scenario,
+                                                     swingAllowance: clearance)
                 if (cache[index]?.count ?? 0) >= 2 { cache[index] = [:] }
-                cache[index, default: [:]][tick] = pose
+                cache[index, default: [:]][tick] = (clearance, pose)
                 return pose
             }
             if Self.requiresBlinkKey(tick: tick, index: index, timing: timing) { return try key(tick) }
@@ -179,8 +185,10 @@ final class CharacterLabSession {
             guard let pose = try model.rig.blendedPose(from: a, to: key(Int(timing.lastTick)), weight: timing.blend)
             else { throw Failure.invalidPose }
             return pose
-        case .replay: return replay[tick]
-        default: return try model.pose(tick: tick)
+        case .replay:
+            // The baked take retains its recorded wrist targets.
+            return replay[tick]
+        default: return try model.pose(tick: tick, swingAllowance: clearance)
         }
     }
 

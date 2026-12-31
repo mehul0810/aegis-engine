@@ -7,7 +7,10 @@ import Foundation
 @MainActor
 final class CharacterCastExport {
     private struct Manifest: Encodable {
-        let version = 1
+        let version: Int
+        let population: CharacterPopulation?
+        let lashCoverage: Bool?
+        let separation: CharacterPopulation.Separation?
         let seed: String
         let first: String
         let locked: [String]
@@ -32,11 +35,14 @@ final class CharacterCastExport {
         let source = state.session
         let alternate = state.alternate
         self.cast = cast
-        manifest = Manifest(seed: String(cast.seed), first: String(cast.first),
+        manifest = Manifest(version: cast.population == nil ? 1 : 2, population: cast.population,
+                            lashCoverage: source.hero.lashCoverage ? true : nil,
+                            separation: cast.separation, seed: String(cast.seed), first: String(cast.first),
                             locked: cast.locked.map(\.key).sorted(),
                             template: .init(design: cast.template, pack: source.hero.pack, alternate: alternate))
         let base = manifest.template.base + (alternate ? "-alt" : "")
-        output = try CastDirectory(parent: folder, name: "Cast-\(base)-\(cast.seed)-\(cast.first)")
+        let prefix = cast.population == nil ? "Cast" : "People"
+        output = try CastDirectory(parent: folder, name: "\(prefix)-\(base)-\(cast.seed)-\(cast.first)")
         workspace = try CharacterLabSession(portraitsOf: source)
     }
 

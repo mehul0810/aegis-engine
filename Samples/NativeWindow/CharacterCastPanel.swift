@@ -6,6 +6,7 @@ import AppKit
 final class CharacterCastPanel: NSView, NSTextFieldDelegate {
     typealias Trait = CharacterDesign.Trait
     private let state: CharacterLabInspectorState
+    let population = CharacterPopulationPanel()
     var redraw: (() -> Void)?
     var choose: ((CharacterCast.Actor) -> Void)?
     var report: ((String, Bool) -> Void)?
@@ -67,10 +68,11 @@ final class CharacterCastPanel: NSView, NSTextFieldDelegate {
         control(lock, 154, 53, 90)
         control(clear, 244, 53, 106)
         for (i, group) in CharacterCast.Region.allCases.enumerated() {
-            let button = NSButton(checkboxWithTitle: group.rawValue, target: nil, action: nil)
+            let title = state.hero.model.detailed && group == .skin ? "Age & skin" : group.rawValue
+            let button = NSButton(checkboxWithTitle: title, target: nil, action: nil)
             button.allowsMixedState = true
             button.toolTip = "Keep these settings when generating a new character."
-            button.setAccessibilityLabel("Keep " + group.rawValue)
+            button.setAccessibilityLabel("Keep " + title)
             button.tag = i
             control(button, 18 + 110 * CGFloat(i % 3), 86 + 25 * CGFloat(i / 3), 109, 23)
             regions.append(button)
@@ -106,6 +108,10 @@ final class CharacterCastPanel: NSView, NSTextFieldDelegate {
         range.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         range.textColor = .secondaryLabelColor
         addSubview(range)
+        population.changed = { [weak self] in
+            self?.invalidate()
+            self?.redraw?()
+        }
         refresh()
     }
 
@@ -156,7 +162,7 @@ final class CharacterCastPanel: NSView, NSTextFieldDelegate {
             item.isEnabled = canGenerate && sheet != nil
             if let sheet {
                 let person = sheet.actor(at: index)
-                let selected = state.actor?.seed == person.seed && state.actor?.id == person.id
+                let selected = state.actor == person
                 let mark = selected ? (person.design == state.design ? "✓ " : "✎ ") : ""
                 ids[index].textColor = selected ? .labelColor : .secondaryLabelColor
                 ids[index].stringValue = mark + String(person.id)
@@ -186,8 +192,26 @@ final class CharacterCastPanel: NSView, NSTextFieldDelegate {
               offset >= 0 ? start <= .max - UInt64(offset) : start > UInt64(-offset)
         else { throw CharacterCast.Failure.invalidRange }
         let id = offset >= 0 ? start + UInt64(offset) : start - UInt64(-offset)
+        let detailed = state.hero.model.detailed
         return try .init(seed: world, first: id, count: count, locked: locked,
-                         base: state.design, detailed: state.hero.model.detailed)
+                         base: state.design, model: state.hero.model, population: detailed ? try population.recipe() : nil)
+    }
+
+    func varyFace(_ design: inout CharacterDesign, seed sample: UInt64) -> Bool {
+        if !state.hero.model.detailed { return design.varyFace(seed: sample, actorID: 1) }
+        guard let world = CharacterCast.number(seed.stringValue), let profile = try? population.recipe() else { return false }
+        // A single free slider can collide. Keep locked and non-facial
+        // settings intact and try a bounded number of other samples.
+        let initial = design
+        for offset in 0..<4 {
+            let id = max(1, max(1, sample) &+ UInt64(offset))
+            guard let face = try? profile.faces(seed: world, first: id, count: 1).first else { return false }
+            for t in supported.subtracting(locked) where [.shape, .eyes, .nose, .mouth, .planes].contains(t.group) {
+                design[t.key] = face[t.key]
+            }
+            if design != initial { return true }
+        }
+        return false
     }
 
     /// The cursor advances only after a successful fit. It never wraps.
@@ -196,6 +220,9 @@ final class CharacterCastPanel: NSView, NSTextFieldDelegate {
             let cast = try recipe(1)
             let design = cast.designs[0]
             guard design != state.design else { throw CharacterCast.Failure.duplicate }
+            if state.actor != nil || !state.design.neutral {
+                try cast.population?.check([state.design, design], model: state.hero.model)
+            }
             choose?(cast.actor(at: 0))
             guard state.design == design else { return }
             invalidate()
@@ -212,6 +239,10 @@ final class CharacterCastPanel: NSView, NSTextFieldDelegate {
             text = "In Cast, enter a numeric seed and a positive first ID. Keep the full range within UInt64."
         case CharacterCast.Failure.invalidLocks:
             text = "Unlock at least one trait in Cast to vary this design."
+        case CharacterCast.Failure.invalidPopulation:
+            text = "In People, choose ages from 18 to 80 in order. Leave Family ID blank or use a positive whole number."
+        case CharacterCast.Failure.similar:
+            text = "These faces are too similar. Unlock more facial features or try a different seed."
         case CharacterCast.Failure.duplicate:
             text = "Designs match. Unlock more traits or change the first ID or seed in Cast."
         case CharacterCast.Failure.source:
@@ -386,6 +417,15 @@ extension CharacterCastPanel {
         newPerson()
         let firstPerson = state.design
         guard firstPerson["warmth"] == -22, first.stringValue == "2" else { throw failure() }
+        if state.hero.model.detailed {
+            // A pigment-only change must not create a second generated
+            // identity when all of the facial structure is locked.
+            first.stringValue = "3"
+            guard try recipe(1).designs[0] != firstPerson else { throw failure() }
+            newPerson()
+            guard state.design == firstPerson, first.stringValue == "3" else { throw failure() }
+            first.stringValue = "2"
+        }
         newPerson()
         guard state.design == firstPerson, first.stringValue == "2", let identity = state.actor else { throw failure() }
         // A drag through neutral is an intermediate sample, not Reset all.
@@ -408,7 +448,7 @@ extension CharacterCastPanel {
         guard state.design == original else { throw failure() }
         let region = CharacterCast.Region.allCases.firstIndex(of: .skin)!
         regions[region].performClick(nil)
-        guard locked == CharacterCast.Region.skin.traits else { throw failure() }
+        guard locked == CharacterCast.Region.skin.traits.intersection(supported) else { throw failure() }
         first.stringValue = "0"
         preview.performClick(nil)
         guard !busy, sheet == nil, state.design == original else { throw failure() }

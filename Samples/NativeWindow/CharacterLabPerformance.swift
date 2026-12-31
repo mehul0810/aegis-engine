@@ -95,14 +95,14 @@ extension CharacterLabAsset {
     }
 
     func performancePose(tick: Int, actor: Int, scenario: CharacterLabScenario,
-                         attention: [[CharacterLabAttention.Frame]] = []) throws -> Skeleton.Pose {
+                         attention: [[CharacterLabAttention.Frame]] = [], swingAllowance: Float = 0) throws -> Skeleton.Pose {
         guard tick >= 0, (0..<64).contains(actor), tissueLoops.count == 4 else { throw Failure.invalidPose }
         let group = scenario == .conversation
         let index = group ? actor % 3 + 1 : 0
         let frame = (tick % 96 + (group ? 0 : actor * 17)) % 96
         guard tissueLoops[index].count == 96 else { throw Failure.invalidPose }
         return try fittedPerformance(tick: tick, actor: actor, scenario: scenario,
-                                     tissue: tissueLoops[index][frame], attention: attention).pose
+                                     tissue: tissueLoops[index][frame], attention: attention, swingAllowance: swingAllowance).pose
     }
 
     func bakeTissue() throws -> [[SIMD2<Float>]] {
@@ -119,14 +119,16 @@ extension CharacterLabAsset {
     }
 
     private func fittedPerformance(tick: Int, actor: Int, scenario: CharacterLabScenario,
-                                   tissue: SIMD2<Float>, attention: [[CharacterLabAttention.Frame]]) throws -> (pose: Skeleton.Pose, activation: SIMD2<Float>) {
+                                   tissue: SIMD2<Float>, attention: [[CharacterLabAttention.Frame]],
+                                   swingAllowance: Float = 0) throws -> (pose: Skeleton.Pose, activation: SIMD2<Float>) {
         guard rig.joints.count == PerformanceJoint.count else { throw Failure.invalidPose }
         let now = tick % 96
         let role = actor % 3
         let group = scenario == .conversation
         let local = group ? now : (now + actor * 17) % 96
         let sway = group ? 1.15 * sin(Float((now + role * 23) % 96) * (.pi / 48)) : 0
-        var locals = try pose(tick: group ? 0 : local, articulateArms: true, stanceShiftCM: group ? sway : nil).locals
+        var locals = try pose(tick: group ? 0 : local, articulateArms: true,
+                              stanceShiftCM: group ? sway : nil, swingAllowance: swingAllowance).locals
         let x = V(1, 0, 0), y = V(0, 1, 0)
         func adjust(_ i: Int, _ axis: V, _ angle: Float, _ shift: V = .zero) throws {
             let prior = locals[i]

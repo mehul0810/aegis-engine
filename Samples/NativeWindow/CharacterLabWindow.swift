@@ -78,10 +78,11 @@ final class CharacterLabWindow: MTKView, MTKViewDelegate, NSWindowDelegate, NSAp
         drag = nil
     }
 
-    static func run(url: URL) throws {
-        let app = NSApplication.shared
+    static func run(url: URL, lashCoverage: Bool = false, project: CharacterDesign.Project? = nil) throws {
         let state = try CharacterLabInspectorState(
-            url: url, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            url: url, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            lashCoverage: lashCoverage, project: project)
+        let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 800)
         let tools = CharacterStudioView.tools

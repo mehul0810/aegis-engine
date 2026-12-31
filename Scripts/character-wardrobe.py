@@ -78,7 +78,7 @@ def classify(point, rig, short_sleeves):
     return zone
 
 
-def correct(mesh, skin_parts, rig, short_sleeves):
+def correct(mesh, skin_parts, rig, short_sleeves, *, moving=False):
     """Ease the garment away from exposed skin, preserving the cut and binding."""
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
@@ -105,6 +105,18 @@ def correct(mesh, skin_parts, rig, short_sleeves):
                 seeds.append((p, n, amount))
     if len(seeds) > 256:
         raise ValueError('Unexpected seam extent')
+
+    def bell(d, radius):
+        return max(0, 1-(d/radius)**2)**2
+
+    # For the short-sleeved fitted top, reduce pointed ridges left by
+    # the coarse chest rows. Estimate the surrounding sheet in the front
+    # plane. The same point gets the same correction at both UV seams.
+    front_panel = []
+    if moving and short_sleeves:
+        chest_y = rig[8][1] - 0.25 * (rig[8][1] - rig[0][1])
+        front_panel = [p for p in original if p.z > 7 and abs(p.x) < 18 and abs(p.y - chest_y) < 17]
+
     fitted = []
     for p in original:
         peak, normal = 0, Vector()
@@ -112,7 +124,38 @@ def correct(mesh, skin_parts, rig, short_sleeves):
             weight = max(0, 1-(p-centre).length_squared/25)**3 * amount
             peak = max(peak, weight)
             normal += n*weight
-        fitted.append(p+normal.normalized()*peak)
+        v = p+normal.normalized()*peak
+        if moving:
+            # Leave ease below the back of the collar and across the front
+            # of the upper leg. These panels sweep across the exposed skin
+            # as the neck turns and the thigh flexes. Move both sides of a
+            # split together, before the usual overlap and distortion tests.
+            x, y, z = p
+            neck = rig[3]
+            nape = bell(x, 12)*bell(y-neck[1]-1, 6)*bell(z-neck[2]+2, 6)
+            # Leave room for the back of the fitted T-shirt to move
+            # across the trapezius as the neck settles out of a turn.
+            lift = Vector((.018*x, .37, -.24)) if short_sleeves else Vector((.013*x, .27, -.15))
+            v += lift*nape
+            side = bell(abs(x)-8.5, 5.6)*bell(y-neck[1], 5.4)*bell(z-neck[2], 5)
+            v += Vector((.006*x, .16, 0))*side
+            # At the front of the neckline ease forward, not up into
+            # the throat. Keep both UV copies of the folded rim together.
+            collar = bell(x, 10)*bell(y-neck[1]+3.5, 6)*bell(z-neck[2]-7.6, 5)
+            v += Vector((.023*x, .03, .18))*collar
+            if front_panel and abs(y-chest_y) < 12 and z > 7 and abs(x) < 14:
+                span = bell(y-chest_y, 12) * bell(abs(x)-6, 9)
+                span *= min(1, ((z-7)/6)**2)
+                influence = total = 0
+                for q in front_panel:
+                    d2 = (q.x-x)**2 + (q.y-y)**2
+                    w = max(0, 1-d2/36)**2 * bell(q.z-z, 5)
+                    influence += w*(q.z-z)
+                    total += w
+                v.z += 0.81*span*influence/total
+            upper_leg = bell(y-rig[0][1]+13, 11)*bell(abs(x)-7, 12)
+            v.z += .21*upper_leg*bell(z-rig[0][2]-10, 9)
+        fitted.append(v)
     # A wide cloth triangle can still cut a curved surface between clear
     # vertices. Ease the offending triangles out by at most 0.4 mm per pass.
     for step in range(11):

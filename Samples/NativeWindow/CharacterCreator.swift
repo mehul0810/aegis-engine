@@ -19,8 +19,10 @@ final class CharacterCreator: NSView {
     private let keep = NSButton(checkboxWithTitle: "Keep group", target: nil, action: nil)
     private let heading = NSTextField(labelWithString: "")
     private var pins = [Trait: NSButton]()
+    private let haircut = NSPopUpButton()
     private var showingCast = false
-    private let sections = NSSegmentedControl(labels: ["Face", "Points", "Body", "Style", "Cast"],
+    private var showingPeople = false
+    private let sections = NSSegmentedControl(labels: ["Face", "Points", "Body", "Style", "Cast", "People"],
                                               trackingMode: .selectOne, target: nil, action: nil)
     private let region = NSPopUpButton()
     private let preset = NSPopUpButton()
@@ -42,15 +44,22 @@ final class CharacterCreator: NSView {
     private let rows = Form()
     private var current: Group?
     private var fields: [(String, Int?, Slider, NSTextField)] = []
-    private static let regions: [Group] = [.shape, .eyes, .nose, .mouth]
+    private static let regions: [Group] = [.shape, .eyes, .nose, .mouth, .planes]
+    private static let figures: [Group] = [.body, .figure]
+    private static let styles: [Group] = [.colors, .life, .styling]
+    private var choices = [Group]()
+    private var lastFace = Group.shape
+    private var lastBody = Group.body
+    private var lastStyle = Group.colors
     static let width: CGFloat = 364
     override var isFlipped: Bool { true }
 
     private final class Slider: NSSlider {
         var dispatch: ((State.Action) -> Void)?
+        var baseline = 0
         override func mouseDown(with event: NSEvent) {
             if event.clickCount == 2 {
-                integerValue = 0
+                integerValue = baseline
                 sendAction(action, to: target)
                 return
             }
@@ -101,7 +110,6 @@ final class CharacterCreator: NSView {
         separator(92)
         sections.segmentDistribution = .fillEqually
         control(sections, 16, 106, 332, "Edit region")
-        region.addItems(withTitles: Self.regions.map(\.rawValue))
         point.addItems(withTitles: Point.allCases.map(\.label))
         control(region, 14, 143, 202, "Facial features")
         keep.allowsMixedState = true
@@ -124,6 +132,7 @@ final class CharacterCreator: NSView {
             self.send?(.select(person))
         }
         addSubview(casting)
+        addSubview(casting.population)
         separator(552)
         control(undo, 13, 563, 84)
         control(redo, 97, 563, 84)
@@ -170,24 +179,43 @@ final class CharacterCreator: NSView {
 
     func refresh(error: String? = nil) {
         casting.refresh()
-        casting.isHidden = !showingCast
+        casting.isHidden = !showingCast || showingPeople
+        casting.population.isHidden = !showingCast || !showingPeople
         rows.isHidden = showingCast
         let group = state.group
         let sculpt = group == .points
-        let face = Self.regions.firstIndex(of: group)
-        sections.selectedSegment = showingCast ? 4 : face != nil ? 0 : sculpt ? 1 : group == .body ? 2 : 3
-        if let face { region.selectItem(at: face) }
-        region.isHidden = showingCast || face == nil
+        let body = Self.figures.contains(group)
+        let face = Self.regions.contains(group)
+        let detailed = state.hero.model.detailed
+        let groups = face ? Self.regions : body ? Self.figures : Self.styles
+        let availableGroups = detailed ? groups : groups.filter { ![.figure, .planes, .life, .styling].contains($0) }
+        if choices != availableGroups {
+            choices = availableGroups
+            region.removeAllItems()
+            region.addItems(withTitles: choices.map(\.rawValue))
+            region.setAccessibilityLabel(face ? "Facial features" : body ? "Body features" : "Style features")
+        }
+        if let selected = choices.firstIndex(of: group), !sculpt {
+            region.selectItem(at: selected)
+            if face { lastFace = group } else if body { lastBody = group } else { lastStyle = group }
+        }
+        sections.setEnabled(detailed, forSegment: 5)
+        sections.selectedSegment = showingCast ? (showingPeople ? 5 : 4) : face ? 0 : sculpt ? 1 : body ? 2 : 3
+        region.isHidden = showingCast || sculpt || choices.count < 2
         point.isHidden = showingCast || !sculpt
         symmetry.isHidden = showingCast || !sculpt
         keep.isHidden = showingCast || sculpt
         keep.isEnabled = !state.comparing
-        heading.isHidden = showingCast || sculpt || face != nil
+        heading.isHidden = showingCast || sculpt || !region.isHidden
         heading.stringValue = group.rawValue
         symmetry.state = state.mirror ? .on : .off
         symmetry.isEnabled = state.point.twin != nil
         point.selectItem(withTitle: state.point.label)
-        let controls = Trait.allCases.filter { $0.group == group && (state.hero.model.detailed || ($0 != .iris && $0 != .irisLight)) }
+        var controls = Trait.allCases.filter { $0.group == group && (state.hero.model.detailed || ($0 != .iris && $0 != .irisLight)) }
+        if let index = controls.firstIndex(of: .hairstyle) {
+            controls.remove(at: index)
+            controls.insert(.hairstyle, at: 0)
+        }
         if group != current || (sculpt && fields.first?.0 != state.point.key(0)) {
             current = group
             rows.subviews.forEach { $0.removeFromSuperview() }
@@ -208,6 +236,10 @@ final class CharacterCreator: NSView {
                 }
             }
         }
+        if group == .styling {
+            haircut.selectItem(at: state.design[Trait.hairstyle.key])
+            haircut.isEnabled = !state.comparing
+        }
         let traits = Set(pins.keys)
         keep.state = casting.locked.isDisjoint(with: traits) ? .off : traits.isSubset(of: casting.locked) ? .on : .mixed
         for (trait, pin) in pins {
@@ -215,7 +247,7 @@ final class CharacterCreator: NSView {
             pin.isEnabled = !state.comparing
         }
         for (key, _, slider, field) in fields {
-            let value = state.design[key]
+            let value = state.design[key] + slider.baseline
             if slider.integerValue != value { slider.integerValue = value }
             if field.currentEditor() == nil { field.stringValue = String(value) }
             slider.isEnabled = !state.comparing
@@ -224,8 +256,12 @@ final class CharacterCreator: NSView {
         title.stringValue = state.actor.map { "Actor \($0.id)" } ?? "Character creator"
         title.font = .systemFont(ofSize: title.stringValue.count > 18 ? 14 : 20, weight: .semibold)
         title.toolTip = state.actor.map { "Actor \($0.id) · Seed \($0.seed)" }
+        let edits = state.design.values.count
         count.stringValue = state.comparing ? "Original" :
-            state.actor.map { $0.design == state.design ? "Generated" : "Edited" } ?? "\(state.design.values.count) edits"
+            state.actor.map { actor in
+                let age = state.design.extended ? "\(state.design.age) yr" : "Generated"
+                return actor.design == state.design ? age : "Edited"
+            } ?? (edits == 1 ? "1 edit" : "\(edits) edits")
         sections.isEnabled = !casting.busy
         open.isEnabled = !casting.busy
         undo.isEnabled = state.canUndo && !state.comparing && !casting.busy
@@ -242,7 +278,9 @@ final class CharacterCreator: NSView {
         message.textColor = error == nil ? .secondaryLabelColor : .systemOrange
         message.stringValue = error ?? (state.comparing ? "Showing the base. Return to edits to continue." :
             casting.busy ? "Rendering one person at a time. Stay in Cast or cancel to return to editing." :
+            showingCast && showingPeople ? "These settings apply to new people. Change an individual under Style → Age & skin." :
             showingCast ? "Save As keeps this person. Export cast regenerates unlocked traits from the first ID shown." :
+            group == .life ? "Age runs from 18 to 80. Eye finish blends the original eye (0) into layered shading (100)." :
             sculpt && !state.showPoints ? "Select Points again to return to the face." :
             "Lock traits to keep them during generation. Type −100 to 100 or double-click a slider to reset it.")
         window?.isDocumentEdited = dirty
@@ -253,8 +291,10 @@ final class CharacterCreator: NSView {
         caption.frame = NSRect(x: 19, y: y+6, width: 113, height: 22)
         caption.font = .systemFont(ofSize: 13, weight: .medium)
         let slider = Slider(frame: NSRect(x: 130, y: y+2, width: axis == nil ? 130 : 159, height: 26))
-        slider.minValue = -100
-        slider.maxValue = 100
+        let bounds = Trait.bounds(key)
+        slider.baseline = key == Trait.age.key ? Trait.ageOrigin : 0
+        slider.minValue = Double(bounds.lowerBound + slider.baseline)
+        slider.maxValue = Double(bounds.upperBound + slider.baseline)
         slider.isContinuous = true
         slider.altIncrementValue = 1
         slider.dispatch = { [weak self] in self?.send?($0) }
@@ -282,6 +322,16 @@ final class CharacterCreator: NSView {
             rows.addSubview(pin)
             pins[trait] = pin
         }
+        if key == Trait.hairstyle.key {
+            haircut.frame = NSRect(x: 127, y: y+1, width: 191, height: 28)
+            if haircut.numberOfItems == 0 { haircut.addItems(withTitles: CharacterHaircut.Style.allCases.map(\.label)) }
+            haircut.setAccessibilityLabel(title)
+            haircut.target = self
+            haircut.action = #selector(activate(_:))
+            rows.addSubview(haircut)
+            rows.addSubview(caption)
+            return
+        }
         for item: NSControl in [slider, input] {
             item.target = self
             item.action = #selector(adjust(_:))
@@ -295,16 +345,20 @@ final class CharacterCreator: NSView {
     @objc private func adjust(_ sender: NSControl) {
         guard fields.indices.contains(sender.tag) else { return }
         let (key, axis, slider, field) = fields[sender.tag]
-        let amount = sender === slider ? Int(slider.doubleValue.rounded()) : Int(field.stringValue.trimmingCharacters(in: .whitespaces))
-        guard let amount, (-100...100).contains(amount) else {
-            field.stringValue = String(state.design[key])
-            refresh(error: "Enter a whole number from −100 to 100.")
+        let input = sender === slider ? Int(slider.doubleValue.rounded()) : Int(field.stringValue.trimmingCharacters(in: .whitespaces))
+        guard let displayed = input, (Int(slider.minValue)...Int(slider.maxValue)).contains(displayed) else {
+            let restored = String(state.design[key] + slider.baseline)
+            field.stringValue = restored
+            field.currentEditor()?.string = restored
+            refresh(error: "Restored \(restored). Enter a whole number from \(Int(slider.minValue)) to \(Int(slider.maxValue)).")
             return
         }
+        let amount = displayed - slider.baseline
         var design = state.design
         if let axis { design.set(state.point, axis: axis, amount: amount, mirror: state.mirror) }
         else { design[key] = amount }
         if design != state.design { send?(.edit(design)) }
+        else { refresh() }
     }
 
     @objc private func activate(_ sender: NSControl) {
@@ -314,18 +368,25 @@ final class CharacterCreator: NSView {
         switch sender {
         case sections:
             let index = sections.selectedSegment
-            guard (0..<5).contains(index) else { return }
-            if index == 4 {
+            guard (0..<6).contains(index) else { return }
+            if index >= 4 {
                 guard prepareSolo() else { return }
                 showingCast = true
+                showingPeople = index == 5
                 refresh()
                 return
             }
             showingCast = false
-            send?(.group([Self.regions[max(0, region.indexOfSelectedItem)], .points, .body, .colors][index]))
+            send?(.group([lastFace, .points, lastBody, lastStyle][index]))
+        case haircut:
+            guard CharacterHaircut.Style(rawValue: haircut.indexOfSelectedItem) != nil else { return }
+            next[Trait.hairstyle.key] = haircut.indexOfSelectedItem
+            send?(.edit(next))
         case person: casting.newPerson()
         case keep: casting.toggle(Set(pins.keys))
-        case region: send?(.group(Self.regions[region.indexOfSelectedItem]))
+        case region:
+            guard choices.indices.contains(region.indexOfSelectedItem) else { return }
+            send?(.group(choices[region.indexOfSelectedItem]))
         case point: send?(.point(Point.allCases[point.indexOfSelectedItem]))
         case symmetry: send?(.mirror)
         case undo: send?(.undo)
@@ -336,7 +397,7 @@ final class CharacterCreator: NSView {
         case variation, preset:
             let choice = preset.indexOfSelectedItem - 1
             if sender === variation {
-                guard next.varyFace(seed: nextSeed(), actorID: 1) else {
+                guard casting.varyFace(&next, seed: nextSeed()) else {
                     refresh(error: "Couldn’t vary this face. Your edits are intact.")
                     return
                 }
@@ -363,14 +424,19 @@ final class CharacterCreator: NSView {
             guard dialog.runModal() == .OK, let url = dialog.url else { return }
             do {
                 let project = try CharacterDesign.Project.read(url)
-                try state.apply(.restore(project))
-                saved = project
-                send?(.finishEdit)
+                try restore(project)
                 message.stringValue = "Opened \(url.lastPathComponent)"
             } catch { refresh(error: "Couldn’t open that design. Check the version and source outfit. Your edits are intact.") }
         default:
             if let trait = pins.first(where: { $0.value === sender })?.key { casting.toggle([trait]) }
         }
+    }
+
+    private func restore(_ project: CharacterDesign.Project) throws {
+        try state.apply(.restore(project))
+        // Restoring canonicalizes explicit zero offsets away.
+        saved = state.project
+        send?(.finishEdit)
     }
 
     func installMenus() {
@@ -519,14 +585,31 @@ extension CharacterCreator {
         var kept = varied
         for group in regions { kept.reset(group) }
         var expected = custom
-        guard !rejected, varied != custom, kept == custom, expected.varyFace(seed: 0, actorID: 1),
-              varied == expected else { throw failure() }
+        if state.hero.model.detailed {
+            let face = try CharacterPopulation().faces(seed: 0, first: 1, count: 1)[0]
+            for t in Trait.allCases where regions.contains(t.group) { expected[t.key] = face[t.key] }
+        } else {
+            guard expected.varyFace(seed: 0, actorID: 1) else { throw failure() }
+        }
+        guard !rejected, varied != custom, kept == custom, varied == expected else { throw failure() }
         editor.undo.performClick(nil)
         guard state.design == custom else { throw failure() }
         editor.redo.performClick(nil)
         guard state.design == varied else { throw failure() }
         editor.reset.performClick(nil)
         guard state.design.neutral else { throw failure() }
+        if state.hero.model.detailed {
+            for trait in [Trait.opening, .lipPress] {
+                let other = CharacterCast.supported(detailed: true).subtracting([trait])
+                editor.casting.toggle(other)
+                guard editor.variation.isEnabled else { throw failure() }
+                editor.variation.performClick(nil)
+                guard Array(state.design.values.keys) == [trait.key] else { throw failure() }
+                editor.casting.toggle(other)
+                editor.reset.performClick(nil)
+                guard state.design.neutral, editor.casting.locked.isEmpty else { throw failure() }
+            }
+        }
         // Generate through the keyboard command, using a pending field
         // value and one explicit zero lock, then test undo as a single edit.
         guard let pin = editor.pins[.width], let zero = editor.pins[.jaw] else { throw failure() }
@@ -546,7 +629,8 @@ extension CharacterCreator {
         NSApp.mainMenu = priorMenu
         custom["width"] = 37
         let cast = try CharacterCast(seed: 0, first: 1, count: 1, locked: [.width, .jaw],
-                                     base: custom, detailed: state.hero.model.detailed)
+                                     base: custom, model: state.hero.model,
+                                     population: state.hero.model.detailed ? try CharacterPopulation() : nil)
         guard handled, !rejected, state.design == cast.designs[0], state.design["width"] == 37,
               state.design["jaw"] == 0, state.design["leftJaw.y"] == 14 else { throw failure() }
         editor.undo.performClick(nil)
@@ -570,6 +654,48 @@ extension CharacterCreator {
         }, inspect: { try check("cast") })
         editor.reset.performClick(nil)
         guard state.design.neutral, state.actor == nil, !rejected else { throw failure() }
+        if state.hero.model.detailed {
+            editor.sections.selectedSegment = 5
+            editor.sections.sendAction(editor.sections.action, to: editor)
+            guard editor.showingPeople, !editor.casting.population.isHidden,
+                  editor.rows.isHidden, editor.casting.isHidden else { throw failure() }
+            try editor.casting.population.exercise { try check("people") }
+            for (segment, group, name) in [(0, Group.planes, "features"), (2, .figure, "chest"),
+                                           (3, .life, "age"), (3, .styling, "hair")] {
+                editor.sections.selectedSegment = segment
+                editor.sections.sendAction(editor.sections.action, to: editor)
+                editor.region.selectItem(withTitle: group.rawValue)
+                editor.region.sendAction(editor.region.action, to: editor)
+                guard state.group == group, !editor.showingCast, !editor.rows.isHidden else { throw failure() }
+                let (_, _, slider, entry) = editor.fields[0]
+                entry.stringValue = group == .life ? "72" : "46"
+                entry.sendAction(entry.action, to: editor)
+                guard slider.integerValue == (group == .life ? 72 : 46) else { throw failure() }
+                if group == .life {
+                    entry.stringValue = "17"
+                    entry.sendAction(entry.action, to: editor)
+                    guard state.design.age == 72, entry.stringValue == "72",
+                          editor.message.stringValue.hasPrefix("Restored 72.") else { throw failure() }
+                    entry.sendAction(entry.action, to: editor)
+                    guard !editor.message.stringValue.hasPrefix("Restored") else { throw failure() }
+                }
+                if group == .styling {
+                    let chosen = CharacterHaircut.Style.swept.rawValue
+                    editor.haircut.selectItem(at: chosen)
+                    editor.haircut.sendAction(editor.haircut.action, to: editor)
+                    guard state.design[Trait.hairstyle.key] == chosen,
+                          let pin = editor.pins[.hairstyle] else { throw failure() }
+                    pin.performClick(nil)
+                    guard editor.casting.locked == [.hairstyle] else { throw failure() }
+                    pin.performClick(nil)
+                }
+                try check(name)
+                editor.sectionReset.performClick(nil)
+                guard state.design.neutral else { throw failure() }
+            }
+            editor.send?(.group(.colors))
+            editor.send?(.group(.body))
+        }
         for segment in [2,3,1] {
             editor.sections.selectedSegment = segment
             editor.sections.sendAction(editor.sections.action, to: editor)
@@ -594,5 +720,25 @@ extension CharacterCreator {
         editor.send = send
         guard attempted, state.design == before, state.group == .points else { throw failure() }
         try state.apply(.group(.shape))
+
+        if state.hero.model.detailed {
+            let original = state.project
+            for (version, key) in [(1, "length"), (2, "lipPress")] {
+                let bytes = try JSONSerialization.data(withJSONObject: [
+                    "version": version, "settings": [key: 15, "width": 0],
+                    "base": original.base, "alternate": original.alternate, "source": original.source
+                ])
+                let project = try JSONDecoder().decode(CharacterDesign.Project.self, from: bytes)
+                try editor.restore(project)
+                guard !editor.dirty, state.design.values == [key: 15] else { throw failure() }
+                var edited = state.design
+                edited["width"] = 42
+                editor.send?(.edit(edited))
+                guard editor.dirty else { throw failure() }
+                editor.undo.performClick(nil)
+                guard !editor.dirty, !rejected, state.design.values == [key: 15] else { throw failure() }
+            }
+            try editor.restore(original)
+        }
     }
 }

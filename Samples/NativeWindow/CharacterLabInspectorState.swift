@@ -61,8 +61,10 @@ final class CharacterLabInspectorState {
         FileManager.default.fileExists(atPath: file(hero.model.name, alternate: !alternate).path)
     }
 
-    init(url: URL, reduceMotion: Bool) throws {
-        let first = try CharacterLabSession(url: url, scenario: .portrait, ledger: CharacterLabSession.budget())
+    init(url: URL, reduceMotion: Bool, lashCoverage: Bool = false,
+         project: CharacterDesign.Project? = nil) throws {
+        let first = try CharacterLabSession(url: url, scenario: .portrait, ledger: CharacterLabSession.budget(),
+                                            lashCoverage: lashCoverage)
         let name = first.hero.model.name
         let stem = url.deletingPathExtension().lastPathComponent
         guard stem == name || stem == name + "-alt" else { throw Failure.invalidPack }
@@ -79,6 +81,7 @@ final class CharacterLabInspectorState {
         paused = reduceMotion
         camera = first.hero.model.detailed ? 1 : 0
         previousFraming = camera
+        if let project { try apply(.restore(project)) }
     }
 
     private func file(_ code: String, alternate: Bool) -> URL {
@@ -145,7 +148,7 @@ final class CharacterLabInspectorState {
         let edits = design
         let code = hero.pack.name
         let other = try CharacterLabSession(url: file(code, alternate: !alternate),
-                                            scenario: .portrait, ledger: session.ledger)
+                                            scenario: .portrait, ledger: session.ledger, lashCoverage: hero.lashCoverage)
         guard hero.pack.acceptsWardrobe(other.hero.pack),
               hero.pack.sha256 != other.hero.pack.sha256 else { throw Failure.invalidCapture }
         do {
@@ -174,11 +177,11 @@ final class CharacterLabInspectorState {
         case .restore(let project):
             try load(project.base, alternate: project.alternate, scenario: .portrait, count: nil, project: project)
             try apply(.seek(0))
-            try apply(.camera(group == .body ? 0 : 1))
+            try apply(.camera(group == .body || group == .figure ? 0 : 1))
             yaw = 0
         case .group(let target):
             if session.count > 1 || target == .points && scenario != .portrait { try apply(.scenario(.portrait)) }
-            if target != .colors { try apply(.camera(target == .body ? 0 : 1)) }
+            if target != .colors { try apply(.camera(target == .body || target == .figure ? 0 : 1)) }
             if target == .points { try apply(.seek(0)); yaw = 0 }
             if comparing { try apply(.compare) }
             group = target
@@ -301,9 +304,15 @@ final class CharacterLabInspectorState {
 }
 
 extension CharacterLabWindow {
-    static func verifyControls(url: URL) throws -> String {
-        let state = try CharacterLabInspectorState(url: url, reduceMotion: true)
+    static func verifyControls(url: URL, lashCoverage: Bool = false, project: CharacterDesign.Project? = nil) throws -> String {
+        let state = try CharacterLabInspectorState(url: url, reduceMotion: true, lashCoverage: lashCoverage,
+                                                  project: project)
         let failure = CharacterLabAsset.Failure.invalidCapture
+        if let project {
+            guard state.design == (try project.design()), state.hero.pack.sha256 == project.source,
+                  state.hero.model.name == project.base, state.alternate == project.alternate,
+                  state.hero.lashCoverage == lashCoverage, !state.canUndo, !state.canRedo else { throw failure }
+        }
         func checkPanel() throws {
             if let dir = ProcessInfo.processInfo.environment["AEGIS_WEATHER_EVIDENCE_DIR"] {
                 try CharacterLabInspector.verifyLayout(state, directory: URL(fileURLWithPath: dir))
@@ -374,6 +383,8 @@ extension CharacterLabWindow {
             try state.apply(.scenario(.conversation))
             try state.apply(.key("p"))
             guard state.camera == 1 else { throw failure }
+            // The first draw refits attention to the edited eye heights.
+            let originalScene = try state.picture()
             let originalAttention = state.session.attention[1].map(\.pose)
             try state.apply(.seek(93))
             try state.apply(.key("d"))
@@ -382,7 +393,8 @@ extension CharacterLabWindow {
                   distracted[5].targetID == 5, distracted[6].targetID == 1,
                   distracted[2].eyes.y > originalAttention[2].eyes.y else { throw failure }
             try state.apply(.key("r"))
-            guard state.session.attention[1].map(\.pose) == originalAttention else { throw failure }
+            guard state.session.attention[1].map(\.pose) == originalAttention,
+                  try state.picture() == originalScene else { throw failure }
             try state.apply(.scenario(.population))
             let first = state.hero
             try state.apply(.population(64))

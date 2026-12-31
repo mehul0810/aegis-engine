@@ -44,6 +44,7 @@ public final class SceneSnapshotRenderer {
         let tint: SIMD4<Float>
         let eye: Bool
         let portrait: Bool
+        let response: SnapshotMaterialPipelineKey.Response
         let factors: SceneMesh.MetallicRoughness?
         let mapped: Bool
         let pipeline: any MTLRenderPipelineState
@@ -798,7 +799,7 @@ public final class SceneSnapshotRenderer {
 
                 materialResources[material.handle] = MaterialResources(
                     tint: SIMD4(material.linearColor, 1), eye: response == .eye,
-                    portrait: portrait[meshInput.identifier] != nil, factors: factors,
+                    portrait: portrait[meshInput.identifier] != nil, response: response, factors: factors,
                     mapped: mapped, pipeline: standard, receiver: receiver, baseColor: baseTexture,
                     metallicRoughness: metallicRoughnessTexture, normalMap: normalTexture,
                     hasNormalMap: material.normalMap != nil, normalScale: material.normalScale,
@@ -968,18 +969,62 @@ public final class SceneSnapshotRenderer {
 
     /// A complete rest-shape replacement on the serial multipart path. Topology,
     /// material layout and skeleton are immutable. Eye masks use normalized UVs.
+    /// Optional edits in the rest frame of a calibrated, chart-based
+    /// portrait. Never infer identity from the transform of a posed frame.
+    package struct PortraitAppearance {
+        package enum Surface: UInt8 { case face = 1, eye, locks, ribbons, brows, neck }
+        let surface: Surface
+        let origin: SIMD4<Float>
+        let proportions: SIMD4<Float>
+        let detail: SIMD4<Float>
+        let optics: SIMD4<Float>
+        let groom: SIMD4<Float>
+        let browDensity: Float
+        let eyeFinish: Float
+
+        package init?(surface: Surface, eyeMidpointCM: SIMD3<Float>, scale: SIMD3<Float>,
+                      maturity: Float, weathering: Float, freckles: Float, pattern: Float,
+                      creases: Float, silver: Float, iris: Float, lightness: Float,
+                      irisPattern: Float, rim: Float,
+                      hairline: (latitude: Float, fringe: Float, sweep: Float)? = nil,
+                      complexion: Float = 1, browDensity: Float = 0, eyeFinish: Float = 0) {
+            if let hairline, !(0.5...1.5).contains(hairline.latitude) { return nil }
+            let edge = hairline ?? (latitude: 0, fringe: 0, sweep: 0)
+            let values = [weathering, freckles, pattern, creases, silver, iris, lightness, irisPattern, rim,
+                          edge.fringe, edge.sweep]
+            guard eyeMidpointCM.indices.allSatisfy({ abs(eyeMidpointCM[$0]) <= 230 }),
+                  scale.indices.allSatisfy({ (0.5...2).contains(scale[$0]) }),
+                  (0...1).contains(maturity), (0...1).contains(complexion), (0...1).contains(browDensity),
+                  (0...1).contains(eyeFinish), values.allSatisfy({ (-1...1).contains($0) })
+            else { return nil }
+            self.surface = surface
+            origin = SIMD4(eyeMidpointCM, scale.x)
+            proportions = [scale.y, scale.z, maturity, weathering]
+            detail = [freckles, pattern, creases, silver]
+            optics = [iris, lightness, irisPattern, rim]
+            groom = [edge.latitude, edge.fringe, edge.sweep, complexion]
+            self.browDensity = browDensity
+            self.eyeFinish = eyeFinish
+        }
+    }
+
     package struct PartEdit {
         let vertices: [SceneMesh.Vertex]
         let gain: SIMD3<Float>
         let centers: SIMD4<Float>
         let radii: SIMD2<Float>
+        let appearance: PortraitAppearance?
+        let groomInfluences: [SkinBinding.Influences]?
 
         package init(vertices: [SceneMesh.Vertex], gain: SIMD3<Float> = .one,
-                     centers: SIMD4<Float> = .zero, radii: SIMD2<Float> = .zero) {
+                     centers: SIMD4<Float> = .zero, radii: SIMD2<Float> = .zero,
+                     appearance: PortraitAppearance? = nil, groomInfluences: [SkinBinding.Influences]? = nil) {
             self.vertices = vertices
             self.gain = gain
             self.centers = centers
             self.radii = radii
+            self.appearance = appearance
+            self.groomInfluences = groomInfluences
         }
     }
 
@@ -987,6 +1032,7 @@ public final class SceneSnapshotRenderer {
         let gain: SIMD3<Float>
         let centers: SIMD4<Float>
         let radii: SIMD2<Float>
+        let appearance: PortraitAppearance?
     }
     private var finishes = [SceneRenderIdentifier: Finish]()
 
@@ -1003,11 +1049,28 @@ public final class SceneSnapshotRenderer {
                   edit.radii == .zero || (edit.radii.x >= 0 && edit.radii.y <= 1 &&
                       edit.radii.y - edit.radii.x >= 0.01 && meshes[id]?.materials.values.first?.eye == true)
             else { throw SceneSnapshotRendererError.invalidPose }
-            let extent = try skin.validateEdit(edit.vertices)
+            if let value = edit.appearance {
+                let response: SnapshotMaterialPipelineKey.Response
+                switch value.surface {
+                case .face, .neck: response = .complexion
+                case .eye: response = .eye
+                case .locks, .ribbons, .brows: response = .fiber
+                }
+                guard let materials = meshes[id]?.materials.values, !materials.isEmpty,
+                      materials.allSatisfy({ $0.response == response }),
+                      response != .eye || edit.radii != .zero else { throw SceneSnapshotRendererError.invalidPose }
+            }
+            if edit.groomInfluences != nil {
+                guard let role = edit.appearance?.surface, role == .ribbons || role == .locks
+                else { throw SceneSnapshotRendererError.invalidPose }
+            }
+            let extent = try skin.validateEdit(edit.vertices, influences: edit.groomInfluences)
             pending.append((skin, edit, extent))
-            next[id] = Finish(gain: edit.gain, centers: edit.centers, radii: edit.radii)
+            next[id] = Finish(gain: edit.gain, centers: edit.centers, radii: edit.radii, appearance: edit.appearance)
         }
-        for (skin, edit, extent) in pending { skin.installEdit(edit.vertices, extent: extent) }
+        for (skin, edit, extent) in pending {
+            skin.installEdit(edit.vertices, extent: extent, influences: edit.groomInfluences)
+        }
         finishes = next
     }
 
@@ -1385,6 +1448,16 @@ public final class SceneSnapshotRenderer {
             }
             if material.portrait {
                 var values = portraitPlayer?.uniforms(group.meshIdentifier) ?? PortraitPlayer.Uniforms()
+                if let look = finish?.appearance {
+                    values.chartOrigin = look.origin
+                    values.proportions = look.proportions
+                    values.detail = look.detail
+                    values.optics = look.optics
+                    values.groom = look.groom
+                    values.chart = UInt32(look.surface.rawValue)
+                    values.browDensity = look.browDensity
+                    values.eyeFinish = look.eyeFinish
+                }
                 encoder.setFragmentBytes(&values, length: MemoryLayout<PortraitPlayer.Uniforms>.stride, index: 11)
                 encoder.setFragmentTexture(portraitPlayer?.pigment ?? material.baseColor, index: 4)
                 encoder.setFragmentTexture(portraitPlayer?.detail ?? material.baseColor, index: 5)

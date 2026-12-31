@@ -43,12 +43,13 @@ final class SceneSnapshotSkin {
     private var extent: SIMD3<Float>
 
     func validateEdit(_ vertices: [SceneMesh.Vertex], policy: SceneMesh.TrianglePolicy = .standard,
-                      preserveWinding: Bool = false) throws -> SIMD3<Float> {
-        try pass.checkRestVertices(vertices, policy: policy, preserveWinding: preserveWinding)
+                      preserveWinding: Bool = false, influences: [SkinBinding.Influences]? = nil) throws -> SIMD3<Float> {
+        try pass.checkRestVertices(vertices, policy: policy, preserveWinding: preserveWinding, influences: influences)
     }
 
-    func installEdit(_ vertices: [SceneMesh.Vertex], extent: SIMD3<Float>) {
-        pass.installRestVertices(vertices)
+    func installEdit(_ vertices: [SceneMesh.Vertex], extent: SIMD3<Float>,
+                     influences: [SkinBinding.Influences]? = nil) {
+        pass.installRestVertices(vertices, influences: influences)
         self.extent = extent
         last = nil
     }

@@ -57,7 +57,11 @@ do {
         print(String(decoding: try encoder.encode(report), as: UTF8.self))
         exit(report.status == .passed ? EXIT_SUCCESS : EXIT_FAILURE)
     }
-    let routeArguments = Array(CommandLine.arguments.dropFirst())
+    var routeArguments = Array(CommandLine.arguments.dropFirst())
+    let labRoutes = ["--character-lab", "--character-lab-controls", "--character-lab-design-check"]
+    let filterLashes = routeArguments.count > 2 && labRoutes.contains(routeArguments[0])
+        && routeArguments[2] == "--lash-coverage"
+    if filterLashes { routeArguments.remove(at: 2) }
     if routeArguments.first == "--metal4-diagnostic" {
         let graph = ["--metal4-diagnostic", "--scene-graph"]
         let pixels = graph + ["--include-pixels"]
@@ -73,10 +77,10 @@ do {
         FileHandle.standardOutput.write(Data([10]))
         exit(report.status == .passed ? EXIT_SUCCESS : EXIT_FAILURE)
     }
+    func validPath(_ path: String) -> Bool {
+        !path.isEmpty && !path.hasPrefix("--") && path.utf8.count <= 4096
+    }
     if routeArguments.first == "--character-lab-design-check" {
-        func validPath(_ path: String) -> Bool {
-            !path.isEmpty && !path.hasPrefix("--") && path.utf8.count <= 4096
-        }
         let number = CharacterCast.number
         guard routeArguments.count >= 2, validPath(routeArguments[1]) else { throw DemoArgumentsError.usage }
         let mode: CharacterCreator.DesignCheck
@@ -92,8 +96,9 @@ do {
                   let path = ProcessInfo.processInfo.environment["AEGIS_WEATHER_EVIDENCE_DIR"],
                   validPath(path) else { throw DemoArgumentsError.usage }
             mode = .generate(seed: seed, actorID: actor)
-        case 6, 8, 10:
-            guard routeArguments[2] == "--cast", URL(fileURLWithPath: routeArguments[1]).pathExtension == "acl",
+        case 6, 8, 10, 12, 14, 16, 18, 20, 22:
+            let people = routeArguments[2] == "--people"
+            guard people || routeArguments[2] == "--cast", URL(fileURLWithPath: routeArguments[1]).pathExtension == "acl",
                   let seed = number(routeArguments[3]), let first = number(routeArguments[4]), first > 0,
                   let count = number(routeArguments[5]), (1...32).contains(count),
                   first <= UInt64.max - (count - 1),
@@ -101,6 +106,7 @@ do {
                   validPath(path) else { throw DemoArgumentsError.usage }
             var project: URL?
             var locked = Set<CharacterDesign.Trait>()
+            var options = [String: String]()
             for i in stride(from: 6, to: routeArguments.count, by: 2) {
                 let value = routeArguments[i+1]
                 guard validPath(value) else { throw DemoArgumentsError.usage }
@@ -113,23 +119,33 @@ do {
                         guard let trait = CharacterDesign.Trait.allCases.first(where: { $0.key == key }),
                               locked.insert(trait).inserted else { throw DemoArgumentsError.usage }
                     }
+                case let key where people && ["--ages", "--region", "--family", "--exposure", "--palette", "--length"].contains(key):
+                    guard options.updateValue(value, forKey: key) == nil else { throw DemoArgumentsError.usage }
                 default: throw DemoArgumentsError.usage
                 }
             }
-            mode = .cast(seed: seed, first: first, count: Int(count), locked: locked, project: project)
+            mode = .cast(seed: seed, first: first, count: Int(count), locked: locked, project: project,
+                         population: people ? try CharacterPopulation.parse(options) : nil)
         default: throw DemoArgumentsError.usage
         }
-        try CharacterCreator.verify(url: URL(fileURLWithPath: routeArguments[1]), mode: mode)
+        try CharacterCreator.verify(url: URL(fileURLWithPath: routeArguments[1]), mode: mode,
+                                    lashCoverage: filterLashes)
         exit(EXIT_SUCCESS)
     }
     if routeArguments.first == "--character-lab" || routeArguments.first == "--character-lab-controls" {
-        guard routeArguments.count == 2, !routeArguments[1].hasPrefix("--"),
-              routeArguments[1].utf8.count <= 4096 else { throw DemoArgumentsError.usage }
+        guard routeArguments.count >= 2, validPath(routeArguments[1]) else { throw DemoArgumentsError.usage }
         let url = URL(fileURLWithPath: routeArguments[1])
+        let project: CharacterDesign.Project?
+        switch routeArguments.count {
+        case 2: project = nil
+        case 4 where routeArguments[2] == "--project" && validPath(routeArguments[3]):
+            project = try CharacterDesign.Project.read(URL(fileURLWithPath: routeArguments[3]))
+        default: throw DemoArgumentsError.usage
+        }
         if routeArguments.first == "--character-lab-controls" {
-            print(try CharacterLabWindow.verifyControls(url: url))
+            print(try CharacterLabWindow.verifyControls(url: url, lashCoverage: filterLashes, project: project))
         } else {
-            try CharacterLabWindow.run(url: url)
+            try CharacterLabWindow.run(url: url, lashCoverage: filterLashes, project: project)
         }
         exit(EXIT_SUCCESS)
     }
@@ -993,7 +1009,7 @@ do {
         }
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --metal4-diagnostic [--scene-graph [--include-pixels [--inject-mismatch]]] | --character-lab FILE | --character-lab-design-check FILE [--project JSON | --generate SEED ACTOR_ID | --cast SEED FIRST COUNT [--from JSON] [--keep KEYS]] | --character-lab-controls FILE | --character-lab-check FILE --scenario NAME [--light NAME] [--actors N | --cycles N] [--record NEW_DIR | --restore DIR] | --character-lab-check FILE [--portrait | --hand | --eye | --hairline | --fingertips] [--profile] [--grazing] [--large] [--gaussian-resolve] [--lash-coverage] [--sequence] | --rig-reaction-checkpoint [--record NEW_DIR | --interrupt NEW_DIR | --restore DIR] | --living-world-check --population [--connected [--scan] | --scan | --record NEW_DIR | --restore DIR] | --living-world-check --district [--record NEW_DIR | --restore DIR] | --living-world-check [--record NEW_DIR | --record-resolved NEW_DIR | --restore DIR | --record-transfer NEW_DIR | --restore-transfer DIR | --record-protected-transfer NEW_DIR | --restore-protected-transfer DIR | --record-return NEW_DIR | --interrupt-return NEW_DIR | --restore-return DIR] | --replay-record FILE [--offscreen] | --replay-check FILE [--offscreen | --preview] [--change-state | --change-image] | --replay-check FILE --preview --pilot CANDIDATE_SHA256 DIRECTORY | --replay-input-check | --reference-walk-check | --snapshot-route-check [--preview | --offscreen [--system-pressure] | --4k-offscreen | --capture | --record-slot | --restore-slot | --autosave-slot [--preview] | --world-slot autosave|restore|migrate|interrupt] | --residential-v2-check [--4k | --mfx] | --residential-lab [--v2 [--no-mfx] | --local-light-shadows | --record NEW_DIR | --restore DIR] | --residential-check [--local-light-shadows] [--4k] | --residential-front-frames | --residential-light-reference | --residential-temporal-check [--paired] | --snapshot-lab | --snapshot-weather-check [--specular FILE SHA256|--fine-edges] | --snapshot-interaction-lab [--pressure-live-check | --drive [--doors [--adaptive-resolution [--4k [--preflight | --pressure-live]]]]] | --snapshot-interaction-check [--worker-costs [--paired] | --record-vehicle NEW_DIR | --restore-vehicle DIR] | --snapshot-interaction-metal-check [--adaptive-resolution [--4k-offscreen [--overlap | --tiers | --pressure | --pressure-gate | --pressure-monitor | --pressure-device]] | --capture | --capture-cabin | --capture-grip | --capture-door] | --snapshot-weather-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check --locomotion --course level --study (--fixed | --storefront [--skin-shadow]) --snapshot-skin [--volume] | --rig-clip-check [--surfaces [--wardrobe [--tailored]] | --locomotion --export-walk [--body [--long-legs]] | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--grip small|large] [--lighting overcast|interior|rain] [--photo TICK YAW PITCH SCALE] [--fixed] [--volume] [--long-legs] [--weight-shift [--double-support]] [--reaction] [--study [--opposition] [--cup] [--diffusion [--human-light [--soft-face|--angular-face]]] [--portrait] [--performance [--phonemes] [--secondary [--surfaces [--tailored]]]]] [--slow] [--curb] [--warm] [--social] [--history] [--frames]] | --rig-lab [--window-smoke | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--grip small|large] [--lighting overcast|interior|rain] [--fixed] [--volume] [--long-legs] [--weight-shift [--double-support]] [--reaction] [--study [--opposition] [--cup] [--diffusion [--human-light [--soft-face|--angular-face]]] [--portrait] [--performance [--phonemes] [--secondary [--surfaces [--tailored]]]]] [--slow] [--curb] [--warm] [--social] [--window-smoke]] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--feedback | --prefetch | --async-prefetch | --goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-preflight | --streamed-sector-replay-capture REVISION TOOLCHAIN NEW_DIR (--prepare | --attended) | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced | --sample NEW_DIR] | --streamed-sector-route [--window-smoke] [--prefetch] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--filter-street-grain] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --metal4-diagnostic [--scene-graph [--include-pixels [--inject-mismatch]]] | --character-lab FILE [--lash-coverage] [--project JSON] | --character-lab-controls FILE [--lash-coverage] [--project JSON] | --character-lab-design-check FILE [--lash-coverage] [--project JSON | --generate SEED ACTOR_ID | (--cast|--people) SEED FIRST COUNT [--from JSON] [--keep KEYS] [--ages MIN-MAX] [--family ID] [--region NAME] [--exposure N] [--palette N] [--length N]] | --character-lab-check FILE --scenario NAME [--light NAME] [--actors N | --cycles N] [--record NEW_DIR | --restore DIR] | --character-lab-check FILE [--portrait | --hand | --eye | --hairline | --fingertips] [--profile] [--grazing] [--large] [--gaussian-resolve] [--lash-coverage] [--sequence] | --rig-reaction-checkpoint [--record NEW_DIR | --interrupt NEW_DIR | --restore DIR] | --living-world-check --population [--connected [--scan] | --scan | --record NEW_DIR | --restore DIR] | --living-world-check --district [--record NEW_DIR | --restore DIR] | --living-world-check [--record NEW_DIR | --record-resolved NEW_DIR | --restore DIR | --record-transfer NEW_DIR | --restore-transfer DIR | --record-protected-transfer NEW_DIR | --restore-protected-transfer DIR | --record-return NEW_DIR | --interrupt-return NEW_DIR | --restore-return DIR] | --replay-record FILE [--offscreen] | --replay-check FILE [--offscreen | --preview] [--change-state | --change-image] | --replay-check FILE --preview --pilot CANDIDATE_SHA256 DIRECTORY | --replay-input-check | --reference-walk-check | --snapshot-route-check [--preview | --offscreen [--system-pressure] | --4k-offscreen | --capture | --record-slot | --restore-slot | --autosave-slot [--preview] | --world-slot autosave|restore|migrate|interrupt] | --residential-v2-check [--4k | --mfx] | --residential-lab [--v2 [--no-mfx] | --local-light-shadows | --record NEW_DIR | --restore DIR] | --residential-check [--local-light-shadows] [--4k] | --residential-front-frames | --residential-light-reference | --residential-temporal-check [--paired] | --snapshot-lab | --snapshot-weather-check [--specular FILE SHA256|--fine-edges] | --snapshot-interaction-lab [--pressure-live-check | --drive [--doors [--adaptive-resolution [--4k [--preflight | --pressure-live]]]]] | --snapshot-interaction-check [--worker-costs [--paired] | --record-vehicle NEW_DIR | --restore-vehicle DIR] | --snapshot-interaction-metal-check [--adaptive-resolution [--4k-offscreen [--overlap | --tiers | --pressure | --pressure-gate | --pressure-monitor | --pressure-device]] | --capture | --capture-cabin | --capture-grip | --capture-door] | --snapshot-weather-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check --locomotion --course level --study (--fixed | --storefront [--skin-shadow]) --snapshot-skin [--volume] | --rig-clip-check [--surfaces [--wardrobe [--tailored]] | --locomotion --export-walk [--body [--long-legs]] | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--grip small|large] [--lighting overcast|interior|rain] [--photo TICK YAW PITCH SCALE] [--fixed] [--volume] [--long-legs] [--weight-shift [--double-support]] [--reaction] [--study [--opposition] [--cup] [--diffusion [--human-light [--soft-face|--angular-face]]] [--portrait] [--performance [--phonemes] [--secondary [--surfaces [--tailored]]]]] [--slow] [--curb] [--warm] [--social] [--history] [--frames]] | --rig-lab [--window-smoke | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--grip small|large] [--lighting overcast|interior|rain] [--fixed] [--volume] [--long-legs] [--weight-shift [--double-support]] [--reaction] [--study [--opposition] [--cup] [--diffusion [--human-light [--soft-face|--angular-face]]] [--portrait] [--performance [--phonemes] [--secondary [--surfaces [--tailored]]]]] [--slow] [--curb] [--warm] [--social] [--window-smoke]] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--feedback | --prefetch | --async-prefetch | --goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-preflight | --streamed-sector-replay-capture REVISION TOOLCHAIN NEW_DIR (--prepare | --attended) | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced | --sample NEW_DIR] | --streamed-sector-route [--window-smoke] [--prefetch] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--filter-street-grain] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

@@ -18,6 +18,7 @@ final class CharacterLab {
 
     func apply(_ edited: CharacterDesign) throws {
         guard edited != design else { return }
+        guard model.detailed || !edited.extended else { throw Failure.invalidPack }
         let candidate = CharacterSculpt(edited, model: model)
         try candidate.apply(to: self)
         sculpt = edited.neutral ? nil : candidate
@@ -31,18 +32,38 @@ final class CharacterLab {
         var locals = pose.locals
         for i in [11, 21] {
             let eye = model.joints[i]
-            let shift = sculpt.move(eye, hair: false) - eye
+            let shift = sculpt.eyeCenter(eye) - eye
             let old = locals[i]
             let r = simd_quatf(vector: old.rotationXYZW)
             guard let adjusted = Skeleton.Transform(translation: old.translation + (shift - r.act(shift)),
                                                      rotationXYZW: old.rotationXYZW, scale: old.scale)
             else { throw Failure.invalidPose }
             locals[i] = adjusted
+            let travel = i == 11 ? sculpt.lidTravel.x : sculpt.lidTravel.y
+            guard travel != 1 || sculpt.lowerLidArc > 0 else { continue }
+            for j in [i + 1, i == 11 ? 25 : 26] {
+                let rest = model.rig.restPose.locals[j].translation
+                let lid = locals[j]
+                var endpoint = lid.translation
+                let rise = endpoint.y - rest.y
+                endpoint.y += rise * (travel - 1)
+                endpoint.z += max(0, rise) * sculpt.lowerLidArc
+                guard let fitted = Skeleton.Transform(translation: endpoint, rotationXYZW: lid.rotationXYZW,
+                                                        scale: lid.scale) else { throw Failure.invalidPose }
+                locals[j] = fitted
+            }
         }
         guard let fitted = model.rig.pose(localTransforms: locals) else { throw Failure.invalidPose }
         return fitted
     }
 
+    // Build only for a fitted hairstyle. All cast members on this pack
+    // share the same skin in bind space, even after an undo or a pose cut.
+    private(set) lazy var scalp: CharacterScalp? = {
+        let base = CharacterSculpt(.init(), model: model)
+        return CharacterScalp(model: model, eye: base.eye, units: base.units)
+    }()
+    private(set) lazy var browFit = CharacterBrowFit(model)
     let model: CharacterLabAsset
     let pack: CharacterAssetPack
     let scenario: CharacterLabScenario?
@@ -55,7 +76,7 @@ final class CharacterLab {
     private let instances: [SceneRenderInstance]
     private let budget: SceneRenderSnapshotBudget
     private var frameNumber: UInt64 = 0
-    private let lashCoverage: Bool
+    let lashCoverage: Bool
 
     convenience init(url: URL, lashCoverage: Bool = false) throws {
         try self.init(pack: CharacterAssetPack(url: url), scenario: nil, ledger: nil, lashCoverage: lashCoverage)
@@ -237,7 +258,7 @@ final class CharacterLab {
         else { throw Failure.invalidPose }
         let male = model.name.hasPrefix("M")
         func anchor(_ joint: Int, _ point: V) -> V {
-            let p = palette[joint] * SIMD4(sculpt?.move(point, hair: detail == .hairline) ?? point, 1)
+            let p = palette[joint] * SIMD4(sculpt?.move(point, hair: detail == .hairline && design[CharacterDesign.Trait.hairstyle.key] == 0) ?? point, 1)
             return V(p.x,p.y,p.z) / 100
         }
         switch detail {

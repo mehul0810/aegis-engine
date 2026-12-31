@@ -1,5 +1,5 @@
 """Fit clothed adult presets to the pinned HM08 sources. Run with Blender, offline."""
-from functools import lru_cache
+from functools import lru_cache, partial
 import hashlib
 import json
 import numpy as np
@@ -189,7 +189,7 @@ def knit(data, code, dye, *, fitted=False):
     return fabric.tobytes()
 
 
-def weights(p, kind, joints, detailed=False):
+def weights(p, kind, joints, detailed=False, *, fit_lids=False):
     x, y, z = p
     left = x >= 0
     x = abs(x)
@@ -215,11 +215,19 @@ def weights(p, kind, joints, detailed=False):
         # Each control travels one centimetre. For the close-up fits,
         # allow a slight overlap to seal the corners at full closure.
         travel = 1.001 if detailed else .995
-        blink = front*smooth(2.05,1.32,dx)*smooth(1.64,.79,abs(y-eye.y))*min(1,abs(dy)*travel)
+        # Keep the outside corner inside the closure weights on a wider
+        # fitted orbit. Apply the same rule to skin, tear line and lashes.
+        reach = min(1.21, max(1., abs(eye.x)/3.02)) if fit_lids else 1.
+        blink = front*smooth(2.05,1.32,dx/reach)*smooth(1.64,.79,abs(y-eye.y))*min(1,abs(dy)*travel)
         if detailed:
             # Keep closure on the lid. The original upper support extends
             # into the inner brow and pulls it down during a blink.
             blink *= smooth(.83,.54,y-eye.y)
+        if fit_lids:
+            # The lower lash line ends approximately 7 mm below the pivot.
+            # Taper before the cheek, or a blink drags recessed cheek skin
+            # up into the globe instead of sliding the lid over its surface.
+            blink *= smooth(1.1,.70,eye.y-y)
         control = base+7 if dy>=0 else (25 if left else 26)
         grin = front*math.exp(-((x-2.35)/1.48)**2 - ((y-smile.y)/1.9)**2)
         lift = front*smooth(3,1.4,dx)*smooth(1.5,.45,abs(y-brow.y))
@@ -251,11 +259,16 @@ def weights(p, kind, joints, detailed=False):
     return blend(base+1,base+2,smooth(ankle.y+6,ankle.y-3,y))
 
 
-def chunks(kind, coords, faces, joints, face=False, detail_slot=None, fit_code=None, nails=None, adjust=None):
+def chunks(kind, coords, faces, joints, face=False, detail_slot=None, fit_code=None, nails=None, adjust=None,
+           influences=weights, *, restyle=False):
     # Compute normals before partitioning so material and index seams do not
     # split the shading. Positions and bind translations are in centimetres.
     obj = house['component'](kind, coords, faces, 100000)
     mesh = obj.data
+    # Both UV charts use this geometry. Split them only after subdivision
+    # so the mouth and eye seams retain their normals and influences.
+    if restyle and detail_slot in (0,1):
+        portrait['refine_expression'](mesh,joints)
     if detail_slot == 5:
         portrait['soften_cut'](mesh,joints[11])
     if detail_slot == 7:
@@ -314,7 +327,7 @@ def chunks(kind, coords, faces, joints, face=False, detail_slot=None, fit_code=N
                         # outer corneal normal over the fitted ocular centre.
                         eye = joints[11 if a > 0 else 21]
                         n = (point - eye + Vector((0,.352 if fit_code.startswith('M') else .27,.035))).normalized()
-                    row = weights(rest[i] if adjust else point,kind,joints,detail_slot is not None)
+                    row = influences(rest[i] if adjust else point,kind,joints,detail_slot is not None)
                     pairs = [(k,w) for k,w in row.items() if w > .00001]
                     pairs += [(0,0)]*(4-len(pairs))
                     ids, values = zip(*pairs)
@@ -324,7 +337,7 @@ def chunks(kind, coords, faces, joints, face=False, detail_slot=None, fit_code=N
                 verts[key] = len(verts),data
             indices.append(verts[key][0])
     if detail_slot == 0:
-        rim,triangles = portrait['wet_rim'](coords,joints,weights)
+        rim,triangles = portrait['wet_rim'](coords,joints,influences)
         start = len(verts)
         if start+len(rim)>4096 or len(indices)+len(triangles)>12288:
             raise ValueError('No space for wet margin')
@@ -336,7 +349,7 @@ def chunks(kind, coords, faces, joints, face=False, detail_slot=None, fit_code=N
     bpy.data.meshes.remove(mesh)
 
 
-def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe=None):
+def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe=None, restyle=False):
     height,mix,width,depth,legs,jaw,nose,hair,suit,skin,eye,dye = preset or PRESETS[code]
     who = 'male' if code[0]=='M' else 'female'
     text = (root/'base.obj').read_text()
@@ -347,6 +360,12 @@ def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe
                 i,*delta = line.split()
                 points[int(i)] += Vector(tuple(map(float,delta)))*weight
     rest = landmarks(text, points)
+    # A variable cast adds its own control ranges. Leave room for the
+    # generated jaw and nose instead of stacking them on the full fixed
+    # actor exaggeration. The original fixed wardrobe is unchanged.
+    if restyle:
+        jaw = 1 + .36*(jaw-1)
+        nose *= .35
     # Morph the attachment helpers along with the body, before fitting garments.
     eye_y, hip = rest['l-eye'].y, rest['pelvis'].y
     for p in points:
@@ -367,7 +386,7 @@ def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe
             fullness, asymmetry = wardrobe['CHEEKS'][code]
             p.z += .01*(fullness+asymmetry*math.tanh(x*5))*cheek*head*smooth(.1,.8,z)
         nose_tip = math.exp(-(xx/.19)**2-((y-eye_y+.36)/.19)**2)
-        p.x *= 1 + head*(.048*math.sin(variation*2)*orbit + .14*math.sin(variation)*nose_tip)
+        p.x *= 1 + head*(.048*math.sin(variation*2)*orbit + (.074 if restyle else .14)*math.sin(variation)*nose_tip)
         p.z += .043*math.sin(variation*3.7)*cheek*head
         p.z += .1*nose*math.exp(-(x/.16)**2-((y-eye_y+.38)/.29)**2)*smooth(.85,1.5,z)
     joints = landmarks(text,points)
@@ -393,7 +412,7 @@ def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe
     # this clearance the iris cuts through the lower lid on wider faces.
     for p in eyes:
         p.z -= .13/scale
-        if detailed and code.startswith('M'):
+        if detailed and not restyle and code.startswith('M'):
             # The fitted iris centres diverge in this base. Align each
             # globe to its optical axis before the shared gaze animation.
             pivot = joints['l-eye' if p.x>0 else 'r-eye']
@@ -401,6 +420,9 @@ def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe
             local = p-pivot
             p.x = pivot.x+local.x*math.cos(a)+local.z*math.sin(a)
             p.z = pivot.z-local.x*math.sin(a)+local.z*math.cos(a)
+    if restyle:
+        portrait['straighten_eyes'](eyes,irises,joints)
+        portrait['seat_eyes'](points,eyes,joints,scale)
     def fit(p):
         return (p-Vector((0,floor,0)))*scale
     # Sweep bangs around the temple. Clear both brows and the scalp.
@@ -513,7 +535,7 @@ def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe
         groups.append(('skin',points,exposed,None,1024,(1,.96,.93),.57,False))
         body_cm = list(map(fit,points))
         nails = portrait['nail_charts'](exposed)
-        charts = portrait['fields'](body_cm,exposed,joints,list(map(fit,hair_points)),locks)
+        charts = portrait['fields'](body_cm,exposed,joints,list(map(fit,hair_points)),locks, fixed_hair=not restyle)
     casual = who=='female' or suit in ('02','04')
     # The hand islands need to participate in sleeve fitting before fabric
     # is emitted. Preserve the original on-disk material and mesh order.
@@ -521,6 +543,8 @@ def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe
     if wardrobe and detailed:
         pending.insert(2, pending.pop(7))
     materials = [None] * len(groups)
+    influences = partial(weights, fit_lids=restyle)
+    facial_parts = []
     for slot in pending:
         kind,coords,polys,key,size,color,rough,face = groups[slot]
         image = texture(key,size,face) if key else b''
@@ -548,26 +572,38 @@ def build(code, root, archive, texture, detailed=False, *, preset=None, wardrobe
             if detailed and slot==7:
                 image = portrait['nail_detail'](image,nails,who=='female')
         if detailed and kind=='brow':
-            image = portrait['brows'](image,who=='female')
+            image = portrait['brows'](image,who=='female',restyle=restyle)
         if detailed and kind=='hair':
             image = portrait['hair'](image,who=='female')
         if kind=='eyes' and detailed:
             image = portrait['eyes'](image)
         materials[slot] = struct.pack('<I4f',size,*color,rough)+image
+        if restyle and kind == 'brow':
+            # The fitted brow hairs use this atlas below. Its original
+            # textured plane floats above the outer arch as the face
+            # moves, leaving a second broken outline under the strands.
+            continue
         adjust = None
         if wardrobe and kind == 'fabric':
             def adjust(mesh):
                 skin = [struct.pack('<I', 1)+p[4:] if p[:4] == struct.pack('<I', 7) else p for p in parts]
-                correction.update(wardrobe['correct'](mesh, skin, rig, who == 'female'))
-        for verts,indices in chunks(kind,list(map(fit,coords)),polys,rig,face,slot if detailed else None,code,nails,adjust):
+                correction.update(wardrobe['correct'](mesh, skin, rig, who == 'female', moving=restyle))
+        for verts,indices in chunks(kind,list(map(fit,coords)),polys,rig,face,slot if detailed else None,
+                                    code,nails,adjust,influences,restyle=restyle):
+            if restyle and slot in (0, 5):
+                portrait['split_wedges'](verts, indices)
+            if restyle and slot == 0:
+                facial_parts.append((verts, indices))
             parts.append(struct.pack('<3I',slot,len(verts),len(indices))+
                          b''.join(value[1] for value in verts.values())+struct.pack('<%dH'%len(indices),*indices))
     if wardrobe and detailed:
         parts.sort(key=lambda p: struct.unpack_from('<I', p)[0])
     if detailed:
         materials.append(struct.pack('<I4f',0,.012,.008,.006,.92))
-        parts.extend(portrait['groom'](list(map(fit,hair_points)),locks,rig,who=='female',body_cm,exposed,weights))
-        parts.append(portrait['lashes'](body_cm,rig,weights,who=='female'))
+        surface = portrait['attachment_surface'](facial_parts) if restyle else None
+        parts.extend(portrait['groom'](list(map(fit,hair_points)),locks,rig,who=='female',body_cm,exposed,influences,
+                                      surface=surface))
+        parts.append(portrait['lashes'](body_cm,rig,influences,who=='female',surface=surface))
     if not 7 <= len(parts) <= 24:
         raise ValueError('Unexpected mesh count')
     body = struct.pack('<4s3sBf',b'ACL3' if detailed else b'ACL2',code.encode(),len(parts),height)
@@ -603,6 +639,9 @@ def main():
     detailed = selection[:1] == ['--detail']
     if detailed:
         selection = selection[1:]
+    restyle = detailed and selection == ['--wardrobe', '--restyle']
+    if restyle:
+        selection = selection[:-1]
     if selection[:1] == ['--wardrobe']:
         if len(selection) != 1:
             raise ValueError('Wardrobe requires the fixed three-person catalog')
@@ -635,10 +674,12 @@ def main():
             preset = PRESETS[code]
             variants = wardrobe['pair'](code, preset) if wardrobe else [(code, preset)]
             for name,variant in variants:
-                data,rig,fit = build(code,root,archive,texture,detailed,preset=variant,wardrobe=wardrobe)
+                data,rig,fit = build(code,root,archive,texture,detailed,preset=variant,wardrobe=wardrobe,restyle=restyle)
                 sha = hashlib.sha256(data).hexdigest()
                 entry = dict(sha256=sha,preset=variant,parts=data[7],
                              landmarksCM=dict(zip(JOINTS,[list(v) for v in rig])))
+                if restyle:
+                    entry['fixedHairOcclusion'] = False
                 if wardrobe:
                     entry.update(actor=code,fit=fit)
                     if name != code:

@@ -5,7 +5,7 @@ import Foundation
 struct CharacterCast: Equatable {
     typealias Trait = CharacterDesign.Trait
     enum Failure: Error {
-        case invalidRange, invalidLocks, duplicate, cannotFit, destination, source
+        case invalidRange, invalidLocks, duplicate, cannotFit, destination, source, invalidPopulation, similar
     }
 
     enum Region: String, CaseIterable {
@@ -25,12 +25,24 @@ struct CharacterCast: Equatable {
             case .hair: range = .hair ... .volume
             case .fabric: range = .outfit ... .dye
             }
-            return Set(Trait.allCases.filter(range.contains))
+            var result = Set(Trait.allCases.filter(range.contains))
+            switch self {
+            case .head: result.formUnion([.cheekWidth, .jawAngle, .asymmetry])
+            case .eyes: result.formUnion([.opening, .socketFold, .browLength, .browSlant, .browMass, .browTone])
+            case .nose: result.formUnion([.tipWidth, .noseRoot])
+            case .mouth: result.formUnion([.cupid, .lipPress])
+            case .body: result.formUnion(Trait.allCases.filter { $0.group == .figure })
+            case .skin: result.formUnion([.age, .wear, .freckles, .marks, .fineLines])
+            case .pigment: result.formUnion([.eyeFinish, .irides, .limbus])
+            case .hair: result.formUnion([.silver, .cut, .wave, .fringe, .sweep, .hairstyle])
+            case .fabric: break
+            }
+            return result
         }
     }
 
-    static func supported(detailed: Bool) -> Set<Trait> {
-        let all = Set(Trait.allCases)
+    static func supported(detailed: Bool, extended: Bool = true) -> Set<Trait> {
+        let all = Set(detailed && extended ? Trait.allCases : Trait.original)
         return detailed ? all : all.subtracting(Region.pigment.traits)
     }
 
@@ -85,6 +97,10 @@ struct CharacterCast: Equatable {
         return value * percent / 100
     }
 
+    static func style(seed: UInt64, actorID: UInt64) -> [String: Int]? {
+        profile?.offsets(seed: seed, actorID: actorID)
+    }
+
     struct Actor: Equatable {
         let seed: UInt64
         let id: UInt64
@@ -100,12 +116,16 @@ struct CharacterCast: Equatable {
     let locked: Set<Trait>
     let template: CharacterDesign
     let designs: [CharacterDesign]
+    let population: CharacterPopulation?
+    let separation: CharacterPopulation.Separation?
 
     init(seed: UInt64, first: UInt64, count: Int, locked: Set<Trait>,
-         base: CharacterDesign, detailed: Bool) throws {
+         base: CharacterDesign, model: CharacterLabAsset, population: CharacterPopulation? = nil) throws {
+        let detailed = model.detailed
         guard first > 0, (1...32).contains(count), first <= UInt64.max - UInt64(count - 1)
         else { throw Failure.invalidRange }
-        let supported = Self.supported(detailed: detailed)
+        guard population == nil ? !base.extended : detailed else { throw Failure.invalidPopulation }
+        let supported = Self.supported(detailed: detailed, extended: population != nil)
         guard locked.isStrictSubset(of: supported) else { throw Failure.invalidLocks }
         let varying = supported.subtracting(locked)
         // Keep artist-sculpted points, including deliberate asymmetry. A
@@ -114,14 +134,20 @@ struct CharacterCast: Equatable {
         for trait in varying { template[trait.key] = 0 }
         var designs = [CharacterDesign]()
         var seen = Set<[String: Int]>()
+        let faces = try population?.faces(seed: seed, first: first, count: count)
         for index in 0..<count {
             let id = first + UInt64(index)
-            var face = CharacterDesign()
-            guard face.varyFace(seed: seed, actorID: id),
-                  let style = Self.profile?.offsets(seed: seed, actorID: id) else { throw Failure.cannotFit }
+            guard let style = Self.style(seed: seed, actorID: id) else { throw Failure.cannotFit }
             var next = template
-            for trait in varying {
-                next[trait.key] = style[trait.key] ?? Self.fitted(trait, face[trait.key])
+            if let population, let faces {
+                let person = try population.design(seed: seed, id: id, face: faces[index], style: style)
+                for trait in varying { next[trait.key] = person[trait.key] }
+            } else {
+                var face = CharacterDesign()
+                guard face.varyFace(seed: seed, actorID: id) else { throw Failure.cannotFit }
+                for trait in varying {
+                    next[trait.key] = style[trait.key] ?? Self.fitted(trait, face[trait.key])
+                }
             }
             // A narrowly constrained selection can collide. Never silently
             // change a stable ID or rewrite a pinned trait to force a result.
@@ -133,5 +159,7 @@ struct CharacterCast: Equatable {
         self.locked = locked
         self.template = template
         self.designs = designs
+        separation = try population?.check(designs, model: model)
+        self.population = population
     }
 }

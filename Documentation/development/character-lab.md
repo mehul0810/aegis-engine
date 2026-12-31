@@ -421,6 +421,12 @@ the limits. Procedural takes and staging remain sample code. This route does not
 ## Sculpt and reopen a character
 
 Open a detailed pack with `aegis-demo --character-lab FILE.acl`.
+Append `--project FILE.character.json` to open an edited actor directly.
+Place `--lash-coverage` before `--project` when using both. The starting
+pack selects the catalog. The saved model and outfit must still match the
+project digest in that catalog. The lab checks these before opening the
+window. Use `--character-lab-controls` in place of `--character-lab` for
+the same startup path and control checks without presenting the window.
 Use the creator to edit a face template, body proportions and colors
 independently. The base code selects an asset, with no gender restriction
 on the sliders. In Points, drag a marker or type a signed value. Shift-drag
@@ -443,77 +449,153 @@ The snapshots use the Metal lab renderer without presenting a window.
 The motor measurements on the original rig do not certify contact or
 garment fit for an arbitrary edited mesh.
 
-### Create a person or an NPC cast
+### Generate a cast from a few choices
 
-Start with **New person** or Command-N. Each click uses the next positive
-actor ID from **Cast**. Use **Undo** to recover your last edit. The cursor
-stays at the next ID. **Save As** saves one editable project. Choose
-**Open** with the matching cooked base available to resume editing.
+On a detailed pack, **New person** or Command-N samples a new face, build,
+hair, age and coloring. Each click consumes the next positive actor ID
+from **Cast**. Undo restores the previous edit and keeps the cursor on the
+next ID. Use **Save As** for one edited character, then **Open** with its
+matching pack available.
 
-1. Adjust any of the 51 detailed controls with the slider or number field.
-   Click its padlock to keep that value during generation. **Keep group**
-   locks a panel at once. Points always retain their 19 signed XYZ offsets.
-   A lock protects a value, including zero. Neighbouring edits can still
-   change its appearance. Manual edits, templates and resets remain available.
-2. In **Cast**, set a world seed and a first actor ID. Both accept up to
-   20 decimal digits in the unsigned 64-bit range. The seed may be zero.
-   Keep an outfit color for a uniform, or keep eyes and jaw to explore
-   related looks. A dash in a group means some controls are locked.
-3. Use **Preview 4** and page through portraits. Select one to apply it
-   as one edit. The header follows the actor ID through edits and undo.
-   A check marks a selected portrait. A pencil marks a changed design
-   when the original preview is still available. Go back to Face, Body,
-   Style or Points for individual changes. The front preview uses tick zero.
-   Use
-   the live camera and playback to inspect the fit.
-4. **Export cast** makes 4, 8, 16 or 32 editable projects and portraits
-   covering the displayed range. It resamples unlocked traits. Use
-   **Save As** to keep an individual edit. A V1 project stores the
-   settings without the session's actor label. Pick a parent folder.
-   A new directory
-   contains one JSON project and PNG per ID, plus a cast.json index with
-   the input template, locked keys, seed and preview digests. An existing
-   directory with the same name is never replaced. To keep a different
-   edit, use Save As or a new parent folder.
+1. In **People**, choose an age range or enter two ages from 18 through
+   80. Equal endpoints fix the age. The initial range is 20 to 65.
+   Leave Family ID blank for unrelated people. Give relatives the same
+   positive family ID and world seed. They inherit part of a common
+   profile around the eyes, nose, jaw and lips. Each keeps individual
+   proportions, asymmetry, age, build and hairstyle.
+2. Choose a **Regional style** or set your own mix. The sample's fictional
+   regions bias exposure, fabric hue and cut length. These are art choices
+   for a game world. A region does not assign ancestry, skull shape, eye
+   color or skin depth. **Reset** restores the initial population choices.
+   Changes apply to future generations, leaving the current actor intact.
+3. In **Cast**, set a world seed and first actor ID. Both fit in 20
+   decimal digits within the unsigned 64-bit range. The seed may be zero.
+   Choose **Preview 4** and page through portraits. Select one to apply
+   it as one edit. A check marks your selection. A pencil means the
+   live actor has changed since the preview. Use the camera controls
+   and playback to inspect other angles, movement and garment fit.
+4. Use the group menu below **Face**, **Body** or **Style** to refine
+   a character. Click a padlock to retain a value, even zero. **Keep
+   group** locks the panel together. A dash marks a partial lock. Locks
+   override population choices during generation. Manual edits, templates
+   and resets remain available. Neighbouring adjustments can affect a
+   locked feature's appearance. Sculpted points always travel with the
+   template.
+5. **Export cast** resamples unlocked traits for the displayed 4, 8, 16
+   or 32 IDs. Choose a parent folder. A new directory contains a JSON
+   project and PNG per ID, plus a `cast.json` manifest with the recipe,
+   template, locked keys, seed and preview hashes. Existing directories
+   are never replaced. Use another parent folder to keep both versions.
 
-For scripts, request 1–32 IDs in a batch. The optional --from project
-must match the exact base, wardrobe and digest. Use the keys from
+The detailed editor has 86 controls plus 19 three-axis sculpt points.
+Use **Features & relief** for eyelid opening and fold, cheek span, jaw
+angle, bridge and tip widths, Cupid's bow, asymmetry and lip pressure.
+For a more relaxed or a more tightly pressed mouth, move **Lip pressure**
+left or right. This affects the resting contour under the smile.
+**Chest & build** changes chest fullness, height and spacing separately from rib width,
+abdomen, seat, arms and shoulders. **Age & skin** includes the iris
+pattern and rim. **Eye finish** blends from the source eye at 0 to
+the layered iris, cornea and sclera response at 100. Hue and lightness
+stay in the color controls. **Hair & brows** lets you choose the original cut or
+one of eight fitted styles. Try a close crop, swept back, high bun, long
+layers, soft curls, side part, bob with fringe or rounded curls. Use the
+other controls to adjust the cut and eyebrows. Brows have individual shade,
+length, slope and fullness in addition to the face controls.
+
+For new detailed characters, append `--restyle` after `--detail --wardrobe`
+in the [wardrobe cook](#inspect-the-three-person-wardrobe) in a fresh
+folder. This removes fixed hair occlusion from the skin atlas, provides
+finer clumps in the existing hair texture and aligns each iris and
+rotation pivot to the lid opening. It refines the curved surfaces
+around the eyes and mouth, replaces the brow plane with individual
+hairs, and refits the lash roots, shirt front and garment openings.
+Existing packs remain readable but can
+show the previous fringe's shadow or an open outer corner during a blink.
+Keep the original packs for their saved projects. Run the people test
+below on the new cook.
+
+For filtered lashes, place `--lash-coverage` immediately after the
+detailed model path. Pass the same option when you reopen the project.
+The manifest records this session setting as `lashCoverage: true` when
+enabled. A saved character has the same features with either rendering
+choice. This option requires an ACL3 pack.
+
+```sh
+demo=.build/release/aegis-demo
+"$demo" --character-lab "$CAST/F00.acl" --lash-coverage
+```
+
+Inspect each character in motion. The free swing of the arms allows
+for wider hips on the edited builds. A recorded replay keeps its
+original wrist targets. The population demonstration still reuses its
+resident models. Generating 32 projects does not place 32 different
+people in that scene.
+
+The new controls use project V2 when present. The age control stores
+the signed difference from 25. The hairstyle is an integer from 0
+(original) to 8 (rounded curls) in menu order. Eye finish uses 0–100.
+Other offsets remain in
+−100…100. Zero offsets are omitted. Designs with only the original keys
+still save as V1. A project records the result and its exact source.
+Keep the manifest alongside a generated cast to retain the sampling
+choices and actor IDs. Locks are local to the editing session.
+
+For scripts, request 1–32 consecutive IDs. The optional --from project
+must match the pack, outfit and digest. Use the keys from
 [CharacterDesign.Trait](../../Samples/NativeWindow/CharacterDesign.swift)
-for --keep, separated by commas without spaces. Missing pinned values
+for --keep, separated by commas without spaces. Missing locked values
 are neutral. Without --from, the base starts neutral. Without --keep,
-all supported sliders vary. Sculpt edits are preserved either way.
+all supported controls vary. Sculpt edits are preserved either way.
 
 ```sh
 demo=.build/release/aegis-demo
 out=$(mktemp -d)
-AEGIS_WEATHER_EVIDENCE_DIR="$out" "$demo" --character-lab-design-check "$CAST/F00.acl" --cast 70403 17 4
-p="$out/Cast-F00-70403-17/Actor-19.character.json"
-AEGIS_WEATHER_EVIDENCE_DIR="$out" "$demo" --character-lab-design-check "$CAST/F00.acl" --cast 70403 21 8 --from "$p" --keep jaw,iris,hair,dye
+AEGIS_WEATHER_EVIDENCE_DIR="$out" "$demo" --character-lab-design-check "$CAST/F00.acl" --people 70403 17 4 --region coast --ages 30-57
+p="$out/People-F00-70403-17/Actor-19.character.json"
+AEGIS_WEATHER_EVIDENCE_DIR="$out" "$demo" --character-lab-design-check "$CAST/F00.acl" --people 70403 21 8 --family 72 --from "$p" --keep iris,hairstyle,dye
+views=$(mktemp -d)
+AEGIS_WEATHER_EVIDENCE_DIR="$views" "$demo" --character-lab-design-check "$CAST/F00.acl" --lash-coverage --project "$p"
+python3 Scripts/test-character-people.py "$demo" "$CAST"
 python3 Scripts/test-character-cast.py "$demo" "$CAST"
 ```
 
-Cast V1 uses [the same ID sampler](../adr/0296-character-cast.md) with
-a more restrained face profile than New face. It rejects repeated settings
-in a batch. Unlock more traits or choose another seed if that happens.
-Lock choices last for the editor session. To repeat a locked batch, use
-the same pack, seed, IDs, --keep keys and a project from that batch.
-Matching settings are reproducible, while pixels can depend on the GPU
-and renderer. Styling varies colors and volume within the chosen asset.
-Select a compatible wardrobe to change the garment or haircut geometry.
-This does not generate new meshes, guarantee visible uniqueness or
-validate arbitrary proportions in motion.
+Inspect the saved project from the front, side and three-quarter
+angles. For extended designs the check also saves eye and hairline
+close-ups, open and closed lids, four lighting setups, a side view
+of the dressed figure and a return to the original camera. The images
+come from the native renderer offscreen.
+
+The named regions are mixed, coast, highlands, inland, city and custom.
+Use --exposure, --palette and --length for signed biases from −100 to
+100. For a reproducible result, keep the same recipe, locks, project,
+wardrobe, generator version and ID range. The sampler compares facial
+structure before varying color or clothes and rejects overly similar
+results after locks on both the controls and the fitted skin. Keep
+different IDs for different people across base models. Reusing a seed
+and ID deliberately repeats the same underlying choices. Use the same
+seed and family ID with **different** actor IDs for relatives.
+Unlock more facial features or change the seed if a group cannot fit.
+[ADR 0297](../adr/0297-editable-populations.md) describes
+the limits of the comparison. There is no global database of previous
+casts or guarantee of perceptual uniqueness.
+
+[Cast V1](../adr/0296-character-cast.md) stays available with --cast in
+place of --people. Omit the population options and use the original
+controls only. Lighter ACL2 models retain the earlier editor and sampler.
 
 ### Recreate an editable face
 
 See [ADR 0275](../adr/0275-character-variation.md) for the sampling and
 versioning rules.
 
-**New face** varies 32 shape controls. The jaw and cheeks share a profile.
+**New face** varies 41 facial controls on detailed packs and 32 on
+earlier packs. It preserves locks and the selected family recipe.
+The jaw and cheeks share a profile.
 Eye, nose, ear and lip adjustments use separate groups. The button preserves
 sculpt points, body, hair and pigment edits. Use Undo to recover the previous
 shape. Save the result as a project to keep hand edits.
 
-For a repeatable starting point, give the lab a world seed and a stable
+For a repeatable V1 starting point, give the lab a world seed and a stable
 nonzero actor number. Both take 1–20 decimal digits in the unsigned
 64-bit range. Use a fresh local output folder for each design.
 

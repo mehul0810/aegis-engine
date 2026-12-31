@@ -7,6 +7,8 @@ struct CharacterDesign: Equatable {
     enum Group: String, CaseIterable {
         case shape = "Head & jaw", eyes = "Eyes & brows", nose = "Nose & ears", mouth = "Lips & cheeks"
         case points = "Sculpt points", body = "Proportions", colors = "Color & hair"
+        case planes = "Features & relief", figure = "Chest & build"
+        case life = "Age & skin", styling = "Hair & brows"
     }
 
     enum Trait: Int, CaseIterable {
@@ -16,8 +18,28 @@ struct CharacterDesign: Equatable {
         case lipWidth, lipHeight, upperLip, lowerLip, lipDepth, corners, cheeks, cheekHeight
         case stature, shoulders, chest, waist, hips, depth, thighs, calves, neck
         case skin, warmth, flush, iris, irisLight, hair, hairWarmth, volume, outfit, dye
+        case cheekWidth, jawAngle, opening, socketFold, noseRoot, tipWidth, cupid, asymmetry
+        case bust, bustHeight, bustSpacing, ribs, abdomen, seat, upperArm, shoulderDrop
+        case age, wear, freckles, marks, fineLines, silver, eyeFinish, irides, limbus
+        case cut, fringe, wave, sweep, browMass, browLength, browSlant, browTone, hairstyle
+        case lipPress
 
-        var key: String { String(describing: self) }
+        static let original = allCases.filter { $0 <= .dye }
+        static let ageOrigin = 25
+        static let ages = 18...80
+        var extended: Bool { self > .dye }
+
+        static func bounds(_ key: String) -> ClosedRange<Int> {
+            if key == Trait.eyeFinish.key { return 0...100 }
+            if key == Trait.hairstyle.key { return 0...(CharacterHaircut.Style.allCases.count - 1) }
+            if key == Trait.age.key { return (ages.lowerBound - ageOrigin)...(ages.upperBound - ageOrigin) }
+            return -100...100
+        }
+
+        // A 32-person block evaluates up to 249 proposals. Derive each
+        // stable control name once, just as we index the control labels.
+        private static let names = allCases.map { String(describing: $0) }
+        var key: String { Self.names[rawValue] }
         var group: Group {
             switch self {
             case .width ... .chinDepth: .shape
@@ -25,7 +47,11 @@ struct CharacterDesign: Equatable {
             case .noseWidth ... .earHeight: .nose
             case .lipWidth ... .cheekHeight: .mouth
             case .stature ... .neck: .body
-            default: .colors
+            case .skin ... .dye: .colors
+            case .cheekWidth ... .asymmetry, .lipPress: .planes
+            case .bust ... .shoulderDrop: .figure
+            case .age ... .limbus: .life
+            default: .styling
             }
         }
         var label: String { Self.labels[rawValue] }
@@ -35,7 +61,11 @@ struct CharacterDesign: Equatable {
             "Nose width", "Nose length", "Tip projection", "Bridge height", "Tip lift", "Ear size", "Ear spread", "Ear height",
             "Mouth width", "Mouth height", "Upper fullness", "Lower fullness", "Lip projection", "Corner lift", "Cheek fullness", "Cheek height",
             "Height", "Shoulders", "Chest", "Waist", "Hips", "Torso depth", "Thighs", "Calves", "Neck width",
-            "Skin depth", "Undertone", "Rosiness", "Iris hue", "Iris lightness", "Hair lightness", "Hair warmth", "Hair volume", "Fabric lightness", "Fabric hue"
+            "Skin depth", "Undertone", "Rosiness", "Iris hue", "Iris lightness", "Hair lightness", "Hair warmth", "Hair volume", "Fabric lightness", "Fabric hue",
+            "Cheek span", "Jaw angle", "Lid opening", "Lid fold", "Bridge width", "Tip width", "Cupid’s bow", "Asymmetry",
+            "Chest fullness", "Chest height", "Chest spacing", "Rib cage", "Abdomen", "Seat", "Upper arms", "Shoulder slope",
+            "Age in years", "Exposure", "Freckles", "Mark pattern", "Fine lines", "Silver strands", "Eye finish", "Iris pattern", "Iris rim",
+            "Cut length", "Fringe", "Waves", "Sweep", "Brow fullness", "Brow length", "Brow slope", "Brow shade", "Hairstyle", "Lip pressure"
         ]
     }
 
@@ -58,13 +88,17 @@ struct CharacterDesign: Equatable {
     }
 
     static let keys = Set(Trait.allCases.map(\.key) + Point.allCases.flatMap { p in (0..<3).map(p.key) })
+    private static let additional = Set(Trait.allCases.filter(\.extended).map(\.key))
     private(set) var values = [String: Int]()
     var neutral: Bool { values.isEmpty }
+    var extended: Bool { !Self.additional.isDisjoint(with: values.keys) }
+    var age: Int { self[Trait.age.key] + Trait.ageOrigin }
 
     subscript(_ key: String) -> Int {
         get { values[key] ?? 0 }
         set {
-            let clamped = min(100, max(-100, newValue))
+            let limits = Trait.bounds(key)
+            let clamped = min(limits.upperBound, max(limits.lowerBound, newValue))
             values[key] = clamped == 0 ? nil : clamped
         }
     }
@@ -105,7 +139,7 @@ struct CharacterDesign: Equatable {
     // V1 uses stable trait keys and a fixed column order, independent of the
     // template menu. Keep cheek and jaw shape together. Let the other regions
     // vary independently, with less movement near the lid and lip contacts.
-    private static let face = Trait.allCases.filter { $0.group != .colors && $0.group != .body }
+    private static let face = Trait.original.filter { $0.group != .colors && $0.group != .body }
     private static let variation: CharacterVariation? = {
         let anchors: [Template] = [.oval, .angular, .round, .heart, .long, .square]
         var controls = [CharacterVariation.Control]()
@@ -152,7 +186,7 @@ struct CharacterDesign: Equatable {
         let settings: [String: Int]
 
         init(design: CharacterDesign, pack: CharacterAssetPack, alternate: Bool) {
-            version = 1
+            version = design.extended ? 2 : 1
             base = pack.name
             self.alternate = alternate
             source = pack.sha256
@@ -160,18 +194,23 @@ struct CharacterDesign: Equatable {
         }
 
         func design() throws -> CharacterDesign {
-            guard version == 1, source.count == 32, settings.count <= keys.count,
-                  settings.allSatisfy({ keys.contains($0.key) && (-100...100).contains($0.value) })
+            guard version == (additional.isDisjoint(with: settings.keys) ? 1 : 2),
+                  source.count == 32, settings.count <= keys.count,
+                  settings.allSatisfy({ keys.contains($0.key) && Trait.bounds($0.key).contains($0.value) })
             else { throw CharacterLabAsset.Failure.invalidPack }
             var result = CharacterDesign()
             for (key, value) in settings { result[key] = value }
+            guard version == 1 || result.extended else { throw CharacterLabAsset.Failure.invalidPack }
             return result
         }
 
         static let limit = 16 * 1024
         static func read(_ url: URL) throws -> Project {
-            let data = try BoundedAssetFile.read(url, maximumBytes: limit)
-            let file = try JSONDecoder().decode(Project.self, from: data)
+            // DecodingError can include untrusted field names in its
+            // coding path. Keep both filenames and JSON out of CLI errors.
+            guard let data = try? BoundedAssetFile.read(url, maximumBytes: limit),
+                  let file = try? JSONDecoder().decode(Project.self, from: data)
+            else { throw CharacterLabAsset.Failure.invalidPack }
             _ = try file.design()
             return file
         }

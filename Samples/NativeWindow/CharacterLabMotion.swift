@@ -27,7 +27,8 @@ extension CharacterLabAsset {
 
     /// Four seconds. Two strides settle into a breathing hold and a smile.
     /// Foot targets move backwards on the stance half of this treadmill cycle.
-    func pose(tick: Int, articulateArms: Bool = false, stanceShiftCM: Float? = nil) throws -> Skeleton.Pose {
+    func pose(tick: Int, articulateArms: Bool = false, stanceShiftCM: Float? = nil,
+              swingAllowance: Float = 0) throws -> Skeleton.Pose {
         let t = Float(tick % 96)
         func ease(_ value: Float) -> Float {
             let v = min(1, max(0, value))
@@ -104,7 +105,13 @@ extension CharacterLabAsset {
             let reach =
                 simd_length(joints[base + 4] - joints[base + 3]) + simd_length(joints[base + 5] - joints[base + 4])
             let armSwing = side * gait * sin(phase - 0.23)
-            let swing = V(side * 10, -49, 7 - 16 * armSwing + 1.5 * settle)
+            // On the backward pass the fingers curl toward the thigh.
+            // Compensate for a narrower shoulder span before solving
+            // the arm. Preserve authored wrist targets and resting reach.
+            let span = abs(joints[base + 3].x - joints[0].x)
+            let clearance = detailed ? min(4, max(0, 19.53 * scale - span) * 1.38) : 0
+            let outward = clearance * ease((armSwing - 0.10) / 0.72)
+            let swing = V(side * (10 + swingAllowance + outward), -49, 7 - 16 * armSwing + 1.5 * settle)
             // Flex the leading elbow during forward swing, then extend it
             // smoothly on the return. Keep the unextended rig's take intact.
             let lead = articulateArms ? ease(-armSwing) : 0

@@ -31,6 +31,15 @@ extension CharacterLabSession {
         pass.depthAttachment.clearDepth = 1
         let size = width * height * 4
         guard let buffer = device.makeBuffer(length: size, options: .storageModeShared) else { throw Failure.invalidCapture }
+        // On a new renderer, a first detailed portrait and the identical
+        // next pose can differ by one encoded level along thin hair. Put
+        // the first actor on the same footing as the rest of a page. One
+        // serial setup draw, no readback, new targets or simulation step.
+        // Actual presentation and benchmark paths never pass through here.
+        if scenario == .portrait && hero.design.extended && hero.submittedDraws == 0 {
+            try draw(tick: tick, yaw: yaw, light: light, portrait: portrait, hand: hand,
+                     detail: detail, smoothMotion: smoothMotion, pass: pass) { _ in }
+        }
         try draw(tick: tick, yaw: yaw, light: light, portrait: portrait, hand: hand,
                  detail: detail, smoothMotion: smoothMotion, pass: pass) { frame in
             try frame.withBlitCommandEncoder {

@@ -126,7 +126,8 @@ extension CharacterLabAsset {
         return lateral * Float(shift * 100)
     }
 
-    func motorPose(tick: Int, scenario: CharacterLabScenario, transfer: Bool = true, departing: Bool = false) throws -> Skeleton.Pose {
+    func motorPose(tick: Int, scenario: CharacterLabScenario, transfer: Bool = true, departing: Bool = false,
+                   swingAllowance: Float = 0) throws -> Skeleton.Pose {
         let frame = ((tick % 96) + 96) % 96
         func plant(_ ankle: Int) throws -> FootPlant {
             let foot = try motorPlant(frame, ankle: ankle, scenario: scenario)
@@ -140,14 +141,16 @@ extension CharacterLabAsset {
         let left = try plant(7), right = try plant(17)
         var correction = V.zero
         if scenario == .movement && transfer && left.planted != right.planted {
-            let neutral = try fittedMotorPose(frame: frame, scenario: scenario, left: left, right: right, correction: .zero)
+            let neutral = try fittedMotorPose(frame: frame, scenario: scenario, left: left, right: right,
+                                              correction: .zero, swingAllowance: swingAllowance)
             correction = try transferCM(frame: frame, left: left, right: right, neutral: neutral)
         }
-        return try fittedMotorPose(frame: frame, scenario: scenario, left: left, right: right, correction: correction)
+        return try fittedMotorPose(frame: frame, scenario: scenario, left: left, right: right,
+                                   correction: correction, swingAllowance: swingAllowance)
     }
 
     private func fittedMotorPose(frame: Int, scenario: CharacterLabScenario, left: FootPlant,
-                                 right: FootPlant, correction: V) throws -> Skeleton.Pose {
+                                 right: FootPlant, correction: V, swingAllowance: Float) throws -> Skeleton.Pose {
         let t = Float(frame)
         let scale = height / 175
         func ramp(_ start: Float, _ end: Float) -> Float { easeMotor((t - start) / (end - start)) }
@@ -205,7 +208,7 @@ extension CharacterLabAsset {
             let shoulder = globals[tip + 1].columns.3
             let armLength = simd_distance(joints[tip + 1], joints[tip + 2])
                 + simd_distance(joints[tip + 2], joints[tip + 3])
-            let swing = V(side * (11 + 27 * flex + 16 * brace), -48 + 36 * brace + 34 * flex,
+            let swing = V(side * (11 + swingAllowance + 27 * flex + 16 * brace), -48 + 36 * brace + 34 * flex,
                           7 - side * 21 * stride + 46 * brace + 20 * flex)
             let origin = V(shoulder.x, shoulder.y, shoulder.z)
             let wrist = origin + heading.act(simd_normalize(swing)) * (armLength * (0.95 - 0.21 * flex))

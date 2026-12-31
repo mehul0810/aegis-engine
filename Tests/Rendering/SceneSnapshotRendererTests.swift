@@ -3157,6 +3157,45 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         return try XCTUnwrap(SkinBinding(skeleton: rig, mesh: mesh, influences: influences))
     }
 
+    func testGroomWeightChangesAreBoundedAndUndoRestoresTheOriginalInfluences() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let skin = try stretchingSkin()
+        let count = skin.mesh.vertices.count
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1, budgetBytes: 1<<20)
+        let bytes = pass.logicalBufferBytes
+        var locals = skin.skeleton.restPose.locals
+        let original = locals[1]
+        locals[1] = try XCTUnwrap(Skeleton.Transform(translation: original.translation + [0.4,0.2,0],
+                                                     rotationXYZW: original.rotationXYZW, scale: original.scale))
+        let pose = try XCTUnwrap(skin.skeleton.pose(localTransforms: locals))
+        func read() throws -> [SIMD4<Float>] {
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let output = try pass.encode(pose: pose, slot: 0, command: command)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            let v = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+            return (0..<count).map { v[$0].point }
+        }
+        func edit(_ weights: [SkinBinding.Influences]?) throws {
+            _ = try pass.checkRestVertices(skin.mesh.vertices, policy: .standard, preserveWinding: true, influences: weights)
+            pass.installRestVertices(skin.mesh.vertices, influences: weights)
+        }
+        let before = try read()
+        let pinned = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1,0,0,0]))
+        let missing = try XCTUnwrap(SkinBinding.Influences(jointIndices: [0,0,0,.max], weights: [1,0,0,0]))
+        try edit(Array(repeating: pinned, count: count))
+        let after = try read()
+        XCTAssertNotEqual(after, before)
+        XCTAssertThrowsError(try edit([pinned]))
+        XCTAssertThrowsError(try edit(Array(repeating: missing, count: count)))
+        XCTAssertEqual(try read(), after)
+        try edit(nil)
+        XCTAssertEqual(try read(), before)
+        XCTAssertEqual(pass.logicalBufferBytes, bytes)
+    }
+
     func testMultipartSkinSharesOnePoseAndRejectsPartialFrames() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let first = try stretchingSkin()
@@ -3246,6 +3285,47 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         broken[identifier(2)] = Edit(vertices: [])
         XCTAssertThrowsError(try renderer.editParts(broken))
         broken[identifier(2)] = Edit(vertices: second.mesh.vertices, gain: [.nan,1,1])
+        XCTAssertThrowsError(try renderer.editParts(broken))
+        typealias Appearance = SceneSnapshotRenderer.PortraitAppearance
+        func parameters(_ role: Appearance.Surface, cm: Float = 154, scale: Float = 1, age: Float = 0.7,
+                        amount: Float = 0, brow: Float = 0, finish: Float = 0,
+                        line: (Float, Float, Float)? = nil) -> Appearance? {
+            Appearance(surface: role, eyeMidpointCM: [0, cm, 10], scale: [1, scale, 1],
+                       maturity: age, weathering: amount, freckles: 0, pattern: 0,
+                       creases: 0, silver: 0, iris: 0, lightness: 0, irisPattern: 0, rim: 0,
+                       hairline: line, browDensity: brow, eyeFinish: finish)
+        }
+        XCTAssertEqual(parameters(.face)?.groom.x, 0)
+        XCTAssertEqual(parameters(.face, line: (1.081, -0.4, 0.2))?.groom, [1.081, -0.4, 0.2, 1])
+        XCTAssertNil(parameters(.face, line: (.nan, 0, 0)))
+        XCTAssertNil(parameters(.face, line: (0, 0, 0)))
+        XCTAssertNil(parameters(.face, line: (1.51, 0, 0)))
+        XCTAssertNil(parameters(.locks, line: (0.983, 1.1, 0)))
+        XCTAssertNil(parameters(.face, line: (0.983, 0, .infinity)))
+        XCTAssertNil(parameters(.face, cm: .infinity))
+        XCTAssertNil(parameters(.face, cm: 231))
+        XCTAssertNil(parameters(.ribbons, scale: 0))
+        XCTAssertNil(parameters(.locks, scale: .nan))
+        XCTAssertNil(parameters(.brows, age: -0.1))
+        XCTAssertNil(parameters(.eye, age: .nan))
+        XCTAssertNil(parameters(.face, brow: .nan))
+        XCTAssertNil(parameters(.face, brow: -0.01))
+        XCTAssertNil(parameters(.face, brow: 1.01))
+        XCTAssertNotNil(parameters(.face, brow: 1))
+        XCTAssertNil(parameters(.eye, finish: .nan))
+        XCTAssertNil(parameters(.eye, finish: 1.01))
+        XCTAssertNotNil(parameters(.eye, finish: 1))
+        XCTAssertNil(parameters(.face, amount: .nan))
+        XCTAssertNil(parameters(.face, amount: 1.01))
+        // A valid portrait chart cannot be installed on a standard mesh.
+        for role: Appearance.Surface in [.face, .eye, .ribbons, .locks, .brows] {
+            let chart = try XCTUnwrap(parameters(role))
+            broken[identifier(2)] = Edit(vertices: second.mesh.vertices, appearance: chart)
+            XCTAssertThrowsError(try renderer.editParts(broken)) {
+                XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidPose)
+            }
+        }
+        broken[identifier(2)] = Edit(vertices: second.mesh.vertices, groomInfluences: second.influences)
         XCTAssertThrowsError(try renderer.editParts(broken))
         broken.removeValue(forKey: identifier(2))
         XCTAssertThrowsError(try renderer.editParts(broken))

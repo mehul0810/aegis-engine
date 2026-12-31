@@ -54,6 +54,7 @@ package final class SkinDeformationPass {
     private let tangents: any MTLBuffer
     private let joints: any MTLBuffer
     private let weights: any MTLBuffer
+    private var revisedBinding = false
     private var slots: [Slot]
     package let logicalBufferBytes: Int
     // Debug measurement of the synchronous shared-memory copy only.
@@ -158,14 +159,17 @@ package final class SkinDeformationPass {
         }
     }
 
-    // Same indices, weights, UVs and storage. The caller stages every part
+    // Same indices, UVs and storage. The caller stages every part
     // before changing any shared bytes on the serial encoding thread.
     func checkRestVertices(_ vertices: [SceneMesh.Vertex], policy: SceneMesh.TrianglePolicy,
-                           preserveWinding: Bool) throws -> SIMD3<Float> {
+                           preserveWinding: Bool, influences: [SkinBinding.Influences]? = nil) throws -> SIMD3<Float> {
         guard !slots.contains(where: { $0.submission?.busy == true }) else {
             throw SceneSnapshotRendererError.frameResourcesBusy
         }
         let mesh = skin.mesh
+        if let influences, SkinBinding(skeleton: skin.skeleton, mesh: mesh, influences: influences) == nil {
+            throw Rejection.invalidPose
+        }
         guard vertices.count == mesh.vertices.count,
               !preserveWinding || mesh.preservesWinding(vertices),
               zip(mesh.vertices, vertices).allSatisfy({ $0.tangent == nil && $1.tangent == nil && $0.uv == $1.uv }),
@@ -176,7 +180,20 @@ package final class SkinDeformationPass {
         return vertices.reduce(.zero) { simd_max($0, simd_abs($1.position)) }
     }
 
-    func installRestVertices(_ vertices: [SceneMesh.Vertex]) {
+    func installRestVertices(_ vertices: [SceneMesh.Vertex], influences: [SkinBinding.Influences]? = nil) {
+        // The same transaction validates every row against the original
+        // skeleton before touching the shared buffers. Undo restores the
+        // authored rows without allocating another GPU palette.
+        if revisedBinding || influences != nil {
+            let rows = influences ?? skin.influences
+            let js = joints.contents().bindMemory(to: SIMD4<UInt16>.self, capacity: rows.count)
+            let ws = weights.contents().bindMemory(to: SIMD4<Float>.self, capacity: rows.count)
+            for i in rows.indices {
+                js[i] = rows[i].jointIndices
+                ws[i] = rows[i].weights
+            }
+            revisedBinding = influences != nil
+        }
         let output = positions.contents().bindMemory(to: Vertex.self, capacity: vertices.count)
         for (i, v) in vertices.enumerated() {
             output[i] = Vertex(point: SIMD4(v.position, 1), normal: SIMD4(v.normal, 0),
