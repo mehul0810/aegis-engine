@@ -103,6 +103,19 @@ struct RigStudy {
                 let edge = 10.44 - 2.24*RigMotion.ease((u-26)/20) - 2.25*RigMotion.ease((u-50)/25)
                 let roots = relight ? 0.18*grain(i,7) + 0.14*sin(13*theta+0.7*v) : 0
                 let fade = RigMotion.ease((v-edge+0.27*pore+0.07*sin(16*theta)+roots)/0.74)
+                if relight {
+                    // The short hairs turn back towards the ear. Let their
+                    // roots pick up density before the solid crown begins.
+                    let temple = RigMotion.ease((u-21)/14)*(1-RigMotion.ease((u-65)/14))
+                    let sweep = Float(i) + 2.2*(v-9)*sin(theta)
+                    let lane = Int(floor(sweep))
+                    let a = grain(lane,7), b = grain(lane+1,7)
+                    let strand = a + (b-a)*RigMotion.ease(sweep-Float(lane))
+                    let depth = v-edge + 0.54*strand + 0.19*pore
+                    let density = RigMotion.ease((depth+0.09)/1.19)
+                    // Vary strand contrast rather than darkening the whole scalp.
+                    luma *= 1 + temple*density*(0.5-strand)*0.20
+                }
                 luma *= 1 - (0.64-0.13*pore)*max(fade,0.56*oval(46,8.5,5,1.35))
                 if relight {
                     // Red is indirect visibility. Green is perceptual roughness.
@@ -277,8 +290,17 @@ struct RigStudy {
                 // Recess the corners and darken beneath the upper lid.
                 let corner = RigMotion.ease((abs(u)-0.49)/0.5)
                 let shade = 0.29*RigMotion.ease((v+0.18)/0.99) + 0.44*corner
-                let white = 246*(1-shade)
-                sclera += [UInt8(white+6*corner), UInt8(white-12*corner), UInt8(white-10*corner), 255]
+                if humanLight {
+                    // Shade the exposed globe under both lid margins.
+                    // Carry a warmer, narrower crescent into each canthus.
+                    let rim = RigMotion.ease((abs(v+0.04)+0.36*u*u-0.55)/0.55)
+                    let warmth = max(corner,rim)
+                    let white = 246*(1-shade)*(1-0.22*rim)
+                    sclera += [UInt8(white+27*warmth), UInt8(white-9*warmth), UInt8(white-12*warmth), 255]
+                } else {
+                    let white = 246*(1-shade)
+                    sclera += [UInt8(white+6*corner), UInt8(white-12*corner), UInt8(white-10*corner), 255]
+                }
                 let radius = sqrt(u*u + v*v)
                 let strand = Int(13 * sin(atan2(v,u) * 37) + 16*noise - 10*v)
                 if humanLight {
@@ -289,7 +311,13 @@ struct RigStudy {
                     let opening = RigMotion.ease((radius-0.34)/0.09)
                     let rim = RigMotion.ease((0.99-radius)/0.20)
                     let amber = opening*rim*(65 + 12*rays + 11*noise)
-                    iris += [UInt8(13 + amber), UInt8(9 + 0.64*amber), UInt8(8 + 0.36*amber),255]
+                    // The rectangular pigment chart wraps a convex cap.
+                    // Grade the corners into the surrounding white beyond
+                    // the dark limbal ring instead of outlining the patch.
+                    let outside = RigMotion.ease((radius-0.88)/0.22)
+                    let transition = outside*(123 - 24*v)
+                    iris += [UInt8(13 + amber + transition), UInt8(9 + 0.64*amber + 0.92*transition),
+                             UInt8(8 + 0.36*amber + 0.87*transition),255]
                 } else if radius < 0.41 { iris += [13,10,9,255] }
                 else if radius > 0.86 { iris += [39,29,23,255] }
                 else { iris += [UInt8(68 + strand),UInt8(47 + strand),31,255] }
@@ -384,7 +412,7 @@ struct RigStudy {
                 let du: Float = 0.5 / Float(w), dv: Float = 0.5 / Float(h)
                 let a = try point(closed ? t-du : max(0,t-du), v)
                 let b = try point(closed ? t+du : min(1,t+du), v)
-                let tangent = unit(b - a)
+                var tangent = unit(b - a)
                 let up = try point(t, min(1,v+dv)) - point(t, max(0,v-dv))
                 var normal = unit(simd_cross(tangent, up))
                 if j == 0, tip != nil {
@@ -393,6 +421,15 @@ struct RigStudy {
                 }
                 let p = try point(t,v)
                 var uv = SIMD2(u,v)
+                if surface == .wisps && control == .brow {
+                    // Run the filtered fibres along the arch, with the
+                    // tapered end towards each temple. Rotate the tangent
+                    // with the UV axes so the highlight follows the hairs.
+                    let side: Float = p.x > 0 ? 1 : -1
+                    let root = side > 0 ? 1-u : u
+                    uv = [0.5 + side*0.22*(v-0.5), 0.24 + 0.76*root]
+                    tangent = side*simd_cross(normal,tangent)
+                }
                 if surface == .face && control == .lid {
                     // Sample the adjacent socket in bind space so the tint
                     // travels with the closing eyelid.
@@ -789,7 +826,9 @@ struct RigStudy {
                 let roll = (0.004 + comb - 0.007*part + 0.002*sin(8*a + 5*v))*crown
                 // Embed the lower ring beneath the forehead so the finer
                 // locks, rather than a continuous rim, define the hairline.
-                let inset = front * (0.009 + 0.002*sin(7*a)) * max(0, 1-5*v)
+                let sideburn = RigMotion.ease((0.84-front)/0.52)*RigMotion.ease((cos(a)+0.31)/0.55)
+                let depth = front * (0.009 + 0.002*sin(7*a)) + 0.0078*sideburn
+                let inset = depth * max(0, 1-5*v)
                 return [(width+roll-inset)*r*sin(a)+0.006*body, y + rise + wave*crown - 0.006*part*crown,
                         (0.112 + 0.008*crown + roll-inset)*r*cos(a)-0.004]
             }
@@ -848,7 +887,7 @@ struct RigStudy {
                 return [offset,y,z-tuck]
             }
         }
-        try features(nose: nose, forehead: forehead, ridge: profile[9].0, recess: recess, tailored: tailored)
+        try features(nose: nose, forehead: forehead, ridge: profile[9].0, recess: recess, tailored: tailored, layered: layered)
     }
 
     // Project onto the frontmost triangle of the authored head from +Z.
@@ -894,7 +933,7 @@ struct RigStudy {
         }
     }
 
-    private mutating func features(nose: [V], forehead: [V], ridge: Float, recess: Float, tailored: Bool) throws {
+    private mutating func features(nose: [V], forehead: [V], ridge: Float, recess: Float, tailored: Bool, layered: Bool) throws {
         for side: Float in [-1,1] {
             let opening = indices.count
             try patch(.mouth, .head, 2, 1) { u,v in
@@ -920,7 +959,10 @@ struct RigStudy {
                 let aperture = tailored ? 1 - 0.65*t*t - 0.065*side*t*(1-t*t) : 1 - 0.66*t*t
                 let y = 1.619 + side*0.0016*t + 0.011*(v-0.46)*aperture
                 let z = 0.104 - 0.006*side*t - 0.005*t*t - 0.006*(v-0.5)*(v-0.5)
-                return [x,y,z-recess]
+                // Keep a visible arc of the globe between the iris and
+                // the raised cheek, fading back into the temporal corner.
+                let arc: Float = tailored ? 0.0016*RigMotion.ease(1-abs(side*t-0.6)/0.4) : 0
+                return [x,y,z-recess+arc]
             }
             try patch(.sclera, .head, 5, 2, point: eye)
             try patch(.iris, .head, 3, 2, control: .gaze) { u,v in
@@ -982,7 +1024,7 @@ struct RigStudy {
             // Follow the spacing of the forehead columns from nose to temple.
             let anchors: [Float] = [0.009,0.0145,0.022,0.0305,0.039,0.048,0.056]
             let start = indices.count
-            try patch(.hair, .head, anchors.count-1, 1, control: .brow) { u,v in
+            try patch(tailored && layered ? .wisps : .hair, .head, anchors.count-1, 1, control: .brow) { u,v in
                 let f = (side > 0 ? u : 1-u) * Float(anchors.count-1)
                 let i = min(Int(f),anchors.count-2)
                 let x = side * (anchors[i] + (anchors[i+1]-anchors[i])*(f-Float(i)))

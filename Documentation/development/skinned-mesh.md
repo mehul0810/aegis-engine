@@ -685,8 +685,9 @@ row transforms but follows a different taper, sweep and length. That
 gives 20 ribbons in one draw. Each carries three tapered fiber profiles
 filtered over the local UV footprint. The direct and diffuse-probe paths
 blend that group over opaque depth, keeping depth writes off. Draw order
-within the group follows authored order. Underlocks, lashes and brows
-retain their opaque materials. The underlocks use two spans across
+within the group follows authored order. The underlocks and lashes
+stay opaque. The brows also stay opaque unless the tailored study
+uses the filtered fiber pass. The underlocks use two spans across
 each lock to keep the combined mesh within 12,288 indices. Two
 11 × 4 grids replace the single flap with a lining and a stitched facing.
 Both pin the top row. Each free particle drives a render joint attached
@@ -913,7 +914,17 @@ indices. Even with the longer jacket the count stays at 12,282 of 12,288
 indices. The crown has a shallow part and the underlocks vary in length
 and lean. With layered surfaces and human lighting, the 128 × 64 color
 and normal maps mirror their half rows so the edges still agree after
-mip reduction. The separate fine fringe keeps its filtered lanes.
+mip reduction. The lower ring of the crown recedes into the temples.
+Swept root pigment fills the transition in the human lighting preset.
+Both tailored brows use the fringe material on their existing strips.
+The fiber direction follows the arch and the ends taper toward the ears.
+
+The tailored globe, tear line and lid share a shallow rise toward the
+outer corner. It peaks 60% of the way from the eye center to the temple
+corner, then returns to zero at the corner. Human lighting grades the
+iris texture beyond the dark ring into the white of the eye and shades
+the white near both lid margins. These are baked colors on the existing
+patches. They do not simulate tear flow or changing lid shadows.
 
 For rain, human lighting adds a broad warm source on the +Z side of
 the 16 × 8 diffuse environment and a weaker bounce below the horizon.
@@ -950,6 +961,19 @@ Repeat with photo arguments `10 0 0 0.65`, `11 45 0 0.65` and
 the transition from finer locks to forehead. A smooth opaque band below
 the locks or a bright gap at the part fails the check. Iris counts alone
 can miss both a projecting lash and an eye sunk too deeply into its socket.
+
+Run the independent eye-white check on macOS after the release build.
+
+```sh
+python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal \
+  DemoArgumentsTest.test_tailored_eye_whites_at_open_and_closed_poses
+```
+
+This uses `sips` to read the 640 × 360 overcast stills. At tick 10 each
+eye must expose at least 20 bright neutral pixels on the temple side and
+80 on the nose side. At ticks 84 and 346 the visible closed eye regions
+must have zero matching pixels, including dimmer ones under the lid.
+These crops and color thresholds apply only to this actor, lens and light.
 
 Photorealistic likeness, display qualification and performance in a
 pinned consumer remain open.

@@ -2449,6 +2449,63 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLessEqual(detail["residual"], 0.001)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_tailored_eye_whites_at_open_and_closed_poses(self):
+        # The hidden-iris comparison cannot see a buried globe, a one-sided
+        # opening or a sliver of exposed white beyond the closed lid.
+        def photograph(tick, yaw):
+            args = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
+                    "--lighting", "overcast", "--photo", str(tick), str(yaw), "0", "0.65",
+                    "--long-legs", "--reaction", "--study", "--performance", "--phonemes",
+                    "--volume", "--secondary", "--surfaces", "--portrait", "--tailored",
+                    "--human-light", "--diffusion"]
+            with tempfile.TemporaryDirectory() as folder:
+                source, output = Path(folder) / "eye.png", Path(folder) / "eye.bmp"
+                source.write_bytes(subprocess.check_output(args, timeout=90))
+                # Use the macOS image decoder. A 640-wide 24/32-bit BMP has
+                # no row padding. Account for either scanline direction.
+                subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", source, "--out", output],
+                               stdout=subprocess.DEVNULL, check=True, timeout=15)
+                self.assertLessEqual(output.stat().st_size, 1024 * 1024)
+                raw = output.read_bytes()
+            self.assertEqual(raw[:2], b"BM")
+            offset = struct.unpack_from("<I", raw, 10)[0]
+            width, height, planes, bits, compression = struct.unpack_from("<iiHHI", raw, 18)
+            self.assertEqual((width, abs(height), planes, compression), (640, 360, 1, 0))
+            self.assertIn(bits, (24, 32))
+            stride = bits // 8
+            self.assertGreaterEqual(offset, 54)
+            self.assertLessEqual(offset + 640 * 360 * stride, len(raw))
+
+            def white_pixels(x0, x1, y0, y1, *, closed=False):
+                count = 0
+                for y in range(y0, y1):
+                    row = y if height < 0 else 359 - y
+                    for x in range(x0, x1):
+                        start = offset + (row * width + x) * stride
+                        rgb = raw[start:start+3]
+                        low, spread = min(rgb), max(rgb) - min(rgb)
+                        # Include dimmer whites in the shadow of a closing lid.
+                        if closed:
+                            count += low >= 50 and 4 * spread <= low
+                        else:
+                            count += low >= 80 and spread <= 15
+                return count
+            return white_pixels
+
+        # Fixed half-open pixel windows on each side of each moving iris.
+        opened = photograph(10, 0)
+        for left, right in ((244, 256), (370, 385)):
+            self.assertGreaterEqual(opened(left, right, 144, 165), 20, left)
+        for left, right in ((271, 293), (333, 353)):
+            self.assertGreaterEqual(opened(left, right, 144, 165), 80, left)
+        shut = photograph(84, 0)
+        for left, right in ((282, 334), (373, 422)):
+            self.assertEqual(shut(left, right, 174, 199, closed=True), 0, left)
+        # Only the near eye is visible during the second, turned hold.
+        turned = photograph(346, 45)
+        self.assertEqual(turned(203, 251, 143, 170, closed=True), 0)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_human_probe_lighting_preserves_blinks_and_motion(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs"]
         options = ["--long-legs", "--reaction", "--study", "--performance", "--phonemes",
